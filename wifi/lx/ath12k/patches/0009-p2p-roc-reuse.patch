@@ -1,0 +1,12 @@
+--- a/mac.c
++++ b/mac.c
+@@ -5395,5 +5395,9 @@
+ 	if (!arvif || arvif->is_started)
+ 		goto work_complete;
+ 
++	/* The P2P interface owns its scan link until remove_interface. */
++	if (ar->scan.is_roc && arvif->ahvif->vif->type == NL80211_IFTYPE_P2P_DEVICE)
++		goto work_complete;
++
+ 	ath12k_dbg(ar->ab, ATH12K_DBG_MAC, "mac clean scan vdev (link id %u)",
+ 		   arvif->link_id);

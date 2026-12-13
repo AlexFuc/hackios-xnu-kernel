@@ -46,9 +46,10 @@ struct work_struct { int unused; };
 struct delayed_work { struct work_struct work; bool pending, running; };
 struct ieee80211_hw { struct wiphy *wiphy; };
 struct ath12k;
-struct ath12k_link_vif { struct ath12k *ar; bool is_created, is_started; unsigned link_id; };
-struct ath12k_vif { unsigned long links_map; struct ath12k_link_vif *link[1]; };
-struct ieee80211_vif { struct ath12k_vif priv; };
+enum { NL80211_IFTYPE_STATION, NL80211_IFTYPE_P2P_DEVICE };
+struct ath12k_link_vif { struct ath12k *ar; bool is_created, is_started; unsigned link_id; struct ath12k_vif *ahvif; };
+struct ath12k_vif { unsigned long links_map; struct ath12k_link_vif *link[1]; struct ieee80211_vif *vif; };
+struct ieee80211_vif { struct ath12k_vif priv; int type; };
 struct ath12k_hw { struct ieee80211_hw *hw; };
 enum { ATH12K_SCAN_IDLE, ATH12K_SCAN_STARTING, ATH12K_SCAN_RUNNING, ATH12K_SCAN_ABORTING };
 struct ath12k {
@@ -80,7 +81,10 @@ static void ieee80211_scan_completed(struct ieee80211_hw *h, struct cfg80211_sca
     last_aborted = info->aborted;
     notifications++;
 }
-static void ath12k_mac_remove_link_interface(struct ieee80211_hw *h, struct ath12k_link_vif *l) { assert(h == &hw && l); }
+static void ath12k_mac_remove_link_interface(struct ieee80211_hw *h, struct ath12k_link_vif *l) {
+    assert(h == &hw && l && l->is_created);
+    l->is_created = false;
+}
 static void ath12k_mac_unassign_link_vif(struct ath12k_link_vif *l) { assert(l); }
 static bool in_irq;
 static struct ieee80211_hw *ath12k_ar_to_hw(struct ath12k *a) { return a->ah->hw; }
@@ -162,7 +166,8 @@ static void cancel_delayed_work_sync(struct delayed_work *d) {
 
 int main(void) {
     struct ath12k_link_vif link = { .ar = &ar, .is_created = true, .is_started = true };
-    struct ieee80211_vif vif = { { 1, { &link } } };
+    struct ieee80211_vif vif = { .priv = { 1, { &link }, &vif } };
+    link.ahvif = &vif.priv;
     wiphy_lock(&mutex);
     ar.scan.arvif = &link;
     ar.scan.state = ATH12K_SCAN_RUNNING;
@@ -239,6 +244,16 @@ int main(void) {
         ath12k_scan_vdev_clean_work(&mutex, &ar.scan.vdev_clean_wk);
         assert(ar.scan.state == ATH12K_SCAN_IDLE && ar.scan.arvif == NULL && notifications == i + 1);
         assert(last_aborted == (i < 2));
+    }
+    link.is_started = false;
+    ar.scan.is_roc = true;
+    for (int type = NL80211_IFTYPE_P2P_DEVICE; type >= NL80211_IFTYPE_STATION; type--) {
+        vif.type = type;
+        ar.scan.arvif = &link;
+        ar.scan.state = ATH12K_SCAN_ABORTING;
+        ath12k_scan_vdev_clean_work(&mutex, &ar.scan.vdev_clean_wk);
+        assert(ar.scan.state == ATH12K_SCAN_IDLE && !ar.scan.arvif);
+        assert(link.is_created == (type == NL80211_IFTYPE_P2P_DEVICE));
     }
     wiphy_unlock(&mutex);
     puts("scan timeout: held-lock cancel, stop/restart, firmware completion, live abort, ROC cancel and firmware cancel/timeout status passed");

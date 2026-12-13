@@ -401,7 +401,8 @@ class TestStandalonePackager(unittest.TestCase):
             args = entries['cmdline'][:-1].decode().split()
             for expected in ('rootdev=md0', 'root_apfs=ufs_darwin', 'ufs=2', 'ufs_native=1', 'ufs_write=1',
                              'touchscreen=2', 'buttons=1', 'battery=1', 'metal=1', 'cpufreq=1',
-                             'pcie=10', 'wifi=1', 'wifi_mlo=1', 'wifi_station=1', 'bt=4', 'cam=5', 'torch=1',
+                             'pcie=10', 'wifi=1', 'wifi_mlo=1', 'wifi_station=1', 'wifi_awdl=1',
+                             'bt=4', 'cam=5', 'torch=1',
                              'modem=3', 'bb=1', 'ipa_data=1', 'modem_no_wds=0',
                              'bb_sim_activation=1', 'modem_nas_usage=2'):
                 key = expected.split('=', 1)[0]

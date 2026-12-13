@@ -70,6 +70,16 @@ int	 lx_os_network(unsigned char *name, unsigned *name_length, unsigned char *pa
 void	 lx_os_net_attach(const unsigned char *address);	/* there is a radio, and this is its address */
 void	 lx_os_net_link(int up);				/* frames can pass now (a network is joined) / no longer */
 void	 lx_os_net_input(const unsigned char *frame, unsigned long length);	/* an Ethernet frame has arrived */
+const unsigned char *lx_os_awdl_address(void);
+unsigned lx_os_awdl_services(unsigned char *buffer, unsigned capacity);
+void     lx_os_awdl_hostname(char *label, unsigned capacity);
+void     lx_os_awdl_sync(unsigned role);
+bool     lx_os_awdl_yield(void);
+void     lx_os_awdl_seen(const unsigned char *mac, int rssi, unsigned long long until_ns);
+void	 lx_os_awdl_action(const unsigned char *frame, unsigned length, unsigned frequency, int signal,
+    unsigned long long timestamp);
+unsigned lx_os_awdl_dequeue(unsigned char *frame, unsigned capacity);
+void	 lx_os_awdl_input(const unsigned char *frame, unsigned long length);
 
 /*
  * ---- the radio's interrupts (wifi_irq=1). The radio raises one by writing a number to an address

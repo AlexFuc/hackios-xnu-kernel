@@ -15,6 +15,14 @@
 #include <net/cfg80211.h>
 #include <net/mac80211.h>
 
+int lx_ath12k_awdl_filter(struct ieee80211_hw *, bool enable, bool data);
+int lx_ath12k_awdl_monitor_prepare(struct ieee80211_hw *, uint8_t *mac, struct cfg80211_chan_def *);
+int lx_ath12k_awdl_monitor_up(struct ieee80211_hw *);
+int lx_ath12k_awdl_monitor_delete(struct ieee80211_hw *);
+bool lx_awdl_listening(struct ieee80211_hw *);
+void lx_awdl_status(struct ieee80211_hw *, unsigned ring, unsigned reaped);
+void lx_awdl_receive(struct ieee80211_hw *, const uint8_t *, unsigned length, unsigned frequency, int signal, bool monitor);
+
 /* --- lists, locks, RCU */
 #ifndef LIST_HEAD_INIT
 #define LIST_HEAD_INIT(name)		LINUX_LIST_HEAD_INIT(name)

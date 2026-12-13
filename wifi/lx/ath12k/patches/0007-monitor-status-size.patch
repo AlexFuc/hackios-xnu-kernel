@@ -1,0 +1,17 @@
+--- a/dp.h
++++ b/dp.h
+@@ -227,11 +227,9 @@
+ 
+ #define RX_MON_STATUS_BASE_BUF_SIZE	2048
+ #define RX_MON_STATUS_BUF_ALIGN		128
+-#define RX_MON_STATUS_BUF_RESERVATION	128
+-#define RX_MON_STATUS_BUF_SIZE		(RX_MON_STATUS_BASE_BUF_SIZE - \
+-				 (RX_MON_STATUS_BUF_RESERVATION + \
+-				  RX_MON_STATUS_BUF_ALIGN + \
+-				  SKB_DATA_ALIGN(sizeof(struct skb_shared_info))))
++/* lx_base allocates skb_shared_info outside the DMA slot and adds
++ * NET_SKB_PAD separately. Deducting both leaves only 128 bytes. */
++#define RX_MON_STATUS_BUF_SIZE		RX_MON_STATUS_BASE_BUF_SIZE
+ 
+ #define DP_RXDMA_BUF_COOKIE_BUF_ID	GENMASK(17, 0)
+ #define DP_RXDMA_BUF_COOKIE_PDEV_ID	GENMASK(19, 18)

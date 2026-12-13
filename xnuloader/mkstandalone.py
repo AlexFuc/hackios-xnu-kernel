@@ -23,7 +23,7 @@ DEFAULT_CMDLINE = (
     "touch_lat=0 gpu_coherent=1 fb_flip=2 fb_beat=0 fb_hz=120 fb_ca_hz=120 fb_idle_probe=3 dl_max=1 "
     "touch_poll_us=4000 pcie=10 pcie_power=1 pcie_sleep_clock=board pcie_bdf=bd_p11.elf "
     "pcie_smps_hpm=1 pcie_bt_en=1 pcie_aop_pdc=1 pcie_rddm=1 wifi=1 wifi_mlo=1 "
-    "wifi_station=1 ufs=2 ufs_native=1 ufs_write=1 "
+    "wifi_station=1 wifi_awdl=1 ufs=2 ufs_native=1 ufs_write=1 "
     "bt=4 cam=5 torch=1 fbwidth=1206 fbheight=2622 fbpitch=460 "
     "modem=3 bb=1 ipa_data=1 modem_no_wds=0 bb_sim_activation=1 modem_nas_usage=2"
 )

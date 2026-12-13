@@ -1,0 +1,19 @@
+--- a/mac.c
++++ b/mac.c
+@@ -13801,6 +13801,16 @@
+ 	arg->dwell_time_passive = scan_time_msec;
+ 	arg->max_scan_time = scan_time_msec;
+ 	arg->scan_f_passive = 1;
++	/* AWDL sync actions carry a BSSID different from the associated AP. */
++	if (vif->type == NL80211_IFTYPE_P2P_DEVICE) {
++		arg->scan_f_promisc_mode = 1;
++		arg->scan_f_offchan_mgmt_tx = type == IEEE80211_ROC_TYPE_MGMT_TX;
++		arg->scan_f_offchan_data_tx = arg->scan_f_offchan_mgmt_tx;
++		/* Bound the firmware dwell even if the host cancels late. */
++		arg->dwell_time_active = duration;
++		arg->dwell_time_active_2g = duration;
++		arg->dwell_time_passive = duration;
++	}
+ 	arg->burst_duration = duration;
+ 
+ 	ret = ath12k_start_scan(ar, arg);

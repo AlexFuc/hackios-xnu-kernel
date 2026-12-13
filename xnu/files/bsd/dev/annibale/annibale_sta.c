@@ -29,7 +29,10 @@
 #include <sys/fcntl.h>
 #include <sys/kauth.h>
 #include <sys/annibale_input.h>
+#include <sys/annibale_lx.h>
+#include <sys/annibale_net.h>
 #include <sys/annibale_sta.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <sys/vnode.h>
 #include <sys/vnode_internal.h>
@@ -51,6 +54,22 @@ static bool sta_on;                             /* the radio's power, as last as
 
 /* what has been asked for and not begun */
 static bool asked_power, asked_power_on, asked_join, asked_leave;
+static unsigned asked_awdl;
+
+/* Coalesce a burst of IPv6 output into one request. Scans, a join and
+ * power changes still take priority over this use of the scan engine. */
+void
+annibale_sta_awdl_wake(void)
+{
+	lck_mtx_lock(&sta_lock);
+	if (sta_on && sta_ops && sta_ops->awdl_listen && !asked_awdl &&
+	    !asked_power && !asked_join && !asked_leave) {
+		asked_awdl = 2437;
+		thread_wakeup((event_t)&sta_ops);
+	}
+	lck_mtx_unlock(&sta_lock);
+}
+
 #define ASKED_SCANS_MOST 8
 static struct annibale_sta_scan asked_scans[ASKED_SCANS_MOST];
 static unsigned asked_scans_head, asked_scans_count;
@@ -63,6 +82,49 @@ static struct annibale_sta_bss *heard;           /* by the last scan that came t
 static unsigned heard_count;
 static struct annibale_sta_channel channels[CHANNELS_MOST];
 static unsigned channel_count;
+
+bool
+lx_os_awdl_yield(void)
+{
+	lck_mtx_lock(&sta_lock);
+	bool yield = !sta_ops || !sta_on || asked_power || asked_leave || asked_join || asked_scans_count;
+	lck_mtx_unlock(&sta_lock);
+	return yield || !AnnibaleAWDLRequested();
+}
+
+/* A diagnostic dwell uses the same firmware scan engine as a Wi-Fi scan.
+ * Queue it behind normal station requests and never evict a pending scan. */
+static int
+awdl_listen_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	int frequency = 0, changed = 0;
+	int error = sysctl_io_number(req, 0, sizeof(frequency), &frequency, &changed);
+
+	if (error || !changed) {
+		return error;
+	}
+	if (frequency != 2437 && frequency != 5220 && frequency != 5745) {
+		return EINVAL;
+	}
+	lck_mtx_lock(&sta_lock);
+	if (!sta_on || sta_ops == NULL || sta_ops->awdl_listen == NULL) {
+		error = ENXIO;
+	} else if (asked_awdl || sta_calls || asked_power || asked_join || asked_leave || asked_scans_count) {
+		error = EBUSY;
+	} else {
+		asked_awdl = (unsigned)frequency;
+	}
+	lck_mtx_unlock(&sta_lock);
+	if (!error) {
+		thread_wakeup((event_t)&sta_ops);
+	}
+	return error;
+}
+
+SYSCTL_DECL(_kern_annibale);
+SYSCTL_PROC(_kern_annibale, OID_AUTO, wifi_awdl_listen, CTLTYPE_INT | CTLFLAG_WR | CTLFLAG_LOCKED,
+    NULL, 0, awdl_listen_sysctl, "I", "Listen once for AWDL sync frames on a social frequency (MHz)");
 
 static void
 heard_one(const struct annibale_sta_bss *bss, __unused void *context)
@@ -142,14 +204,18 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 	static struct annibale_sta_join join;
 	bool standing_checked = false;
 	unsigned standing_tries = 0;
+	uint64_t next_dwell = 0;
+	unsigned social = 2437;
 
 	for (;;) {
 		const struct annibale_sta_ops *ops;
 		bool power = false, power_on = false, leave = false, do_join = false, do_scan = false;
+		unsigned awdl = 0;
+		bool scheduled = false;
 		int error = 0;
 
 		lck_mtx_lock(&sta_lock);
-		while (sta_ops == NULL || !(asked_power || asked_leave || asked_join || asked_scans_count != 0)) {
+		while (sta_ops == NULL || !(asked_power || asked_leave || asked_join || asked_scans_count || asked_awdl)) {
 			if (sta_ops != NULL && !standing_checked && standing.ssid_length == 0 && !asked_join) {
 				lck_mtx_unlock(&sta_lock);
 				vfs_context_t ctx = vfs_context_kernel();
@@ -180,10 +246,24 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 				lck_mtx_lock(&sta_lock);
 				continue;
 			}
-			lck_mtx_sleep(&sta_lock, LCK_SLEEP_DEFAULT, (event_t)&sta_ops, THREAD_UNINT);
+			if (next_dwell && sta_on && sta_ops && sta_ops->awdl_listen) {
+				if (mach_absolute_time() >= next_dwell) {
+					asked_awdl = social;
+					scheduled = true;
+					break;
+				}
+				lck_mtx_sleep_deadline(&sta_lock, LCK_SLEEP_DEFAULT, (event_t)&sta_ops,
+				    THREAD_UNINT, next_dwell);
+			} else {
+				lck_mtx_sleep(&sta_lock, LCK_SLEEP_DEFAULT, (event_t)&sta_ops, THREAD_UNINT);
+			}
 		}
 		ops = sta_ops;
 		/* one thing at a time, in the order that makes sense when several wait */
+		if (asked_power || asked_leave || asked_join) {
+			asked_awdl = 0;
+			next_dwell = 0;
+		}
 		if (asked_power) {
 			power = true;
 			power_on = asked_power_on;
@@ -196,11 +276,14 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 			join = asked_join_what;
 			bzero(&asked_join_what, sizeof(asked_join_what));
 			asked_join = false;
-		} else {
+		} else if (asked_scans_count) {
 			do_scan = true;
 			scan = asked_scans[asked_scans_head];
 			asked_scans_head = (asked_scans_head + 1) % ASKED_SCANS_MOST;
 			asked_scans_count--;
+		} else {
+			awdl = asked_awdl;
+			asked_awdl = 0;
 		}
 		sta_calls = true;
 		lck_mtx_unlock(&sta_lock);
@@ -285,6 +368,20 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 			lck_mtx_unlock(&sta_lock);
 			ops->heard(heard_one, NULL);
 			annibale_apple80211_event(ANNIBALE_STA_SCAN_DONE, error);
+		} else if (awdl) {
+			next_dwell = 0;
+			if (!scheduled || AnnibaleAWDLRequested()) {
+				error = ops->awdl_listen(awdl);
+				if (error && !(scheduled && error == EBUSY)) {
+					annibale_wifi_tell("wifi: AWDL listen %u MHz failed: %d\n", awdl, error);
+				}
+				/* A service registration outlives the initial mDNS burst.
+				 * Return to en0 between discovery windows, even without TX. */
+				if ((!error || error == EBUSY) && AnnibaleAWDLRequested()) {
+					social = awdl == 2437 ? 5745 : 2437;
+					clock_interval_to_deadline(192, NSEC_PER_MSEC, &next_dwell);
+				}
+			}
 		}
 
 		lck_mtx_lock(&sta_lock);
@@ -304,6 +401,7 @@ annibale_sta_attach(const struct annibale_sta_ops *ops)
 	if (ops == NULL) {
 		lck_mtx_lock(&sta_lock);
 		sta_ops = NULL;
+		asked_awdl = 0;
 		asked_power = asked_join = asked_leave = false;
 		asked_scans_count = 0;
 		thread_wakeup((event_t)&sta_ops);
@@ -371,7 +469,7 @@ annibale_sta_busy(void)
 	bool busy;
 
 	lck_mtx_lock(&sta_lock);
-	busy = sta_ops != NULL && (sta_calls || asked_power || asked_leave || asked_join || asked_scans_count != 0);
+	busy = sta_ops != NULL && (sta_calls || asked_power || asked_leave || asked_join || asked_scans_count || asked_awdl);
 	lck_mtx_unlock(&sta_lock);
 	return busy;
 }

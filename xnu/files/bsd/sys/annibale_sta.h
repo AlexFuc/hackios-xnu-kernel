@@ -20,6 +20,7 @@
 #include <stdint.h>
 
 #define ANNIBALE_STA_ELEMENTS_MOST       1024
+#define ANNIBALE_STA_COUNTRY            "CN"
 
 /* One access point, as a scan heard it. */
 struct annibale_sta_bss {
@@ -84,6 +85,7 @@ struct annibale_sta_ops {
 	void (*state)(struct annibale_sta_state *state);         /* on any thread; does not sleep */
 	unsigned (*channels)(struct annibale_sta_channel *channels, unsigned most);      /* what the radio may tune to */
 	int (*powersave)(bool on);
+	int (*awdl_listen)(unsigned frequency); /* initial social channel, MHz */
 	uint8_t address[6];
 };
 
@@ -113,6 +115,7 @@ int      annibale_sta_ask_powersave(bool on);
 bool     annibale_sta_is_powersave(void);
 bool     annibale_sta_busy(void);                                        /* something asked for is not over yet */
 bool     annibale_sta_powered(void);
+void     annibale_sta_awdl_wake(void);
 /* the `index`th access point the last scan heard: true, or false when there are not that many */
 bool     annibale_sta_heard(unsigned index, struct annibale_sta_bss *bss);
 void     annibale_sta_state(struct annibale_sta_state *state);

@@ -420,6 +420,11 @@ handshake_sent(const struct sk_buff *skb, const char *what)
 void
 linuxkpi_ieee80211_tx_status(struct ieee80211_hw *hw, struct sk_buff *skb)
 {
+	if (IEEE80211_SKB_CB(skb)->flags & IEEE80211_TX_CTL_TX_OFFCHAN) {
+		lx_tell("lx: off-channel %s TX: %u bytes, firmware success %u\n",
+		    (skb->data[0] & 0x0c) == 8 ? "data" : "management", skb->len,
+		    !!(IEEE80211_SKB_CB(skb)->flags & (IEEE80211_TX_STAT_NOACK_TRANSMITTED | IEEE80211_TX_STAT_ACK)));
+	}
 	handshake_sent(skb, IEEE80211_SKB_CB(skb)->flags & IEEE80211_TX_STAT_ACK ? "was acknowledged" :
 	    "WAS NOT ACKNOWLEDGED");
 	dev_kfree_skb_any(skb);
@@ -490,6 +495,18 @@ const uint8_t wmm[4] = { 0x00, 0x50, 0xf2, 0x02 };
 
 /* ---- what the radio hears -------------------------------------------------------------------------- */
 
+/* Called under lx_os_lock. WMI still labels some beacons with the AP
+ * frequency while the radio is tuned away for an AWDL dwell. */
+static void
+station_signal(struct lx_radio *radio, const struct ieee80211_rx_status *rx)
+{
+	if (!radio->awdl_offchannel && rx->freq == radio->target.frequency &&
+	    !(rx->flag & (RX_FLAG_NO_SIGNAL_VAL | RX_FLAG_FAILED_FCS_CRC))) {
+		radio->signal = rx->signal;
+		radio->weakest = min(radio->signal, radio->weakest);
+	}
+}
+
 /*
  * A beacon or an answer to a probe (IEEE 802.11-2020, 9.3.3): after the 24 bytes every
  * management frame begins with -- the sender's network is the third address -- a time stamp, the
@@ -498,9 +515,11 @@ const uint8_t wmm[4] = { 0x00, 0x50, 0xf2, 0x02 };
  * wanted, the access point heard best is kept whole.
  */
 static void
-heard(struct lx_radio *radio, const uint8_t *frame, unsigned length, unsigned frequency, int signal)
+heard(struct lx_radio *radio, const uint8_t *frame, unsigned length, const struct ieee80211_rx_status *rx)
 {
 	struct lx_heard *network = NULL;
+	unsigned frequency = rx->freq;
+	int signal = rx->signal;
 	const uint8_t *elements = frame + 36, *name = lx_element(elements, length - 36, 0);
 
 	lx_os_lock();
@@ -541,8 +560,7 @@ heard(struct lx_radio *radio, const uint8_t *frame, unsigned length, unsigned fr
 		memcpy(network->elements, elements, length - 36);
 	}
 	if (radio->sta != NULL && memcmp(radio->target.address, frame + 16, ETH_ALEN) == 0) {
-		radio->signal = (int8_t)signal;
-		radio->weakest = signal < radio->weakest ? (int8_t)signal : radio->weakest;
+		station_signal(radio, rx);
 		radio->beacons++;
 	}
 	if (signal > network->signal) {
@@ -816,13 +834,13 @@ ethernet_received(struct lx_radio *radio, struct sk_buff *skb)
 }
 
 /*
- * A management frame from the access point of the network being joined, heard at `signal` dBm. Its answers while
+ * A management frame from the access point of the network being joined. Its answers while
  * joining are heard on its own channel moments before the network is joined: how strongly they come is what the
  * join reports, in place of the scan's figure, which can rest on a single frame read some 70 dB weaker than the
  * access point's other frames.
  */
 static void
-management_received(struct lx_radio *radio, const uint8_t *f, unsigned length, int signal)
+management_received(struct lx_radio *radio, const uint8_t *f, unsigned length, const struct ieee80211_rx_status *rx)
 {
 	int answer = ANSWER_NONE;
 	unsigned status = 0;
@@ -831,8 +849,9 @@ management_received(struct lx_radio *radio, const uint8_t *f, unsigned length, i
 	    memcmp(f + 4, radio->vif->addr, ETH_ALEN) != 0) {
 		return;
 	}
-	radio->signal = (int8_t)signal;
-	radio->weakest = signal < radio->weakest ? (int8_t)signal : radio->weakest;
+	lx_os_lock();
+	station_signal(radio, rx);
+	lx_os_unlock();
 	if (f[0] == 0xb0 && length >= 30) {		/* authentication: algorithm, step (2: the answer), status */
 		status = f[28] | f[29] << 8;
 		answer = (f[26] | f[27] << 8) != 2 ? ANSWER_NONE : status == 0 ? ANSWER_AUTHENTICATED : ANSWER_REFUSED;
@@ -903,10 +922,17 @@ linuxkpi_ieee80211_rx(struct ieee80211_hw *hw, struct sk_buff *skb, struct ieee8
 	if (status->flag & RX_FLAG_8023) {
 		ethernet_received(radio, skb);
 	} else if (skb->len >= 36 && (skb->data[0] == 0x80 || skb->data[0] == 0x50)) {	/* a beacon, an answer to a probe */
-		heard(radio, skb->data, skb->len, status->freq, status->signal);
+		if (skb->data[0] == 0x80 && status->freq && !(status->flag & RX_FLAG_FAILED_FCS_CRC)) {
+			lx_awdl_receive(hw, skb->data, skb->len, status->freq, status->signal, false);
+		}
+		heard(radio, skb->data, skb->len, status);
 	} else if (skb->len >= 24 && (skb->data[0] & 0x0c) == 0x00) {
 		radio->others++;
-		management_received(radio, skb->data, skb->len, status->signal);
+		if ((skb->data[0] == 0xd0 || skb->data[0] == 0xe0) &&
+		    !(status->flag & (RX_FLAG_FAILED_FCS_CRC | RX_FLAG_DECRYPTED))) {
+			lx_awdl_receive(hw, skb->data, skb->len, status->freq, status->signal, false);
+		}
+		management_received(radio, skb->data, skb->len, status);
 	} else if (to_ethernet(skb, (status->flag & RX_FLAG_IV_STRIPPED) != 0)) {
 		ethernet_received(radio, skb);
 	} else {

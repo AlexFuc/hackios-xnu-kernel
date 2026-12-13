@@ -18,6 +18,7 @@ xnu26/build-macos.sh                          # 构建内核
 ```
 
 - 产物是 `xnu-src/xnu-12377.121.6/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837`。在顶层工作区执行 `python3 tools/k90auto/register-kernel.py 12377-local` 登记后，`tools/k90auto/cycle.py --kernel 12377-local` 用它启动。
+- 独立启动镜像和日常桌面载荷默认带 `wifi_station=1 wifi_awdl=1`。站点接口可用时驱动创建 `awdl0`，原版 `wifip2pd` 负责浏览和发布服务。站点线程在 AWDL 驻留期间从 XNU 发送队列取包。诊断时可用 `wifi_awdl=0` 单独关闭 AWDL。
 - `xnu26/apply.sh` 在构建树已存在时直接退出；构建树里的修改用 `xnu26/export.sh` 导回仓库。
 - 真机轮次实际用的构建命令记在每轮 `kernel.json` 的 `build.command`，增量构建的做法见顶层 [k90auto 说明](https://github.com/iola1999/hackios-redmi-k90-annibale/blob/main/tools/k90auto/README.md)。
 - loader：`EXTRA_CFLAGS=-DDIRECT_PHONE_PLAT xnuloader/build.sh`，产物是 `xnuloader/loader-phone.efi`。
@@ -53,7 +54,7 @@ xnu26/build-macos.sh                          # 构建内核
 - 内核链接的 ath12k（BSD-3-Clause-Clear）与 FreeBSD LinuxKPI（BSD-2-Clause）的版权与许可证全文见 [NOTICES.md](NOTICES.md)。
 - `xnu/files/bsd/miscfs/apfs/libzbitmap/` 与 `xnu-deps/build/lzbitmap/` 是 libzbitmap（Corellium LLC，此处为 MIT）；`xnu/files/bsd/miscfs/apfs/libdeflate/` 是 libdeflate 1.24（Eric Biggers，MIT，见该目录的 `COPYING`）。
 - `xnu/files/bsd/dev/mhi/mhi_boot.c` 与 `mhi_boot.h` 是 UniXNU 的 MhiBoot，未修改，BSD-2-Clause-Patent，取自 hakios-arm64e-dada（`bsd/dev/hakios_mhi_boot.c`）；`xnu/files/bsd/dev/mhi/mhi_pcie_fw.c` 参照该项目的 `bsd/dev/hakios_dada_wifi.c`（HakiOS，APSL 2.0）。
-- ath12k、Linux 与 FreeBSD 的源码不在仓库里，由 `tools/mk-ath12k.sh` 下载固定版本。`wifi/lx/patches/*.patch` 是对 FreeBSD 头文件的修改，`wifi/lx/` 其余部分是本项目代码。`xnu-deps/build/ath12k/out/ath12k.o` 存在时构建的 12377 内核会链接 ath12k（BSD-3-Clause-Clear）和 FreeBSD LinuxKPI（BSD-2-Clause）代码。
+- `tools/mk-ath12k.sh` 下载并校验 Linux ath12k、FreeBSD LinuxKPI 和 [UniXNU/Ath12kWifi](https://github.com/UniXNU/Ath12kWifi/tree/1846d2db2bc0adba9ce5a3de7283a958544ef94c) 的固定版本。离线构建前运行 `tools/mk-ath12k.sh fetch` 缓存 Linux 和 AWDL 源码，FreeBSD 头文件仍需在首次完整构建时准备。`wifi/lx/ath12k/patches/` 和 `wifi/lx/patches/` 分别用于 Linux 和 FreeBSD。`ath12k.o` 链接的 AWDL 代码采用 BSD-2-Clause-Patent。
 - `prebuilt/uefi/mkbootimg.py` 来自 AOSP，Apache-2.0。
 - HackiOS 是独立研究项目，与 Apple Inc. 没有关联，也没有得到其授权或认可。iOS、iPhone 和 Apple 是 Apple Inc. 的商标。
 

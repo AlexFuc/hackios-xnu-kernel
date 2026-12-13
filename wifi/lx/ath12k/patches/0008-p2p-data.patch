@@ -1,0 +1,137 @@
+--- a/wifi7/dp_rx.c
++++ b/wifi7/dp_rx.c
+@@ -2092,6 +2092,11 @@
+ 	tlv_filter.pkt_filter_flags3 = HTT_RX_FP_DATA_PKT_FILTER_TLV_FLASG3_MCAST |
+ 					HTT_RX_FP_DATA_PKT_FILTER_TLV_FLASG3_UCAST |
+ 					HTT_RX_FP_DATA_PKT_FILTER_TLV_FLASG3_NULL_DATA;
++	if (monitor && monitor->enable_log_data_type) {
++		tlv_filter.enable_log_data_type = true;
++		tlv_filter.conf_len_data = HTT_RX_RING_DEFAULT_DMA_LENGTH;
++		tlv_filter.pkt_filter_flags3 |= monitor->pkt_filter_flags3;
++	}
+ 	tlv_filter.offset_valid = true;
+ 	tlv_filter.rx_packet_offset = hal_rx_desc_sz;
+ 
+@@ -2127,7 +2132,7 @@
+ 
+ /* WCN7850 sends foreign-BSSID actions to the monitor status rings.
+  * Leave the station's data subscription unchanged throughout the ROC. */
+-int lx_ath12k_awdl_filter(struct ieee80211_hw *hw, bool enable)
++int lx_ath12k_awdl_filter(struct ieee80211_hw *hw, bool enable, bool data)
+ {
+ 	struct ath12k *ar = ath12k_ah_to_ar(ath12k_hw_to_ah(hw), 0);
+ 	struct ath12k_base *ab = ar->ab;
+@@ -2155,6 +2160,12 @@
+ 					HTT_RX_MD_MGMT_PKT_FILTER_TLV_FLAGS1_ACTION_NOACK |
+ 					HTT_RX_MO_MGMT_PKT_FILTER_TLV_FLAGS1_ACTION |
+ 					HTT_RX_MO_MGMT_PKT_FILTER_TLV_FLAGS1_ACTION_NOACK;
++		if (data) {
++			mon.enable_log_data_type = true;
++			mon.conf_len_data = HTT_RX_RING_DEFAULT_DMA_LENGTH;
++			mon.pkt_filter_flags3 = HTT_RX_MO_DATA_PKT_FILTER_TLV_FLASG3_MCAST |
++						HTT_RX_MO_DATA_PKT_FILTER_TLV_FLASG3_UCAST;
++		}
+ 		ret = wcn7850_rx_filter(ab, &mon);
+ 		if (ret)
+ 			return ret;
+--- a/wifi7/hw.c
++++ b/wifi7/hw.c
+@@ -834,7 +834,9 @@
+ 		is_mcast = is_multicast_ether_addr(eth->h_dest);
+ 
+ 		skb_cb->flags |= ATH12K_SKB_HW_80211_ENCAP;
+-	} else if (ieee80211_is_mgmt(hdr->frame_control)) {
++	} else if (ieee80211_is_mgmt(hdr->frame_control) ||
++		   (vif->type == NL80211_IFTYPE_P2P_DEVICE &&
++		    (info_flags & IEEE80211_TX_CTL_TX_OFFCHAN))) {
+ 		if (sta && sta->mlo)
+ 			skb_cb->flags |= ATH12K_SKB_MLO_STA;
+ 
+--- a/wmi.c
++++ b/wmi.c
+@@ -159,6 +159,8 @@
+ 		.min_len = sizeof(struct ath12k_wmi_mgmt_rx_params) },
+ 	[WMI_TAG_MGMT_TX_COMPL_EVENT] = {
+ 		.min_len = sizeof(struct wmi_mgmt_tx_compl_event) },
++	[WMI_TAG_OFFCHAN_DATA_TX_COMPL_EVENT] = {
++		.min_len = 3 * sizeof(__le32) },
+ 	[WMI_TAG_SCAN_EVENT] = {
+ 		.min_len = sizeof(struct wmi_scan_event) },
+ 	[WMI_TAG_PEER_STA_KICKOUT_EVENT] = {
+@@ -728,10 +730,17 @@
+ 	u32 buf_len, buf_len_aligned;
+ 	u32 vdev_id = arvif->vdev_id;
+ 	bool link_agnostic = false;
++	bool unicast_data = vif->type == NL80211_IFTYPE_P2P_DEVICE &&
++			    ieee80211_is_data(hdr->frame_control) &&
++			    !is_multicast_ether_addr(hdr->addr1);
+ 	struct sk_buff *skb;
+ 	int ret, len;
+ 	void *ptr;
+ 
++	if (unicast_data && !test_bit(WMI_TLV_SERVICE_OFFCHAN_TX_WMI, ab->wmi_ab.svc_map) &&
++	    !test_bit(WMI_TLV_SERVICE_OFFCHAN_DATA_TID_SUPPORT, ab->wmi_ab.svc_map))
++		return -EOPNOTSUPP;
++
+ 	buf_len = min_t(int, frame->len, WMI_MGMT_SEND_DOWNLD_LEN);
+ 
+ 	buf_len_aligned = roundup(buf_len, sizeof(u32));
+@@ -756,7 +765,8 @@
+ 		return -ENOMEM;
+ 
+ 	cmd = (struct wmi_mgmt_send_cmd *)skb->data;
+-	cmd->tlv_header = ath12k_wmi_tlv_cmd_hdr(WMI_TAG_MGMT_TX_SEND_CMD,
++	cmd->tlv_header = ath12k_wmi_tlv_cmd_hdr(unicast_data ? WMI_TAG_OFFCHAN_DATA_TX_SEND_CMD :
++						 WMI_TAG_MGMT_TX_SEND_CMD,
+ 						 sizeof(*cmd));
+ 	cmd->vdev_id = cpu_to_le32(vdev_id);
+ 	cmd->desc_id = cpu_to_le32(buf_id);
+@@ -794,7 +804,8 @@
+ 	ml_params->hw_link_id = cpu_to_le32(WMI_MGMT_LINK_AGNOSTIC_ID);
+ 
+ send:
+-	ret = ath12k_wmi_cmd_send(wmi, skb, WMI_MGMT_TX_SEND_CMDID);
++	ret = ath12k_wmi_cmd_send(wmi, skb, unicast_data ? WMI_OFFCHAN_DATA_TX_SEND_CMDID :
++				  WMI_MGMT_TX_SEND_CMDID);
+ 	if (ret) {
+ 		ath12k_warn(ar->ab,
+ 			    "failed to submit WMI_MGMT_TX_SEND_CMDID cmd\n");
+@@ -7339,6 +7350,28 @@
+ 
+ exit:
+ 	rcu_read_unlock();
++}
++
++/* Off-channel unicast shares the management DMA descriptor pool but
++ * completes on a different WMI event, without an ACK RSSI field. */
++static void ath12k_offchan_data_complete(struct ath12k_base *ab, struct sk_buff *skb)
++{
++	const void **tb = ath12k_wmi_tlv_parse_alloc(ab, skb, GFP_ATOMIC);
++	const __le32 *event;
++	struct ath12k *ar;
++
++	if (IS_ERR(tb))
++		return;
++	event = tb[WMI_TAG_OFFCHAN_DATA_TX_COMPL_EVENT];
++	if (event) {
++		rcu_read_lock();
++		ar = ath12k_mac_get_ar_by_pdev_id(ab, le32_to_cpu(event[2]));
++		if (ar)
++			wmi_process_mgmt_tx_comp(ar, le32_to_cpu(event[0]),
++						le32_to_cpu(event[1]), 0);
++		rcu_read_unlock();
++	}
++	kfree(tb);
+ }
+ 
+ static struct ath12k *ath12k_get_ar_on_scan_state(struct ath12k_base *ab,
+@@ -9893,6 +9926,9 @@
+ 		return;
+ 	case WMI_MGMT_TX_COMPLETION_EVENTID:
+ 		ath12k_mgmt_tx_compl_event(ab, skb);
++		break;
++	case WMI_OFFCHAN_DATA_TX_COMPLETION_EVENTID:
++		ath12k_offchan_data_complete(ab, skb);
+ 		break;
+ 	case WMI_SCAN_EVENTID:
+ 		ath12k_scan_event(ab, skb);

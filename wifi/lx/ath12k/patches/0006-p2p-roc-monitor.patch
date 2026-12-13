@@ -1,0 +1,117 @@
+--- a/mac.c
++++ b/mac.c
+@@ -1332,12 +1332,11 @@
+ 	return 0;
+ }
+ 
+-static int ath12k_mac_monitor_vdev_start(struct ath12k *ar, int vdev_id,
++static int ath12k_mac_monitor_vdev_prepare(struct ath12k *ar, int vdev_id,
+ 					 struct cfg80211_chan_def *chandef)
+ {
+ 	struct ieee80211_channel *channel;
+ 	struct wmi_vdev_start_req_arg arg = {};
+-	struct ath12k_wmi_vdev_up_params params = {};
+ 	int ret;
+ 
+ 	lockdep_assert_wiphy(ath12k_ar_to_hw(ar)->wiphy);
+@@ -1378,24 +1377,20 @@
+ 		return ret;
+ 	}
+ 
+-	params.vdev_id = vdev_id;
+-	params.bssid = ar->mac_addr;
+-	ret = ath12k_wmi_vdev_up(ar, &params);
+-	if (ret) {
+-		ath12k_warn(ar->ab, "failed to put up monitor vdev %i: %d\n",
+-			    vdev_id, ret);
+-		goto vdev_stop;
+-	}
++	return 0;
++}
+ 
+-	ath12k_dbg(ar->ab, ATH12K_DBG_MAC, "mac monitor vdev %i started\n",
+-		   vdev_id);
+-	return 0;
++static int ath12k_mac_monitor_vdev_start(struct ath12k *ar, int vdev_id,
++					struct cfg80211_chan_def *chandef)
++{
++	int ret = ath12k_mac_monitor_vdev_prepare(ar, vdev_id, chandef);
+ 
+-vdev_stop:
+-	ret = ath12k_wmi_vdev_stop(ar, vdev_id);
+ 	if (ret)
+-		ath12k_warn(ar->ab, "failed to stop monitor vdev %i after start failure: %d\n",
+-			    vdev_id, ret);
++		return ret;
++	ret = ath12k_monitor_vdev_up(ar, vdev_id);
++	if (ret && ath12k_wmi_vdev_stop(ar, vdev_id))
++		ath12k_warn(ar->ab, "failed to stop monitor vdev %i after start failure\n",
++			    vdev_id);
+ 	return ret;
+ }
+ 
+@@ -1463,6 +1458,64 @@
+ 	return ret;
+ }
+ 
++/* VDEV_START waits for a firmware reply on the home channel. Complete it
++ * before ROC and defer VDEV_UP until the foreign channel notification. */
++int lx_ath12k_awdl_monitor_prepare(struct ieee80211_hw *hw, u8 *mac,
++				   struct cfg80211_chan_def *home)
++{
++	struct ath12k *ar = ath12k_ah_to_ar(ath12k_hw_to_ah(hw), 0);
++	struct ath12k_base *ab = ar->ab;
++	struct ath12k_wmi_vdev_create_arg arg = {};
++	int id, ret;
++
++	lockdep_assert_wiphy(hw->wiphy);
++	if (ar->monitor_vdev_created || ar->monitor_started ||
++	    !ab->free_vdev_map || ar->num_created_vdevs >= TARGET_NUM_VDEVS(ab))
++		return -EBUSY;
++	id = __ffs64(ab->free_vdev_map);
++	arg.if_id = id;
++	arg.type = WMI_VDEV_TYPE_MONITOR;
++	arg.subtype = WMI_VDEV_SUBTYPE_NONE;
++	arg.pdev_id = ar->pdev->pdev_id;
++	arg.mbssid_flags = WMI_VDEV_MBSSID_FLAGS_NON_MBSSID_AP;
++	arg.if_stats_id = ATH12K_INVAL_VDEV_STATS_ID;
++	arg.chains[NL80211_BAND_2GHZ].tx = ar->num_tx_chains;
++	arg.chains[NL80211_BAND_2GHZ].rx = ar->num_rx_chains;
++	arg.chains[NL80211_BAND_5GHZ].tx = ar->num_tx_chains;
++	arg.chains[NL80211_BAND_5GHZ].rx = ar->num_rx_chains;
++	ret = ath12k_wmi_vdev_create(ar, mac, &arg);
++	if (ret)
++		return ret;
++	ar->monitor_vdev_id = id;
++	ar->monitor_vdev_created = true;
++	ar->allocated_vdev_map |= BIT_ULL(id);
++	ab->free_vdev_map &= ~BIT_ULL(id);
++	ar->num_created_vdevs++;
++
++	ret = ath12k_mac_monitor_vdev_prepare(ar, id, home);
++	if (ret)
++		ath12k_mac_monitor_vdev_delete(ar);
++	return ret;
++}
++
++int lx_ath12k_awdl_monitor_up(struct ieee80211_hw *hw)
++{
++	struct ath12k *ar = ath12k_ah_to_ar(ath12k_hw_to_ah(hw), 0);
++
++	return ath12k_monitor_vdev_up(ar, ar->monitor_vdev_id);
++}
++
++int lx_ath12k_awdl_monitor_delete(struct ieee80211_hw *hw)
++{
++	struct ath12k *ar = ath12k_ah_to_ar(ath12k_hw_to_ah(hw), 0);
++	int stop = ath12k_mac_monitor_vdev_stop(ar);
++	int ret = ath12k_mac_monitor_vdev_delete(ar);
++
++	if (ar->monitor_vdev_created)
++		return ret ? ret : -ETIMEDOUT;
++	return stop;
++}
++
+ static int ath12k_mac_monitor_start(struct ath12k *ar)
+ {
+ 	struct ath12k_mac_get_any_chanctx_conf_arg arg;

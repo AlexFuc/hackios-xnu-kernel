@@ -1,0 +1,336 @@
+--- a/wifi7/dp_rx.c
++++ b/wifi7/dp_rx.c
+@@ -2069,7 +2069,8 @@
+ 	return ret;
+ }
+ 
+-int ath12k_dp_rxdma_ring_sel_config_wcn7850(struct ath12k_base *ab)
++static int wcn7850_rx_filter(struct ath12k_base *ab,
++			     const struct htt_rx_ring_tlv_filter *monitor)
+ {
+ 	struct ath12k_dp *dp = ath12k_ab_to_dp(ab);
+ 	struct htt_rx_ring_tlv_filter tlv_filter = {};
+@@ -2081,6 +2082,12 @@
+ 	ring_id = dp->rx_refill_buf_ring.refill_buf_ring.ring_id;
+ 
+ 	tlv_filter.rx_filter = HTT_RX_TLV_FLAGS_RXDMA_RING;
++	if (monitor) {
++		tlv_filter.enable_log_mgmt_type = true;
++		tlv_filter.conf_len_mgmt = HTT_RX_RING_DEFAULT_DMA_LENGTH;
++		tlv_filter.pkt_filter_flags0 = monitor->pkt_filter_flags0;
++		tlv_filter.pkt_filter_flags1 = monitor->pkt_filter_flags1;
++	}
+ 	tlv_filter.pkt_filter_flags2 = HTT_RX_FP_CTRL_PKT_FILTER_TLV_FLAGS2_BAR;
+ 	tlv_filter.pkt_filter_flags3 = HTT_RX_FP_DATA_PKT_FILTER_TLV_FLASG3_MCAST |
+ 					HTT_RX_FP_DATA_PKT_FILTER_TLV_FLASG3_UCAST |
+@@ -2106,11 +2113,75 @@
+ 						       HAL_RXDMA_BUF,
+ 						       DP_RXDMA_REFILL_RING_SIZE,
+ 						       &tlv_filter);
++		if (ret)
++			return ret;
+ 	}
+ 
+ 	return ret;
+ }
++
++int ath12k_dp_rxdma_ring_sel_config_wcn7850(struct ath12k_base *ab)
++{
++	return wcn7850_rx_filter(ab, NULL);
++}
++
++/* WCN7850 sends foreign-BSSID actions to the monitor status rings.
++ * Leave the station's data subscription unchanged throughout the ROC. */
++int lx_ath12k_awdl_filter(struct ieee80211_hw *hw, bool enable)
++{
++	struct ath12k *ar = ath12k_ah_to_ar(ath12k_hw_to_ah(hw), 0);
++	struct ath12k_base *ab = ar->ab;
++	struct ath12k_dp *dp = ath12k_ab_to_dp(ab);
++	struct htt_rx_ring_tlv_filter mon = {};
++	int first = 0, ret, i;
+ 
++	if (!ab->hw_params->rx_mac_buf_ring || ab->hw_params->rxdma1_enable ||
++	    ar->monitor_started)
++		return -EOPNOTSUPP;
++	if (enable) {
++		mon.rx_filter = HTT_RX_MON_FILTER_TLV_FLAGS_MON_STATUS_RING;
++		mon.drop_threshold_valid = true;
++		mon.rx_drop_threshold = HTT_RX_RING_TLV_DROP_THRESHOLD_VALUE;
++		mon.enable_log_mgmt_type = true;
++		mon.conf_len_mgmt = HTT_RX_RING_DEFAULT_DMA_LENGTH;
++		mon.enable_rx_tlv_offset = true;
++		mon.rx_tlv_offset = HTT_RX_RING_PKT_TLV_OFFSET;
++		/* Count beacons as an independent check of off-channel RX. */
++		mon.pkt_filter_flags0 = HTT_RX_FP_MGMT_PKT_FILTER_TLV_FLAGS0_BEACON |
++					HTT_RX_MO_MGMT_PKT_FILTER_TLV_FLAGS0_BEACON;
++		mon.pkt_filter_flags1 = HTT_RX_FP_MGMT_PKT_FILTER_TLV_FLAGS1_ACTION |
++					HTT_RX_FP_MGMT_PKT_FILTER_TLV_FLAGS1_ACTION_NOACK |
++					HTT_RX_MD_MGMT_PKT_FILTER_TLV_FLAGS1_ACTION |
++					HTT_RX_MD_MGMT_PKT_FILTER_TLV_FLAGS1_ACTION_NOACK |
++					HTT_RX_MO_MGMT_PKT_FILTER_TLV_FLAGS1_ACTION |
++					HTT_RX_MO_MGMT_PKT_FILTER_TLV_FLAGS1_ACTION_NOACK;
++		ret = wcn7850_rx_filter(ab, &mon);
++		if (ret)
++			return ret;
++	} else {
++		mon.rxmon_disable = true;
++	}
++	for (i = 0; i < ab->hw_params->num_rxdma_per_pdev; i++) {
++		struct dp_srng *ring = &dp->rx_mon_status_refill_ring[i].refill_buf_ring;
++
++		if (!ring->vaddr) {
++			first = -ENODEV;
++			continue;
++		}
++		ret = ath12k_dp_tx_htt_rx_filter_setup(ab, ring->ring_id, i,
++						       HAL_RXDMA_MONITOR_STATUS,
++						       RX_MON_STATUS_BUF_SIZE, &mon);
++		if (ret && !first)
++			first = ret;
++	}
++	if (!enable) {
++		ret = wcn7850_rx_filter(ab, NULL);
++		if (!first)
++			first = ret;
++	}
++	return first;
++}
++
+ int ath12k_dp_rxdma_ring_sel_config_qcc2072(struct ath12k_base *ab)
+ {
+ 	struct ath12k_dp *dp = ath12k_ab_to_dp(ab);
+--- a/wifi7/dp_mon.c
++++ b/wifi7/dp_mon.c
+@@ -2482,7 +2482,44 @@
+ 	struct sk_buff *mon_skb, *skb_next, *header;
+ 	struct ieee80211_rx_status *rxs = &dp_pdev->rx_status;
+ 	u8 decap = DP_RX_DECAP_TYPE_RAW;
++	struct ath12k *ar = ath12k_pdev_dp_to_ar(dp_pdev);
++
++	/* A passive P2P window has no mac80211 monitor interface. Only a
++	 * complete, single-buffer action can enter the protocol RX ring. */
++	if (!ar->monitor_started && !ar->ab->hw_params->rxdma1_enable) {
++		struct sk_buff *head = mon_mpdu->head;
++		struct hal_rx_desc *desc;
++		struct ieee80211_rx_status status = {};
++		struct hal_rx_desc_data info = { .rx_status = &status };
++		u32 offset = ar->ab->hal.hal_desc_sz, len;
++		int signal = (s8)ppduinfo->rssi_comb;
+ 
++		if (!head || head->next || head->len <= offset)
++			goto mon_deliver_fail;
++		desc = (struct hal_rx_desc *)head->data;
++		ath12k_dp_extract_rx_desc_data(dp_pdev->dp->hal, &info, desc, desc);
++		if ((info.err_bitmap & HAL_RX_MPDU_ERR_FCS) ||
++		    (info.decap_type != DP_RX_DECAP_TYPE_RAW &&
++		     info.decap_type != DP_RX_DECAP_TYPE_NATIVE_WIFI))
++			goto mon_deliver_fail;
++		offset += info.l3_pad_bytes;
++		if (head->len < offset + 24 + FCS_LEN)
++			goto mon_deliver_fail;
++		len = head->len - offset;
++		if (info.decap_type == DP_RX_DECAP_TYPE_RAW)
++			len -= FCS_LEN;
++		if (!test_bit(WMI_TLV_SERVICE_HW_DB2DBM_CONVERSION_SUPPORT,
++			      ar->ab->wmi_ab.svc_map)) {
++			spin_lock_bh(&ar->data_lock);
++			signal += ath12k_pdev_get_noise_floor(ar);
++			spin_unlock_bh(&ar->data_lock);
++		}
++		lx_awdl_receive(ath12k_ar_to_hw(ar), head->data + offset, len,
++				ppduinfo->freq, signal, true);
++		dev_kfree_skb_any(head);
++		return 0;
++	}
++
+ 	mon_skb = ath12k_dp_mon_rx_merg_msdus(dp_pdev, mon_mpdu, ppduinfo, rxs);
+ 	if (!mon_skb)
+ 		goto mon_deliver_fail;
+@@ -2674,7 +2711,7 @@
+ 
+ 	is_frag = false;
+ 	is_first_msdu = true;
+-	rx_pkt_offset = sizeof(struct hal_rx_desc);
++	rx_pkt_offset = ab->hal.hal_desc_sz;
+ 
+ 	do {
+ 		if (pmon->mon_last_linkdesc_paddr == paddr) {
+@@ -2690,14 +2727,19 @@
+ 
+ 		ath12k_wifi7_hal_rx_msdu_list_get(ar, msdu_link_desc, &msdu_list,
+ 						  &num_msdus);
++		if (!num_msdus || num_msdus > ARRAY_SIZE(msdu_list.sw_cookie))
++			break;
+ 		desc_info = ath12k_dp_get_rx_desc(ar->ab->dp,
+ 						  msdu_list.sw_cookie[num_msdus - 1]);
++		if (!desc_info || !desc_info->skb)
++			break;
+ 		tail_rx_desc = (struct hal_rx_desc *)(desc_info->skb)->data;
+ 
+ 		for (i = 0; i < num_msdus; i++) {
+ 			u32 l2_hdr_offset;
+ 
+-			if (pmon->mon_last_buf_cookie == msdu_list.sw_cookie[i]) {
++			if (ar->monitor_started &&
++			    pmon->mon_last_buf_cookie == msdu_list.sw_cookie[i]) {
+ 				ath12k_dbg(ar->ab, ATH12K_DBG_DATA,
+ 					   "i %d last_cookie %d is same\n",
+ 					   i, pmon->mon_last_buf_cookie);
+@@ -2708,13 +2750,15 @@
+ 
+ 			desc_info =
+ 				ath12k_dp_get_rx_desc(ar->ab->dp, msdu_list.sw_cookie[i]);
++			if (!desc_info)
++				continue;
+ 			msdu = desc_info->skb;
+ 
+ 			if (!msdu) {
+ 				ath12k_dbg(ar->ab, ATH12K_DBG_DATA,
+ 					   "msdu_pop: invalid msdu (%d/%d)\n",
+ 					   i + 1, num_msdus);
+-				goto next_msdu;
++				continue;
+ 			}
+ 			rxcb = ATH12K_SKB_RXCB(msdu);
+ 			if (rxcb->paddr != msdu_list.paddr[i]) {
+@@ -2835,6 +2879,11 @@
+ 	LIST_HEAD(rx_desc_used_list);
+ 	struct hal_srng *srng;
+ 
++	/* Both WCN7850 status rings share one RXDMA destination. */
++	if (mac_id >= ab->hw_params->num_rxdma_dst_ring)
++		mac_id = 0;
++	if (!dp->rxdma_err_dst_ring[mac_id].vaddr)
++		return;
+ 	ring_id = dp->rxdma_err_dst_ring[mac_id].ring_id;
+ 	srng = &ab->hal.srng_list[ring_id];
+ 
+@@ -2850,6 +2899,11 @@
+ 	while ((ring_entry = ath12k_hal_srng_dst_peek(ar->ab, mon_dst_srng))) {
+ 		struct sk_buff *head_msdu, *tail_msdu;
+ 
++		if (!ar->monitor_started) {
++			if (!quota)
++				break;
++			quota--;
++		}
+ 		head_msdu = NULL;
+ 		tail_msdu = NULL;
+ 
+@@ -2913,6 +2967,11 @@
+ 
+ 		ring_entry = ath12k_hal_srng_dst_get_next_entry(ar->ab,
+ 								mon_dst_srng);
++		if (!ar->monitor_started) {
++			spin_lock_bh(&pmon->mon_lock);
++			pmon->mon_last_linkdesc_paddr = 0;
++			spin_unlock_bh(&pmon->mon_lock);
++		}
+ 	}
+ 	ath12k_hal_srng_access_end(ar->ab, mon_dst_srng);
+ 
+@@ -2940,9 +2999,11 @@
+ 	int buf_id;
+ 	u8 rbm;
+ 
+-	status_desc = ath12k_hal_srng_src_next_peek(ab, srng);
+-	if (!status_desc)
++	u32 next = (srng->u.src_ring.hp + 2 * srng->entry_size) % srng->ring_size;
++
++	if (next == srng->u.src_ring.cached_tp)
+ 		return DP_MON_STATUS_NO_DMA;
++	status_desc = srng->ring_base_vaddr + next;
+ 
+ 	ath12k_wifi7_hal_rx_buf_addr_info_get(status_desc, &paddr, &cookie, &rbm);
+ 
+@@ -2975,11 +3036,13 @@
+ 	struct ath12k *ar = ath12k_pdev_dp_to_ar(dp_pdev);
+ 	struct hal_tlv_64_hdr *tlv;
+ 	struct ath12k_skb_rxcb *rxcb;
+-	enum hal_rx_mon_status hal_status;
++	enum hal_rx_mon_status hal_status = HAL_RX_MON_STATUS_PPDU_NOT_DONE;
+ 	u16 tlv_tag, tlv_len;
+ 	u8 *ptr = skb->data;
+ 
+ 	do {
++		if (skb->len - (ptr - skb->data) < sizeof(*tlv))
++			break;
+ 		tlv = (struct hal_tlv_64_hdr *)ptr;
+ 		tlv_tag = le64_get_bits(tlv->tl, HAL_TLV_64_HDR_TAG);
+ 
+@@ -2994,6 +3057,8 @@
+ 		else
+ 			tlv_len = le64_get_bits(tlv->tl, HAL_TLV_64_HDR_LEN);
+ 
++		if (tlv_len > skb->len - (ptr - skb->data) - sizeof(*tlv))
++			break;
+ 		hal_status = ath12k_wifi7_dp_mon_rx_parse_status_tlv(dp_pdev, pmon,
+ 								     tlv);
+ 
+@@ -3060,7 +3125,7 @@
+ 	struct ath12k_mon_data *pmon;
+ 	struct ath12k_skb_rxcb *rxcb;
+ 	struct hal_tlv_64_hdr *tlv;
+-	void *rx_mon_status_desc;
++	void *rx_mon_status_desc, *completed;
+ 	struct hal_srng *srng;
+ 	struct ath12k_dp *dp;
+ 	struct sk_buff *skb;
+@@ -3088,7 +3153,13 @@
+ 			pmon->buf_state = DP_MON_STATUS_REPLINISH;
+ 			break;
+ 		}
+-		ath12k_wifi7_hal_rx_buf_addr_info_get(rx_mon_status_desc, &paddr,
++		/* HP is the spare refill slot. Hardware consumed HP+1, which
++		 * must be read before the ROC ends even for a single PPDU. */
++		completed = ath12k_hal_srng_src_next_peek(ab, srng);
++		if (!completed)
++			break;
++		dma_rmb();
++		ath12k_wifi7_hal_rx_buf_addr_info_get(completed, &paddr,
+ 						      &cookie, &rbm);
+ 		if (paddr) {
+ 			buf_id = u32_get_bits(cookie, DP_RXDMA_BUF_COOKIE_BUF_ID);
+@@ -3168,6 +3239,8 @@
+ 			pmon->buf_state = DP_MON_STATUS_REPLINISH;
+ 		}
+ move_next:
++		ath12k_wifi7_hal_rx_buf_addr_info_set(completed, 0, 0,
++						      ab->hal.hal_params->rx_buf_rbm);
+ 		skb = ath12k_dp_rx_alloc_mon_status_buf(ab, rx_ring,
+ 							&buf_id);
+ 		hal_params = ab->hal.hal_params;
+@@ -3212,6 +3285,8 @@
+ 
+ 	num_buffs_reaped = ath12k_wifi7_dp_rx_reap_mon_status_ring(ar->ab, mac_id,
+ 								   budget, &skb_list);
++	if (!ar->monitor_started)
++		lx_awdl_status(ath12k_ar_to_hw(ar), mac_id, num_buffs_reaped);
+ 	if (!num_buffs_reaped)
+ 		goto exit;
+ 
+@@ -3221,12 +3296,12 @@
+ 
+ 		hal_status = ath12k_wifi7_dp_mon_parse_rx_dest(&ar->dp, pmon, skb);
+ 
+-		if (ar->monitor_started &&
++		if ((ar->monitor_started || lx_awdl_listening(ath12k_ar_to_hw(ar))) &&
+ 		    pmon->mon_ppdu_status == DP_PPDU_STATUS_START &&
+-		    hal_status == HAL_TLV_STATUS_PPDU_DONE) {
++		    hal_status == HAL_RX_MON_STATUS_PPDU_DONE) {
+ 			rx_mon_stats->status_ppdu_done++;
+ 			pmon->mon_ppdu_status = DP_PPDU_STATUS_DONE;
+-			ath12k_wifi7_dp_rx_mon_dest_process(ar, mac_id, *budget, napi);
++			ath12k_wifi7_dp_rx_mon_dest_process(ar, mac_id, max(*budget, 1), napi);
+ 			pmon->mon_ppdu_status = DP_PPDU_STATUS_START;
+ 		}
+ 
+@@ -3417,7 +3492,7 @@
+ 	} else {
+ 		ar = ath12k_pdev_dp_to_ar(dp_pdev);
+ 
+-		if (ar->monitor_started)
++		if (ar->monitor_started || lx_awdl_listening(ath12k_ar_to_hw(ar)))
+ 			num_buffs_reaped =
+ 				__ath12k_wifi7_dp_mon_process_ring(ar, mac_id, napi,
+ 								   &budget);
