@@ -408,6 +408,7 @@ hc_give(struct hc_slot *s)
 }
 
 #include "annibale_ufshc_rw.inc"
+#include "annibale_ufshc_rpmb.inc"
 #include "annibale_ufshc_intr.inc"
 #include "annibale_ufshc_uic.inc"
 

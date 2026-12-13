@@ -930,6 +930,22 @@ static const struct {{
     struct annibale_qrtr_port *(*open)(annibale_qrtr_receive_t, annibale_qrtr_server_t, void *);
     int (*send)(struct annibale_qrtr_port *, uint32_t, uint32_t, const void *, size_t);
 }} annibale_qrtr = {{ .open = svc_qrtr_open, .send = svc_qrtr_send }};
+typedef int wait_result_t;
+#define PZERO 0
+#define THREAD_NULL NULL
+#define LCK_GRP_DECLARE(name, s) int name
+#define LCK_MTX_DECLARE(name, grp) int name
+static void wakeup(void *e) {{ (void)e; }}
+static int msleep(void *c, int *m, int p, const char *w, void *t) {{ (void)c; (void)m; (void)p; (void)w; (void)t; return 0; }}
+int annibale_qtee_init(void) {{ return 0; }}
+bool annibale_qtee_ready(void) {{ return true; }}
+int annibale_qtee_pfm_check(bool is_secure, const uint8_t *req, size_t req_len,
+    uint8_t *resp_out, size_t resp_cap, size_t *resp_len_out) {{
+    (void)is_secure; (void)req; (void)req_len; (void)resp_out; (void)resp_cap;
+    if (resp_len_out) *resp_len_out = 0;
+    return 0;
+}}
+
 static int annibale_qrtr_publish(struct annibale_qrtr_port *p, uint32_t svc, uint32_t ver, uint32_t inst) {{
     (void)p;
     svc_pubs[svc_pub_n].svc = svc;
@@ -963,10 +979,11 @@ static void test_modem_qmi_services(void) {{
 
     lowdma_enabled = true;
     modem_start_local_services();
-    assert(svc_pub_n == 3);
+    assert(svc_pub_n == 4);
     assert(svc_pubs[0].svc == 0x0eu && svc_pubs[0].ver == 1u && svc_pubs[0].inst == 0u);
     assert(svc_pubs[1].svc == 0x34u && svc_pubs[1].ver == 1u && svc_pubs[1].inst == 1u);
     assert(svc_pubs[2].svc == 0x40u && svc_pubs[2].ver == 1u && svc_pubs[2].inst == 1u);
+    assert(svc_pubs[3].svc == 0x423u && svc_pubs[3].ver == 1u && svc_pubs[3].inst == 0u);
 
     /* 6a. SERVREG_LOCATOR GET_DOMAIN_LIST for "tms/servreg" + pagination + "gps/gps_service" + unknown. */
     tp = 0; svc_tlv_put(tlvs, sizeof(tlvs), &tp, 0x01u, "tms/servreg", 11u);

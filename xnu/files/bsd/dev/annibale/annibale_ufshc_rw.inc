@@ -63,6 +63,8 @@ hc_write_inside(uint8_t lun, uint64_t lba, uint64_t blocks)
 
 /* ---- the whitelist: the check every command passes before it goes into a slot ---- */
 
+static const char *hc_refusal_rpmb_or_query(const uint8_t *upiu, uint32_t dw0);
+
 static const char *
 hc_refusal(const uint8_t *upiu, uint32_t dw0, uint32_t lun_mask, bool any_command_type)
 {
@@ -73,6 +75,9 @@ hc_refusal(const uint8_t *upiu, uint32_t dw0, uint32_t lun_mask, bool any_comman
 
 	if (!any_command_type && (dw0 & UTRD_CT_MASK) != UTRD_CT_UFS) {
 		return "not a UFS storage command type";
+	}
+	if ((upiu[0] & 0x3f) == 0x16 || ((upiu[0] & 0x3f) == UPIU_COMMAND && lun == 0xc4)) {
+		return hc_refusal_rpmb_or_query(upiu, dw0);
 	}
 	if ((upiu[0] & 0x3f) != UPIU_COMMAND) {
 		return "not a SCSI command (a query, task management, NOP, ...)";

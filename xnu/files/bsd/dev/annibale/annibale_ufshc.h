@@ -34,6 +34,9 @@ int ufshc_write_polled(uint8_t lun, uint64_t offset, const uint8_t *src, uint64_
 int ufshc_strategy_async(buf_t bp, uint8_t lun, uint64_t lun_offset, bool is_write);
 int ufshc_sync_cache(uint8_t lun);
 int ufshc_unmap(uint8_t lun, uint64_t lba, uint32_t blocks);
+int ufshc_rpmb_get_info(uint32_t *size_mult_out, uint32_t *rel_wr_out);
+int ufshc_rpmb_spo(const uint8_t *buf, uint32_t len);
+int ufshc_rpmb_spi(uint8_t *buf, uint32_t len);
 void ufshc_report(const char *when);
 bool annibale_ufs_quiesce(void);
 

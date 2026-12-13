@@ -723,6 +723,7 @@ modem_dms_handle_rx(uint8_t qmi_flags, uint16_t msg_id, const uint8_t *tlvs, uin
 
 #include "annibale_modem_uim.inc"
 #include "annibale_modem_wms.inc"
+#include "annibale_modem_qteels.inc"
 
 static void
 modem_loc_handle_rx(uint8_t qmi_flags, uint16_t txn_id, uint16_t msg_id, const uint8_t *tlvs,
@@ -870,6 +871,7 @@ modem_start_local_services(void)
 			(void)annibale_qrtr_publish(svc_servreg_port, QMI_SVC_SERVREG_LOC, 1u, 1u);
 		}
 	}
+	svc_qteels_start();
 }
 
 #endif /* _ANNIBALE_MODEM_SVC_INC_ */
