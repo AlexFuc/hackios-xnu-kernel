@@ -5,7 +5,7 @@ static void check_active_uim_loss(bool no_card_reply)
     void *uim = (void *)(uintptr_t)SLOT_UIM;
     void *wds = (void *)(uintptr_t)SLOT_WDS;
     modem_wds_manual_arg = 1;
-    wds_data_wanted = false;
+    wds_pdp[0].wanted = false;
     modem_qmi_server_cb(uim, true, 0x0b, 1, 0, QRTR_NODE_MPSS, 4);
     modem_qmi_server_cb(wds, true, 1, 1, 0, QRTR_NODE_MPSS, 7);
     qmi_slots[SLOT_UIM].queried = true;
@@ -20,9 +20,9 @@ static void check_active_uim_loss(bool no_card_reply)
     route_reply(QMI_WDS_GET_RUNTIME_SETTINGS, settings, sizeof(settings));
     modem_wds_route_reconcile();
     assert(route_live && ipa_ip == 0xc0000208u && modem_status.state == MODEM_STATE_DATA_CONNECTED);
-    assert(wds_pkt_handle == 42 && ipa_count == 1);
+    assert(wds_pdp[0].pkt_handle == 42 && ipa_count == 1);
 
-    qmi_slots[SLOT_WDS].queried = false;
+    wds_pdp[0].queried = false;
     modem_wds_poll();
     uint16_t old_settings = wds_pending_txn;
     assert(old_settings != 0 && wds_pending_message == QMI_WDS_GET_RUNTIME_SETTINGS);
@@ -51,13 +51,13 @@ static void check_active_uim_loss(bool no_card_reply)
     assert(!modem_status.ipv4_addr && !ipa_ip && ipa_count == 2);
     assert(modem_status.state != MODEM_STATE_DATA_CONNECTED && modem_status.mtu == 1500);
     modem_wds_route_reconcile();
-    assert(!route_live && route_removals == 1 && wds_pkt_handle == 42);
+    assert(!route_live && route_removals == 1 && wds_pdp[0].pkt_handle == 42);
     receive_wds(QRTR_NODE_MPSS, 7, old_settings, QMI_WDS_GET_RUNTIME_SETTINGS, settings, sizeof(settings));
     assert(!ipa_ip && ipa_count == 2);
 
     modem_wds_poll();
     assert(wds_pending_txn != 0 && sent[sent_count - 1] == QMI_WDS_STOP_NET_IF);
-    assert(wds_pkt_handle == 42 && !ipa_ip && !route_live);
+    assert(wds_pdp[0].pkt_handle == 42 && !ipa_ip && !route_live);
 
     static const uint8_t card_ready[] = {
         2, 4, 0, 0, 0, 0, 0,
@@ -80,9 +80,9 @@ static void check_active_uim_loss(bool no_card_reply)
     lck_mtx_lock(&modem_lock);
     assert(modem_wds_request(true) == EBUSY);
     lck_mtx_unlock(&modem_lock);
-    assert(wds_pkt_handle == 42 && sent_count == sends && !wds_data_wanted && !ipa_ip);
+    assert(wds_pdp[0].pkt_handle == 42 && sent_count == sends && !wds_pdp[0].wanted && !ipa_ip);
     route_reply(QMI_WDS_STOP_NET_IF, start_ok, 7);
-    assert(!wds_pkt_handle);
+    assert(!wds_pdp[0].pkt_handle);
     lck_mtx_lock(&modem_lock);
     assert(modem_wds_request(true) == 0);
     lck_mtx_unlock(&modem_lock);

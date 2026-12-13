@@ -74,6 +74,14 @@ static uint32_t qrtr_next_port = QRTR_FIRST_PORT, qrtr_in, qrtr_out, qrtr_hellos
 static thread_t calling_thread;                 /* the link's thread, while it holds qrtr_calling */
 static int (*link_send)(const void *data, uint32_t length);
 
+/* Pending RESUME_TX control replies deferred when GLINK TX intents are temporarily exhausted. */
+#define QRTR_MAX_PENDING_RESUME 32
+static struct {
+	bool active;
+	uint32_t from_port, to_node, to_port, client_node, client_port;
+} qrtr_pending_resumes[QRTR_MAX_PENDING_RESUME];
+static uint32_t qrtr_resume_deferred;
+
 #define QRTR_MAX_LINKS          4
 static struct {
 	uint32_t node;
@@ -127,6 +135,85 @@ qrtr_out_packet(uint32_t type, uint32_t from_port, uint32_t to_node, uint32_t to
 	kfree_data(packet, sizeof(*packet) + padded);
 	qrtr_out += error == 0;
 	return error;
+}
+
+static void
+qrtr_defer_resume(uint32_t from_port, uint32_t to_node, uint32_t to_port, uint32_t client_node, uint32_t client_port, int err)
+{
+	int free_slot = -1;
+	bool duplicate = false;
+
+	lck_mtx_lock(&qrtr_lock);
+	for (unsigned i = 0; i < QRTR_MAX_PENDING_RESUME; i++) {
+		if (qrtr_pending_resumes[i].active) {
+			if (qrtr_pending_resumes[i].to_node == to_node &&
+			    qrtr_pending_resumes[i].to_port == to_port &&
+			    qrtr_pending_resumes[i].client_node == client_node &&
+			    qrtr_pending_resumes[i].client_port == client_port) {
+				duplicate = true;
+				break;
+			}
+		} else if (free_slot < 0) {
+			free_slot = (int)i;
+		}
+	}
+	if (!duplicate && free_slot >= 0) {
+		qrtr_pending_resumes[free_slot].active = true;
+		qrtr_pending_resumes[free_slot].from_port = from_port;
+		qrtr_pending_resumes[free_slot].to_node = to_node;
+		qrtr_pending_resumes[free_slot].to_port = to_port;
+		qrtr_pending_resumes[free_slot].client_node = client_node;
+		qrtr_pending_resumes[free_slot].client_port = client_port;
+	}
+	lck_mtx_unlock(&qrtr_lock);
+	if (!duplicate && qrtr_resume_deferred++ < 16u) {
+		printf("qrtr: deferred RESUME_TX for %u:%#x -> %u:%u (err=%d%s)\n",
+		    client_node, client_port, to_node, to_port, err, free_slot < 0 ? ", full" : "");
+	}
+}
+
+/* Flush deferred RESUME_TX replies before regular data so remote IPC Router flow control never stalls. */
+static int
+qrtr_flush_resumes(uint32_t filter_node)
+{
+	int blocked_err = 0;
+
+	for (unsigned i = 0; i < QRTR_MAX_PENDING_RESUME; i++) {
+		uint32_t from_port, to_node, to_port, client_node, client_port;
+
+		lck_mtx_lock(&qrtr_lock);
+		if (!qrtr_pending_resumes[i].active ||
+		    (filter_node != QRTR_NODE_NONE && qrtr_pending_resumes[i].to_node != filter_node)) {
+			lck_mtx_unlock(&qrtr_lock);
+			continue;
+		}
+		from_port = qrtr_pending_resumes[i].from_port;
+		to_node = qrtr_pending_resumes[i].to_node;
+		to_port = qrtr_pending_resumes[i].to_port;
+		client_node = qrtr_pending_resumes[i].client_node;
+		client_port = qrtr_pending_resumes[i].client_port;
+		lck_mtx_unlock(&qrtr_lock);
+
+		struct qrtr_control resume = { .command = QRTR_RESUME_TX, .words = { client_node, client_port } };
+		int err = qrtr_out_packet(QRTR_RESUME_TX, from_port, to_node, to_port, &resume, sizeof(resume));
+		if (err == 0 || err == ENOTCONN) {
+			lck_mtx_lock(&qrtr_lock);
+			if (qrtr_pending_resumes[i].active &&
+			    qrtr_pending_resumes[i].to_node == to_node &&
+			    qrtr_pending_resumes[i].to_port == to_port &&
+			    qrtr_pending_resumes[i].client_node == client_node &&
+			    qrtr_pending_resumes[i].client_port == client_port) {
+				qrtr_pending_resumes[i].active = false;
+			}
+			lck_mtx_unlock(&qrtr_lock);
+		} else {
+			blocked_err = err;
+			if (filter_node != QRTR_NODE_NONE) {
+				break;
+			}
+		}
+	}
+	return blocked_err;
 }
 
 static bool
@@ -430,8 +517,11 @@ qrtr_input(const uint8_t *data, uint32_t length)
 	if (header.confirm) {
 		/* the sender counts what it has sent to this port, and waits for this before it sends many more */
 		struct qrtr_control resume = { .command = QRTR_RESUME_TX, .words = { header.to_node, header.to_port } };
+		int rerr = qrtr_out_packet(QRTR_RESUME_TX, header.to_port, header.from_node, header.from_port, &resume, sizeof(resume));
 
-		qrtr_out_packet(QRTR_RESUME_TX, header.to_port, header.from_node, header.from_port, &resume, sizeof(resume));
+		if (rerr != 0 && rerr != ENOTCONN) {
+			qrtr_defer_resume(header.to_port, header.from_node, header.from_port, header.to_node, header.to_port, rerr);
+		}
 	}
 	if (header.to_port == QRTR_CONTROL) {
 		struct qrtr_control control = { 0 };
@@ -460,6 +550,7 @@ qrtr_input(const uint8_t *data, uint32_t length)
 static void
 qrtr_fresh(void)
 {
+	(void)qrtr_flush_resumes(QRTR_NODE_NONE);
 	for (unsigned p = 0; p < sizeof(qrtr_ports) / sizeof(qrtr_ports[0]); p++) {
 		for (unsigned l = 0; l < 4; l++) {
 			annibale_qrtr_server_t server;
@@ -510,8 +601,14 @@ qrtr_open(annibale_qrtr_receive_t receive, annibale_qrtr_server_t server, void *
 static int
 qrtr_send(struct annibale_qrtr_port *port, uint32_t node, uint32_t to, const void *data, size_t length)
 {
+	int rerr;
+
 	if (port == NULL || port->number == 0 || length > ANNIBALE_QRTR_MAX) {
 		return EINVAL;
+	}
+	rerr = qrtr_flush_resumes(node);
+	if (rerr != 0) {
+		return rerr;
 	}
 	return qrtr_out_packet(QRTR_DATA, port->number, node, to, data, (uint32_t)length);
 }
@@ -731,6 +828,11 @@ annibale_qrtr_attach_node(uint32_t peer_node, int (*send)(const void *data, uint
 		for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]); i++) {
 			if (qrtr_servers[i].node == peer_node) {
 				qrtr_servers[i].there = false;
+			}
+		}
+		for (unsigned i = 0; i < QRTR_MAX_PENDING_RESUME; i++) {
+			if (qrtr_pending_resumes[i].active && qrtr_pending_resumes[i].to_node == peer_node) {
+				qrtr_pending_resumes[i].active = false;
 			}
 		}
 	}

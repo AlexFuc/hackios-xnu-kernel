@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""IPA ops-registration integration: glue wires the apps_smmu candidate, mapping runs under the
-route mutex and skips camera-retained banks, ops==NULL gates EIO, and the preflight keeps
-smmu_sid_owned false so bring-up stops at IPA_STOP_SMMU_SID before any SMMU write."""
+"""IPA ops-registration integration: glue wires the apps_smmu candidate, read-only preflight probe
+verifies SMR/context availability under the route mutex without writing registers, mapping runs
+under the route mutex and skips camera-retained banks, and missing/exhausted SMMU resources stop
+bring-up at IPA_STOP_SMMU_SID before power is acquired."""
 from pathlib import Path
 import subprocess
 import tempfile
@@ -116,9 +117,12 @@ static void test_map_under_lock_skip_retained(void)
     annibale_ipa_smmu_register();
     assert(ipa_data_smmu_map() == 0);
     assert(lock_count == 1 && max_depth == 1 && !owns_lock);   /* one critical section, released */
-    assert(regs[IPA_SMMU_CBAR(0x1000, 3) / 4] == IPA_SMMU_CBAR_S1_BYPASS);   /* highest free non-retained */
+    assert(regs[IPA_SMMU_CBAR(0x1000, 3) / 4] == IPA_SMMU_CBAR_S1_BYPASS);   /* AP: highest free non-retained */
     assert(regs[IPA_SMMU_SMR(0) / 4] == (IPA_SMMU_SMR_VALID | IPA_SMMU_AP_SID));
     assert(regs[IPA_SMMU_S2CR(0) / 4] == 3);
+    assert(regs[IPA_SMMU_CBAR(0x1000, 2) / 4] == IPA_SMMU_CBAR_S1_BYPASS);   /* uC: next free non-retained */
+    assert(regs[IPA_SMMU_SMR(1) / 4] == (IPA_SMMU_SMR_VALID | IPA_SMMU_UC_SID));
+    assert(regs[IPA_SMMU_S2CR(1) / 4] == 2);
     assert(regs[IPA_SMMU_CBAR(0x1000, 5) / 4] == 0 && regs[IPA_SMMU_CBAR(0x1000, 4) / 4] == 0);
 }
 
@@ -132,45 +136,61 @@ static void test_map_failure_ops_null(void)
     assert(ipa_data_smmu_map() == EIO);
 }
 
-/* Gate discipline: ops registered, yet preflight holds smmu_sid_owned/gsi_ee_confirmed false and
- * bring-up stops at IPA_STOP_SMMU_SID before the SMMU stage — no register write, no lock taken. */
-static void test_preflight_gate_holds(void)
+/* Read-only preflight probe confirms free SMR + non-retained bank under the route lock without writing. */
+static void test_preflight_probe_pass(void)
 {
     reset();
-    annibale_ipa_smmu_register();
+    retained_mask = (1ULL << 5);
     struct ipa_bringup_preflight p;
     ipa_data_preflight(&p);
     assert(p.ip0_present && p.ip0_bcm && p.ip0_quantize_ok);
-    assert(p.smmu_sid_owned == false);
-    assert(p.gsi_ee_confirmed == false);
-    struct ipa_bringup b; memset(&b, 0, sizeof(b));
-    assert(ipa_bringup_preflight(&b, &p) == EIO);
-    assert(b.stop == IPA_STOP_SMMU_SID);
-    assert(regs[IPA_SMMU_SMR(0) / 4] == 0 && regs[IPA_SMMU_CBAR(0x1000, 3) / 4] == 0);
-    assert(lock_count == 0);   /* the map op never ran */
+    assert(p.smmu_sid_owned == true && p.gsi_ee_confirmed == true);
+    assert(lock_count == 1 && max_depth == 1 && !owns_lock);
+    /* Probe is strictly read-only: no SMR or CBAR modified before power stage. */
+    assert(regs[IPA_SMMU_SMR(0) / 4] == 0);
+    assert(regs[IPA_SMMU_CBAR(0x1000, 4) / 4] == 0 && regs[IPA_SMMU_CBAR(0x1000, 5) / 4] == 0);
 }
 
-static unsigned icc_calls, smmu_calls, pas_calls, gsi_calls, dpm_calls, ep_calls;
+static unsigned icc_calls, smmu_calls, pas_calls, mmio_calls, gsi_calls, imm_calls, dpm_calls, qmi_calls, ep_calls;
 static int mock_icc(void) { icc_calls++; return 0; }
 static int mock_smmu(void) { smmu_calls++; return 0; }
 static int mock_pas(void) { pas_calls++; return 0; }
+static int mock_mmio(void) { mmio_calls++; return 0; }
 static int mock_gsi(void) { gsi_calls++; return 0; }
+static int mock_imm(void) { imm_calls++; return 0; }
 static int mock_dpm(void) { dpm_calls++; return 0; }
+static int mock_qmi(void) { qmi_calls++; return 0; }
 static int mock_ep(void) { ep_calls++; return 0; }
-static const struct ipa_bringup_ops mock_ops = { mock_icc, mock_smmu, mock_pas, mock_gsi, mock_dpm, mock_ep };
+static const struct ipa_bringup_ops mock_ops = {
+    mock_icc, mock_smmu, mock_pas, mock_mmio, mock_gsi, mock_imm, mock_dpm, mock_qmi, mock_ep,
+};
 
-/* Full sequencer from IDLE: ops registered, yet preflight fails and no stage op runs. */
+/* Gate discipline: when SMMU mapping is unavailable or all S1 banks are retained, preflight fails
+ * at IPA_STOP_SMMU_SID before power or SMMU writes run. */
 static void test_bringup_stops_before_smmu(void)
 {
     reset();
-    annibale_ipa_smmu_register();
+    map_ok = false;
     struct ipa_bringup_preflight p; ipa_data_preflight(&p);
+    assert(!p.smmu_sid_owned && !p.gsi_ee_confirmed);
     struct ipa_bringup b; memset(&b, 0, sizeof(b));
-    icc_calls = smmu_calls = pas_calls = gsi_calls = dpm_calls = ep_calls = 0;
+    icc_calls = smmu_calls = pas_calls = mmio_calls = gsi_calls = dpm_calls = qmi_calls = ep_calls = 0;
     assert(ipa_bringup_step(&b, &mock_ops, &p) == EIO);
     assert(b.stage == IPA_BRINGUP_FAILED && b.stop == IPA_STOP_SMMU_SID);
-    assert(icc_calls == 0 && smmu_calls == 0 && pas_calls == 0 && gsi_calls == 0 && dpm_calls == 0 && ep_calls == 0);
+    assert(icc_calls == 0 && smmu_calls == 0 && pas_calls == 0 && mmio_calls == 0 &&
+           gsi_calls == 0 && dpm_calls == 0 && qmi_calls == 0 && ep_calls == 0);
     assert(lock_count == 0);
+
+    /* All S1 banks 2..5 retained by camera: probe takes route lock once, rejects, zero writes. */
+    reset();
+    retained_mask = (1ULL << 5) | (1ULL << 4) | (1ULL << 3) | (1ULL << 2);
+    ipa_data_preflight(&p);
+    assert(!p.smmu_sid_owned && !p.gsi_ee_confirmed);
+    assert(lock_count == 1 && !owns_lock);
+    assert(regs[IPA_SMMU_SMR(0) / 4] == 0);
+    memset(&b, 0, sizeof(b));
+    assert(ipa_bringup_step(&b, &mock_ops, &p) == EIO);
+    assert(b.stage == IPA_BRINGUP_FAILED && b.stop == IPA_STOP_SMMU_SID && icc_calls == 0);
 }
 
 int main(void)
@@ -179,9 +199,9 @@ int main(void)
     test_register_wires_candidate();
     test_map_under_lock_skip_retained();
     test_map_failure_ops_null();
-    test_preflight_gate_holds();
+    test_preflight_probe_pass();
     test_bringup_stops_before_smmu();
-    printf("PASS: IPA ops registration wires apps_smmu candidate, locked retained-bank mapping, EIO gate, preflight holds smmu_sid_owned false\n");
+    printf("PASS: IPA ops registration wires apps_smmu candidate, read-only preflight probe, locked retained-bank mapping and EIO gate\n");
     return 0;
 }
 '''

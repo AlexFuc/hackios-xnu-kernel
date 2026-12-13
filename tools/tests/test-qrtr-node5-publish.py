@@ -145,6 +145,79 @@ static void test_mpss_service_replacement(void)
     puts("MPSS service replacement withdraws the previous service: PASS");
 }
 
+static unsigned node0_resume_sent, node0_data_sent;
+static bool node0_fail_eagain;
+
+static int fake_node0_send(const void *data, uint32_t len)
+{
+    assert(len >= sizeof(struct qrtr_header));
+    struct qrtr_header h;
+    memcpy(&h, data, sizeof(h));
+    assert(h.to_node == 0u);
+    if (node0_fail_eagain)
+        return EAGAIN;
+    if (h.type == QRTR_RESUME_TX) {
+        assert(len >= sizeof(struct qrtr_header) + sizeof(struct qrtr_control));
+        struct qrtr_control c;
+        memcpy(&c, (const uint8_t *)data + sizeof(h), sizeof(c));
+        assert(c.command == QRTR_RESUME_TX);
+        node0_resume_sent++;
+    } else if (h.type == QRTR_DATA) {
+        node0_data_sent++;
+    }
+    return 0;
+}
+
+static void test_resume_tx_defer_and_flush(void)
+{
+    annibale_qrtr_attach_node(0u, fake_node0_send);
+    struct annibale_qrtr_port *nas = annibale_qrtr.open(dummy_rx, NULL, NULL);
+    assert(nas != NULL);
+
+    /* Incoming confirm=1 datagram while GLINK intents are exhausted: RESUME_TX is deferred, not dropped. */
+    node0_fail_eagain = true;
+    node0_resume_sent = node0_data_sent = 0;
+    uint8_t payload[8] = { 2, 1, 0, 3, 0, 1, 0, 0 };
+    uint8_t pkt[sizeof(struct qrtr_header) + sizeof(payload)];
+    struct qrtr_header h = {
+        .version = 1, .type = QRTR_DATA, .from_node = 0u, .from_port = 81u,
+        .confirm = 1u, .size = sizeof(payload), .to_node = QRTR_US, .to_port = nas->number,
+    };
+    memcpy(pkt, &h, sizeof(h));
+    memcpy(pkt + sizeof(h), payload, sizeof(payload));
+    annibale_qrtr_input(pkt, sizeof(pkt));
+    annibale_qrtr_input(pkt, sizeof(pkt)); /* duplicate confirm coalesced */
+    assert(node0_resume_sent == 0);
+
+    /* While EAGAIN persists, regular data send must not bypass pending RESUME_TX. */
+    assert(annibale_qrtr.send(nas, 0u, 81u, payload, sizeof(payload)) == EAGAIN);
+    assert(node0_resume_sent == 0 && node0_data_sent == 0);
+
+    /* Once GLINK intents recover, data send flushes RESUME_TX first and then sends data. */
+    node0_fail_eagain = false;
+    assert(annibale_qrtr.send(nas, 0u, 81u, payload, sizeof(payload)) == 0);
+    assert(node0_resume_sent == 1 && node0_data_sent == 1);
+
+    /* Deferred RESUME_TX also flushes on annibale_qrtr_fresh() and clears on node detach. */
+    node0_fail_eagain = true;
+    annibale_qrtr_input(pkt, sizeof(pkt));
+    node0_fail_eagain = false;
+    annibale_qrtr_fresh();
+    assert(node0_resume_sent == 2);
+
+    node0_fail_eagain = true;
+    annibale_qrtr_input(pkt, sizeof(pkt));
+    annibale_qrtr_attach_node(0u, NULL);
+    node0_fail_eagain = false;
+    annibale_qrtr_attach_node(0u, fake_node0_send);
+    annibale_qrtr_fresh();
+    assert(node0_resume_sent == 2);
+
+    annibale_qrtr.close(nas);
+    annibale_qrtr_attach_node(0u, NULL);
+    puts("QRTR RESUME_TX defer and priority flush: PASS");
+}
+
 int main(void) {
     /* Case 1: publish dual TFTP (0x1000 inst 0+2) BEFORE attaching node 5 -> HELLO from node 5 announces both. */
     struct annibale_qrtr_port *tftp = annibale_qrtr.open(dummy_rx, NULL, NULL);
@@ -218,6 +291,7 @@ int main(void) {
 
     test_mpss_discovery();
     test_mpss_service_replacement();
+    test_resume_tx_defer_and_flush();
     puts("QRTR node 5 local service publish (before/after attach) and lookup: PASS");
     return 0;
 }

@@ -104,10 +104,60 @@ bb_apple_tlvs_only(const uint8_t *tlvs, uint32_t n)
 	return n != 0 && i == n;
 }
 
-static bool
-bb_nas_sub_local(uint32_t channel, const struct bbq_result &r, const uint8_t *sdu)
+/*
+ * Copy a NAS 0x33 SDU into `out` without Apple's extension TLVs (0xa0 and up).
+ * In round daily-k36b a mixed 0x33 (standard TLV 0x31 + Apple TLV 0xa0) stalled the shared NAS port.
+ * Returns the rewritten SDU length when at least one Apple TLV was removed and at least one standard
+ * TLV remains; returns 0 otherwise (nothing to strip, Apple-only, malformed, or out of room).
+ */
+static uint32_t
+bb_nas_strip_apple_tlvs(const uint8_t *sdu, uint32_t n, uint8_t *out, uint32_t room, uint32_t *stripped_out)
 {
-	static uint32_t logged, logged_apple;
+	if (n < BBQ_SDU_HDR || room < BBQ_SDU_HDR) {
+		return 0;
+	}
+	uint32_t tlen = bbq_rd16(sdu + 5);
+	if (BBQ_SDU_HDR + tlen != n) {
+		return 0;
+	}
+	const uint8_t *tlvs = sdu + BBQ_SDU_HDR;
+	uint32_t off = 0, kept = 0, stripped = 0;
+	while (tlen - off >= 3u) {
+		uint32_t len = bbq_rd16(tlvs + off + 1);
+		if (len > tlen - off - 3u) {
+			return 0;
+		}
+		if (tlvs[off] >= 0xa0u) {
+			stripped++;
+		} else {
+			kept += 3u + len;
+		}
+		off += 3u + len;
+	}
+	if (off != tlen || stripped == 0 || kept == 0 || BBQ_SDU_HDR + kept > room) {
+		return 0;
+	}
+	memcpy(out, sdu, BBQ_SDU_HDR);
+	uint32_t w = BBQ_SDU_HDR;
+	for (off = 0; off < tlen;) {
+		uint32_t len = bbq_rd16(tlvs + off + 1);
+		if (tlvs[off] < 0xa0u) {
+			memcpy(out + w, tlvs + off, 3u + len);
+			w += 3u + len;
+		}
+		off += 3u + len;
+	}
+	bbq_wr16(out + 5, kept);
+	if (stripped_out != NULL) {
+		*stripped_out = stripped;
+	}
+	return w;
+}
+
+static bool
+bb_nas_sub_local(uint32_t channel, struct bbq_result &r, const uint8_t *sdu)
+{
+	static uint32_t logged, logged_apple, logged_strip;
 	uint32_t n, vlen = 0, message = r.len >= BBQ_SDU_HDR ? bbq_rd16(sdu + 3) : 0;
 	const uint8_t *v;
 	bool apple = false;
@@ -128,6 +178,16 @@ bb_nas_sub_local(uint32_t channel, const struct bbq_result &r, const uint8_t *sd
 	} else if (bb_nas_sub[r.slot].generation != generation || bb_nas_sub[r.slot].subscription == 0) {
 		apple = bb_apple_tlvs_only(sdu + BBQ_SDU_HDR, bbq_rd16(sdu + 5));
 		if (!apple) {
+			uint32_t stripped = 0;
+			uint32_t new_len = bb_nas_strip_apple_tlvs(sdu, r.len, bb_out + BBQ_HDR,
+			    (uint32_t)(sizeof(bb_out) - BBQ_HDR), &stripped);
+			if (new_len != 0) {
+				r.len = new_len;
+				r.rewritten = 1;
+				if (logged_strip++ < 16u) {
+					IOLog("annibale-bb: NAS preferences of cid %u: stripped %u Apple TLV(s)\n", r.cid, stripped);
+				}
+			}
 			return false;
 		}
 	}
@@ -256,7 +316,7 @@ bb_pending_expire(void)
  * The request leaves on a QRTR port of its own, a NAS client the modem sees apart from CommCenter's shared one, like the standalone
  * driver's: sent on the shared port, the modem stopped answering CommCenter's NAS requests after it (round k24, P13 9.22.5).
  */
-static uint32_t bb_usage_arg, bb_serving_changes, bb_usage_requests;
+static uint32_t bb_usage_arg, bb_serving_changes, bb_usage_requests, bb_wds_selftest_arg;
 static struct {
 	bool known, usage_sent;
 	uint8_t reg, cs, ps, rat;

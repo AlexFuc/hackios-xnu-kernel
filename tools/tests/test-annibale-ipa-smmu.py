@@ -148,9 +148,30 @@ static void test_conflicting_route(void)
     assert(regs[IPA_SMMU_SMR(2) / 4] == (IPA_SMMU_SMR_VALID | IPA_SMMU_AP_SID));
     assert(regs[IPA_SMMU_S2CR(2) / 4] == ((2u << 16) | 3));
 }
+static void reject_top_cb_wr(uint32_t off, uint32_t val)
+{
+    /* Gunyah reserves bank 5 and ignores CBAR(5) writes; bank 4 is HLOS-permitted. */
+    op_wr(off, off == 0x1014u ? 0u : val);
+}
+static void test_gunyah_reserved_cb_skip(void)
+{
+    setup(8, 6);
+    struct ipa_smmu_ops hyp = ops;
+    hyp.wr = reject_top_cb_wr;
+    struct ipa_smmu_map m;
+    assert(ipa_smmu_map_sid(&hyp, IPA_SMMU_AP_SID, &m) == 0);
+    assert(!owns_lock && m.slot == 0 && m.bank == 4 && !m.already_matched);
+    /* Rejected bank 5 never had CBA2R or context page written. */
+    assert(regs[IPA_SMMU_CBA2R(0x1000, 5) / 4] == 0);
+    assert(regs[IPA_SMMU_CBAR(0x1000, 4) / 4] == IPA_SMMU_CBAR_S1_BYPASS);
+    assert(regs[IPA_SMMU_CBA2R(0x1000, 4) / 4] == 1);
+    assert(regs[IPA_SMMU_S2CR(0) / 4] == 4);
+    assert(regs[IPA_SMMU_SMR(0) / 4] == (IPA_SMMU_SMR_VALID | IPA_SMMU_AP_SID));
+}
 static void fault_wr(uint32_t off, uint32_t val)
 {
-    op_wr(off, off == 0x1014u ? 0 : val);              /* CBAR write does not latch */
+    /* All candidate CBAR(2..5) writes rejected by hypervisor. */
+    op_wr(off, (off >= 0x1008u && off <= 0x1014u) ? 0u : val);
 }
 static void test_cbar_readback_fault(void)
 {
@@ -160,6 +181,19 @@ static void test_cbar_readback_fault(void)
     struct ipa_smmu_map m;
     assert(ipa_smmu_map_sid(&fault, IPA_SMMU_AP_SID, &m) == EIO);
     assert(!owns_lock && regs[IPA_SMMU_S2CR(0) / 4] == 0 && regs[IPA_SMMU_SMR(0) / 4] == 0);
+    for (uint32_t b = 2; b <= 5; b++) assert(regs[IPA_SMMU_CBA2R(0x1000, b) / 4] == 0);
+}
+static void test_fault_snapshot(void)
+{
+    setup(8, 6);
+    regs[IPA_SMMU_GFSR / 4] = 0x80000002u;
+    regs[IPA_SMMU_GFSYNR0 / 4] = 0x14u;
+    regs[IPA_SMMU_GFSYNR1 / 4] = IPA_SMMU_AP_SID;
+    regs[((2 + 4) * 0x1000 + IPA_SMMU_CB_FSR) / 4] = 0x40000008u;
+    uint32_t flt[4];
+    ipa_smmu_read_faults(&ops, 4u, flt);
+    assert(!owns_lock && flt[0] == 0x80000002u && flt[1] == 0x14u &&
+        flt[2] == IPA_SMMU_AP_SID && flt[3] == 0x40000008u);
 }
 int main(void)
 {
@@ -172,7 +206,9 @@ int main(void)
     test_gr1_and_unreferenced_banks();
     test_already_matched();
     test_conflicting_route();
+    test_gunyah_reserved_cb_skip();
     test_cbar_readback_fault();
+    test_fault_snapshot();
     printf("PASS: IPA AP SID 0x4a0 SMMU S1 bypass slot/bank selection, retained-bank avoidance and readback\n");
     return 0;
 }

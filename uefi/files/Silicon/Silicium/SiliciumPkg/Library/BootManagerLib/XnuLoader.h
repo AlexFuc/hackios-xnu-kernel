@@ -14,9 +14,9 @@
 // tools/test-annibale-payload-contract.py checks them against the map and
 // the embedded DTB.
 //
-#define XNU_PAYLOAD_BASE         0xF0000000ULL
-#define XNU_PAYLOAD_REGION_SIZE  0x03800000ULL // reserved window, mirrors the MemoryMapLib entry
-#define XNU_PAYLOAD_MAX_SIZE     0x03700000ULL // max container incl. header; window minus 1 MiB panic tail
+#define XNU_PAYLOAD_BASE         0xEB700000ULL
+#define XNU_PAYLOAD_REGION_SIZE  0x08100000ULL // reserved window, mirrors the MemoryMapLib entry
+#define XNU_PAYLOAD_MAX_SIZE     0x08000000ULL // max container incl. header; window minus 1 MiB panic tail
 #define XNU_PAYLOAD_MAGIC        0x50554E58 // "XNUP"
 
 typedef struct {

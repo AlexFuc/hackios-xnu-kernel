@@ -75,6 +75,7 @@ enum { SLOT_UIM, SLOT_NAS, SLOT_WDS, SLOT_VOICE, SLOT_WMS, SLOT_DMS, SLOT_LOC, S
 enum { QMI_NAS_GET_SERVING_SYSTEM = 0x24, QMI_NAS_GET_SIGNAL_STRENGTH = 0x20,
        QMI_NAS_GET_SYSTEM_INFO = 0x4d, QMI_NAS_GET_SIG_INFO = 0x4f, QMI_NAS_SIG_INFO_IND = 0x51,
        QMI_WDS_START_NET_IF = 0x20, QMI_WDS_STOP_NET_IF = 0x21, QMI_WDS_GET_RUNTIME_SETTINGS = 0x2d,
+       QMI_WDS_BIND_MUX_DATA_PORT = 0xa2,
        QMI_UIM_VERIFY_PIN = 0x26, QMI_UIM_GET_CARD_STATUS = 0x2f, QMI_UIM_GET_SLOTS_STATUS = 0x47,
        QMI_UIM_EVENT_REG = 0x2e, QMI_UIM_GET_CONFIGURATION = 0x3a,
        QMI_WMS_RAW_SEND = 0x20, QMI_WMS_EVENT_REPORT = 0x01,
@@ -87,10 +88,13 @@ static struct annibale_modem_status modem_status;
 static uint32_t modem_boot_arg, modem_no_wds_arg, modem_uim_config_arg, modem_wds_manual_arg;
 static bool modem_uim_config_attempted;
 static uint16_t modem_uim_config_txn;
-static bool wds_data_wanted;
+#define MODEM_WDS_PDP_COUNT 4u
+struct modem_wds_pdp { uint32_t pkt_handle; uint8_t profile; bool wanted; bool queried; bool bound; bool failed; };
+static struct modem_wds_pdp wds_pdp[MODEM_WDS_PDP_COUNT];
 struct proc;
 static uint16_t nas_serving_txn, wds_pending_txn, wds_pending_message;
-static uint32_t wds_pkt_handle, modem_bb_arg, dms_retry_at_tick;
+static uint8_t wds_pending_mux;
+static uint32_t modem_bb_arg, dms_retry_at_tick;
 static uint32_t modem_tick, loc_stop_tick, modem_loc_probe_arg;
 static const uint8_t loc_start_tlvs[] = {0};
 static uint16_t dms_pending_txn, dms_pending_message;
@@ -595,7 +599,7 @@ static void test_pin(void)
             report_physical();
             modem_qmi_server_cb((void *)(uintptr_t)SLOT_WDS, true, 1, 1, 0, QRTR_NODE_MPSS, 24);
             qmi_slots[SLOT_WDS].qrtr_port = &wds_sends;
-            assert(request_data() == EAGAIN && !wds_data_wanted && !wds_sends);
+            assert(request_data() == EAGAIN && !wds_pdp[0].wanted && !wds_sends);
         }
         modem_pin = (typeof(modem_pin)){0}; /* Independent test boots. */
         report_card();
@@ -707,7 +711,7 @@ static void test_pin(void)
             assert(wds_refresh == WDS_REFRESH_NAS && request_data() == EAGAIN);
             poll_services();
             assert(nas_serving_txn && nas_serving_txn != superseded_nas);
-            assert(request_data() == EAGAIN && !wds_data_wanted && !wds_sends);
+            assert(request_data() == EAGAIN && !wds_pdp[0].wanted && !wds_sends);
         } else {
             assert(nas_trace.ready && sends == queried + 1u && nas_serving_txn != 0);
         }
@@ -715,13 +719,13 @@ static void test_pin(void)
         assert(modem_status.reg_state == 1);
         if (manual) {
             poll_services();
-            assert(wds_refresh == WDS_REFRESH_NONE && !wds_data_wanted && !wds_sends);
+            assert(wds_refresh == WDS_REFRESH_NONE && !wds_pdp[0].wanted && !wds_sends);
             uim_rx(0, 43, 4, 0, 0x32, card + 7, notice_len, false);
             assert(nas_trace.ready && wds_refresh == WDS_REFRESH_NONE);
             assert(request_data() == 0 && wds_sends == 1 && wds_pending_message == QMI_WDS_START_NET_IF);
             card[10] = card[11] = 0xff;
             uim_rx(0, 43, 4, 0, 0x32, card + 7, notice_len, false);
-            assert(!nas_trace.ready && wds_refresh == WDS_REFRESH_UIM && !wds_data_wanted);
+            assert(!nas_trace.ready && wds_refresh == WDS_REFRESH_UIM && !wds_pdp[0].wanted);
             assert(wds_sends == 1 && request_data() == EAGAIN);
             card[10] = card[11] = 0;
         }
@@ -1007,82 +1011,7 @@ static void test_dms_online(void)
     memset(&modem_status, 0, sizeof(modem_status));
 }
 
-static void test_radio_interface(void)
-{
-    static const uint8_t unknown[] = {1,6,0,1,0,0,0,1,0x7e};
-    static const uint8_t mixed[] = {1,8,0,1,0,0,0,3,0x0c,0x08,0xff};
-    static const uint8_t lte_and_td[] = {1,7,0,1,0,0,0,2,0x09,0x08};
-    static const uint8_t invalid_td[] = {1,6,0,1,0,0,0,1,0x0b};
-    static const uint8_t td[] = {1,6,0,1,0,0,0,1,0x09};
-    static const uint8_t umts[] = {1,6,0,1,0,0,0,1,0x05};
-    static const uint8_t gsm[] = {1,6,0,1,0,0,0,1,0x04};
-    static const uint8_t no_radio[] = {1,6,0,2,0,0,0,1,0};
-    static const uint8_t absent[] = {2,4,0,0,0,0,0};
-    static const uint8_t empty_list[] = {1,5,0,2,0,0,0,0};
-    static const uint8_t legacy_lte[] = {1,2,0,0xa5,8, 0x17,2,0,0x9c,0xff};
-    static const uint8_t legacy_none[] = {1,2,0,0xa5,0};
-    static const uint8_t legacy_unknown[] = {1,2,0,0xa5,0x7e};
-    static const uint8_t modern_lte[] = {0x14,6,0,0xb0,0xf5,0x9c,0xff,0,0};
-    static const uint8_t modern_nr_lte[] = {
-        0x14,6,0,0xb0,0xf5,0x9c,0xff,0,0, 0x17,4,0,0xa6,0xff,0,0
-    };
-    static const uint8_t malformed_nr_lte[] = {
-        0x14,6,0,0xb0,0xf5,0x9c,0xff,0,0, 0x17,2,0,0xa6,0xff
-    };
-    static const struct {
-        uint16_t message;
-        uint8_t flags;
-        const uint8_t *payload;
-        size_t size;
-        const char *expected;
-    } cases[] = {
-#define RAT(sample, message, flags, text) {message, flags, sample, sizeof(sample), text}
-        RAT(unknown,0x24,4,"Unknown"),
-        RAT(mixed,0x24,4,"5G"),
-        RAT(lte_and_td,0x24,4,"LTE"),
-        RAT(invalid_td,0x24,4,"Unknown"),
-        RAT(td,0x24,4,"3G"),
-        RAT(umts,0x24,4,"3G"),
-        RAT(gsm,0x24,4,"GSM"),
-        RAT(absent,0x24,4,"GSM"),
-        RAT(no_radio,0x24,4,"None"),
-        RAT(umts,0x24,4,"3G"),
-        RAT(empty_list,0x24,4,"None"),
-        RAT(legacy_lte,0x20,2,"None"),
-        RAT(absent,0x20,2,"None"),
-        RAT(lte_and_td,0x24,4,"LTE"),
-        RAT(modern_nr_lte,0x51,4,"LTE"),
-        RAT(legacy_unknown,0x20,2,"LTE"),
-        RAT(mixed,0x24,4,"5G"),
-        RAT(modern_lte,0x4f,2,"5G"),
-        RAT(malformed_nr_lte,0x51,4,"5G"),
-        RAT(absent,0x51,4,"5G"),
-        RAT(unknown,0x24,4,"Unknown"),
-        RAT(legacy_none,0x20,2,"Unknown"),
-        RAT(modern_nr_lte,0x51,4,"Unknown"),
-#undef RAT
-    };
-    advertise(true, 0, 17);
-    unsigned failures = 0;
-    for (unsigned i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
-        rx(0, 17, cases[i].flags, 1, cases[i].message, cases[i].payload, (uint16_t)cases[i].size, false);
-        if (strcmp(published_rat, cases[i].expected)) {
-            fprintf(stderr, "RAT case %u: expected %s, got %s\n", i, cases[i].expected, published_rat);
-            failures++;
-        }
-    }
-    assert(failures == 0);
-    rx(0, 17, 2, 1, 0x20, legacy_lte, sizeof(legacy_lte), false);
-    assert(modem_status.rsrp_dbm == -91 && modem_status.signal_bars == 3);
-    rx(0, 17, 4, 1, 0x51, modern_nr_lte, sizeof(modern_nr_lte), false);
-    assert(modem_status.rsrp_dbm == -90 && modem_status.signal_bars == 3);
-    rx(0, 17, 4, 1, 0x51, malformed_nr_lte, sizeof(malformed_nr_lte), false);
-    assert(modem_status.rsrp_dbm == -100 && modem_status.signal_bars == 2);
-    rx(0, 17, 4, 1, 0x51, absent, sizeof(absent), false);
-    assert(modem_status.rsrp_dbm == -100 && modem_status.signal_bars == 2);
-    advertise(false, 0, 17);
-    memset(&modem_status, 0, sizeof(modem_status));
-}
+#include "annibale-modem-nas-radio.fixture.c"
 
 int main(void) {
     test_radio_interface();

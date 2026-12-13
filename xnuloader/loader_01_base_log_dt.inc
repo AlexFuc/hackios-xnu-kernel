@@ -1,7 +1,7 @@
 /* ------------------------------------------------------------------------ */
 /* Fixed conventions shared with the boot shim, the packer and the kernel   */
 
-#define PAYLOAD_BASE        0xF0000000ULL
+#define PAYLOAD_BASE        0xEB700000ULL
 #define PAYLOAD_MAGIC       0x50554E58u /* "XNUP" */
 
 struct payload_header { uint32_t magic; uint32_t size; };
@@ -36,8 +36,8 @@ struct payload_entry { char name[16]; uint32_t size; uint32_t reserved; };
  * loader downloads or parses (8-byte header + declared body + 16-byte entry padding).
  * The shim, the packers and the host scripts are built against the same numbers.
  */
-#define PAYLOAD_RESERVE_SIZE 0x03800000ULL        /* R: [PAYLOAD_BASE, PAYLOAD_BASE + R) stays reserved in the UEFI memory map */
-#define PAYLOAD_CONTAINER_MAX 0x03700000ULL       /* C: largest downloaded or parsed container, header included */
+#define PAYLOAD_RESERVE_SIZE 0x08100000ULL        /* R: [PAYLOAD_BASE, PAYLOAD_BASE + R) stays reserved in the UEFI memory map */
+#define PAYLOAD_CONTAINER_MAX 0x08000000ULL       /* C: largest downloaded or parsed container, header included */
 #define PANIC_LOG_BASE      0xF3700000ULL         /* inside the reservation, right after the container bound; up to PAYLOAD_BASE + PAYLOAD_RESERVE_SIZE the RAM stays reserved */
 
 /* ------------------------------------------------------------------------ */

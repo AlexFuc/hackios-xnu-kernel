@@ -100,7 +100,6 @@ static void set_boundary(uint64_t rp)
 static void test_gsi_setup(void)
 {
     memset(regs, 0, sizeof(regs));
-    annibale_gsi_enable();
     assert(annibale_gsi_evt_ring_alloc(0, EVT_PA, EVT_LEN) == 0);
     assert(annibale_gsi_channel_alloc(IPA_GSI_WAN_TX_CH, true, 0, TX_PA, XFER_LEN) == 0);
     assert(annibale_gsi_channel_alloc(IPA_GSI_WAN_RX_CH, false, 0, RX_PA, XFER_LEN) == 0);
@@ -156,6 +155,11 @@ static void test_tx_complete(void)
     assert(ipa_tx_complete(&tx, TX_PA + 3) == 0);    /* misaligned */
     assert(ipa_tx_complete(&tx, TX_PA + 16) == 1);   /* slot 1 -> buffer 1 */
     assert(tx.inflight == 0);
+    assert(ipa_tx_submit(&tx, frame, 8) == 0);       /* slot 2 now owns buffer 0 */
+    assert(!ipa_tx_complete(&tx, TX_PA));            /* delayed duplicate from slot 0 */
+    assert(!ipa_tx_complete(&tx, TX_PA + 48));       /* unposted slot */
+    assert(tx.inflight == 1 && tx.buf_busy[0]);
+    assert(ipa_tx_complete(&tx, TX_PA + 32) == 1);
 }
 static void test_shared_poll(void)
 {

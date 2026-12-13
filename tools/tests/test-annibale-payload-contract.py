@@ -40,11 +40,11 @@ DEFAULT_MU = os.path.join(KERNEL, "Mu-Silicium")
 # Independent window contract (payload memory contract, main-agent ruling):
 # the container may not reach the panic-log tail, and the window must end
 # exactly where the fixed DTB pins trust_ui_vm_region.
-PAYLOAD_BASE = 0xF0000000
+PAYLOAD_BASE = 0xEB700000
 PAYLOAD_END = 0xF3800000
 TAIL = 0x00100000
-PAYLOAD_REGION = PAYLOAD_END - PAYLOAD_BASE      # 0x03800000
-PAYLOAD_CONTAINER = PAYLOAD_REGION - TAIL        # 0x03700000
+PAYLOAD_REGION = PAYLOAD_END - PAYLOAD_BASE      # 0x08100000
+PAYLOAD_CONTAINER = PAYLOAD_REGION - TAIL        # 0x08000000
 WIRE_MAGIC = 0x50554E58
 
 MAP_REL = os.path.join("Platforms", "Xiaomi", "annibalePkg", "Library", "MemoryMapLib", "MemoryMapLib.c")
@@ -325,16 +325,16 @@ def main():
             fails.append("FAIL mutation_%s_not_caught" % name)
 
     m = mu_map.decode()
-    must_fail(check_map, m.replace("0xF0000000, 0x03800000", "0xF0000000, 0x04000000"),
-              "map_enlarged_to_64MiB")
+    must_fail(check_map, m.replace("0xEB700000, 0x08100000", "0xEB700000, 0x09000000"),
+              "map_enlarged_past_end")
     must_fail(check_map, "\n".join(l for l in m.splitlines() if "XNU_Payload" not in l),
               "map_entry_removed")
-    must_fail(check_map, m.replace("0x03800000, AddMem, SYS_MEM, SYS_MEM_CAP, Reserv",
-                                   "0x03800000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv"),
+    must_fail(check_map, m.replace("0x08100000, AddMem, SYS_MEM, SYS_MEM_CAP, Reserv",
+                                   "0x08100000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv"),
               "map_type_conventional")
     h = mu_header.decode()
-    must_fail(check_header, h.replace("0x03800000ULL", "0x04000000ULL"), "header_region_64MiB")
-    must_fail(check_header, h.replace("0x03700000ULL", "0x03800000ULL"), "header_container_reaches_end")
+    must_fail(check_header, h.replace("0x08100000ULL", "0x09000000ULL"), "header_region_past_end")
+    must_fail(check_header, h.replace("0x08000000ULL", "0x08100000ULL"), "header_container_reaches_end")
     must_fail(check_header, h.replace("0x50554E58", "0x50554E59"), "header_magic_retargeted")
 
     if fails:

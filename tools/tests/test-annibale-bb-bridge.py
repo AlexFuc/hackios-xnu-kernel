@@ -33,6 +33,7 @@ static uint64_t find_server(void *ctx, uint32_t service, uint32_t *node, uint32_
     case 0x03: *node = 0; *port = 41; return 1;
     case 0x0b: *node = 0; *port = 42; return uim_generation;
     case 0x2a: *node = 0; *port = 43; return 1;
+    case 0x1a: *node = 0; *port = 44; return 1;
     default: return 0;
     }
 }
@@ -587,9 +588,18 @@ static void test_sahara_staging(void) {
     assert(bug.stage == BBS_EXEC_PBL);
 }
 
+/*__BBWDS_SLICE__*/
+#include "annibale-bb-wds.fixture.c"
+
 int main(void) {
     test_qmux();
     test_qmux_client_id_wrap();
+    test_wda_format_diag();
+    test_dpm_diag();
+    test_wds_takeover();
+    test_wda_set_rewrite();
+    test_wds_seq();
+    test_wds_bind_rebuild();
     test_board();
     test_device_tree_node();
     test_sahara();
@@ -994,10 +1004,21 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         src = Path(tmp) / "t.c"
         exe = Path(tmp) / "t"
-        src.write_text(HARNESS)
+        wds = (IOKIT / "AnnibaleBasebandWds.inc").read_text()
+        sliced = []
+        for marker in ("enum bb_wds_seq_phase", "enum bb_wds_seq_event"):
+            i = wds.index(marker)
+            sliced.append(wds[i:wds.index("};", i) + 2])
+        i = wds.index("struct bbq_wda_format {")
+        sliced.append(wds[i:wds.index("};", i) + 2])
+        for fname in ("bb_wds_seq_decide", "bb_wds_format_verified", "bb_wds_encode_set_format",
+                      "bbq_dpm_encode_open_port", "bbq_dpm_parse_open_rsp", "bbq_wda_parse_format"):
+            i = wds.rindex("static", 0, wds.index(fname))
+            sliced.append(wds[i:wds.index("\n}\n", i) + 3])
+        src.write_text(HARNESS.replace("/*__BBWDS_SLICE__*/", "\n".join(sliced)))
         for std, extra in (("c11", []), ("c++17", ["-x", "c++"])):
             cmd = ["cc", *extra, f"-std={std}", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
-                   "-fsanitize=address,undefined", "-I", str(DEV), str(src), "-o", str(exe)]
+                   "-fsanitize=address,undefined", "-I", str(DEV), "-I", str(Path(__file__).parent), str(src), "-o", str(exe)]
             subprocess.run(cmd, check=True)
             subprocess.run([str(exe)], check=True)
         check_start_channel(tmp)

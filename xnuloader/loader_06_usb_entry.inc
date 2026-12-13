@@ -691,7 +691,7 @@ fb_command(char *cmd)
 			const char *var = cmd + 7;
 			if (fb_getvar_identity(var)) {   /* product, version, build-id, version-bootloader: one block */
 			} else if (str_eq(var, "max-download-size")) {
-				fb_reply("OKAY", (download_to_ramdisk || ramdisk_pending()) ? "0xffffffff" : "0x03700000");
+				fb_reply("OKAY", (download_to_ramdisk || ramdisk_pending()) ? "0xffffffff" : "0x08000000");
 			} else if (str_eq(var, "result")) {
 				fb_reply("OKAY", last_result);
 			} else if (str_eq(var, "boot-menu")) {   /* "active": result says idle, yet the menu boots on its own */

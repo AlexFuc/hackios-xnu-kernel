@@ -70,14 +70,29 @@
 #define BBQ_WDS_GET_SETTINGS    0x002du
 #define BBQ_WDS_GET_AUTOCONNECT 0x0034u
 #define BBQ_WDS_ATTACH_APN      0x00c8u /* CommCenter's AttachAPN driver: the carrier bundle's 3GPP attach APN */
+#define BBQ_WDS_START_NETWORK   0x0020u
+#define BBQ_WDS_SET_IP_FAMILY   0x004du
+#define BBQ_WDS_BIND_MUX        0x00a2u
+#define BBQ_WDS_ERR_INVALID_OPERATION 0x0046u /* mux outside the supported PDP range */
+#define BBQ_WDS_DELETE_ALL_PROFILES 0x00cdu /* Apple extension: bridge answers NOT_SUPPORTED so CC enables profile creation without waiting for an indication */
+#define BBQ_WDS_PDP_MAX         4u
 #define BBQ_SERVICE_UIM         0x0bu
 #define BBQ_UIM_CHANGE_PROVISIONING_SESSION 0x0038u
 #define BBQ_UIM_SWITCH_SLOT     0x0046u
 #define BBQ_SERVICE_DSD         0x2au
 #define BBQ_DSD_SWITCH_DDS      0x004eu
+#define BBQ_SERVICE_WDA         0x1au
+#define BBQ_SERVICE_DPM         0x2fu
+#define BBQ_DPM_OPEN_PORT       0x0020u
+#define BBQ_WDA_GET_DATA_FORMAT 0x0021u
+#define BBQ_WDA_TXN             1u
+/* The embedded endpoint as the device confirms it (task-9 A1c GetDataFormat result=0 at 4:1, llp=RAW_IP). */
+#define BBQ_WDA_EP_EMBEDDED     4u
+#define BBQ_WDA_IFACE_EMBEDDED  1u
 
 /* QMI protocol errors (libqmi qmi-errors.h) */
 #define BBQ_ERR_MALFORMED       0x0001u
+#define BBQ_ERR_INTERNAL        0x0003u
 #define BBQ_ERR_CLIENT_IDS_EXHAUSTED 0x0005u
 #define BBQ_ERR_INVALID_CLIENT_ID 0x0007u
 #define BBQ_ERR_MISSING_ARGUMENT 0x0011u
@@ -96,10 +111,7 @@ bbq_private_service(uint32_t service)
 	return service >= 0xe1u && service <= 0xeau;
 }
 
-/*
- * The services whose clients share one QRTR port, by table index. DMS 0x02, COEX 0x22, PDC 0x24 and DSD 0x2a can be added.
- * WDS 0x01 and QOS 0x04 must stay per client: each of their clients owns a PDP or QoS context on the modem.
- */
+/* Shared-port services by table index; WDS 0x01 and QOS 0x04 stay per client (own PDP/QoS context each). */
 static inline uint32_t
 bbq_mux_service(unsigned m)
 {
@@ -146,6 +158,11 @@ struct bbq_client {
 	uint8_t private_service;
 	uint32_t node, port;
 	uint64_t generation, server_generation;
+	/* WDS session tracking for this client's PDN (task-9 step 2, NX qmux state model). Zeroed at alloc. */
+	uint8_t wds_mux_id, wds_pending_mux, wds_ip_ver, wds_pending_ip_ver, wds_up, wds_start_ip_ver;
+	uint8_t wds_bind_pending, wds_ipfam_pending, wds_start_pending, wds_stop_pending, wds_runtime_pending;
+	uint16_t wds_bind_txn, wds_ipfam_txn, wds_start_txn, wds_stop_txn, wds_runtime_txn;
+	uint32_t wds_pkt_handle;
 };
 
 /* The generation and node:port of the selected server, or zero if absent. */
@@ -165,7 +182,7 @@ struct bbq_bridge {
 enum bbq_action {
 	BBQ_DROP,       /* nothing to send; counted in `dropped` */
 	BBQ_REPLY,      /* `out` holds `len` bytes: one QMUX frame for `channel` */
-	BBQ_FORWARD,    /* send `len` bytes from frame + BBQ_HDR from the port of client `slot` to node:port */
+	BBQ_FORWARD,    /* SDU at offset BBQ_HDR in the input frame, or `out` when rewritten */
 	BBQ_PRIVATE,    /* a request of `len` bytes at frame + BBQ_HDR to a private service */
 };
 
@@ -175,10 +192,31 @@ struct bbq_result {
 	int slot;                               /* the client concerned, -1 if none */
 	uint8_t channel, service, cid;
 	uint16_t message;
+	uint8_t rewritten;
+	/* WDS reconciliation outcome for the caller (0 unless bbq_modem matched a tracked WDS request). */
+	uint32_t wds_event;
+	uint8_t wds_mux, wds_ip_ver;            /* mux/ip_ver snapshot for the event (mux 0: the default PDN) */
+};
+
+enum bbq_wds_event {
+	BBQ_WDS_EVT_NONE = 0, BBQ_WDS_EVT_BIND_OK = 1u << 0, BBQ_WDS_EVT_BIND_FAIL = 1u << 1,
+	BBQ_WDS_EVT_START_OK = 1u << 2, BBQ_WDS_EVT_START_FAIL = 1u << 3, BBQ_WDS_EVT_STOP_OK = 1u << 4,
+	BBQ_WDS_EVT_IPFAM_OK = 1u << 5, BBQ_WDS_EVT_RUNTIME_OK = 1u << 6, BBQ_WDS_EVT_DOWN = 1u << 7
 };
 
 static inline uint32_t bbq_rd16(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8; }
 static inline void bbq_wr16(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+static inline uint32_t bbq_rd32(const uint8_t *p)
+{
+	return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+static inline void bbq_wr32(uint8_t *p, uint32_t v)
+{
+	p[0] = (uint8_t)v;
+	p[1] = (uint8_t)(v >> 8);
+	p[2] = (uint8_t)(v >> 16);
+	p[3] = (uint8_t)(v >> 24);
+}
 
 static inline void
 bbq_init(struct bbq_bridge *b, bbq_find_server_t find_server, void *context)
@@ -238,6 +276,24 @@ bbq_tlv_result(uint8_t *p, uint32_t error)
 	bbq_wr16(p + 5, error);
 	return 7;
 }
+static inline uint32_t
+bbq_wda_encode_get_format(uint8_t *out, uint32_t room, uint32_t ep_type, uint32_t iface_id, uint32_t txn)
+{
+	if (room < BBQ_SDU_HDR + 11u) {
+		return 0;
+	}
+	out[0] = BBQ_REQUEST;
+	bbq_wr16(out + 1, txn);
+	bbq_wr16(out + 3, BBQ_WDA_GET_DATA_FORMAT);
+	bbq_wr16(out + 5, 11u);
+	out[7] = 0x10;
+	bbq_wr16(out + 8, 8u);
+	bbq_wr32(out + 10, ep_type);
+	bbq_wr32(out + 14, iface_id);
+	return BBQ_SDU_HDR + 11u;
+}
+
+#include "annibale_bb_wds.h"
 
 /* A CTL message: response (result, then TLV `type` of `n` bytes if `value`) or indication (TLV only). 0 if it does not fit. */
 static inline uint32_t
@@ -332,6 +388,7 @@ bbq_alloc_client(struct bbq_bridge *b, uint32_t channel, uint32_t service, uint3
 		if (bbq_find_client(b, channel, service, cid) < 0) {
 			struct bbq_client *c = &b->client[slot];
 			b->last_cid[channel][service] = (uint8_t)cid;
+			__builtin_memset(c, 0, sizeof(*c));
 			c->state = BBQ_OPEN;
 			c->channel = (uint8_t)channel;
 			c->service = (uint8_t)service;
@@ -362,10 +419,7 @@ bbq_mux_forget(struct bbq_bridge *b, unsigned slot)
 	}
 }
 
-/*
- * A private client has no port and is gone at once; a modem client waits in BBQ_CLOSING until its port is closed (a client of
- * a shared port has none of its own, and is freed on the same path).
- */
+/* A private client is gone at once; a modem client waits in BBQ_CLOSING until its port is closed. */
 static inline void
 bbq_release(struct bbq_bridge *b, unsigned slot)
 {
@@ -522,6 +576,15 @@ bbq_host(struct bbq_bridge *b, uint32_t channel, const uint8_t *f, uint32_t n, u
 	r.cid = (uint8_t)cid;
 	r.message = (uint16_t)bbq_rd16(s + 3);
 	r.len = n - BBQ_HDR;
+	if (service == BBQ_SERVICE_WDS && r.message == BBQ_WDS_DELETE_ALL_PROFILES) {
+		r.len = bbq_service_message(BBQ_RESPONSE, bbq_rd16(s + 1), r.message, service, cid, BBQ_ERR_NOT_SUPPORTED, BBQ_NULL, 0, out, room);
+		if (r.len) {
+			r.action = BBQ_REPLY;
+		} else {
+			b->dropped++;
+		}
+		return r;
+	}
 	if (b->no_wds &&
 	    ((service == BBQ_SERVICE_WDS &&
 	    r.message != BBQ_WDS_STOP_NETWORK && r.message != BBQ_WDS_GET_STATUS &&
@@ -529,11 +592,7 @@ bbq_host(struct bbq_bridge *b, uint32_t channel, const uint8_t *f, uint32_t n, u
 	    (service == BBQ_SERVICE_UIM &&
 	    (r.message == BBQ_UIM_CHANGE_PROVISIONING_SESSION || r.message == BBQ_UIM_SWITCH_SLOT)) ||
 	    (service == BBQ_SERVICE_DSD && r.message == BBQ_DSD_SWITCH_DDS))) {
-		/*
-		 * The attach APN is taken without being sent: the modem keeps its built-in carrier configuration (P13, decision of
-		 * 2026-11-15). Refused, CommCenter logs "settings push failed!" and resets the baseband with DMS Set Operating
-		 * Mode 4, which this modem does not come back from (P13 9.22.5).
-		 */
+		/* Attach APN is taken without being sent (P13): refusing makes CC reset the baseband via DMS opmode 4. */
 		r.len = bbq_service_message(BBQ_RESPONSE, bbq_rd16(s + 1), r.message, service, cid,
 		    service == BBQ_SERVICE_WDS && r.message == BBQ_WDS_ATTACH_APN ? 0u : BBQ_ERR_NOT_SUPPORTED, BBQ_NULL, 0, out, room);
 		if (r.len) {
@@ -547,6 +606,114 @@ bbq_host(struct bbq_bridge *b, uint32_t channel, const uint8_t *f, uint32_t n, u
 		b->private_requests++;
 		r.action = BBQ_PRIVATE;
 		return r;
+	}
+	if (service == BBQ_SERVICE_WDS) {
+		/* Only the data endpoint needs translation. The profile belongs to CommCenter. */
+		struct bbq_client *c = &b->client[slot];
+		const uint8_t *tlvs = s + BBQ_SDU_HDR;
+		uint32_t tlen = bbq_rd16(s + 5), vlen = 0;
+		const uint8_t *v;
+		if (r.message == BBQ_WDS_BIND_MUX || r.message == 0x0089u) {
+			uint32_t mux = 0, new_len;
+			const uint8_t *mv = bbq_tlv(tlvs, tlen, 0x11, &vlen);
+
+			if (mv != BBQ_NULL) {
+				mux = vlen >= 4u ? bbq_rd32(mv) : vlen >= 1u ? mv[0] : 0;
+			}
+			if (r.message == BBQ_WDS_BIND_MUX && (mux < 1u || mux > BBQ_WDS_PDP_MAX)) {
+				r.len = bbq_service_message(BBQ_RESPONSE, bbq_rd16(s + 1), r.message, service, cid,
+				    BBQ_WDS_ERR_INVALID_OPERATION, BBQ_NULL, 0, out, room);
+				if (r.len) {
+					r.action = BBQ_REPLY;
+				} else {
+					b->dropped++;
+				}
+				return r;
+			}
+			new_len = bbq_wds_rebuild_bind(f, n, r.message == BBQ_WDS_BIND_MUX, out, room);
+			if (new_len == 0) {
+				b->dropped++;
+				return r;
+			}
+			r.rewritten = 1;
+			r.len = new_len;
+			if (r.message == BBQ_WDS_BIND_MUX) {
+				c->wds_pending_mux = (uint8_t)mux;
+				c->wds_bind_txn = (uint16_t)bbq_rd16(s + 1);
+				c->wds_bind_pending = 1;
+			}
+		} else switch (r.message) {
+		case BBQ_WDS_SET_IP_FAMILY:
+			v = bbq_tlv(tlvs, tlen, 0x01, &vlen);
+			if (v != BBQ_NULL && vlen >= 1u && (v[0] == 4u || v[0] == 6u)) {
+				c->wds_pending_ip_ver = v[0];
+				c->wds_ipfam_txn = (uint16_t)bbq_rd16(s + 1);
+				c->wds_ipfam_pending = 1;
+			}
+			break;
+		case BBQ_WDS_START_NETWORK:
+			v = bbq_tlv(tlvs, tlen, 0x19, &vlen);
+			c->wds_start_ip_ver = v && vlen == 1 && (v[0] == 4 || v[0] == 6) ? v[0] : 0;
+			c->wds_start_pending = 1;
+			c->wds_start_txn = (uint16_t)bbq_rd16(s + 1);
+			break;
+		case BBQ_WDS_STOP_NETWORK:
+			c->wds_stop_pending = 1;
+			c->wds_stop_txn = (uint16_t)bbq_rd16(s + 1);
+			break;
+		case BBQ_WDS_GET_SETTINGS:
+			c->wds_runtime_pending = 1;
+			c->wds_runtime_txn = (uint16_t)bbq_rd16(s + 1);
+			break;
+		default:
+			break;
+		}
+	}
+	if (service == BBQ_SERVICE_WDA && r.message == 0x0020u) {
+		if (n > room) {
+			b->dropped++;
+			return r;
+		}
+		uint8_t *frame = out;
+		__builtin_memcpy(frame, f, n);
+		s = frame + BBQ_HDR;
+		r.rewritten = 1;
+		uint32_t tlen = bbq_rd16(s + 5), removed = 0, vlen = 0;
+		const uint8_t *v;
+
+		static const struct {
+			uint8_t type;
+			uint32_t value;
+		} norm[] = { { 0x11, 2u }, { 0x12, 5u }, { 0x13, 5u }, { 0x15, 32u }, { 0x16, 2048u }, { 0x1b, 1u }, { 0x1c, 2048u } };
+		for (unsigned k = 0; k < sizeof(norm) / sizeof(norm[0]); k++) {
+			v = bbq_tlv(s + BBQ_SDU_HDR, tlen, norm[k].type, &vlen);
+			if (v != BBQ_NULL && vlen >= 4u) {
+				bbq_wr32((uint8_t *)v, norm[k].value);
+			}
+		}
+		v = bbq_tlv(s + BBQ_SDU_HDR, tlen, 0x17, &vlen);
+		if (v != BBQ_NULL && vlen >= 8u) {
+			bbq_wr32((uint8_t *)v, BBQ_WDA_EP_EMBEDDED);
+			bbq_wr32((uint8_t *)v + 4, BBQ_WDA_IFACE_EMBEDDED);
+		}
+		for (unsigned iter = 0; iter < 4u; iter++) {
+			uint32_t off;
+
+			v = bbq_tlv(s + BBQ_SDU_HDR, tlen, 0x10, &vlen);
+			if (v == BBQ_NULL) {
+				break;
+			}
+			off = (uint32_t)(v - (s + BBQ_SDU_HDR)) - 3u;
+			__builtin_memmove(frame + BBQ_HDR + BBQ_SDU_HDR + off,
+			    frame + BBQ_HDR + BBQ_SDU_HDR + off + 3u + vlen, tlen - off - 3u - vlen);
+			tlen -= 3u + vlen;
+			removed += 3u + vlen;
+		}
+		if (removed != 0) {
+			bbq_wr16((uint8_t *)s + 5, tlen);
+			bbq_wr16(frame + 1, n - 1u - removed);
+			r.len -= removed;
+		}
 	}
 	r.action = BBQ_FORWARD;
 	r.node = b->client[slot].node;
@@ -625,12 +792,8 @@ bbq_mux_track(struct bbq_bridge *b, unsigned slot, uint64_t generation, uint32_t
 	return q->txn;
 }
 
-/*
- * NAS Register Indications (0x0003) leaving a shared port. Each TLV of the request is one byte that turns one indication on (1)
- * or off (0) for the port's single client on the modem. CommCenter's NAS clients disagree: some turn off the serving system,
- * system info and signal info indications others wait for, and the last request would hold for all of them (on the device none
- * of NAS indications 0x24, 0x4e and 0x51 arrived). Each 0 is made a 1. Returns how many were.
- */
+/* NAS indications register leaving a shared port: CC clients turn off indications others wait for (0x24/0x4e/0x51 never
+ * arrived on device), so each 0 is made a 1. Returns how many were changed. */
 #define BBQ_NAS_REGISTER_INDICATIONS    0x0003u
 
 static inline uint32_t
@@ -777,13 +940,71 @@ bbq_modem(struct bbq_bridge *b, unsigned slot, uint32_t node, uint32_t port, con
     uint8_t *out, uint32_t room)
 {
 	struct bbq_result r = bbq_result_none(0);
-	const struct bbq_client *c = slot < BBQ_MAX_CLIENTS ? &b->client[slot] : BBQ_NULL;
+	struct bbq_client *c = slot < BBQ_MAX_CLIENTS ? &b->client[slot] : BBQ_NULL;
 
 	if (!c || c->node != node || c->port != port || n < BBQ_SDU_HDR ||
 	    BBQ_SDU_HDR + bbq_rd16(sdu + 5) != n || (sdu[0] != BBQ_RESPONSE && sdu[0] != BBQ_INDICATION) ||
 	    BBQ_HDR + n > room || BBQ_HDR + n > 0xffffu || !bbq_client_current(b, c)) {
 		b->dropped++;
 		return r;
+	}
+	if (c->service == BBQ_SERVICE_WDS && sdu[0] == BBQ_RESPONSE) {
+		/* Reconcile tracked WDS requests (task-9 step 2); the response still goes to the client unchanged. */
+		uint32_t result = 0, error = 0, txn = bbq_rd16(sdu + 1), msg = bbq_rd16(sdu + 3);
+		int have_result = bbq_wds_result(sdu, n, &result, &error);
+
+		r.wds_mux = c->wds_mux_id;
+		r.wds_ip_ver = c->wds_ip_ver;
+		if (have_result && msg == BBQ_WDS_BIND_MUX && c->wds_bind_pending && txn == c->wds_bind_txn) {
+			c->wds_bind_pending = 0;
+			if (result == 0) {
+				c->wds_mux_id = c->wds_pending_mux;
+				r.wds_mux = c->wds_mux_id;
+				r.wds_event |= BBQ_WDS_EVT_BIND_OK;
+			} else {
+				r.wds_mux = c->wds_pending_mux ? c->wds_pending_mux : c->wds_mux_id;
+				r.wds_event |= BBQ_WDS_EVT_BIND_FAIL;
+			}
+		} else if (have_result && msg == BBQ_WDS_START_NETWORK && c->wds_start_pending && txn == c->wds_start_txn) {
+			uint32_t vlen = 0;
+			const uint8_t *v = bbq_tlv(sdu + BBQ_SDU_HDR, n - BBQ_SDU_HDR, 0x01, &vlen);
+			uint32_t handle = v && vlen == 4 ? bbq_rd32(v) : 0;
+			c->wds_start_pending = 0;
+			if (result == 0 && handle != 0) {
+				c->wds_pkt_handle = handle;
+				if (c->wds_start_ip_ver) {
+					c->wds_ip_ver = c->wds_start_ip_ver;
+					r.wds_ip_ver = c->wds_ip_ver;
+				}
+				c->wds_up = 1;
+				r.wds_event |= BBQ_WDS_EVT_START_OK;
+			} else {
+				/* A rejected request says nothing about a previously established session. */
+				r.wds_event |= BBQ_WDS_EVT_START_FAIL;
+			}
+		} else if (have_result && msg == BBQ_WDS_STOP_NETWORK && c->wds_stop_pending && txn == c->wds_stop_txn && result == 0) {
+			c->wds_start_pending = c->wds_stop_pending = c->wds_runtime_pending = 0;
+			r.wds_event |= BBQ_WDS_EVT_STOP_OK;
+			if (c->wds_up) {
+				r.wds_event |= BBQ_WDS_EVT_DOWN;
+			}
+			/* Keep wds_mux_id: WDS_BIND_MUX_DATA_PORT persists for the WDS client lifetime until release. */
+			c->wds_up = 0;
+			c->wds_pkt_handle = 0;
+		} else if (have_result && msg == BBQ_WDS_SET_IP_FAMILY && c->wds_ipfam_pending &&
+		    txn == c->wds_ipfam_txn) {
+			c->wds_ipfam_pending = 0;
+			if (result == 0) {
+				c->wds_ip_ver = c->wds_pending_ip_ver;
+				r.wds_ip_ver = c->wds_ip_ver;
+				r.wds_event |= BBQ_WDS_EVT_IPFAM_OK;
+			}
+		} else if (have_result && msg == BBQ_WDS_GET_SETTINGS && c->wds_runtime_pending && txn == c->wds_runtime_txn) {
+			c->wds_runtime_pending = 0;
+			if (result == 0 && c->wds_up) {
+				r.wds_event |= BBQ_WDS_EVT_RUNTIME_OK;
+			}
+		}
 	}
 	bbq_frame_header(out, n, c->service, c->cid);
 	for (uint32_t i = 0; i < n; i++) {

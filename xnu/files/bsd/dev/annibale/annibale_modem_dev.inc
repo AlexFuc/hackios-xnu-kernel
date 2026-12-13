@@ -59,6 +59,9 @@ modem_dev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		for (unsigned i = 0; i < SLOT_COUNT; i++) {
 			qmi_slots[i].queried = false;
 		}
+		for (unsigned i = 0; i < MODEM_WDS_PDP_COUNT; i++) {
+			wds_pdp[i].queried = wds_pdp[i].failed = false;
+		}
 		modem_qmi_poll_services();
 	} else if (strncmp(cmd, "data_up", 7) == 0) {
 		err = modem_wds_request(true);
@@ -136,6 +139,9 @@ modem_dev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, int fflag, __unuse
 	case ANNIBALE_MODEM_IOC_POLL:
 		for (unsigned i = 0; i < SLOT_COUNT; i++) {
 			qmi_slots[i].queried = false;
+		}
+		for (unsigned i = 0; i < MODEM_WDS_PDP_COUNT; i++) {
+			wds_pdp[i].queried = wds_pdp[i].failed = false;
 		}
 		modem_qmi_poll_services();
 		break;

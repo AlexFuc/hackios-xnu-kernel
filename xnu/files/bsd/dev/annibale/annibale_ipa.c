@@ -1,7 +1,7 @@
 /*
- * SM8750 (annibale) IPA v5.5 cellular data path and iOS pdp_ip0 network interface.
+ * SM8750 (annibale) IPA v5.5 cellular data path and iOS pdp_ip0..3 network interfaces.
  *
- * Registers pdp_ip0 (IFT_CELLULAR), frames QMAP packets and provides local L2 resolution.
+ * Registers pdp_ip0..3 (IFT_CELLULAR), frames QMAP packets per mux_id and provides local L2 resolution.
  * The shared PAS staging code uses the active IPA node's ipa_gsi_region for ipa_fws.
  */
 #include <kern/clock.h>
@@ -19,6 +19,7 @@
 #include <net/if_media.h>
 #include <net/if_types.h>
 #include <net/kpi_interface.h>
+#include <net/kpi_protocol.h>
 #include <netinet/in.h>
 #include <netinet/in_var.h>
 #include <pexpert/pexpert.h>
@@ -76,15 +77,30 @@ static LCK_MTX_DECLARE(ipa_lock, &ipa_lck_grp);
 
 static ifnet_t ipa_ifp;
 static bool ipa_inited;
-static bool ipa_link_up, ipa_link_publishing;
+static bool ipa_link_up;
 static uint8_t ipa_mux_id = QMAP_DEFAULT_MUX_ID;
-static const uint8_t ipa_lladdr[ETHER_ADDR_LEN] = { 0x02, 0x50, 0x44, 0x50, 0x00, 0x00 };
-static const uint8_t ipa_gw_mac[ETHER_ADDR_LEN] = { 0x02, 0x50, 0x44, 0x50, 0x00, 0x01 };
 
 static struct {
 	uint64_t tx_pkts, tx_bytes, rx_pkts, rx_bytes, tx_drops, rx_drops;
 	uint32_t ipv4_addr, ipv4_gw, ipv4_mask, ipv4_dns1, ipv4_dns2, mtu;
 } ipa_state = { .mtu = IPA_DEFAULT_MTU };
+
+#define IPA_PDP_COUNT 4u
+
+struct ipa_pdp_ctx {
+	uint8_t mux_id;
+	ifnet_t ifp;
+	uint32_t mtu;
+	uint32_t ipv4_addr, ipv4_gw, ipv4_mask, dns1, dns2;
+	bool v4_up, v6_up, link_up, publishing;
+};
+
+/*
+ * pdp[0] keeps the legacy globals: ipa_ifp, ipa_state and the sysctls describe it, and its mux_id follows
+ * annibale_ipa_set_tx_handler() for single-mux callers. Blocked PDPs are dropped in RX/TX through
+ * annibale_bb_pdp_is_blocked(), declared at the inject path below.
+ */
+static struct ipa_pdp_ctx ipa_pdp[IPA_PDP_COUNT];
 
 static int (*ipa_modem_tx_fn)(const uint8_t *qmap_frame, size_t len);
 static unsigned ipa_tx_inflight;
@@ -93,7 +109,45 @@ static bool ipa_tx_changing;
 static bool
 ipa_link_ready(void)
 {
-	return ipa_state.ipv4_addr != 0 && ipa_modem_tx_fn != NULL;
+	return (ipa_state.ipv4_addr != 0 || ipa_pdp[0].v6_up) && ipa_modem_tx_fn != NULL;
+}
+
+static struct ipa_pdp_ctx *
+ipa_pdp_from_ifp(ifnet_t ifp)
+{
+	unsigned i;
+
+	if (ifp == NULL) {
+		return NULL;
+	}
+	for (i = 0; i < IPA_PDP_COUNT; i++) {
+		if (ipa_pdp[i].ifp == ifp) {
+			return &ipa_pdp[i];
+		}
+	}
+	return NULL;
+}
+
+static struct ipa_pdp_ctx *
+ipa_pdp_from_mux(uint8_t mux_id)
+{
+	unsigned i;
+
+	for (i = 0; i < IPA_PDP_COUNT; i++) {
+		if (ipa_pdp[i].ifp != NULL && ipa_pdp[i].mux_id == mux_id) {
+			return &ipa_pdp[i];
+		}
+	}
+	return NULL;
+}
+
+static bool
+ipa_pdp_ready(const struct ipa_pdp_ctx *ctx)
+{
+	if (ctx == &ipa_pdp[0]) {
+		return ipa_link_ready();
+	}
+	return (ctx->v4_up || ctx->v6_up) && ipa_modem_tx_fn != NULL;
 }
 
 SYSCTL_DECL(_kern_annibale);
@@ -108,30 +162,12 @@ SYSCTL_STRING(_kern_annibale, OID_AUTO, cellular_dns, CTLFLAG_RD | CTLFLAG_LOCKE
     sysctl_cellular_dns, sizeof(sysctl_cellular_dns), "Cellular pdp_ip0 IPv4 DNS servers");
 
 /* Defined in annibale_ipa_data.inc, included after the PAS staging at the end of this file. */
-static void ipa_data_bringup(void);
-static unsigned ipa_data_poll(void);
-static void ipa_data_stop(void);
-
-static int
-cellular_rx_poll_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
-    struct sysctl_req *req)
-{
-	int value = 0, changed = 0;
-	int error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
-
-	if (error == 0 && changed) {
-		if (value != 0) {
-			value = (int)ipa_data_poll();
-		} else {
-			ipa_data_stop();
-		}
-	}
-	return error;
-}
-
-SYSCTL_PROC(_kern_annibale, OID_AUTO, cellular_rx_poll, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    NULL, 0, cellular_rx_poll_sysctl, "I",
-    "Write 1 to run one IPA GSI receive poll round (reads buffers delivered), 0 to stop");
+void annibale_ipa_modem_step(void);
+void annibale_ipa_modem_stop(void);
+bool annibale_ipa_return_safe(void);
+bool annibale_ipa_data_ready(void);
+int annibale_ipa_set_wan_format(uint8_t ul_hdr_len, uint8_t dl_hdr_len,
+    bool ul_deaggr, uint8_t dl_agg_byte_kb, uint8_t dl_agg_pkt_limit);
 
 static void
 ipa_format_ip(uint32_t ip, char *buf, size_t cap)
@@ -161,83 +197,170 @@ ipa_link_event(ifnet_t ifp, uint32_t code)
 	ifnet_event(ifp, hdr);
 }
 
-/* Inject an Ethernet-framed packet into pdp_ip0's BSD receive path. */
-static void
-ipa_inject_ether_rx(const uint8_t *frame, size_t length)
-{
-	struct ifnet_stat_increment_param stats = { .packets_in = 1, .bytes_in = (uint32_t)length };
-	unsigned int chunks = 1;
-	mbuf_t packet = NULL;
-	char *header;
+/* Inject an Ethernet-framed packet into the given PDP's BSD receive path. */
+extern bool annibale_bb_pdp_is_blocked(uint32_t pdp_idx);
+extern void annibale_bb_notify_ipv6_dad(uint8_t mux_id, const uint8_t ipv6[16], uint8_t prefix_len) __attribute__((weak));
 
-	if (ipa_ifp == NULL || length < ETHER_HDR_LEN || length > IPA_FRAME_MAX ||
-	    mbuf_allocpacket(MBUF_DONTWAIT, length, &chunks, &packet) != 0) {
-		ipa_state.rx_drops++;
-		return;
-	}
-	if (mbuf_copyback(packet, 0, length, frame, MBUF_DONTWAIT) != 0) {
-		mbuf_freem(packet);
-		ipa_state.rx_drops++;
-		return;
-	}
-	header = mbuf_data(packet);
-	mbuf_pkthdr_setrcvif(packet, ipa_ifp);
-	mbuf_pkthdr_setheader(packet, header);
-	mbuf_pkthdr_adjustlen(packet, -ETHER_HDR_LEN);
-	mbuf_setdata(packet, header + ETHER_HDR_LEN, length - ETHER_HDR_LEN);
-	bpf_tap_in(ipa_ifp, DLT_EN10MB, packet, header, ETHER_HDR_LEN);
-	ipa_state.rx_pkts++;
-	ipa_state.rx_bytes += length - ETHER_HDR_LEN;
-	ifnet_input(ipa_ifp, packet, &stats);
+static bool
+ipa_pdp_is_blocked(const struct ipa_pdp_ctx *ctx)
+{
+	return ctx != NULL && annibale_bb_pdp_is_blocked((uint32_t)(ctx - ipa_pdp));
 }
 
-#include "annibale_ipa_arp.inc"
-
-/* Receive a raw IPv4/IPv6 packet from MPSS/IPA and deliver it to pdp_ip0. */
-void
-annibale_ipa_rx_ip(const uint8_t *ip_pkt, size_t ip_len)
+/* Native IFNET_FAMILY_CELLULAR raw-IP protocol plumbing (PF_INET / PF_INET6, 0-byte L2 header). */
+static errno_t
+ipa_demux(ifnet_t ifp, mbuf_t data, char *frame_header, protocol_family_t *protocol)
 {
-	uint8_t *frame;
-	uint8_t ver;
-	uint16_t ethertype;
+	(void)ifp;
+	(void)frame_header;
+	while (data != NULL && mbuf_len(data) < 1) {
+		data = mbuf_next(data);
+	}
+	if (data == NULL) {
+		return ENOENT;
+	}
+	uint8_t ver = (*(const uint8_t *)mbuf_data(data)) >> 4;
+	if (ver == 4u) {
+		*protocol = PF_INET;
+		return 0;
+	}
+	if (ver == 6u) {
+		*protocol = PF_INET6;
+		return 0;
+	}
+	return EJUSTRETURN;
+}
 
-	if (ip_pkt == NULL || ip_len < 20 || ip_len + ETHER_HDR_LEN > IPA_FRAME_MAX) {
+static errno_t
+ipa_framer(ifnet_t ifp, mbuf_t *packet, const struct sockaddr *dest,
+    IFNET_LLADDR_T dst_laddr, IFNET_FRAME_TYPE_T frame_type,
+    u_int32_t *prepend_len, u_int32_t *postpend_len)
+{
+	(void)ifp;
+	(void)packet;
+	(void)dest;
+	(void)dst_laddr;
+	(void)frame_type;
+	if (prepend_len != NULL) {
+		*prepend_len = 0;
+	}
+	if (postpend_len != NULL) {
+		*postpend_len = 0;
+	}
+	return 0;
+}
+
+static errno_t
+ipa_add_proto(ifnet_t ifp, protocol_family_t protocol,
+    const struct ifnet_demux_desc *demux_array, u_int32_t demux_count)
+{
+	(void)ifp;
+	(void)demux_array;
+	(void)demux_count;
+	return (protocol == PF_INET || protocol == PF_INET6) ? 0 : ENOPROTOOPT;
+}
+
+static errno_t
+ipa_del_proto(ifnet_t ifp, protocol_family_t protocol)
+{
+	(void)ifp;
+	(void)protocol;
+	return 0;
+}
+
+static errno_t
+ipa_proto_input(ifnet_t ifp, protocol_family_t protocol, mbuf_t m, char *frame_header)
+{
+	(void)ifp;
+	(void)frame_header;
+	if (proto_input(protocol, m) != 0) {
+		mbuf_freem(m);
+	}
+	return 0;
+}
+
+static errno_t
+ipa_proto_pre_output(ifnet_t ifp, protocol_family_t protocol, mbuf_t *packet,
+    const struct sockaddr *dest, void *route, char *frame_type, char *link_layer_dest)
+{
+	(void)ifp;
+	(void)packet;
+	(void)dest;
+	(void)route;
+	(void)link_layer_dest;
+	*(protocol_family_t *)(void *)frame_type = protocol;
+	return 0;
+}
+
+static errno_t
+ipa_attach_proto(ifnet_t ifp, protocol_family_t protocol)
+{
+	struct ifnet_attach_proto_param proto;
+
+	bzero(&proto, sizeof(proto));
+	proto.input = ipa_proto_input;
+	proto.pre_output = ipa_proto_pre_output;
+	errno_t err = ifnet_attach_protocol(ifp, protocol, &proto);
+	return err == EEXIST ? 0 : err;
+}
+
+/* Receive a raw IPv4/IPv6 packet from MPSS/IPA and deliver it to the given PDP. */
+static void
+ipa_rx_ip_to(struct ipa_pdp_ctx *ctx, const uint8_t *ip_pkt, size_t ip_len)
+{
+	struct ifnet_stat_increment_param stats = { .packets_in = 1, .bytes_in = (uint32_t)ip_len };
+	unsigned int chunks = 1;
+	mbuf_t packet = NULL;
+	uint8_t ver;
+
+	if (ctx == NULL || ctx->ifp == NULL || ip_pkt == NULL || ip_len < 20 || ip_len > IPA_FRAME_MAX) {
 		ipa_state.rx_drops++;
 		return;
 	}
 	ver = ip_pkt[0] >> 4;
-	if (ver == 4) {
-		ethertype = ETHERTYPE_IP;
-	} else if (ver == 6) {
-		ethertype = ETHERTYPE_IPV6;
-	} else {
+	if (ver != 4 && ver != 6) {
 		ipa_state.rx_drops++;
 		return;
 	}
-	frame = kalloc_data(ETHER_HDR_LEN + ip_len, Z_NOWAIT);
-	if (frame == NULL) {
+	if (mbuf_allocpacket(MBUF_DONTWAIT, ip_len, &chunks, &packet) != 0) {
 		ipa_state.rx_drops++;
 		return;
 	}
-	memcpy(frame, ipa_lladdr, ETHER_ADDR_LEN);
-	memcpy(frame + ETHER_ADDR_LEN, ipa_gw_mac, ETHER_ADDR_LEN);
-	frame[12] = (uint8_t)(ethertype >> 8);
-	frame[13] = (uint8_t)(ethertype & 0xff);
-	memcpy(frame + ETHER_HDR_LEN, ip_pkt, ip_len);
-	ipa_inject_ether_rx(frame, ETHER_HDR_LEN + ip_len);
-	kfree_data(frame, ETHER_HDR_LEN + ip_len);
+	if (mbuf_copyback(packet, 0, ip_len, ip_pkt, MBUF_DONTWAIT) != 0) {
+		mbuf_freem(packet);
+		ipa_state.rx_drops++;
+		return;
+	}
+	mbuf_pkthdr_setrcvif(packet, ctx->ifp);
+	mbuf_pkthdr_setheader(packet, mbuf_data(packet));
+	bpf_tap_in(ctx->ifp, DLT_RAW, packet, NULL, 0);
+	ipa_state.rx_pkts++;
+	ipa_state.rx_bytes += ip_len;
+	ifnet_input(ctx->ifp, packet, &stats);
 }
 
-/* Decapsulate one or more aggregated QMAP frames from MPSS/IPA and pass each IP packet to pdp_ip0. */
+void
+annibale_ipa_rx_ip(const uint8_t *ip_pkt, size_t ip_len)
+{
+	ipa_rx_ip_to(&ipa_pdp[0], ip_pkt, ip_len);
+}
+
+/* Decapsulate one or more aggregated QMAP frames from MPSS/IPA and pass each IP packet to its PDP by mux_id. */
 void
 annibale_ipa_rx_qmap(const uint8_t *data, size_t len)
 {
+	/* Snapshot the mux routing for this batch: a concurrent set_tx_handler must not reroute its tail. */
+	struct {
+		uint8_t mux_id;
+		struct ipa_pdp_ctx *ctx;
+	} route[IPA_PDP_COUNT];
 	size_t off = 0;
-	uint8_t mux_id;
+	unsigned i;
 
-	lck_mtx_lock(&ipa_lock);
-	mux_id = ipa_mux_id;
-	lck_mtx_unlock(&ipa_lock);
+	for (i = 0; i < IPA_PDP_COUNT; i++) {
+		route[i].mux_id = ipa_pdp[i].mux_id;
+		route[i].ctx = ipa_pdp[i].ifp != NULL ? &ipa_pdp[i] : NULL;
+	}
 	while (len - off >= QMAP_HDR_LEN) {
 		const struct qmap_hdr *qh = (const struct qmap_hdr *)(data + off);
 		uint16_t pkt_len = (uint16_t)(qh->pkt_len_be >> 8 | qh->pkt_len_be << 8);
@@ -256,72 +379,77 @@ annibale_ipa_rx_qmap(const uint8_t *data, size_t len)
 		if (pkt_len == 0 || pkt_len > len - off) {
 			break;
 		}
-		if (!control && qh->mux_id == mux_id && pkt_len > pad) {
-			annibale_ipa_rx_ip(data + off, pkt_len - pad);
+		if (!control && pkt_len > pad) {
+			struct ipa_pdp_ctx *ctx = NULL;
+
+			for (i = 0; i < IPA_PDP_COUNT; i++) {
+				if (route[i].ctx != NULL && route[i].mux_id == qh->mux_id) {
+					ctx = route[i].ctx;
+					break;
+				}
+			}
+			if (ctx != NULL && !ipa_pdp_is_blocked(ctx)) {
+				ipa_rx_ip_to(ctx, data + off, pkt_len - pad);
+			} else {
+				ipa_state.rx_drops++;
+			}
 		}
 		off += pkt_len;
 	}
 }
 
-/* Encapsulate an outgoing IPv4/IPv6 packet into QMAP and transmit via MPSS/IPA. */
-static errno_t
-ipa_output(ifnet_t ifp, mbuf_t packet)
+/* Encapsulate an outgoing raw IPv4/IPv6 packet into QMAP and transmit via MPSS/IPA. */
+static void
+ipa_send_mbuf(ifnet_t ifp, mbuf_t packet)
 {
-	size_t len = mbuf_pkthdr_len(packet);
+	size_t ip_len = mbuf_pkthdr_len(packet);
 	uint8_t *buf = NULL;
-	const uint8_t *ip_ptr;
-	size_t ip_len, pad, qmap_total;
+	uint8_t *ip_ptr;
+	size_t pad, qmap_total;
 	int (*tx_fn)(const uint8_t *, size_t);
 	bool sent = false;
+	struct ipa_pdp_ctx *ctx = ipa_pdp_from_ifp(ifp);
 
-	if (len < ETHER_HDR_LEN || len > IPA_FRAME_MAX) {
+	if (ctx == NULL || ip_len < 20u || ip_len > IPA_FRAME_MAX || ipa_pdp_is_blocked(ctx)) {
 		ipa_state.tx_drops++;
 		ifnet_stat_increment_out(ifp, 0, 0, 1);
 		mbuf_freem(packet);
-		return 0;
+		return;
 	}
-	bpf_tap_out(ifp, DLT_EN10MB, packet, NULL, 0);
-	buf = kalloc_data(QMAP_HDR_LEN + len + 4, Z_WAITOK);
+	bpf_tap_out(ifp, DLT_RAW, packet, NULL, 0);
+	buf = kalloc_data(QMAP_HDR_LEN + ip_len + 4, Z_WAITOK);
 	if (buf == NULL) {
 		ipa_state.tx_drops++;
 		mbuf_freem(packet);
-		return 0;
+		return;
 	}
-	if (mbuf_copydata(packet, 0, len, buf + QMAP_HDR_LEN) != 0) {
-		kfree_data(buf, QMAP_HDR_LEN + len + 4);
+	ip_ptr = buf + QMAP_HDR_LEN;
+	if (mbuf_copydata(packet, 0, ip_len, ip_ptr) != 0) {
+		kfree_data(buf, QMAP_HDR_LEN + ip_len + 4);
 		ipa_state.tx_drops++;
 		mbuf_freem(packet);
-		return 0;
+		return;
 	}
 	mbuf_freem(packet);
 
-	/* Check for ARP requests on the Ethernet-framed cellular interface. */
-	if (buf[QMAP_HDR_LEN + 12] == 0x08 && buf[QMAP_HDR_LEN + 13] == 0x06) {
-		ipa_handle_arp(buf + QMAP_HDR_LEN, len);
-		kfree_data(buf, QMAP_HDR_LEN + len + 4);
-		ifnet_stat_increment_out(ifp, 1, (uint32_t)len, 0);
-		return 0;
-	}
-
-	/* Strip the 14-byte L2 header and prepend the 4-byte QMAP header right before the IP payload. */
-	ip_ptr = buf + QMAP_HDR_LEN + ETHER_HDR_LEN;
-	ip_len = len - ETHER_HDR_LEN;
 	pad = (4 - (ip_len & 3)) & 3;
 	if (pad > 0) {
-		bzero((void *)(uintptr_t)(ip_ptr + ip_len), pad);
+		bzero(ip_ptr + ip_len, pad);
 	}
 	qmap_total = QMAP_HDR_LEN + ip_len + pad;
 	{
-		uint8_t *qmap_pkt = (uint8_t *)(uintptr_t)(ip_ptr - QMAP_HDR_LEN);
+		uint8_t *qmap_pkt = buf;
 		uint16_t plen = (uint16_t)(ip_len + pad);
+		uint8_t mux = 0;
 
 		qmap_pkt[0] = (uint8_t)(pad & 0x3f);
 		qmap_pkt[2] = (uint8_t)(plen >> 8);
 		qmap_pkt[3] = (uint8_t)(plen & 0xff);
 
 		lck_mtx_lock(&ipa_lock);
-		qmap_pkt[1] = ipa_mux_id;
-		tx_fn = ipa_link_up && ipa_link_ready() ? ipa_modem_tx_fn : NULL;
+		mux = ctx->mux_id;
+		qmap_pkt[1] = mux;
+		tx_fn = ipa_pdp_ready(ctx) && (ctx != &ipa_pdp[0] || ipa_link_up) ? ipa_modem_tx_fn : NULL;
 		if (tx_fn != NULL) {
 			ipa_tx_inflight++;
 		}
@@ -333,9 +461,21 @@ ipa_output(ifnet_t ifp, mbuf_t packet)
 				thread_wakeup((event_t)&ipa_tx_inflight);
 			}
 			lck_mtx_unlock(&ipa_lock);
+			if (sent && annibale_bb_notify_ipv6_dad != NULL && ip_len >= 64u &&
+			    (ip_ptr[0] >> 4) == 6u && ip_ptr[6] == 58u && ip_ptr[40] == 135u &&
+			    ip_ptr[48] != 0x00u && ip_ptr[48] != 0xffu &&
+			    !(ip_ptr[48] == 0xfeu && (ip_ptr[49] & 0xc0u) == 0x80u)) {
+				uint8_t src_or = 0;
+				for (unsigned i = 8u; i < 24u; i++) {
+					src_or |= ip_ptr[i];
+				}
+				if (src_or == 0) {
+					annibale_bb_notify_ipv6_dad(mux, ip_ptr + 48, 64u);
+				}
+			}
 		}
 	}
-	kfree_data(buf, QMAP_HDR_LEN + len + 4);
+	kfree_data(buf, QMAP_HDR_LEN + ip_len + 4);
 	if (sent) {
 		ipa_state.tx_pkts++;
 		ipa_state.tx_bytes += ip_len;
@@ -344,20 +484,30 @@ ipa_output(ifnet_t ifp, mbuf_t packet)
 		ipa_state.tx_drops++;
 		ifnet_stat_increment_out(ifp, 0, 0, 1);
 	}
-	return 0;
+}
+
+static void
+ipa_start(ifnet_t ifp)
+{
+	mbuf_t packet = NULL;
+
+	while (ifnet_dequeue(ifp, &packet) == 0 && packet != NULL) {
+		ipa_send_mbuf(ifp, packet);
+	}
 }
 
 /* Caller holds ipa_lock. Complete each notification before publishing another. */
 static void
-ipa_publish_link(void)
+ipa_pdp_publish(struct ipa_pdp_ctx *ctx)
 {
-	ifnet_t ifp = ipa_ifp;
-	if (ifp == NULL || ipa_link_publishing) {
+	ifnet_t ifp;
+
+	if (ctx == NULL || (ifp = ctx->ifp) == NULL || ctx->publishing) {
 		return;
 	}
-	ipa_link_publishing = true;
+	ctx->publishing = true;
 	for (;;) {
-		bool ready = ipa_link_ready();
+		bool ready = ipa_pdp_ready(ctx);
 		uint16_t flags = ifnet_flags(ifp);
 		uint16_t running = ready && (flags & IFF_UP) != 0 ? IFF_RUNNING : 0;
 		if ((flags & IFF_RUNNING) != running) {
@@ -366,15 +516,24 @@ ipa_publish_link(void)
 			lck_mtx_lock(&ipa_lock);
 			continue;
 		}
-		if (ipa_link_up == ready) {
+		if (ctx->link_up == ready) {
 			break;
 		}
-		ipa_link_up = ready;
+		ctx->link_up = ready;
+		if (ctx == &ipa_pdp[0]) {
+			ipa_link_up = ready;
+		}
 		lck_mtx_unlock(&ipa_lock);
 		ipa_link_event(ifp, ready ? KEV_DL_LINK_ON : KEV_DL_LINK_OFF);
 		lck_mtx_lock(&ipa_lock);
 	}
-	ipa_link_publishing = false;
+	ctx->publishing = false;
+}
+
+static void
+ipa_publish_link(void)
+{
+	ipa_pdp_publish(&ipa_pdp[0]);
 }
 
 static errno_t
@@ -383,19 +542,25 @@ ipa_ioctl(ifnet_t ifp, u_long command, void *data)
 	struct ifreq *ifr = data;
 	struct ifmediareq *ifmr = data;
 	const int media[] = { IFM_ETHER | IFM_AUTO };
+	struct ipa_pdp_ctx *ctx = ipa_pdp_from_ifp(ifp);
 	user_addr_t list;
 	errno_t error = 0;
 
 	switch (command) {
 	case SIOCSIFADDR:
-	case SIOCSIFFLAGS:
+	case SIOCSIFFLAGS: {
 		if (command == SIOCSIFADDR) {
 			ifnet_set_flags(ifp, IFF_UP, IFF_UP);
 		}
 		lck_mtx_lock(&ipa_lock);
-		ipa_publish_link();
+		if (ctx != NULL && ctx != &ipa_pdp[0]) {
+			ipa_pdp_publish(ctx);
+		} else {
+			ipa_publish_link();
+		}
 		lck_mtx_unlock(&ipa_lock);
 		break;
+	}
 	case SIOCGIFMEDIA32:
 	case SIOCGIFMEDIA64:
 		list = command == SIOCGIFMEDIA64 ? ((struct ifmediareq64 *)ifmr)->ifmu_ulist :
@@ -403,7 +568,7 @@ ipa_ioctl(ifnet_t ifp, u_long command, void *data)
 		ifmr->ifm_active = ifmr->ifm_current = media[0];
 		ifmr->ifm_mask = 0;
 		lck_mtx_lock(&ipa_lock);
-		ifmr->ifm_status = IFM_AVALID | (ipa_link_up ? IFM_ACTIVE : 0);
+		ifmr->ifm_status = IFM_AVALID | ((ctx != NULL ? ctx->link_up : ipa_link_up) ? IFM_ACTIVE : 0);
 		lck_mtx_unlock(&ipa_lock);
 		if (list != USER_ADDR_NULL && ifmr->ifm_count > 0) {
 			error = copyout(media, list, sizeof(media));
@@ -421,6 +586,7 @@ ipa_ioctl(ifnet_t ifp, u_long command, void *data)
 		break;
 	case SIOCADDMULTI:
 	case SIOCDELMULTI:
+	case SIOCSIFCONGESTEDLINK:
 		break;
 	default:
 		error = EOPNOTSUPP;
@@ -448,11 +614,14 @@ annibale_ipa_set_tx_handler(int (*tx_fn)(const uint8_t *qmap_frame, size_t len),
 	}
 	if (mux_id != 0) {
 		ipa_mux_id = mux_id;
+		ipa_pdp[0].mux_id = mux_id;
 	}
 	ipa_modem_tx_fn = tx_fn;
 	ipa_tx_changing = false;
 	thread_wakeup((event_t)&ipa_tx_changing);
-	ipa_publish_link();
+	for (unsigned i = 0; i < IPA_PDP_COUNT; i++) {
+		ipa_pdp_publish(&ipa_pdp[i]);
+	}
 	lck_mtx_unlock(&ipa_lock);
 }
 
@@ -481,8 +650,15 @@ annibale_ipa_configure_v4(uint32_t ipv4_addr, uint32_t ipv4_gw, uint32_t ipv4_ma
 	ipa_state.ipv4_mask = ipv4_mask ? ipv4_mask : 0xfffffffcU;
 	ipa_state.ipv4_dns1 = dns1;
 	ipa_state.ipv4_dns2 = dns2;
+	ipa_pdp[0].ipv4_addr = ipa_state.ipv4_addr;
+	ipa_pdp[0].ipv4_gw = ipa_state.ipv4_gw;
+	ipa_pdp[0].ipv4_mask = ipa_state.ipv4_mask;
+	ipa_pdp[0].dns1 = dns1;
+	ipa_pdp[0].dns2 = dns2;
+	ipa_pdp[0].v4_up = ipv4_addr != 0;
 	if (update_mtu) {
 		ipa_state.mtu = mtu;
+		ipa_pdp[0].mtu = mtu;
 	}
 	ipa_format_ip(ipv4_addr, sysctl_cellular_ipv4, sizeof(sysctl_cellular_ipv4));
 	ipa_format_ip(ipv4_gw, sysctl_cellular_gw, sizeof(sysctl_cellular_gw));
@@ -502,87 +678,88 @@ annibale_ipa_configure_v4(uint32_t ipv4_addr, uint32_t ipv4_gw, uint32_t ipv4_ma
 }
 
 void
-annibale_ipa_init(void)
+annibale_ipa_set_pdp_family_up(uint8_t mux_id, uint8_t ip_ver, bool up, uint32_t mtu)
 {
-	struct ifnet_init_eparams init = {
-		.ver = IFNET_INIT_CURRENT_VERSION,
-		.len = sizeof(init),
-		.flags = IFNET_INIT_LEGACY | IFNET_INIT_NX_NOAUTO,
-		.uniqueid = "annibale-pdp_ip0",
-		.uniqueid_len = 16,
-		.name = "pdp_ip",
-		.unit = 0,
-		.family = IFNET_FAMILY_ETHERNET,
-		.subfamily = IFNET_SUBFAMILY_ANY,
-		.type = IFT_CELLULAR,
-		.output = ipa_output,
-		.demux = ether_demux,
-		.add_proto = ether_add_proto,
-		.del_proto = ether_del_proto,
-		.check_multi = ether_check_multi,
-		.framer_extended = ether_frameout_extended,
-		.ioctl = ipa_ioctl,
-		.broadcast_addr = etherbroadcastaddr,
-		.broadcast_len = ETHER_ADDR_LEN,
-	};
-	ifnet_t ifp = NULL;
-	errno_t error;
-	uint32_t mpss_diag = 0;
-	uint32_t ipa_data_arg = 0;
+	struct ipa_pdp_ctx *ctx = ipa_pdp_from_mux(mux_id);
+	uint32_t eff_mtu = 0;
+	bool eff_up;
 
-	if (!annibale_platform_is_annibale() || ipa_inited) {
+	if (ctx == NULL || (ip_ver != 4 && ip_ver != 6)) {
 		return;
 	}
-	ipa_inited = true;
-
-	if (PE_parse_boot_argn("mpss_diag", &mpss_diag, sizeof(mpss_diag)) && mpss_diag == 1) {
-		const uint8_t *aux = NULL;
-		uint32_t aux_len = 0, unit_khz = 0;
-		uint32_t addr = annibale_cmd_db_lookup("IP0", &aux, &aux_len);
-		bool bcm = ((addr >> 16) & 7u) == 5u;
-		const char *quantization = "unavailable";
-		if (bcm && aux_len == 8 && aux != NULL) {
-			unit_khz = (uint32_t)aux[0] | ((uint32_t)aux[1] << 8) |
-			    ((uint32_t)aux[2] << 16) | ((uint32_t)aux[3] << 24);
+	lck_mtx_lock(&ipa_lock);
+	if (ip_ver == 4) {
+		ctx->v4_up = up;
+	} else {
+		ctx->v6_up = up;
+	}
+	if (mtu != 0 && mtu >= IF_MINMTU && mtu <= IPA_DEFAULT_MTU) {
+		ctx->mtu = mtu;
+		eff_mtu = mtu;
+	}
+	eff_up = ctx->v4_up || ctx->v6_up;
+	lck_mtx_unlock(&ipa_lock);
+	if (ctx->ifp != NULL) {
+		if (eff_mtu != 0) {
+			(void)ifnet_set_mtu(ctx->ifp, eff_mtu);
 		}
-		if (unit_khz != 0 && unit_khz <= UINT32_MAX / 1000u) {
-			uint32_t steps = 120000u / unit_khz;
-			quantization = steps == 0 ? "minimum" : steps > 0x3fffu ? "saturated" : "valid";
+		ifnet_set_flags(ctx->ifp, eff_up ? IFF_UP : 0, IFF_UP);
+	}
+	lck_mtx_lock(&ipa_lock);
+	ipa_pdp_publish(ctx);
+	lck_mtx_unlock(&ipa_lock);
+}
+
+void
+annibale_ipa_configure_pdp(uint8_t mux_id, uint32_t ipv4_addr, uint32_t ipv4_gw, uint32_t ipv4_mask,
+    uint32_t dns1, uint32_t dns2, uint32_t mtu)
+{
+	struct ipa_pdp_ctx *ctx;
+	bool update_mtu = mtu >= IF_MINMTU && mtu <= IPA_DEFAULT_MTU;
+	uint32_t eff_mtu = 0;
+
+	if (mux_id == ipa_pdp[0].mux_id) {
+		annibale_ipa_configure_v4(ipv4_addr, ipv4_gw, ipv4_mask, dns1, dns2, mtu);
+		return;
+	}
+	ctx = ipa_pdp_from_mux(mux_id);
+	if (ctx == NULL) {
+		return;
+	}
+	lck_mtx_lock(&ipa_lock);
+	ctx->ipv4_addr = ipv4_addr;
+	ctx->ipv4_gw = ipv4_gw;
+	ctx->ipv4_mask = ipv4_mask ? ipv4_mask : 0xfffffffcU;
+	ctx->dns1 = dns1;
+	ctx->dns2 = dns2;
+	ctx->v4_up = ipv4_addr != 0;
+	if (update_mtu) {
+		ctx->mtu = mtu;
+		eff_mtu = mtu;
+	} else {
+		eff_mtu = ctx->mtu;
+	}
+	lck_mtx_unlock(&ipa_lock);
+	if (ctx->ifp != NULL) {
+		bool log_up;
+
+		if (update_mtu) {
+			(void)ifnet_set_mtu(ctx->ifp, eff_mtu);
 		}
-		printf("annibale-ipa: CMD_DB IP0 lookup=%s aux_len=%u bcm=%u unit_nonzero=%u quantize_120mhz=%s\n",
-		    addr != 0 ? "present" : "unresolved", aux_len, (unsigned)bcm,
-		    (unsigned)(unit_khz != 0), quantization);
-	}
-
-	error = ifnet_allocate_extended(&init, &ifp);
-	if (error != 0) {
-		printf("annibale-ipa: failed to allocate pdp_ip0 (err=%d)\n", error);
-		return;
-	}
-	ifnet_set_capabilities_enabled(ifp, 0, -1);
-	ifnet_set_addrlen(ifp, ETHER_ADDR_LEN);
-	ifnet_set_baudrate(ifp, 1000ULL * 1000ULL * 1000ULL);
-	ifnet_set_mtu(ifp, IPA_DEFAULT_MTU);
-	ifnet_set_flags(ifp, IFF_BROADCAST | IFF_MULTICAST | IFF_SIMPLEX, 0xffff);
-	ifnet_set_hdrlen(ifp, ETHER_HDR_LEN);
-	ifnet_set_offload(ifp, 0);
-
-	error = ifnet_attach(ifp, NULL);
-	if (error != 0) {
-		printf("annibale-ipa: failed to attach pdp_ip0 (err=%d)\n", error);
-		ifnet_release(ifp);
-		return;
-	}
-	ifnet_set_lladdr(ifp, ipa_lladdr, ETHER_ADDR_LEN);
-	bpfattach(ifp, DLT_EN10MB, ETHER_HDR_LEN);
-	ipa_ifp = ifp;
-	printf("annibale-ipa: pdp_ip0 attached (mux_id=%u, mtu=%u)\n",
-	    ipa_mux_id, IPA_DEFAULT_MTU);
-
-	if (PE_parse_boot_argn("ipa_data", &ipa_data_arg, sizeof(ipa_data_arg)) && ipa_data_arg == 1) {
-		ipa_data_bringup();
+		if (ipv4_addr != 0) {
+			ifnet_set_flags(ctx->ifp, IFF_UP, IFF_UP);
+		}
+		lck_mtx_lock(&ipa_lock);
+		ipa_pdp_publish(ctx);
+		log_up = ctx->link_up;
+		lck_mtx_unlock(&ipa_lock);
+		printf("annibale-ipa: pdp_ip%u runtime configured=%s mtu=%u link=%s\n",
+		    (unsigned)(ctx - ipa_pdp), ipv4_addr != 0 ? "yes" : "no", eff_mtu, log_up ? "up" : "down");
 	}
 }
+
+void
+annibale_ipa_init(void);
 
 #include "annibale_ipa_route.inc"
 /* ---- Shared SM8750 TrustZone PAS .mdt + .bNN firmware loader (for IPA & MPSS) ---------------------- */
@@ -637,16 +814,18 @@ annibale_tz_smc(uint64_t fn, uint64_t arginfo, uint64_t a0, uint64_t a1, uint64_
 			delay_for_interval(1, NSEC_PER_MSEC);
 			continue;
 		}
+		/* SM8750 TZ returns 32-bit signed SCM error codes zero-extended in x0 (e.g. 0xffcfffb8). */
+		int64_t sr0 = (rx0 >> 32) == 0 ? (int64_t)(int32_t)rx0 : (int64_t)rx0;
 		/* WAITQ_SLEEP needs a wake and resume. Tracked PAS calls retain ownership on unknown replies. */
 		bool retry_legacy = terminal == NULL &&
-		    (rx0 == 2 || rx0 == 6 || (int64_t)rx0 == -6 || (int64_t)rx0 == -13);
-		bool retry_busy = (int64_t)rx0 == -12 && ebusy_tries < 120u;
+		    (sr0 == 2 || sr0 == 6 || sr0 == -6 || sr0 == -13);
+		bool retry_busy = sr0 == -12 && ebusy_tries < 120u;
 		/* SM8750 PAS_SHUTDOWN replies -3145800 (0xffcfffb8, -0x300048) while the TZ wait queue
 		 * sleeps. The call has not settled and still owns the PAS transaction, so re-issue it until
 		 * firmware wakes and returns a terminal result; crash recovery then completes AOSS load_state
 		 * off, drops the proxy votes and frees the MPSS SMEM lock. This applies to tracked calls
 		 * (terminal != NULL) as well, bounded by the outer loop. MiCode SM8750 qcom_scm WAITQ sleep/wake. */
-		bool retry_waitq = (int64_t)rx0 == -3145800;
+		bool retry_waitq = sr0 == -3145800;
 		if (retry_legacy || retry_busy || retry_waitq) {
 			if (retry_busy) {
 				ebusy_tries++;
@@ -666,9 +845,9 @@ annibale_tz_smc(uint64_t fn, uint64_t arginfo, uint64_t a0, uint64_t a1, uint64_
 		}
 		if (terminal != NULL) {
 			/* Qualcomm SCM success and its documented terminal errors (-1 through -5). */
-			*terminal = (int64_t)rx0 <= 0 && (int64_t)rx0 >= -5;
+			*terminal = sr0 <= 0 && sr0 >= -5;
 		}
-		return (int64_t)rx0;
+		return sr0;
 	}
 	if (res1_out != NULL) {
 		*res1_out = 0;
@@ -981,8 +1160,10 @@ annibale_tz_assign_mem(uint64_t region_pa, uint64_t region_sz, uint32_t peer_vmi
 #include "annibale_ipa_rx_status.inc"
 #include "annibale_ipa_gsi.inc"
 #include "annibale_ipa_ep.inc"
+#include "annibale_ipa_hw.inc"
 #include "annibale_ipa_tx.inc"
 #include "annibale_ipa_dpm.inc"
+#include "annibale_ipa_qmi.inc"
 #include "annibale_ipa_rx_poll.inc"
 #include "annibale_ipa_smmu.inc"
 #include "annibale_ipa_bringup.inc"

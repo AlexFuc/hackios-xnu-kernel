@@ -291,15 +291,15 @@ int main(void) {
     /* 3. modem=0 does NOT launch modem_worker_thread. */
     annibale_modem_init();
     assert(modem_inited && !worker_started && !bb_started && modem_no_wds_arg == 1);
-    assert(wds_data_wanted && wds_refresh == WDS_REFRESH_NONE);
+    assert(wds_pdp[0].wanted && wds_refresh == WDS_REFRESH_NONE);
     modem_inited = false;
     boot_manual = 1;
     annibale_modem_init();
-    assert(modem_wds_manual_arg == 1 && wds_data_wanted && wds_refresh == WDS_REFRESH_NONE);
+    assert(modem_wds_manual_arg == 1 && wds_pdp[0].wanted && wds_refresh == WDS_REFRESH_NONE);
     modem_inited = false;
     boot_no_wds = 0;
     annibale_modem_init();
-    assert(modem_wds_manual_arg == 1 && !wds_data_wanted && wds_refresh == WDS_REFRESH_UIM);
+    assert(modem_wds_manual_arg == 1 && !wds_pdp[0].wanted && wds_refresh == WDS_REFRESH_UIM);
 
     modem_inited = false;
     boot_bb = boot_no_wds = 1;

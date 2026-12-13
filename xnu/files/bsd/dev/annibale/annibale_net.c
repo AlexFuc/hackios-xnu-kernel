@@ -128,11 +128,13 @@ net_output(ifnet_t ifp, mbuf_t packet)
 	size_t length = mbuf_pkthdr_len(packet);
 	bool sent = false;
 
-	if (length <= ANNIBALE_NET_FRAME_MAX && net_link_up) {
+	if (length <= ANNIBALE_NET_FRAME_MAX && __atomic_load_n(&net_link_up, __ATOMIC_ACQUIRE)) {
 		bpf_tap_out(ifp, DLT_EN10MB, packet, NULL, 0);
 		trace_packet(packet, length);
 		lck_mtx_lock(&net_tx_lock);
-		sent = net_link->transmit(packet, length);
+		if (net_link_up) {
+			sent = net_link->transmit(packet, length);
+		}
 		lck_mtx_unlock(&net_tx_lock);
 	}
 	if (sent) {
@@ -263,10 +265,19 @@ net_link_event(ifnet_t ifp, uint32_t code)
 void
 annibale_net_link_state(bool up)
 {
-	if (net_ifp == NULL || up == net_link_up) {
+	bool changed;
+
+	lck_mtx_lock(&net_tx_lock);
+	if (net_ifp == NULL) {
+		lck_mtx_unlock(&net_tx_lock);
 		return;
 	}
-	net_link_up = up;
+	changed = (up != net_link_up);
+	__atomic_store_n(&net_link_up, up, __ATOMIC_RELEASE);
+	lck_mtx_unlock(&net_tx_lock);
+	if (!changed) {
+		return;
+	}
 	printf("net: the link (%s) is %s\n", net_link->name, up ? "up" : "down");
 	net_link_event(net_ifp, up ? KEV_DL_LINK_ON : KEV_DL_LINK_OFF);
 }

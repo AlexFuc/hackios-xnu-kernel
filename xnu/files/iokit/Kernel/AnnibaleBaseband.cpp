@@ -16,8 +16,7 @@
  * and bb_qrtr_mux_receive(). One IOLock covers the bridge, the queues and the counters; user memory is copied outside it, and
  * asynchronous reads complete on a thread call.
  *
- * Logs carry QMI header fields only (service, message, transaction, length, error), never TLV contents: no ICCID, IMSI, phone
- * number, APN or address reaches the log.
+ * The general QMI trace reports headers and selected protocol fields. Radio diagnostics report only signal values and call state.
  */
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOKitKeys.h>
@@ -41,6 +40,8 @@ int annibale_bb_pending(void);
 void annibale_bb_modem_reset(void);
 void annibale_bb_report(void);
 int annibale_bb_sahara_status(char *text, unsigned size);
+bool annibale_bb_pdp_is_blocked(uint32_t pdp_idx);
+bool annibale_ipa_data_ready(void);
 }
 
 #include "../../bsd/dev/annibale/annibale_bb_board.h"
@@ -107,6 +108,30 @@ static uint32_t bb_bsp_answers, bb_bsp_last, bb_private_unsupported;
 static uint32_t bb_mux_kept;                                    /* NAS Register Indications rewritten, for the log */
 static uint32_t bb_private_seen[64], bb_private_count, bb_trace_lines, bb_images, bb_registers_seen;
 
+/* appender-state-begin */
+/*
+ * AppleIPAppender state (AnnibaleBasebandClients.inc). Plain storage for the setters; the only field with a
+ * consumer is pdp_blocked_mask, read by the BSD IPA path through annibale_bb_pdp_is_blocked().
+ */
+#define BB_APPENDER_MAX_FLOWS       16u
+#define BB_APPENDER_MAX_PDP_UNITS   8u
+
+struct bb_appender_state {
+	bool enabled;
+	bool lp_throttle_en;
+	bool lp_throttle_act;
+	int32_t link_quality;
+	uint32_t dormancy_interval;
+	uint32_t dormancy_param;
+	uint32_t flow_ids[BB_APPENDER_MAX_FLOWS];
+	uint32_t pdp_blocked_mask;
+	bool filter_cb_set;
+	OSAsyncReference64 filter_cb_ref;
+};
+
+static struct bb_appender_state bb_appender;
+/* appender-state-end */
+
 #define BB_TRACE_BUDGET         4000u
 
 /* ------------------------------------------------------------------ logging (bb_lock held) */
@@ -126,6 +151,7 @@ static uint32_t bb_recent_next;
 /* For the status: modem stops seen, and the last DMS operating mode CommCenter asked for (4 resets the modem) and how often. */
 static uint32_t bb_mpss_stops, bb_dms_sets, bb_refused;
 static int bb_dms_mode = -1;
+static uint32_t bb_radio_diag_arg;
 
 static void
 bb_recent_dump(void)
@@ -144,6 +170,8 @@ bb_recent_dump(void)
 	memset(bb_recent, 0, sizeof(bb_recent));
 }
 
+#include "AnnibaleBasebandRadio.inc"
+
 /* The header of one QMI message: service, type, message, transaction, length, and the QMI error of a response. */
 static void
 bb_trace(const char *dir, uint32_t channel, uint32_t service, uint32_t cid, const uint8_t *sdu, uint32_t n)
@@ -157,6 +185,9 @@ bb_trace(const char *dir, uint32_t channel, uint32_t service, uint32_t cid, cons
 	bb_recent[bb_recent_next] = { mach_absolute_time(), dir[0] == 'h' ? 'h' : dir[5] == '-' ? 't' : 'm', (uint8_t)service, sdu[0],
 		                      (uint8_t)cid, (uint16_t)bbq_rd16(sdu + 3), (uint16_t)bbq_rd16(sdu + 1), (uint16_t)n };
 	bb_recent_next = (bb_recent_next + 1) % BB_RECENT;
+	if (bb_radio_diag_arg == 1u && strcmp(dir, "modem") == 0) {
+		bb_radio_diag(channel, service, cid, sdu, n);
+	}
 	/*
 	 * Whole, whatever the budget: CommCenter's NAS Set System Selection Preference (0x33) and UIM Change Provisioning Session
 	 * (0x38) with the modem's answers, the requests that decide registration after a card refresh (P13 9.22.5).
@@ -491,7 +522,9 @@ static void
 bb_host_qmux(uint32_t channel, const uint8_t *data, uint32_t len)
 {
 	uint32_t qmux = channel == BBB_QMUX1 ? 0u : 1u;
-	struct bbq_result r = bbq_host(&bb_qmux, qmux, data, len, bb_out, sizeof(bb_out));
+	struct bbq_result r;
+
+	r = bbq_host(&bb_qmux, qmux, data, len, bb_out, sizeof(bb_out));
 
 	if (len >= BBQ_HDR) {
 		bb_trace("host", qmux + 1u, data[4], data[5], data + BBQ_HDR, len - BBQ_HDR);
@@ -503,7 +536,7 @@ bb_host_qmux(uint32_t channel, const uint8_t *data, uint32_t len)
 			IOLog("annibale-bb: ctl ch %u msg 0x%x service 0x%x cid %u slot %d\n", qmux + 1u, r.message, r.service, r.cid, r.slot);
 		}
 		if (data[4] != 0 && bb_refused++ < 64u) {
-			IOLog("annibale-bb: svc 0x%x msg 0x%x from cid %u answered by the bridge (modem_no_wds)\n", r.service, r.message, r.cid);
+			IOLog("annibale-bb: svc 0x%x msg 0x%x from cid %u answered locally\n", r.service, r.message, r.cid);
 		}
 		bb_push(channel, bb_out, r.len);
 		break;
@@ -513,7 +546,7 @@ bb_host_qmux(uint32_t channel, const uint8_t *data, uint32_t len)
 			break;
 		}
 		bb_sim_request(qmux, r, data + BBQ_HDR);
-		bb_queue_tx(r, data + BBQ_HDR);
+		bb_queue_tx(r, (r.rewritten ? bb_out : data) + BBQ_HDR);
 		break;
 	case BBQ_PRIVATE:
 		bb_private(channel, r, data + BBQ_HDR);
@@ -573,7 +606,13 @@ bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
 	return completed;
 }
 
+static int bb_wds_format_status(void);
+static void bb_wds_reconcile(const struct bbq_result *r, const uint8_t *sdu, uint32_t n);
+static void bb_wds_modem_reset(void);
+
 /* ------------------------------------------------------------------ the modem side (the worker thread) */
+
+static void bb_wds_format_step(void);
 
 static void
 bb_qrtr_receive(void *context, uint32_t node, uint32_t port, const void *data, size_t length)
@@ -591,11 +630,21 @@ bb_qrtr_receive(void *context, uint32_t node, uint32_t port, const void *data, s
 		r.action = BBQ_DROP;
 	}
 	if (r.action == BBQ_REPLY) {
+		if (bb_wds_selftest_arg && r.service == BBQ_SERVICE_WDS && sdu[0] == BBQ_RESPONSE &&
+		    bbq_rd16(sdu + 3) == BBQ_WDS_START_NETWORK) {
+			uint32_t result = 0, error = 0;
+			int valid = bbq_wds_result(sdu, (uint32_t)length, &result, &error);
+			IOLog("annibale-bb: WDS Start reply cid=%u txn=%u valid=%d result=%u error=%u events=%#x\n",
+			    r.cid, bbq_rd16(sdu + 1), valid, result, error, r.wds_event);
+		}
 		bb_trace("modem", r.channel + 1u, r.service, r.cid, sdu, (uint32_t)length);
 		bb_push(bb_qmux_channel(r.channel), bb_out, r.len, r.slot);
 		bb_sim_answer(r, sdu, (uint32_t)length);
 	}
 	IOLockUnlock(bb_lock);
+	if (r.wds_event != 0) {
+		bb_wds_reconcile(&r, sdu, (uint32_t)length);
+	}
 }
 
 /*
@@ -733,8 +782,58 @@ annibale_bb_poll(void)
 			}
 			IOLockUnlock(bb_lock);
 		}
+		if (live && port != NULL && tx.service == BBQ_SERVICE_WDS &&
+		    bbq_rd16(tx.data + 3) == BBQ_WDS_BIND_MUX) {
+			IOLockLock(bb_lock);
+			int status = bb_wds_format_status();
+			if (status == EINPROGRESS) {
+				IOLockUnlock(bb_lock);
+				break;
+			}
+			if (status != 0 && bbq_queued_client_current(&bb_qmux, tx.slot, tx.generation)) {
+				struct bbq_client *c = &bb_qmux.client[tx.slot];
+				uint32_t txn = bbq_rd16(tx.data + 1);
+				if (c->wds_bind_txn == txn) {
+					c->wds_bind_pending = 0;
+				}
+				uint32_t n = bbq_service_message(BBQ_RESPONSE, txn, BBQ_WDS_BIND_MUX, tx.service,
+				    tx.cid, BBQ_ERR_INTERNAL, NULL, 0, bb_out, sizeof(bb_out));
+				if (n) {
+					bb_push(bb_qmux_channel(c->channel), bb_out, n, tx.slot);
+				}
+				IOLog("annibale-bb: local Bind failure cid=%u txn=%u: format not verified\n", tx.cid, txn);
+			}
+			live = status == 0 && bbq_queued_client_current(&bb_qmux, tx.slot, tx.generation);
+			IOLockUnlock(bb_lock);
+		}
+		if (live && port != NULL && tx.service == BBQ_SERVICE_WDS &&
+		    bbq_rd16(tx.data + 3) == BBQ_WDS_START_NETWORK && !annibale_ipa_data_ready()) {
+			IOLockLock(bb_lock);
+			if (bbq_queued_client_current(&bb_qmux, tx.slot, tx.generation)) {
+				struct bbq_client *c = &bb_qmux.client[tx.slot];
+				uint32_t start_txn = bbq_rd16(tx.data + 1);
+				if (c->wds_start_txn == start_txn) {
+					c->wds_start_pending = 0;
+				}
+				uint32_t n = bbq_service_message(BBQ_RESPONSE, start_txn, BBQ_WDS_START_NETWORK, tx.service,
+				    tx.cid, BBQ_ERR_INTERNAL, NULL, 0, bb_out, sizeof(bb_out));
+				if (n) {
+					bb_push(bb_qmux_channel(c->channel), bb_out, n, tx.slot);
+				}
+				IOLog("annibale-bb: local Start failure cid=%u txn=%u: IPA not ready\n", tx.cid, start_txn);
+			}
+			live = false;
+			IOLockUnlock(bb_lock);
+		}
 		if (live && port != NULL) {
 			IOLockLock(bb_lock);
+			if (bb_wds_selftest_arg && tx.service == BBQ_SERVICE_WDS && bbq_rd16(tx.data + 3) == BBQ_WDS_START_NETWORK) {
+				uint32_t len = 0;
+				const uint8_t *profile = bbq_tlv(tx.data + BBQ_SDU_HDR, tx.len - BBQ_SDU_HDR, 0x31, &len);
+				IOLog("annibale-bb: WDS Start request cid=%u txn=%u mux=%u profile=%u known=%u reg=%u ps=%u rat=%u\n",
+				    tx.cid, bbq_rd16(tx.data + 1), bb_qmux.client[tx.slot].wds_mux_id,
+				    profile && len == 1 ? profile[0] : 0, bb_serving.known, bb_serving.reg, bb_serving.ps, bb_serving.rat);
+			}
 			pending = bb_pending_add(tx);
 			IOLockUnlock(bb_lock);
 		}
@@ -786,6 +885,7 @@ annibale_bb_poll(void)
 	}
 	bb_pending_expire();
 	IOLockUnlock(bb_lock);
+	bb_wds_format_step();
 }
 
 /* The MPSS has stopped or restarted: every client is released and ABM is told with CTL Sync on both channels. */
@@ -803,6 +903,7 @@ annibale_bb_modem_reset(void)
 	memset(bb_sim_reads, 0, sizeof(bb_sim_reads));
 	memset(bb_pending, 0, sizeof(bb_pending));
 	memset(&bb_serving, 0, sizeof(bb_serving));
+	bb_appender.pdp_blocked_mask = 0;
 	bb_usage.want = false;
 	bb_usage.close = true;
 	bb_mpss_stops++;
@@ -813,6 +914,7 @@ annibale_bb_modem_reset(void)
 		bb_push(BBB_QMUX2, bb_out, n);
 	}
 	IOLockUnlock(bb_lock);
+	bb_wds_modem_reset();
 	IOLog("annibale-bb: modem restarted, QMUX clients released\n");
 }
 
@@ -1054,6 +1156,7 @@ bb_copy_out(IOExternalMethodArguments *args, const uint8_t *data, uint32_t len)
 }
 
 #include "AnnibaleBasebandClients.inc"
+#include "AnnibaleBasebandWds.inc"
 
 int
 annibale_bb_sahara_status(char *text, unsigned size)

@@ -37,19 +37,34 @@ ipa_tx_ring_reset(struct ipa_tx_ring *t)
 {
 	if (t->xfer_va == NULL || t->pool_va == NULL || t->slot_buf == NULL ||
 	    t->buf_busy == NULL || t->xfer_len == 0 || (t->xfer_len & 15u) != 0 ||
-	    t->buf_count == 0 || t->buf_stride < t->buf_cap || t->buf_cap == 0) {
+	    t->buf_count == 0 || t->buf_count > UINT16_MAX || t->buf_count >= t->xfer_len / IPA_TX_ELEM ||
+	    t->buf_stride < t->buf_cap || t->buf_cap == 0 || t->buf_cap > UINT16_MAX) {
 		return EINVAL;
 	}
 	t->xfer_wp = t->xfer_pa;
 	t->inflight = 0;
 	t->stopped = false;
 	for (uint32_t i = 0; i < t->xfer_len / IPA_TX_ELEM; i++) {
-		t->slot_buf[i] = 0;
+		t->slot_buf[i] = UINT16_MAX;
 	}
 	for (unsigned i = 0; i < t->buf_count; i++) {
 		t->buf_busy[i] = false;
 	}
 	return 0;
+}
+
+static inline void
+ipa_tx_clean(uintptr_t start, size_t len)
+{
+#ifndef IPA_GSI_HOST_TEST
+	__builtin_arm_dsb(0xf);
+	for (uintptr_t line = start & ~(uintptr_t)63; line < start + len; line += 64) {
+		__asm__ volatile("dc cvac, %0" :: "r"(line) : "memory");
+	}
+	__builtin_arm_dsb(0xf);
+#else
+	(void)start; (void)len;
+#endif
 }
 
 /*
@@ -66,6 +81,10 @@ ipa_tx_submit(struct ipa_tx_ring *t, const uint8_t *frame, size_t len)
 	if (frame == NULL || len == 0 || len > t->buf_cap) {
 		return EMSGSIZE;
 	}
+	uint32_t slot = (uint32_t)((t->xfer_wp - t->xfer_pa) / IPA_TX_ELEM);
+	if (t->slot_buf[slot] != UINT16_MAX) {
+		return EBUSY;
+	}
 	unsigned buf = t->buf_count;
 	for (unsigned i = 0; i < t->buf_count; i++) {
 		if (!t->buf_busy[i]) {
@@ -78,15 +97,7 @@ ipa_tx_submit(struct ipa_tx_ring *t, const uint8_t *frame, size_t len)
 	}
 	uint8_t *dst = t->pool_va + (size_t)buf * t->buf_stride;
 	memcpy(dst, frame, len);
-#ifndef IPA_GSI_HOST_TEST
-	/* Clean the copied frame to the point of coherency before hardware reads it. */
-	__builtin_arm_dsb(0xf);
-	for (uintptr_t line = (uintptr_t)dst & ~(uintptr_t)63; line < (uintptr_t)dst + len; line += 64) {
-		__asm__ volatile("dc cvac, %0" :: "r"(line) : "memory");
-	}
-	__builtin_arm_dsb(0xf);
-#endif
-	uint32_t slot = (uint32_t)((t->xfer_wp - t->xfer_pa) / IPA_TX_ELEM);
+	ipa_tx_clean((uintptr_t)dst, len);
 	uint8_t *tre = t->xfer_va + (size_t)slot * IPA_TX_ELEM;
 	uint64_t buf_pa = t->pool_pa + (uint64_t)buf * t->buf_stride;
 	uint16_t tlen = (uint16_t)len;
@@ -97,6 +108,7 @@ ipa_tx_submit(struct ipa_tx_ring *t, const uint8_t *frame, size_t len)
 	memcpy(tre + 8, &tlen, 2);
 	memcpy(tre + 12, &flags, 2);
 	tre[14] = IPA_TX_RE_XFER;
+	ipa_tx_clean((uintptr_t)tre, IPA_TX_ELEM);
 	t->slot_buf[slot] = (uint16_t)buf;
 	t->buf_busy[buf] = true;
 	t->inflight++;
@@ -121,6 +133,8 @@ ipa_tx_complete(struct ipa_tx_ring *t, uint64_t xfer_ptr)
 	if (buf >= t->buf_count || !t->buf_busy[buf]) {
 		return 0;
 	}
+	/* After reuse the buffer can be busy again under a different TRE. */
+	t->slot_buf[slot] = UINT16_MAX;
 	t->buf_busy[buf] = false;
 	if (t->inflight != 0) {
 		t->inflight--;

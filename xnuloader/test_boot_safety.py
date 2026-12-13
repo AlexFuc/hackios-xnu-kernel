@@ -162,7 +162,7 @@ static char last_result[64] = "early-exception 0 0xffffffff0071a42c0";
 static uint64_t loader_ctx[2];
 #define READ_SYSREG(reg) (strcmp(#reg, "CNTFRQ_EL0") == 0 ? 19200000ULL : fake_cntvct)
 #define PAYLOAD_BASE 0ULL
-#define PAYLOAD_CONTAINER_MAX (55ULL << 20)
+#define PAYLOAD_CONTAINER_MAX (128ULL << 20)
 static struct { uintptr_t fb_base; } platform_annibale = { 0xdeadbeefULL };
 static int str_eq(const char *a, const char *b) { return strcmp(a, b) == 0; }
 static int starts_with(const char *s, const char *p) { return strncmp(s, p, strlen(p)) == 0; }
@@ -402,7 +402,8 @@ class TestStandalonePackager(unittest.TestCase):
             for expected in ('rootdev=md0', 'root_apfs=ufs_darwin', 'ufs=2', 'ufs_native=1', 'ufs_write=1',
                              'touchscreen=2', 'buttons=1', 'battery=1', 'metal=1', 'cpufreq=1',
                              'pcie=10', 'wifi=1', 'wifi_mlo=1', 'wifi_station=1', 'bt=4', 'cam=5', 'torch=1',
-                             'modem=3', 'bb=1', 'modem_no_wds=1', 'modem_nas_usage=2'):
+                             'modem=3', 'bb=1', 'ipa_data=1', 'modem_no_wds=0',
+                             'bb_sim_activation=1', 'modem_nas_usage=2'):
                 key = expected.split('=', 1)[0]
                 self.assertEqual([arg for arg in args if arg.split('=', 1)[0] == key], [expected])
             self.assertEqual([arg for arg in args if arg.split('=', 1)[0] == 'rd'], [])
@@ -431,8 +432,8 @@ class TestStandalonePackager(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             kernel, helper, boot = (root / name for name in ('kernel', 'helper', 'boot'))
-            # Each entry fits separately; the complete uncompressed container exceeds 55 MiB.
-            for path, mib in ((kernel, 27), (helper, 27), (boot, 2)):
+            # Each entry fits separately; the complete uncompressed container exceeds 128 MiB.
+            for path, mib in ((kernel, 60), (helper, 60), (boot, 16)):
                 with path.open('wb') as stream:
                     stream.truncate(mib * 1024 * 1024)
             output = root / 'payload.bin'

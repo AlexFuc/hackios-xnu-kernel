@@ -73,6 +73,20 @@ ipa_rx_invalidate(uintptr_t start, size_t len)
 #endif
 }
 
+static inline void
+ipa_rx_clean(uintptr_t start, size_t len)
+{
+#ifndef IPA_GSI_HOST_TEST
+	__builtin_arm_dsb(0xf);
+	for (uintptr_t line = start & ~(uintptr_t)63; line < start + len; line += 64) {
+		__asm__ volatile("dc cvac, %0" :: "r"(line) : "memory");
+	}
+	__builtin_arm_dsb(0xf);
+#else
+	(void)start; (void)len;
+#endif
+}
+
 /* Reset the dynamic ring state after the geometry is filled in by the owner. */
 static int
 ipa_rx_ring_reset(struct ipa_rx_ring *r)
@@ -80,15 +94,17 @@ ipa_rx_ring_reset(struct ipa_rx_ring *r)
 	if (r->evt_va == NULL || r->xfer_va == NULL || r->pool_va == NULL ||
 	    r->slot_buf == NULL || r->buf_busy == NULL || r->evt_len == 0 ||
 	    r->xfer_len == 0 || (r->evt_len & 15u) != 0 || (r->xfer_len & 15u) != 0 ||
-	    r->buf_count == 0 || r->buf_stride < r->buf_cap || r->buf_cap == 0) {
+	    r->buf_count == 0 || r->buf_count > UINT16_MAX || r->buf_count >= r->xfer_len / IPA_RX_ELEM ||
+	    r->buf_stride < r->buf_cap || r->buf_cap == 0 || r->buf_cap > UINT16_MAX) {
 		return EINVAL;
 	}
 	r->evt_rp = r->evt_pa;
 	r->evt_wp = r->evt_pa + r->evt_len - IPA_RX_ELEM;
 	r->xfer_wp = r->xfer_pa;
 	r->posted = 0;
+	ipa_rx_clean((uintptr_t)r->evt_va, r->evt_len);
 	for (uint32_t i = 0; i < r->xfer_len / IPA_RX_ELEM; i++) {
-		r->slot_buf[i] = 0;
+		r->slot_buf[i] = UINT16_MAX;
 	}
 	for (unsigned i = 0; i < r->buf_count; i++) {
 		r->buf_busy[i] = false;
@@ -104,6 +120,9 @@ ipa_rx_post(struct ipa_rx_ring *r, unsigned buf_idx)
 		return EBUSY;
 	}
 	uint32_t slot = (uint32_t)((r->xfer_wp - r->xfer_pa) / IPA_RX_ELEM);
+	if (r->slot_buf[slot] != UINT16_MAX) {
+		return EBUSY;
+	}
 	uint8_t *tre = r->xfer_va + (size_t)slot * IPA_RX_ELEM;
 	uint64_t buf_pa = r->pool_pa + (uint64_t)buf_idx * r->buf_stride;
 	uint16_t flags = IPA_GSI_TRE_FLAGS_RX;
@@ -114,6 +133,7 @@ ipa_rx_post(struct ipa_rx_ring *r, unsigned buf_idx)
 	memcpy(tre + 8, &cap, 2);
 	memcpy(tre + 12, &flags, 2);
 	tre[14] = IPA_GSI_RE_XFER;
+	ipa_rx_clean((uintptr_t)tre, IPA_RX_ELEM);
 	r->slot_buf[slot] = (uint16_t)buf_idx;
 	r->buf_busy[buf_idx] = true;
 	r->posted++;
@@ -159,8 +179,8 @@ struct ipa_evt_dispatch {
 };
 
 static unsigned
-ipa_gsi_evt_poll(struct ipa_rx_ring *r, int (*feed)(const uint8_t *, size_t),
-    const struct ipa_evt_dispatch *disp)
+ipa_gsi_evt_poll_mode(struct ipa_rx_ring *r, int (*feed)(const uint8_t *, size_t),
+    const struct ipa_evt_dispatch *disp, bool replenish_rx)
 {
 	uint64_t boundary = ipa_gsi_rd(GSI_REG_EV_CNTXT_4(r->evt_id)) |
 	    ((uint64_t)ipa_gsi_rd(GSI_REG_EV_CNTXT_5(r->evt_id)) << 32);
@@ -178,6 +198,7 @@ ipa_gsi_evt_poll(struct ipa_rx_ring *r, int (*feed)(const uint8_t *, size_t),
 		uint8_t code, type, chid;
 
 		ipa_rx_dma_rmb();
+		ipa_rx_invalidate((uintptr_t)evt, IPA_RX_ELEM);
 		memcpy(&xfer_ptr, evt + 0, 8);
 		memcpy(&len, evt + 8, 2);
 		code = evt[11];
@@ -201,6 +222,9 @@ ipa_gsi_evt_poll(struct ipa_rx_ring *r, int (*feed)(const uint8_t *, size_t),
 			if (disp->tx_complete != NULL) {
 				disp->tx_complete(disp->tx_ctx, xfer_ptr);
 			}
+			if (!replenish_rx) {
+				consumed++;
+			}
 			continue;
 		}
 		if (chid != r->ch_id) {
@@ -218,13 +242,16 @@ ipa_gsi_evt_poll(struct ipa_rx_ring *r, int (*feed)(const uint8_t *, size_t),
 		if (buf_idx >= r->buf_count || !r->buf_busy[buf_idx]) {
 			continue;
 		}
-		uint8_t *buf = r->pool_va + (size_t)buf_idx * r->buf_stride;
-		ipa_rx_invalidate((uintptr_t)buf, len);
-		(void)feed(buf, len);
+		r->slot_buf[slot] = UINT16_MAX;
+		if (replenish_rx && feed != NULL) {
+			uint8_t *buf = r->pool_va + (size_t)buf_idx * r->buf_stride;
+			ipa_rx_invalidate((uintptr_t)buf, len);
+			(void)feed(buf, len);
+		}
 		r->buf_busy[buf_idx] = false;
 		r->posted--;
 		consumed++;
-		if (ipa_rx_post(r, buf_idx) == 0) {
+		if (replenish_rx && ipa_rx_post(r, buf_idx) == 0) {
 			reposted = true;
 		}
 	}
@@ -235,6 +262,23 @@ ipa_gsi_evt_poll(struct ipa_rx_ring *r, int (*feed)(const uint8_t *, size_t),
 		annibale_gsi_ev_doorbell(r->evt_id, r->evt_wp);
 	}
 	return consumed;
+}
+
+static unsigned
+ipa_gsi_evt_poll(struct ipa_rx_ring *r, int (*feed)(const uint8_t *, size_t),
+    const struct ipa_evt_dispatch *disp)
+{
+	return ipa_gsi_evt_poll_mode(r, feed, disp, true);
+}
+
+/*
+ * Teardown drain: recycle event-ring completions and finish TX slots, never reposting RX buffers
+ * or ringing the RX channel doorbell while the receive pipe is stopping.
+ */
+static inline unsigned
+ipa_gsi_evt_drain(struct ipa_rx_ring *r, const struct ipa_evt_dispatch *disp)
+{
+	return ipa_gsi_evt_poll_mode(r, NULL, disp, false);
 }
 
 #endif /* _ANNIBALE_IPA_RX_POLL_INC_ */

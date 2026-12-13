@@ -75,13 +75,16 @@ static void clock_interval_to_deadline(uint32_t interval, uint32_t scale, uint64
     *deadline = now + (uint64_t)interval * scale;
 }
 static uint16_t modem_uim_status_txn, wds_pending_txn, nas_serving_txn;
-static uint32_t wds_pkt_handle, dms_retry_at_tick, modem_wds_manual_arg, modem_no_wds_arg, modem_bb_arg;
+static uint8_t wds_pending_mux;
+static uint32_t dms_retry_at_tick, modem_wds_manual_arg, modem_no_wds_arg, modem_bb_arg;
 static uint32_t modem_tick, loc_stop_tick, modem_loc_probe_arg;
 static uint16_t dms_pending_txn, dms_pending_message;
 static uint8_t dms_retry_count, rmtfs_callers[1];
 static void rmtfs_diag_reset(void) {}
 static bool loc_rev_done, loc_reg_sent, loc_reg_ok, loc_min_retried, loc_probe_started, loc_probe_stopped;
-static bool wds_data_wanted;
+#define MODEM_WDS_PDP_COUNT 4u
+struct modem_wds_pdp { uint32_t pkt_handle; uint8_t profile; bool wanted; bool queried; bool bound; bool failed; };
+static struct modem_wds_pdp wds_pdp[MODEM_WDS_PDP_COUNT];
 static const uint8_t loc_start_tlvs[] = { 1 }, loc_stop_tlvs[] = { 1 };
 static uint64_t wds_pending_deadline;
 static void lck_mtx_lock(bool *lock) { assert(!*lock); *lock = true; }
@@ -504,8 +507,8 @@ static void test_control_permissions(void)
     uint32_t down = 0;
 
     modem_status.magic = ANNIBALE_MODEM_MAGIC;
-    wds_data_wanted = true;
-    qmi_slots[SLOT_WDS].queried = true;
+    wds_pdp[0].wanted = true;
+    wds_pdp[0].queried = true;
     effective_uid = 501;
     assert(modem_dev_open(0, FREAD, 0, NULL) == 0);
     assert(modem_dev_read(0, &read, 0) == 0 && read.remaining == 0);
@@ -521,19 +524,19 @@ static void test_control_permissions(void)
         struct uio write = { .input = commands[i], .remaining = strlen(commands[i]) };
         assert(modem_dev_write(0, &write, 0) == EPERM && write.offset == 0);
     }
-    assert(!polls && submissions == before && wds_data_wanted && qmi_slots[SLOT_WDS].queried);
+    assert(!polls && submissions == before && wds_pdp[0].wanted && wds_pdp[0].queried);
     assert(modem_dev_ioctl(0, _IO('M', 6), NULL, FREAD, NULL) == ENOTTY);
     assert(modem_dev_close(0, FREAD, 0, NULL) == 0);
 
     effective_uid = 0;
     assert(modem_dev_ioctl(0, ANNIBALE_MODEM_IOC_POLL, NULL, FREAD, NULL) == 0);
-    assert(polls == 1 && !qmi_slots[SLOT_WDS].queried);
+    assert(polls == 1 && !wds_pdp[0].queried);
     assert(modem_dev_ioctl(0, ANNIBALE_MODEM_IOC_DATA_CALL, (caddr_t)&down, FREAD, NULL) == 0);
-    assert(polls == 2 && !wds_data_wanted);
+    assert(polls == 2 && !wds_pdp[0].wanted);
     static const char up[] = "data_up";
     struct uio write = { .input = up, .remaining = sizeof(up) - 1 };
     assert(modem_dev_write(0, &write, 0) == 0 && write.remaining == 0);
-    assert(polls == 3 && wds_data_wanted);
+    assert(polls == 3 && wds_pdp[0].wanted);
 }
 
 

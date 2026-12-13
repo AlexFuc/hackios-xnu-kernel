@@ -89,9 +89,8 @@ static void set_boundary(uint64_t rp)
 
 static void test_gsi_setup(void)
 {
-    /* Bring the rings up through the register transport so the poll operates on started rings. */
+    /* Bring the rings up through the EE0 register transport; global <0x14000 stays untouched. */
     memset(regs, 0, sizeof(regs));
-    annibale_gsi_enable();
     assert(annibale_gsi_evt_ring_alloc(0, EVT_PA, EVT_LEN) == 0);
     assert(annibale_gsi_channel_alloc(IPA_GSI_WAN_TX_CH, true, 0, XFER_PA + 0x10000, XFER_LEN) == 0);
     assert(annibale_gsi_channel_alloc(IPA_GSI_WAN_RX_CH, false, 0, XFER_PA, XFER_LEN) == 0);
@@ -170,6 +169,11 @@ static void test_poll_one(void)
     assert(find_wr(GSI_REG_CH_DOORBELL_0(IPA_GSI_WAN_RX_CH)) >= 0);
     /* A second poll with no new production delivers nothing. */
     assert(ipa_gsi_evt_poll(&ring, feed, NULL) == 0 && fed == 1);
+    put_evt(16, XFER_PA, 64, IPA_GSI_EVT_EOT, 0x2, IPA_GSI_WAN_RX_CH);
+    put_evt(32, XFER_PA + (BUF_COUNT + 1) * IPA_RX_ELEM, 64, IPA_GSI_EVT_EOT, 0x2, IPA_GSI_WAN_RX_CH);
+    set_boundary(EVT_PA + 3 * IPA_RX_ELEM);
+    assert(ipa_gsi_evt_poll(&ring, feed, NULL) == 0 && fed == 1);
+    assert(ring.posted == BUF_COUNT && slot_buf[BUF_COUNT] == 0);
 }
 
 static void test_poll_multi_and_wrap(void)
@@ -189,7 +193,7 @@ static void test_poll_multi_and_wrap(void)
     /* Event-ring read/recycle pointers wrap at the ring end. */
     ring.evt_rp = EVT_PA + EVT_LEN - IPA_RX_ELEM;
     ring.evt_wp = EVT_PA + EVT_LEN - IPA_RX_ELEM;
-    put_evt(EVT_LEN - IPA_RX_ELEM, XFER_PA, 32, IPA_GSI_EVT_SUCCESS, 0x2, IPA_GSI_WAN_RX_CH);
+    put_evt(EVT_LEN - IPA_RX_ELEM, XFER_PA + BUF_COUNT * IPA_RX_ELEM, 32, IPA_GSI_EVT_SUCCESS, 0x2, IPA_GSI_WAN_RX_CH);
     set_boundary(EVT_PA);                 /* boundary wrapped past the end to the base */
     assert(ipa_gsi_evt_poll(&ring, feed, NULL) == 1);
     assert(ring.evt_rp == EVT_PA && ring.evt_wp == EVT_PA);
@@ -221,6 +225,37 @@ static void test_poll_rejects(void)
     assert(find_wr(GSI_REG_EV_DOORBELL_0(0)) >= 0);
 }
 
+static unsigned tx_drained; static uint64_t last_tx_ptr;
+static void drain_tx_cb(void *ctx, uint64_t ptr)
+{ (void)ctx; tx_drained++; last_tx_ptr = ptr; }
+
+static void test_drain_no_rx_replenish(void)
+{
+    reset_ring();
+    assert(ipa_rx_post_initial(&ring) == BUF_COUNT);
+    uint64_t wp_before = ring.xfer_wp;
+    tx_drained = 0; last_tx_ptr = 0;
+
+    /* 1 TX completion on WAN_TX_CH + 2 RX completions on WAN_RX_CH arrive during stop drain. */
+    put_evt(0, 0x90000000ULL, 64, IPA_GSI_EVT_EOB, 0x2, IPA_GSI_WAN_TX_CH);
+    put_evt(16, XFER_PA, 64, IPA_GSI_EVT_EOT, 0x2, IPA_GSI_WAN_RX_CH);
+    put_evt(32, XFER_PA + IPA_RX_ELEM, 64, IPA_GSI_EVT_EOT, 0x2, IPA_GSI_WAN_RX_CH);
+    set_boundary(EVT_PA + 3 * IPA_RX_ELEM);
+    wr_n = 0;
+
+    const struct ipa_evt_dispatch disp = { IPA_GSI_WAN_TX_CH, drain_tx_cb, NULL };
+    assert(ipa_gsi_evt_drain(&ring, &disp) == 3);
+    assert(tx_drained == 1 && last_tx_ptr == 0x90000000ULL);
+    assert(fed == 0);                     /* RX frames discarded during stop, never fed upstream */
+    assert(ring.posted == BUF_COUNT - 2); /* completed RX buffers retired, never reposted */
+    assert(!buf_busy[0] && !buf_busy[1]);
+    assert(slot_buf[0] == UINT16_MAX && slot_buf[1] == UINT16_MAX);
+    assert(ring.xfer_wp == wp_before);    /* RX transfer ring write pointer untouched */
+    assert(find_wr(GSI_REG_CH_DOORBELL_0(IPA_GSI_WAN_RX_CH)) == -1);
+    assert(find_wr(GSI_REG_CH_DOORBELL_1(IPA_GSI_WAN_RX_CH)) == -1);
+    assert(find_wr(GSI_REG_EV_DOORBELL_0(0)) >= 0); /* event ring elements recycled */
+}
+
 static void test_dma_helpers(void)
 {
     ipa_rx_dma_rmb();
@@ -237,8 +272,9 @@ int main(void)
     test_poll_one();
     test_poll_multi_and_wrap();
     test_poll_rejects();
+    test_drain_no_rx_replenish();
     test_dma_helpers();
-    printf("PASS: GSI WAN receive buffer posting, event-ring poll, wrap and parser hand-off\n");
+    printf("PASS: GSI WAN receive buffer posting, event-ring poll, teardown drain without RX replenish and parser hand-off\n");
     return 0;
 }
 '''

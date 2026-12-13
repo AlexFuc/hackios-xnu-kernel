@@ -178,8 +178,8 @@ if args.checkpoint:
     add('checkpoint', args.checkpoint.encode() + b'\0')
 body += b'\0' * 24
 payload = struct.pack('<II', 0x50554E58, len(body)) + body
-if len(payload) > 0x03700000:
-    sys.exit(f'payload: {len(payload)} bytes exceed the loader container limit 57671680')
+if len(payload) > 0x08000000:
+    sys.exit(f'payload: {len(payload)} bytes exceed the loader container limit 134217728')
 with open(args.output, 'wb') as out:
     if factory_mac is not None:
         os.fchmod(out.fileno(), 0o600)

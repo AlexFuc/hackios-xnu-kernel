@@ -369,7 +369,7 @@ struct annibale_qrtr_port { annibale_qrtr_receive_t receive; void *context; bool
 static annibale_qrtr_port ports[64];
 static unsigned opens, closes, sends;
 static int send_error;
-struct sent_t { annibale_qrtr_port *port; uint32_t node, to, len; uint8_t data[64]; };
+struct sent_t { annibale_qrtr_port *port; uint32_t node, to, len; uint8_t data[96]; };
 static sent_t sent[256];
 static annibale_qrtr_port *fake_open(annibale_qrtr_receive_t receive, annibale_qrtr_server_t, void *context) {
     assert(!locked && opens < 64);
@@ -393,6 +393,8 @@ extern "C" uint64_t annibale_qrtr_mpss_server_find(uint32_t service, uint32_t *n
     case 0x01: *node = 0; *port = 40; return mpss_generation;
     case 0x03: *node = 0; *port = 41; return mpss_generation;
     case 0x0b: *node = 0; *port = 42; return mpss_generation;
+    case BBQ_SERVICE_DPM: *node = 0; *port = 43; return mpss_generation;
+    case BBQ_SERVICE_WDA: *node = 0; *port = 44; return mpss_generation;
     case 0x22: *node = 0; *port = 45; return mpss_generation;
     default: return 0;
     }
@@ -401,6 +403,30 @@ extern "C" uint64_t annibale_qrtr_mpss_server_find(uint32_t service, uint32_t *n
 
 KERNEL_CASES = COMMON + r'''
 static IOLock lock_object;
+static bool ipa_ready_stub = true;
+extern "C" bool annibale_ipa_data_ready(void) { return ipa_ready_stub; }
+static struct {
+    unsigned v4_calls, fam_calls;
+    uint8_t last_mux, last_ver;
+    uint32_t last_ip, last_mtu;
+    bool last_up;
+} ipa_stub;
+extern "C" void annibale_ipa_configure_pdp(uint8_t mux, uint32_t ip, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t mtu) {
+    ipa_stub.v4_calls++; ipa_stub.last_mux = mux; ipa_stub.last_ip = ip; ipa_stub.last_mtu = mtu;
+}
+extern "C" void annibale_ipa_set_pdp_family_up(uint8_t mux, uint8_t ver, bool up, uint32_t mtu) {
+    ipa_stub.fam_calls++; ipa_stub.last_mux = mux; ipa_stub.last_ver = ver; ipa_stub.last_up = up; ipa_stub.last_mtu = mtu;
+}
+extern "C" bool annibale_qmi_wds_parse_runtime(const uint8_t *tlvs, size_t len, uint32_t *ip, uint32_t *, uint32_t *,
+                                                uint32_t *, uint32_t *, uint32_t *mtu) {
+    uint32_t vlen = 0;
+    const uint8_t *v = bbq_tlv(tlvs, (uint32_t)len, 0x1eu, &vlen);
+    if (!v || vlen != 4u || bbq_rd32(v) == 0) return false;
+    if (ip) *ip = bbq_rd32(v);
+    v = bbq_tlv(tlvs, (uint32_t)len, 0x29u, &vlen);
+    if (mtu && v && vlen == 4u) *mtu = bbq_rd32(v);
+    return true;
+}
 
 struct got_t { unsigned channel; uint8_t service, cid, type; uint16_t txn, message; };
 /* Every frame queued for the host on both QMUX channels, oldest first. */
@@ -460,6 +486,37 @@ static std::string status() {
     int n = annibale_bb_sahara_status(text, sizeof(text));
     assert(n > 0 && (size_t)n < sizeof(text));
     return text;
+}
+
+static void radio_diagnostics() {
+    uint8_t signal[] = {BBQ_RESPONSE, 14,0, 0x4f,0, 23,0,
+                        2,4,0,0,0,0,0, 0x14,6,0,0,0,0xa6,0xff,0,0, 0x17,4,0,0x9c,0xff,0,0};
+    uint8_t voice[] = {BBQ_INDICATION, 2,0, 0x2e,0, 19,0,
+                       1,8,0,1,7,9,0,1,4,0,0, 0x10,5,0,'P','H','O','N','E'};
+    IOLockLock(bb_lock);
+    size_t start = logged.size();
+    bb_trace("modem", 1, 3, 7, signal, sizeof(signal));
+    assert(logged.find("NAS signal", start) == std::string::npos);
+    bb_radio_diag_arg = 1;
+    bb_trace("modem-tx", 1, 3, 7, signal, sizeof(signal));
+    signal[10] = 1;
+    bb_trace("modem", 1, 3, 7, signal, sizeof(signal));
+    signal[10] = 0;
+    bb_trace("modem", 1, 3, 7, signal, sizeof(signal) - 1);
+    assert(logged.find("NAS signal", start) == std::string::npos);
+    bb_trace("modem", 1, 3, 7, signal, sizeof(signal));
+    assert(logged.find("NAS signal ch=1 cid=7 txn=14 lte=1 lte_rsrp=-90 nr=1 nr_rsrp=-100", start) != std::string::npos);
+
+    voice[19] = 6;  /* a truncated optional TLV after valid call info */
+    bb_trace("modem", 1, 9, 1, voice, sizeof(voice));
+    assert(logged.find("VOICE status", start) == std::string::npos);
+    voice[19] = 5;
+    bb_trace_lines = BB_TRACE_BUDGET;
+    bb_trace("modem", 1, 9, 1, voice, sizeof(voice));
+    assert(logged.find("VOICE status ch=1 cid=1 txn=2 call=7 state=9 type=0 direction=1 mode=4", start) != std::string::npos);
+    assert(logged.find("PHONE", start) == std::string::npos);
+    bb_radio_diag_arg = 0;
+    IOLockUnlock(bb_lock);
 }
 
 int main() {
@@ -693,6 +750,139 @@ int main() {
     assert(prefs(after, 44, 0xa4) == 1 && got[0].message == 0x33 && got[0].txn == 44 && sends == before + 2);
     assert(lines("with Apple's TLVs only (first 0xa5) answered here") == 1);
     assert(prefs(after, 45, 0x31) == 0 && sends == before + 3 && bbq_rd16(sent[before + 2].data + 3) == 0x33);
+    /* mixed 0x33 (0xa5 + 0x31) must strip the Apple TLV 0xa5 and forward only 0x31 */
+    assert(sent[before + 2].len == BBQ_SDU_HDR + 4 && bbq_rd16(sent[before + 2].data + 5) == 4);
+    assert(sent[before + 2].data[BBQ_SDU_HDR] == 0x31 && lines("stripped 1 Apple TLV(s)") == 1);
+    /* A late first GET must not release a waiting Bind during verification. */
+    auto queue_bind = [&]() {
+        client data = open_client(0, BBQ_SERVICE_WDS);
+        uint8_t q[] = {1,16,0,0,1,data.cid, BBQ_REQUEST,51,0,0xa2,0,4,0, 0x11,1,0,2};
+        host(0, q, sizeof(q));
+        annibale_bb_poll();
+        assert(sent[sends-1].to == 43 && bb_tx_count == 1);
+    };
+    auto answer = [&](unsigned idx, bool format, bool fail) {
+        const sent_t &s = sent[idx];
+        uint8_t a[] = {BBQ_RESPONSE,0,0,0,0,7,0, 2,4,0,0,0,0,0,
+                       0x11,4,0,2,0,0,0, 0x12,4,0,5,0,0,0, 0x13,4,0,5,0,0,0};
+        memcpy(a + 1, s.data + 1, 4);
+        if (format) a[5] = 28;
+        if (fail) { a[10] = 1; a[12] = 3; }
+        assert(s.port->open);
+        s.port->receive(s.port->context, s.node, s.to, a, BBQ_SDU_HDR + a[5]);
+    };
+    before = sends;
+    queue_bind();
+    answer(before, false, false);
+    answer(before+1, false, false);
+    answer(before+2, false, false);
+    assert(sends == before + 4 && sent[before+3].to == 44);
+    answer(before+1, true, false);
+    annibale_bb_poll();
+    assert(sends == before + 4 && bb_tx_count == 1);
+    answer(before+3, true, false);
+    annibale_bb_poll();
+    assert(sends == before + 5 && sent[before+4].to == 40 && bb_tx_count == 0);
+    assert(sent[before+4].len == BBQ_SDU_HDR + 15 && bbq_rd16(sent[before+4].data + 1) == 51);
+    annibale_bb_modem_reset();
+    drain(got);
+    annibale_bb_poll();
+    before = sends;
+    queue_bind();
+    answer(before, false, true);
+    annibale_bb_poll();
+    assert(sends == before + 1 && !bb_tx_count && drain(got) == 1);
+    assert(got[0].txn == 51 && got[0].message == BBQ_WDS_BIND_MUX);
+    assert(lines("local Bind failure") == 1);
+    radio_diagnostics();
+    /* WDS reconcile: IPv6-only runtime, IPv4 runtime, per-family teardown, and invalid IPv6 rejection */
+    {
+        ipa_stub = {};
+        struct bbq_result r = {};
+        r.slot = 1; r.wds_mux = 2; r.wds_ip_ver = 6; r.wds_event = BBQ_WDS_EVT_RUNTIME_OK;
+        uint8_t v6_sdu[BBQ_SDU_HDR + 20 + 7] = { BBQ_RESPONSE, 1,0, 0x2d,0, 27,0,
+            0x25, 17,0, 0x24,0x09,0x8a,0x00,0,0,0,0,0,0,0,0,0,0,0,1, 64,
+            0x29, 4,0, 0x04,0x05,0,0 }; /* MTU 1284 */
+        bb_wds_reconcile(&r, v6_sdu, sizeof(v6_sdu));
+        assert(ipa_stub.fam_calls == 1 && ipa_stub.v4_calls == 0 && ipa_stub.last_mux == 2 &&
+               ipa_stub.last_ver == 6 && ipa_stub.last_up && ipa_stub.last_mtu == 1284);
+        /* IPv6 teardown must not disturb IPv4 on the same mux */
+        r.wds_event = BBQ_WDS_EVT_DOWN;
+        bb_wds_reconcile(&r, v6_sdu, BBQ_SDU_HDR);
+        assert(ipa_stub.fam_calls == 2 && ipa_stub.v4_calls == 0 && ipa_stub.last_ver == 6 && !ipa_stub.last_up);
+        /* IPv4 runtime */
+        r.wds_ip_ver = 4; r.wds_event = BBQ_WDS_EVT_RUNTIME_OK;
+        uint8_t v4_sdu[BBQ_SDU_HDR + 7] = { BBQ_RESPONSE, 2,0, 0x2d,0, 7,0, 0x1e, 4,0, 0x0a,0,0,2 };
+        bb_wds_reconcile(&r, v4_sdu, sizeof(v4_sdu));
+        assert(ipa_stub.v4_calls == 1 && ipa_stub.fam_calls == 2 && ipa_stub.last_ip == 0x0200000au);
+        /* IPv4 teardown must not disturb IPv6 on the same mux */
+        r.wds_event = BBQ_WDS_EVT_DOWN;
+        bb_wds_reconcile(&r, v4_sdu, BBQ_SDU_HDR);
+        assert(ipa_stub.v4_calls == 2 && ipa_stub.fam_calls == 3 && ipa_stub.last_ver == 4 && !ipa_stub.last_up);
+        /* invalid IPv6 prefix length (> 128) is rejected */
+        v6_sdu[BBQ_SDU_HDR + 19] = 129;
+        r.wds_ip_ver = 6; r.wds_event = BBQ_WDS_EVT_RUNTIME_OK;
+        bb_wds_reconcile(&r, v6_sdu, sizeof(v6_sdu));
+        assert(ipa_stub.fam_calls == 3 && ipa_stub.v4_calls == 2);
+        /* WDS 0x20 failure with 3GPP verbose call end reason synthesizes WDS 0x22 disconnected ind */
+        client ims_v4 = open_client(0, BBQ_SERVICE_WDS);
+        int ims_slot = -1;
+        for (unsigned i = 0; i < BBQ_MAX_CLIENTS; i++) {
+            if (bb_qmux.client[i].state == BBQ_OPEN && bb_qmux.client[i].service == BBQ_SERVICE_WDS &&
+                bb_qmux.client[i].cid == ims_v4.cid) ims_slot = (int)i;
+        }
+        assert(ims_slot >= 0);
+        drain(got);
+        struct bbq_result rf = {};
+        rf.slot = ims_slot; rf.channel = 0; rf.service = BBQ_SERVICE_WDS; rf.cid = ims_v4.cid;
+        rf.wds_mux = 2; rf.wds_ip_ver = 4; rf.wds_event = BBQ_WDS_EVT_START_FAIL;
+        uint8_t fail_3gpp[] = {
+            BBQ_RESPONSE, 7,0, 0x20,0, 19,0,
+            0x02, 4,0, 1,0, 0x0e,0,        /* Result: failure, QMI_ERR_CALL_FAILED */
+            0x10, 2,0, 1,0,                /* Call end reason: 1 */
+            0x11, 4,0, 6,0, 51,0,          /* Verbose reason: type=6 (3GPP), reason=51 (IPv6 only) */
+        };
+        bb_wds_reconcile(&rf, fail_3gpp, sizeof(fail_3gpp));
+        assert(drain(got) == 1 && got[0].type == BBQ_INDICATION && got[0].service == BBQ_SERVICE_WDS &&
+               got[0].cid == ims_v4.cid && got[0].message == 0x0022u);
+        /* Non-3GPP/MobileIP verbose reason (e.g. type=2 Internal) must not synthesize 0x22 */
+        fail_3gpp[BBQ_SDU_HDR + 15] = 2;
+        bb_wds_reconcile(&rf, fail_3gpp, sizeof(fail_3gpp));
+        assert(drain(got) == 0);
+    }
+    /* WDS IPA readiness gate: Bind waits while IPA is not ready; Start is rejected locally if IPA is not ready */
+    {
+        annibale_bb_modem_reset();
+        drain(got);
+        annibale_bb_poll();
+        client data2 = open_client(0, BBQ_SERVICE_WDS);
+        ipa_ready_stub = false;
+        before = sends;
+        uint8_t bind_q[] = {1,16,0,0,1,data2.cid, BBQ_REQUEST,61,0,0xa2,0,4,0, 0x11,1,0,1};
+        host(0, bind_q, sizeof(bind_q));
+        annibale_bb_poll();
+        assert(sends == before && bb_tx_count == 1 && drain(got) == 0);
+        /* Once IPA becomes ready, DPM/WDA format negotiation begins */
+        ipa_ready_stub = true;
+        annibale_bb_poll();
+        assert(sends == before + 1 && sent[before].to == 43 && bb_tx_count == 1);
+        answer(before, false, false);
+        answer(before + 1, false, false);
+        answer(before + 2, false, false);
+        answer(before + 3, true, false);
+        annibale_bb_poll();
+        assert(sends == before + 5 && sent[before + 4].to == 40 && bb_tx_count == 0);
+        /* Now simulate IPA dropping before WDS Start: Start must be rejected locally, never sent to MPSS */
+        ipa_ready_stub = false;
+        unsigned sends_before_start = sends;
+        uint8_t start_q[] = {1,16,0,0,1,data2.cid, BBQ_REQUEST,62,0,0x20,0,4,0, 0x19,1,0,4};
+        host(0, start_q, sizeof(start_q));
+        annibale_bb_poll();
+        assert(sends == sends_before_start && bb_tx_count == 0 && drain(got) == 1);
+        assert(got[0].txn == 62 && got[0].message == BBQ_WDS_START_NETWORK);
+        assert(lines("local Start failure") == 1);
+        ipa_ready_stub = true;
+    }
     puts("bb shared port worker path: PASS");
     return 0;
 }
@@ -725,6 +915,8 @@ MUTATIONS = (
     ("AnnibaleBaseband.cpp", "message != 0x55u && message != 0x58u", "message != 0x58u"),
     ("AnnibaleBaseband.cpp", "\t\tif (v[0] == 0) {\n\t\t\treturn false;\n\t\t}\n", "\n"),
     ("AnnibaleBaseband.cpp", "if (tlvs[i] < 0xa0u ||", "if (tlvs[i] < 0x10u ||"),
+    ("AnnibaleBaseband.cpp", "if (new_len != 0) {", "if (false && new_len != 0) {"),
+    ("AnnibaleBaseband.cpp", "bbq_rd16(tx.data + 3) == BBQ_WDS_START_NETWORK && !annibale_ipa_data_ready()", "false"),
 )
 
 
@@ -736,6 +928,7 @@ def build(tmp, dev, bridge, quiet=False):
         excerpt(bridge, "namespace {", "static IOLock *bb_lock;"),
         excerpt(bridge, "static IOLock *bb_lock;", "#define BB_TRACE_BUDGET"),
         excerpt(bridge, "#define BB_TRACE_BUDGET", "/* The sahara device side"),
+        (IOKIT / "AnnibaleBasebandWds.inc").read_text(),
         excerpt(bridge, "/* ------------------------------------------------------------------ the modem side",
                 "/* ------------------------------------------------------------------ asynchronous completions"),
         bridge[bridge.index("int\nannibale_bb_sahara_status"):],
@@ -763,6 +956,7 @@ def main():
     # the bridge source with its policy include in place; the mutations below named AnnibaleBaseband.cpp apply to both
     bridge = (IOKIT / "AnnibaleBaseband.cpp").read_text().replace(
         '#include "AnnibaleBasebandPolicy.inc"\n', (IOKIT / "AnnibaleBasebandPolicy.inc").read_text())
+    bridge = bridge.replace('#include "AnnibaleBasebandRadio.inc"\n', (IOKIT / "AnnibaleBasebandRadio.inc").read_text())
     with tempfile.TemporaryDirectory() as tmp:
         if not build(tmp, DEV, bridge):
             sys.exit("bb shared port: FAILED")

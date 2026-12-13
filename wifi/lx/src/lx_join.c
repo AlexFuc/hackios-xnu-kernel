@@ -389,21 +389,23 @@ station_leave(struct lx_radio *radio)
 	struct ieee80211_vif *vif = radio->vif;
 	int state = radio->reached;
 
-	if (radio->joined) {
-		radio->joined = false;
-		lx_os_net_link(0);
-	}
-	if (radio->sta != NULL && state >= IEEE80211_STA_AUTH && radio->answer != ANSWER_GONE) {
-		struct sk_buff *skb;
-		uint8_t *frame;
+	/* Drop the net link first: annibale_net_link_state(false) drains in-flight net_output TX before peer teardown. */
+	radio->joined = false;
+	radio->reached = IEEE80211_STA_NOTEXIST;
+	lx_os_net_link(0);
+	if (radio->sta != NULL && state >= IEEE80211_STA_AUTH) {
+		if (radio->answer != ANSWER_GONE) {
+			struct sk_buff *skb;
+			uint8_t *frame;
 
-		if ((skb = lx_frame_new(radio, 26, &frame)) != NULL) {	/* deauthentication, reason 3: we are leaving */
-			frame = lx_management(radio, frame, 0xc0);
-			frame[0] = 3;
-			frame[1] = 0;
-			lx_frame_send(radio, skb);
-			lx_pause_ms(50);
+			if ((skb = lx_frame_new(radio, 26, &frame)) != NULL) {	/* deauthentication, reason 3: we are leaving */
+				frame = lx_management(radio, frame, 0xc0);
+				frame[0] = 3;
+				frame[1] = 0;
+				lx_frame_send(radio, skb);
+			}
 		}
+		lx_pause_ms(50);
 	}
 	cancel_work_sync(&radio->group_work);
 	cancel_work_sync(&radio->ba_work);

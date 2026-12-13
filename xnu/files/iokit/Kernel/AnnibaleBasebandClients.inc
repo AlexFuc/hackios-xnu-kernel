@@ -482,6 +482,12 @@ AppleBasebandUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 	IOLockLock(bb_lock);
 	result = bbb_control_call(&bb_board, selector, args->scalarInput, args->scalarInputCount, out, &nout);
 	IOLockUnlock(bb_lock);
+	if (result == BBB_OK && (selector == BBB_SEL_RESET || selector == BBB_SEL_POWERCYCLE ||
+	    (selector == BBB_SEL_POWER && args->scalarInputCount > 0 && args->scalarInput[0] != 0))) {
+		IOLockLock(bb_lock);
+		bb_appender.pdp_blocked_mask = 0;
+		IOLockUnlock(bb_lock);
+	}
 	if (result != BBB_OK) {
 		IOLog("annibale-bb: AppleBaseband selector %u (%u in, %u out) -> 0x%x\n", selector, args->scalarInputCount,
 		    args->scalarOutputCount, result);
@@ -495,8 +501,8 @@ AppleBasebandUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 
 /* ------------------------------------------------------------------ the data plane's services (M3) */
 
-/* There is no data path yet: every AppleIPAppender method answers unsupported, and the first call of each is logged with its
- * shape, which is what M3 implements against. */
+/* The 21 AppleIPAppender selectors keep plain state (AnnibaleBaseband.cpp); pdp_blocked_mask is the one field
+ * the data plane consumes, through annibale_bb_pdp_is_blocked() in annibale_ipa.c. */
 class AppleIPAppender : public IOService
 {
 	OSDeclareDefaultStructors(AppleIPAppender);
@@ -520,23 +526,276 @@ AppleIPAppenderUserClient::clientClose(void)
 	return kIOReturnSuccess;
 }
 
+/* appender-impl-begin */
+static bool
+bb_appender_is_async(const IOExternalMethodArguments *args)
+{
+	return args != NULL && args->asyncWakePort != MACH_PORT_NULL && args->asyncReference != NULL;
+}
+
+static void
+bb_appender_copy_async_ref(OSAsyncReference64 dst, const IOExternalMethodArguments *args)
+{
+	uint32_t n;
+
+	memset(dst, 0, sizeof(OSAsyncReference64));
+	if (args == NULL || args->asyncReference == NULL) {
+		return;
+	}
+	n = args->asyncReferenceCount;
+	if (n > kOSAsyncRef64Count) {
+		n = kOSAsyncRef64Count;
+	}
+	memcpy(dst, args->asyncReference, sizeof(io_user_reference_t) * n);
+}
+
+static IOReturn
+bb_appender_zero_struct_out(IOExternalMethodArguments *args)
+{
+	if (args->structureOutputDescriptor != NULL) {
+		IOMemoryDescriptor *mem = args->structureOutputDescriptor;
+		uint64_t raw_len = mem->getLength();
+		uint8_t *zero;
+		uint32_t len;
+		IOReturn ret;
+
+		if (raw_len > BB_FRAME_MAX) {
+			return kIOReturnBadArgument;
+		}
+		len = (uint32_t)raw_len;
+		zero = len != 0 ? (uint8_t *)IOMallocData(len) : NULL;
+		if (zero == NULL && len != 0) {
+			return kIOReturnNoMemory;
+		}
+		if (len != 0) {
+			memset(zero, 0, len);
+		}
+		ret = bb_copy_out(args, zero, len);
+		if (len != 0) {
+			IOFreeData(zero, len);
+		}
+		return ret;
+	}
+	if (args->structureOutput != NULL && args->structureOutputSize > 0) {
+		memset(args->structureOutput, 0, args->structureOutputSize);
+	}
+	return kIOReturnSuccess;
+}
+
+static IOReturn
+bb_appender_zero_mixed_out(IOExternalMethodArguments *args)
+{
+	IOReturn ret = bb_appender_zero_struct_out(args);
+	uint32_t i;
+
+	if (ret != kIOReturnSuccess) {
+		return ret;
+	}
+	for (i = 0; i < args->scalarOutputCount; i++) {
+		args->scalarOutput[i] = 0;
+	}
+	if (args->structureOutputDescriptor != NULL) {
+		args->structureOutputDescriptorSize = 0;
+	}
+	return kIOReturnSuccess;
+}
+
 IOReturn
 AppleIPAppenderUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *dispatch,
     OSObject *target, void *reference)
 {
-	static uint32_t seen;
-
 	(void)dispatch;
 	(void)target;
 	(void)reference;
 	if (args == NULL) {
 		return kIOReturnBadArgument;
 	}
-	if (selector < 32 && !(__atomic_fetch_or(&seen, 1u << selector, __ATOMIC_RELAXED) & (1u << selector))) {
-		IOLog("annibale-bb: AppleIPAppender selector %u (scalars %u/%u, struct %u/%u) unsupported\n", selector,
-		    args->scalarInputCount, args->scalarOutputCount, args->structureInputSize, args->structureOutputSize);
+	switch (selector) {
+	case 0: { /* addFlow(trafficClass, flowId), struct in with scalar fallback */
+		uint32_t tc = 0, fid = 0;
+
+		if (args->structureInput != NULL && args->structureInputSize >= 8) {
+			const uint32_t *p = (const uint32_t *)args->structureInput;
+
+			tc = p[0];
+			fid = p[1];
+		} else if (args->scalarInputCount >= 2) {
+			tc = (uint32_t)args->scalarInput[0];
+			fid = (uint32_t)args->scalarInput[1];
+		}
+		IOLockLock(bb_lock);
+		if (tc < BB_APPENDER_MAX_FLOWS) {
+			bb_appender.flow_ids[tc] = fid;
+		}
+		IOLockUnlock(bb_lock);
+		return kIOReturnSuccess;
 	}
-	return kIOReturnUnsupported;
+	case 1: { /* removeFlow(trafficClass), scalar */
+		uint32_t tc = args->scalarInputCount >= 1 ? (uint32_t)args->scalarInput[0] : 0;
+
+		IOLockLock(bb_lock);
+		if (tc < BB_APPENDER_MAX_FLOWS) {
+			bb_appender.flow_ids[tc] = 0;
+		}
+		IOLockUnlock(bb_lock);
+		return kIOReturnSuccess;
+	}
+	case 2: { /* getFlow(trafficClass, outFlowId), scalar */
+		uint32_t tc = args->scalarInputCount >= 1 ? (uint32_t)args->scalarInput[0] : 0;
+		uint32_t fid = 0;
+
+		IOLockLock(bb_lock);
+		if (tc < BB_APPENDER_MAX_FLOWS) {
+			fid = bb_appender.flow_ids[tc];
+		}
+		IOLockUnlock(bb_lock);
+		if (args->scalarOutputCount >= 1) {
+			args->scalarOutput[0] = fid;
+			args->scalarOutputCount = 1;
+		}
+		return kIOReturnSuccess;
+	}
+	case 3: { /* enable(enable, outEnabled), scalar */
+		bool en = args->scalarInputCount >= 1 && args->scalarInput[0] != 0;
+
+		IOLockLock(bb_lock);
+		bb_appender.enabled = en;
+		IOLockUnlock(bb_lock);
+		if (args->scalarOutputCount >= 1) {
+			args->scalarOutput[0] = en ? 1 : 0;
+			args->scalarOutputCount = 1;
+		}
+		return kIOReturnSuccess;
+	}
+	case 4: { /* setDormancyInterval(interval, param), struct */
+		uint32_t iv = 0, pm = 0;
+
+		if (args->structureInput != NULL && args->structureInputSize >= 8) {
+			const uint32_t *p = (const uint32_t *)args->structureInput;
+
+			iv = p[0];
+			pm = p[1];
+		}
+		IOLockLock(bb_lock);
+		bb_appender.dormancy_interval = iv;
+		bb_appender.dormancy_param = pm;
+		IOLockUnlock(bb_lock);
+		return kIOReturnSuccess;
+	}
+	case 5: /* getDormancyTime(out), scalar */
+		if (args->scalarOutputCount >= 1) {
+			args->scalarOutput[0] = 0;
+			args->scalarOutputCount = 1;
+		}
+		return kIOReturnSuccess;
+	case 6: /* getTimeAdjustment(timespec), struct out */
+		return bb_appender_zero_struct_out(args);
+	case 7: { /* getStatus(status), struct out zeroed, byte 0 is enabled */
+		IOReturn ret = bb_appender_zero_struct_out(args);
+		bool en;
+
+		if (ret != kIOReturnSuccess) {
+			return ret;
+		}
+		IOLockLock(bb_lock);
+		en = bb_appender.enabled;
+		IOLockUnlock(bb_lock);
+		if (args->structureOutput != NULL && args->structureOutputSize >= 1) {
+			((uint8_t *)args->structureOutput)[0] = en ? 1 : 0;
+		}
+		return kIOReturnSuccess;
+	}
+	case 8: /* setLinkQualityMetric(lqm), scalar */
+		if (args->scalarInputCount >= 1) {
+			IOLockLock(bb_lock);
+			bb_appender.link_quality = (int32_t)args->scalarInput[0];
+			IOLockUnlock(bb_lock);
+		}
+		return kIOReturnSuccess;
+	case 9:  /* restartDormancyCheck() */
+	case 11: /* reportLinkThroughput(throughput) */
+		return kIOReturnSuccess;
+	case 10: /* copyWakeBuffer(buf, cap, outLen, outTs), mixed: empty */
+	case 12: /* getOpenPortsExt(..., outCount), mixed: empty */
+	case 18: /* getKeepaliveOffloadFrames(..., outCount), mixed: empty */
+		return bb_appender_zero_mixed_out(args);
+	case 13: /* enableLowPowerPDPThrottle(bool), scalar */
+		IOLockLock(bb_lock);
+		bb_appender.lp_throttle_en = args->scalarInputCount >= 1 && args->scalarInput[0] != 0;
+		IOLockUnlock(bb_lock);
+		return kIOReturnSuccess;
+	case 14: /* activateLowPowerPDPThrottle(bool), scalar */
+		IOLockLock(bb_lock);
+		bb_appender.lp_throttle_act = args->scalarInputCount >= 1 && args->scalarInput[0] != 0;
+		IOLockUnlock(bb_lock);
+		return kIOReturnSuccess;
+	case 15: /* getNumLowPowerPDPThrottleStats(stats), struct out */
+	case 19: /* notifyDedicatedBearer(in, out), struct out */
+		return bb_appender_zero_struct_out(args);
+	case 16: { /* blockPDPTraffic(pdpIdx, block), scalar */
+		static uint32_t unblock_seen;
+		uint32_t idx, prev_mask, new_mask;
+		bool block;
+
+		if (args->scalarInputCount < 2 || args->scalarInput[0] >= BB_APPENDER_MAX_PDP_UNITS) {
+			return kIOReturnBadArgument;
+		}
+		idx = (uint32_t)args->scalarInput[0];
+		block = args->scalarInput[1] != 0;
+		IOLockLock(bb_lock);
+		prev_mask = bb_appender.pdp_blocked_mask;
+		if (block) {
+			bb_appender.pdp_blocked_mask |= (1u << idx);
+		} else {
+			bb_appender.pdp_blocked_mask &= ~(1u << idx);
+		}
+		new_mask = bb_appender.pdp_blocked_mask;
+		IOLockUnlock(bb_lock);
+		if (!block && new_mask == 0 && new_mask != prev_mask &&
+		    __atomic_fetch_add(&unblock_seen, 1u, __ATOMIC_RELAXED) < 2) {
+			IOLog("annibale-bb: AppleIPAppender blockPDPTraffic pdp=%u mask=0x%x\n", idx, new_mask);
+		}
+		return kIOReturnSuccess;
+	}
+	case 17: /* enableMetadataTrailer(bool, outEnabled), scalar: always off */
+		if (args->scalarOutputCount >= 1) {
+			args->scalarOutput[0] = 0;
+			args->scalarOutputCount = 1;
+		}
+		return kIOReturnSuccess;
+	case 20: /* registerFilterRuleCallBack(...), async scalar: save the reference, never push */
+		if (bb_appender_is_async(args)) {
+			IOLockLock(bb_lock);
+			bb_appender_copy_async_ref(bb_appender.filter_cb_ref, args);
+			bb_appender.filter_cb_set = true;
+			IOLockUnlock(bb_lock);
+		}
+		return kIOReturnSuccess;
+	default: {
+		static uint32_t seen;
+
+		if (selector < 32 && !(__atomic_fetch_or(&seen, 1u << selector, __ATOMIC_RELAXED) & (1u << selector))) {
+			IOLog("annibale-bb: AppleIPAppender selector %u (scalars %u/%u, struct %u/%u) unsupported\n", selector,
+			    args->scalarInputCount, args->scalarOutputCount, args->structureInputSize, args->structureOutputSize);
+		}
+		return kIOReturnUnsupported;
+	}
+	}
+}
+/* appender-impl-end */
+
+bool
+annibale_bb_pdp_is_blocked(uint32_t pdp_idx)
+{
+	bool blocked;
+
+	if (bb_lock == NULL || pdp_idx >= BB_APPENDER_MAX_PDP_UNITS) {
+		return false;
+	}
+	IOLockLock(bb_lock);
+	blocked = (bb_appender.pdp_blocked_mask & (1u << pdp_idx)) != 0;
+	IOLockUnlock(bb_lock);
+	return blocked;
 }
 
 /* libPCITransport's PDP listener matches the base class; ApplePDPHelper picks its variant by the leaf (the MAV one). */
@@ -721,6 +980,8 @@ annibale_bb_start(void)
 	bb_qmux.no_wds = no_wds == 1;
 	PE_parse_boot_argn("bb_sim_activation", &sim_activation, sizeof(sim_activation));
 	PE_parse_boot_argn("modem_nas_usage", &bb_usage_arg, sizeof(bb_usage_arg));
+	PE_parse_boot_argn("bb_wds_selftest", &bb_wds_selftest_arg, sizeof(bb_wds_selftest_arg));
+	PE_parse_boot_argn("bb_radio_diag", &bb_radio_diag_arg, sizeof(bb_radio_diag_arg));
 	bb_act.extended = sim_activation == 1;
 	bbb_control_init(&bb_board);
 	bbs_init(&bb_sahara);

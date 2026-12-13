@@ -450,25 +450,68 @@ mpss_glink_queue_intents(void)
 	mpss_glink_write_raw(GLINK_CMD_INTENT, GLINK_OUR_CID, 10u, pairs, sizeof(pairs));
 }
 
+#ifdef KERNEL
+static bool mpss_smp2p_ipa_in_seen;
+static uint32_t mpss_smp2p_ipa_in_val;
+#endif
+static bool mpss_smp2p_ipa_clk_on;
+
+void annibale_modem_smp2p_set_ipa_clk(bool valid, bool enabled);
+
+void
+annibale_modem_smp2p_set_ipa_clk(bool valid, bool enabled)
+{
+	uint32_t sz = 0, at = smem_find_mpss_item(ITEM_SMP2P_MPSS_OURS, &sz);
+
+	mpss_smp2p_ipa_clk_on = valid && enabled;
+	if (at == 0 || sz < sizeof(struct modem_smp2p_item)) {
+		return;
+	}
+	uint32_t val = (valid ? 1u : 0u) | (enabled ? 2u : 0u);
+	smem_wr(at + 56u, val);
+	(void)smem_rd(at + 56u);
+	ipcc_ring_mpss(IPCC_SIG_SMP2P);
+	printf("annibale-ipa: SMP2P ipa-out val=%#x (valid=%d en=%d)\n", val, valid, enabled);
+}
+
 static void
 smp2p_mpss_init_ours(void)
 {
 	uint32_t at = smem_alloc_mpss_item(ITEM_SMP2P_MPSS_OURS, sizeof(struct modem_smp2p_item));
 	struct modem_smp2p_item ours;
 	char name[16] = "master-kernel";
+	char ipa_name[16] = "ipa";
 
 	if (at == 0) {
 		return;
 	}
 	smem_read_bytes(at, &ours, sizeof(ours));
 	if (ours.magic == SMP2P_MAGIC) {
+		if (ours.valid < 2u) {
+			for (unsigned w = 0; w < 4u; w++) {
+				uint32_t nw = 0;
+				memcpy(&nw, ipa_name + 4u * w, 4u);
+				smem_wr(at + 40u + 4u * w, nw);
+			}
+			smem_wr(at + 12u, 16u | (2u << 16));
+		}
+		/* Clear stale stop / ipa-out bits before a restarted MPSS boots. */
+		smem_wr(at + 36u, 0u);
+		smem_wr(at + 56u, 0u);
+		(void)smem_rd(at + 56u);
+		mpss_smp2p_ipa_clk_on = false;
+#ifdef KERNEL
+		mpss_smp2p_ipa_in_seen = false;
+		mpss_smp2p_ipa_in_val = 0;
+#endif
+		ipcc_ring_mpss(IPCC_SIG_SMP2P);
 		return;
 	}
 	smem_wr(at + 0u, SMP2P_MAGIC);
 	/* Match smp2p.ko: byte 4 = version (1), bytes 5..7 = features (SSR_ACK=1), +16 flags = 0. */
 	smem_wr(at + 4u, SMP2P_VERSION | (SMP2P_SSR_ACK << 8));
 	smem_wr(at + 8u, (uint32_t)SMEM_HOST_APPS | ((uint32_t)SMEM_HOST_MPSS << 16));
-	smem_wr(at + 12u, 16u | (1u << 16));
+	smem_wr(at + 12u, 16u | (2u << 16));
 	smem_wr(at + 16u, 0u);
 	for (unsigned w = 0; w < 4u; w++) {
 		uint32_t nw = 0;
@@ -476,6 +519,12 @@ smp2p_mpss_init_ours(void)
 		smem_wr(at + 20u + 4u * w, nw);
 	}
 	smem_wr(at + 36u, 0u);
+	for (unsigned w = 0; w < 4u; w++) {
+		uint32_t nw = 0;
+		memcpy(&nw, ipa_name + 4u * w, 4u);
+		smem_wr(at + 40u + 4u * w, nw);
+	}
+	smem_wr(at + 56u, 0u);
 	ipcc_ring_mpss(IPCC_SIG_SMP2P);
 }
 
@@ -521,7 +570,20 @@ smp2p_mpss_read_slave(uint32_t *val_out, uint32_t *flags_out)
 			ipcc_ring_mpss(IPCC_SIG_SMP2P);
 		}
 	}
+	bool found_slave = false;
 	for (unsigned i = 0; i < item.valid && i < 16u; i++) {
+#ifdef KERNEL
+		if (strncmp(item.entry[i].name, "ipa", 16) == 0) {
+			uint32_t cur = item.entry[i].value;
+			bool fire = (!mpss_smp2p_ipa_in_seen && (cur & 1u) != 0u) ||
+			    (mpss_smp2p_ipa_in_seen && ((cur ^ mpss_smp2p_ipa_in_val) & 1u) != 0u);
+			mpss_smp2p_ipa_in_seen = true;
+			mpss_smp2p_ipa_in_val = cur;
+			if (fire && mpss_smp2p_ipa_clk_on) {
+				annibale_modem_smp2p_set_ipa_clk(true, true);
+			}
+		}
+#endif
 		if (strncmp(item.entry[i].name, "slave-kernel", 16) == 0) {
 			if (val_out != NULL) {
 				*val_out = item.entry[i].value;
@@ -529,10 +591,10 @@ smp2p_mpss_read_slave(uint32_t *val_out, uint32_t *flags_out)
 			if (flags_out != NULL) {
 				*flags_out = item.flags;
 			}
-			return true;
+			found_slave = true;
 		}
 	}
-	return false;
+	return found_slave;
 }
 
 static void
@@ -1087,6 +1149,7 @@ annibale_modem_stop(void)
 	if (modem_boot_arg == 0 || os_atomic_xchg(&mpss_stopping, true, seq_cst)) {
 		return;
 	}
+	annibale_ipa_modem_stop();
 	if (os_atomic_load(&modem_pas_metadata, seq_cst) != MODEM_PAS_IDLE ||
 	    (!mpss_pas_fw_authed && !mpss_pas_dtb_authed)) {
 		return;
@@ -1103,7 +1166,7 @@ annibale_modem_return_quiesce(void)
 	if (modem_boot_arg == 0) {
 		return true;
 	}
-	return modem_pas_shutdown_active(false);
+	return modem_pas_shutdown_active(false) && annibale_ipa_return_safe();
 }
 
 #endif /* _ANNIBALE_MODEM_BOOT_INC_ */

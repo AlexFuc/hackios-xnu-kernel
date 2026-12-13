@@ -20,20 +20,50 @@ HARNESS = r'''
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#define ETHER_ADDR_LEN 6
-#define ETHER_HDR_LEN 14
-#define ETHERTYPE_IP 0x0800
-#define ETHERTYPE_IPV6 0x86dd
 #define MBUF_DONTWAIT 0
 #define Z_NOWAIT 0
 #define Z_WAITOK 0
-#define DLT_EN10MB 1
+#define DLT_RAW 12
+#define EJUSTRETURN (-2)
 #define bzero(p, n) memset(p, 0, n)
 typedef int errno_t;
 typedef void *ifnet_t;
-struct mbuf { size_t length; uint8_t bytes[2048]; uint8_t *data, *header; };
+typedef uint32_t protocol_family_t;
+typedef uint32_t u_int32_t;
+typedef const void *IFNET_LLADDR_T;
+typedef const void *IFNET_FRAME_TYPE_T;
+struct mbuf { size_t length; uint8_t bytes[2048]; uint8_t *data, *header; struct mbuf *next; };
 typedef struct mbuf *mbuf_t;
+struct ifnet_demux_desc { uint32_t type; };
+struct ifnet_attach_proto_param {
+    errno_t (*input)(ifnet_t, protocol_family_t, mbuf_t, char *);
+    errno_t (*pre_output)(ifnet_t, protocol_family_t, mbuf_t *, const struct sockaddr *, void *, char *, char *);
+};
 struct ifnet_stat_increment_param { uint32_t packets_in, bytes_in; };
+static errno_t proto_input(protocol_family_t protocol, mbuf_t packet) { (void)protocol; (void)packet; return 0; }
+static errno_t ifnet_attach_protocol(ifnet_t ifp, protocol_family_t protocol, const struct ifnet_attach_proto_param *p)
+{ (void)ifp; (void)protocol; (void)p; return 0; }
+static mbuf_t mbuf_next(mbuf_t p) { return p->next; }
+static size_t mbuf_len(mbuf_t p) { return p->length; }
+static mbuf_t pending_tx_mbuf;
+static errno_t ifnet_dequeue(ifnet_t ifp, mbuf_t *out)
+{
+    (void)ifp;
+    if (pending_tx_mbuf == NULL) return EAGAIN;
+    *out = pending_tx_mbuf;
+    pending_tx_mbuf = NULL;
+    return 0;
+}
+static unsigned dad_notifies;
+static uint8_t dad_last_mux, dad_last_prefix, dad_last_ip6[16];
+void annibale_bb_notify_ipv6_dad(uint8_t mux_id, const uint8_t ipv6[16], uint8_t prefix_len) __attribute__((weak));
+void annibale_bb_notify_ipv6_dad(uint8_t mux_id, const uint8_t ipv6[16], uint8_t prefix_len)
+{
+    dad_notifies++;
+    dad_last_mux = mux_id;
+    dad_last_prefix = prefix_len;
+    memcpy(dad_last_ip6, ipv6, 16);
+}
 static pthread_mutex_t ipa_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t ipa_wait = PTHREAD_COND_INITIALIZER;
 static _Thread_local bool ipa_lock_held;
@@ -81,16 +111,14 @@ static void *mbuf_data(mbuf_t p) { return p->data; }
 static size_t mbuf_pkthdr_len(mbuf_t p) { return p->length; }
 static void mbuf_pkthdr_setrcvif(mbuf_t p, ifnet_t ifp) { (void)p; assert(ifp); }
 static void mbuf_pkthdr_setheader(mbuf_t p, void *h) { p->header = h; }
-static void mbuf_pkthdr_adjustlen(mbuf_t p, int delta) { p->length += delta; }
-static void mbuf_setdata(mbuf_t p, void *d, size_t size) { p->data = d; assert(p->length == size); }
 static int mbuf_copyback(mbuf_t p, size_t off, size_t size, const void *d, int flags)
 { (void)flags; assert(off + size <= p->length); memcpy(p->data + off, d, size); return 0; }
 static int mbuf_copydata(mbuf_t p, size_t off, size_t size, void *d)
 { assert(off + size <= p->length); memcpy(d, p->data + off, size); return 0; }
 static void bpf_tap_in(ifnet_t i, int t, mbuf_t p, void *h, size_t n)
-{ assert(i && t == DLT_EN10MB && h == p->header && n == ETHER_HDR_LEN); }
+{ assert(i && t == DLT_RAW && p && !h && !n); }
 static void bpf_tap_out(ifnet_t i, int t, mbuf_t p, void *h, size_t n)
-{ assert(i && t == DLT_EN10MB && p && !h && !n); }
+{ assert(i && t == DLT_RAW && p && !h && !n); }
 static void ifnet_stat_increment_out(ifnet_t i, int p, uint32_t n, int err)
 { assert(i && (err ? !p && !n : p == 1 && n)); }
 /* RFC 5737 addresses, UDP length 9, IPv4 header checksum 0x4e99 and UDP checksum 0xa1a4. */
@@ -98,28 +126,27 @@ static const uint8_t ip[] = {
     0x45, 0, 0, 29, 0, 0, 0x40, 0, 64, 17, 0x4e, 0x99, 192, 0, 2, 1, 198, 51, 100, 2,
     0x10, 0, 0x20, 0, 0, 9, 0xa1, 0xa4, 0x42,
 };
-static unsigned received, received_arp;
-static uint8_t resolved_mac[6];
+static unsigned received, received_v6;
+static uint8_t last_v6_frame[256];
+static size_t last_v6_len;
+static ifnet_t last_rx_ifp;
 static void (*after_receive)(void);
 static void ifnet_input(ifnet_t ifp, mbuf_t p, struct ifnet_stat_increment_param *stats)
 {
-    assert(ifp && !ipa_lock_held && p->header[12] == 8);
-    if (p->header[13] == 6) {
-        static const uint8_t remote[] = {198, 51, 100, 2};
-        static const uint8_t handset[] = {192, 0, 2, 1};
-        assert(p->length == 28 && p->data[7] == 2);
-        assert(!memcmp(p->data + 14, remote, sizeof(remote)));
-        assert(!memcmp(p->data + 24, handset, sizeof(handset)));
-        assert(!memcmp(p->data + 8, p->header + 6, sizeof(resolved_mac)));
-        memcpy(resolved_mac, p->data + 8, sizeof(resolved_mac));
-        received_arp++;
+    assert(ifp && !ipa_lock_held && p->header == p->data);
+    last_rx_ifp = ifp;
+    if ((p->data[0] >> 4) == 6u) {
+        assert(p->length <= sizeof(last_v6_frame));
+        memcpy(last_v6_frame, p->data, p->length);
+        last_v6_len = p->length;
+        assert(stats->packets_in == 1 && stats->bytes_in == p->length);
+        received_v6++;
         mbuf_freem(p);
         return;
     }
-    assert(!p->header[13]);
-    assert(p->data == p->header + ETHER_HDR_LEN && p->length == sizeof(ip));
+    assert((p->data[0] >> 4) == 4u && p->length == sizeof(ip));
     assert(!memcmp(p->data, ip, sizeof(ip)));
-    assert(stats->packets_in == 1 && stats->bytes_in == ETHER_HDR_LEN + sizeof(ip));
+    assert(stats->packets_in == 1 && stats->bytes_in == sizeof(ip));
     received++;
     mbuf_freem(p);
     if (after_receive) {
@@ -142,6 +169,9 @@ static void ifnet_input(ifnet_t ifp, mbuf_t p, struct ifnet_stat_increment_param
 #define SIOCSIFMTU 6
 #define SIOCADDMULTI 7
 #define SIOCDELMULTI 8
+#define SIOCSIFCONGESTEDLINK 9
+static bool pdp_blocked_stub[8];
+bool annibale_bb_pdp_is_blocked(uint32_t idx) { return idx < 8 && pdp_blocked_stub[idx]; }
 #ifndef USER_ADDR_NULL
 typedef uintptr_t user_addr_t;
 #define USER_ADDR_NULL 0
@@ -222,27 +252,10 @@ static int output_ip(void)
 {
     mbuf_t m;
     unsigned chunks = 1;
-    mbuf_allocpacket(0, ETHER_HDR_LEN + sizeof(ip), &chunks, &m);
-    if (received_arp != 0) {
-        assert(!memcmp(resolved_mac, ipa_gw_mac, sizeof(resolved_mac)));
-        memcpy(m->data, resolved_mac, sizeof(resolved_mac));
-    }
-    m->data[12] = 8;
-    memcpy(m->data + ETHER_HDR_LEN, ip, sizeof(ip));
-    return ipa_output(ipa_ifp, m);
-}
-static void output_arp(const uint8_t target[4])
-{
-    static const uint8_t request[42] = {
-        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 2, 0x50, 0x44, 0x50, 0, 0, 8, 6,
-        0, 1, 8, 0, 6, 4, 0, 1, 2, 0x50, 0x44, 0x50, 0, 0, 192, 0, 2, 1,
-    };
-    mbuf_t packet;
-    unsigned chunks = 1;
-    mbuf_allocpacket(0, sizeof(request), &chunks, &packet);
-    memcpy(packet->data, request, sizeof(request));
-    memcpy(packet->data + 38, target, 4);
-    assert(ipa_output(ipa_ifp, packet) == 0);
+    mbuf_allocpacket(0, sizeof(ip), &chunks, &m);
+    memcpy(m->data, ip, sizeof(ip));
+    ipa_send_mbuf(ipa_ifp, m);
+    return 0;
 }
 static void test_rx_v5(void)
 {
@@ -380,6 +393,99 @@ static void test_wan_rx_status(void)
     assert(ipa_wan_rx_feed(&rx, v5, sizeof(v5)) == 0);
     assert(received == before + 1 && ipa_wan_rx_finish(&rx) == 0);
 }
+static uint8_t var_wire[256];
+static size_t var_wire_len;
+static unsigned var_transmitted;
+static int capture_var(const uint8_t *frame, size_t size)
+{
+    assert(!ipa_lock_held && size <= sizeof(var_wire));
+    memcpy(var_wire, frame, size);
+    var_wire_len = size;
+    var_transmitted++;
+    return 0;
+}
+static void build_icmp6_pkt(uint8_t *ip6, const uint8_t src_ip6[16], const uint8_t dst_ip6[16],
+    uint8_t icmp_type, const uint8_t *body, size_t body_len)
+{
+    size_t icmp_len = 4u + body_len;
+    memset(ip6, 0, 40u + icmp_len);
+    ip6[0] = 0x60;
+    ip6[4] = (uint8_t)(icmp_len >> 8);
+    ip6[5] = (uint8_t)(icmp_len & 0xff);
+    ip6[6] = 58u;
+    ip6[7] = 255u;
+    memcpy(ip6 + 8, src_ip6, 16);
+    memcpy(ip6 + 24, dst_ip6, 16);
+    uint8_t *icmp = ip6 + 40u;
+    icmp[0] = icmp_type;
+    if (body_len != 0) memcpy(icmp + 4, body, body_len);
+}
+static void test_ipv6_and_multi_pdp_raw(void)
+{
+    /* 1. Pure-IPv6 pdp_ip0 brings carrier/running up without an IPv4 address. */
+    annibale_ipa_configure_v4(0, 0, 0, 0, 0, IPA_DEFAULT_MTU);
+    assert(!ipa_link_up && !active_media());
+    annibale_ipa_set_pdp_family_up(1, 6, true, 1280);
+    assert(ipa_pdp[0].v6_up && ipa_pdp[0].link_up && ipa_link_up && active_media());
+    assert(mtu_now == 1280 && (flags_now & (IFF_UP | IFF_RUNNING)) == (IFF_UP | IFF_RUNNING));
+    annibale_ipa_set_pdp_family_up(3, 6, true, 1400);
+    assert(ipa_pdp[2].v6_up && ipa_pdp[2].link_up);
+
+    annibale_ipa_set_tx_handler(capture_var, 1);
+    var_transmitted = 0;
+    received_v6 = 0;
+    dad_notifies = 0;
+
+    /* 2. Global ICMPv6 DAD NS (src == ::) transmits via QMAP and triggers WDS 0x5561 DAD notify. */
+    static const uint8_t unspec[16] = {0};
+    static const uint8_t sn_mcast[16] = {0xff, 0x02, 0,0,0,0,0,0,0,0,0,1, 0xff, 0, 0, 1};
+    static const uint8_t global_v6[16] = {0x20, 0x01, 0x0d, 0xb8, 0,0,0,0,0,0,0,0,0,0,0,1};
+    static const uint8_t ll_v6[16] = {0xfe, 0x80, 0,0,0,0,0,0,0,0,0,0,0,0,0,0x10};
+    uint8_t ns_body[20] = {0};
+    mbuf_t m;
+    unsigned chunks = 1;
+
+    memcpy(ns_body + 4, global_v6, 16);
+    mbuf_allocpacket(0, 40 + 24, &chunks, &m);
+    build_icmp6_pkt(m->data, unspec, sn_mcast, 135, ns_body, sizeof(ns_body));
+    pending_tx_mbuf = m;
+    ipa_start(ipa_pdp[2].ifp);
+    assert(var_transmitted == 1 && var_wire[1] == 3 && dad_notifies == 1);
+    assert(dad_last_mux == 3 && dad_last_prefix == 64 && !memcmp(dad_last_ip6, global_v6, 16));
+
+    /* 3. Link-local DAD NS does not trigger WDS 0x5561. */
+    memcpy(ns_body + 4, ll_v6, 16);
+    mbuf_allocpacket(0, 40 + 24, &chunks, &m);
+    build_icmp6_pkt(m->data, unspec, sn_mcast, 135, ns_body, sizeof(ns_body));
+    ipa_send_mbuf(ipa_pdp[2].ifp, m);
+    assert(var_transmitted == 2 && dad_notifies == 1);
+
+    /* 4. ICMPv6 Router Solicitation (type 133) transmits raw IPv6 over QMAP. */
+    static const uint8_t all_rtrs[16] = {0xff, 0x02, 0,0,0,0,0,0,0,0,0,0,0,0,0,2};
+    uint8_t rs_body[4] = {0};
+    mbuf_allocpacket(0, 40 + 8, &chunks, &m);
+    build_icmp6_pkt(m->data, ll_v6, all_rtrs, 133, rs_body, sizeof(rs_body));
+    ipa_send_mbuf(ipa_pdp[0].ifp, m);
+    assert(var_transmitted == 3 && var_wire[1] == 1 && var_wire_len == 4 + 48 && (var_wire[4] >> 4) == 6);
+
+    /* 5. Inbound IPv6 over QMAP delivers raw IPv6 to the matching pdp_ip interface and ipa_demux classifies it. */
+    var_wire[1] = 3;
+    annibale_ipa_rx_qmap(var_wire, var_wire_len);
+    assert(received_v6 == 1 && last_rx_ifp == ipa_pdp[2].ifp && last_v6_len == 48);
+    protocol_family_t pf = 0;
+    mbuf_allocpacket(0, 48, &chunks, &m);
+    memcpy(m->data, last_v6_frame, 48);
+    assert(ipa_demux(ipa_pdp[2].ifp, m, NULL, &pf) == 0 && pf == PF_INET6);
+    m->data[0] = 0x45;
+    assert(ipa_demux(ipa_pdp[2].ifp, m, NULL, &pf) == 0 && pf == PF_INET);
+    m->data[0] = 0x00;
+    assert(ipa_demux(ipa_pdp[2].ifp, m, NULL, &pf) == EJUSTRETURN);
+    u_int32_t pre = 99, post = 99;
+    assert(ipa_framer(ipa_pdp[2].ifp, &m, NULL, NULL, NULL, &pre, &post) == 0 && pre == 0 && post == 0);
+    assert(ipa_add_proto(ipa_pdp[2].ifp, PF_INET, NULL, 0) == 0 && ipa_add_proto(ipa_pdp[2].ifp, PF_INET6, NULL, 0) == 0);
+    assert(ipa_del_proto(ipa_pdp[2].ifp, PF_INET) == 0 && ipa_attach_proto(ipa_pdp[2].ifp, PF_INET6) == 0);
+    mbuf_freem(m);
+}
 static int blocking_capture(const uint8_t *frame, size_t size)
 {
     assert(!ipa_lock_held && frame && size == sizeof(wire));
@@ -444,6 +550,9 @@ int main(void)
 {
     uint8_t aggregate[4 * sizeof(wire)];
     ipa_ifp = &ipa_lock;
+    ipa_pdp[0].ifp = ipa_ifp;
+    ipa_pdp[0].mux_id = 1;
+    ipa_pdp[0].mtu = IPA_DEFAULT_MTU;
     (void)ipa_inited;
     annibale_ipa_configure_v4(0xc0000201, 0xc0000202, 0xffffff00, 0xc6336403, 0xcb007104, 1400);
     assert_offline();
@@ -486,10 +595,6 @@ int main(void)
     assert(received == 3);
     test_rx_v5();
     test_wan_rx_status();
-    output_arp((const uint8_t[]){192, 0, 2, 1});
-    assert(received_arp == 0 && transmitted == 2);
-    output_arp((const uint8_t[]){198, 51, 100, 2});
-    assert(received_arp == 1 && transmitted == 2);
     assert(output_ip() == 0 && transmitted == 3);
     assert(!memcmp(wire + 4, ip, sizeof(ip)));
     test_tx_handler_change(true);
@@ -542,6 +647,54 @@ int main(void)
     annibale_ipa_configure_v4(0, 0, 0, 0, 0, IPA_DEFAULT_MTU);
     assert_offline();
     assert((flags_now & IFF_UP) && mtu_now == 1500 && links_on == 3 && links_off == 3);
+
+    /* ---- multi-PDP: pdp_ip1..3 ctx, mux demux, per-ctx TX stamp, block mask, mux1 compat ---- */
+    annibale_ipa_set_tx_handler(capture, 1);
+    for (unsigned i = 1; i < 4; i++) {
+        ipa_pdp[i].mux_id = (uint8_t)(i + 1);
+        ipa_pdp[i].ifp = (ifnet_t)(uintptr_t)(0x2000u + i);
+        ipa_pdp[i].mtu = IPA_DEFAULT_MTU;
+    }
+    {
+        uint8_t frame[sizeof(wire)];
+        unsigned rx_before = received;
+        memcpy(frame, wire, sizeof(wire));
+        frame[1] = 3;
+        annibale_ipa_rx_qmap(frame, sizeof(frame));
+        assert(received == rx_before + 1 && last_rx_ifp == ipa_pdp[2].ifp);
+        pdp_blocked_stub[2] = true;
+        annibale_ipa_rx_qmap(frame, sizeof(frame));
+        assert(received == rx_before + 1);
+        pdp_blocked_stub[2] = false;
+        frame[1] = 9;
+        annibale_ipa_rx_qmap(frame, sizeof(frame));
+        assert(received == rx_before + 1);
+    }
+    annibale_ipa_configure_pdp(1, 0xc0000201, 0xc0000202, 0xffffff00, 0xc6336403, 0xcb007104, 1300);
+    assert(!strcmp(sysctl_cellular_ipv4, "192.0.2.1") && ipa_pdp[0].v4_up);
+    annibale_ipa_configure_pdp(2, 0xc0000201, 0xc0000202, 0xffffff00, 0, 0, 1400);
+    assert(ipa_pdp[1].v4_up && ipa_pdp[1].link_up);
+    {
+        mbuf_t m;
+        unsigned chunks = 1;
+        unsigned tx_before = transmitted;
+        mbuf_allocpacket(0, sizeof(ip), &chunks, &m);
+        memcpy(m->data, ip, sizeof(ip));
+        ipa_send_mbuf(ipa_pdp[1].ifp, m);
+        assert(transmitted == tx_before + 1 && wire[1] == 2 && !memcmp(wire + 4, ip, sizeof(ip)));
+        pdp_blocked_stub[1] = true;
+        mbuf_allocpacket(0, sizeof(ip), &chunks, &m);
+        memcpy(m->data, ip, sizeof(ip));
+        ipa_send_mbuf(ipa_pdp[1].ifp, m);
+        assert(transmitted == tx_before + 1);
+        pdp_blocked_stub[1] = false;
+    }
+    assert(ipa_ioctl(ipa_ifp, SIOCSIFCONGESTEDLINK, NULL) == 0);
+    annibale_ipa_set_tx_handler(NULL, 0);
+    assert(!ipa_pdp[0].link_up && !ipa_pdp[1].link_up);
+    annibale_ipa_set_tx_handler(capture, 1);
+    assert(ipa_pdp[0].link_up && ipa_pdp[1].link_up);
+    test_ipv6_and_multi_pdp_raw();
     return 0;
 }
 '''
@@ -563,6 +716,193 @@ with tempfile.TemporaryDirectory() as tmp:
         "annibale-ipa: pdp_ip0 runtime configured=yes mtu=1300 link=up",
         "annibale-ipa: pdp_ip0 runtime configured=yes mtu=1250 link=up",
         "annibale-ipa: pdp_ip0 runtime configured=no mtu=1500 link=down",
+        "annibale-ipa: pdp_ip0 runtime configured=yes mtu=1300 link=up",
+        "annibale-ipa: pdp_ip1 runtime configured=yes mtu=1400 link=up",
+        "annibale-ipa: pdp_ip0 runtime configured=no mtu=1500 link=down",
     ], output
     print("PASS: pdp_ip0 carrier ordering, administrative flags and original MTU ioctl")
     print("PASS: MAP v5 ordinary checksum receive and safe rejection of unsupported frames")
+    print("PASS: multi-PDP mux demux, IPv6-only carrier, raw-IP TXSTART and WDS 0x5561 DAD notify")
+
+# ---- AppleIPAppender selector dispatch: extracted production code, stub-compiled (Q5) ----
+
+root = Path(__file__).resolve().parents[2]
+cpp_text = (root / "xnu/files/iokit/Kernel/AnnibaleBaseband.cpp").read_text()
+clients_text = (root / "xnu/files/iokit/Kernel/AnnibaleBasebandClients.inc").read_text()
+
+def between(text, begin, end):
+    a = text.index(begin) + len(begin)
+    return text[a:text.index(end, a)]
+
+state_block = between(cpp_text, "/* appender-state-begin */", "/* appender-state-end */")
+impl_block = between(clients_text, "/* appender-impl-begin */", "/* libPCITransport's PDP listener")
+method_at = impl_block.index("AppleIPAppenderUserClient::externalMethod")
+brace_at = impl_block.index("{\n", method_at)
+impl_block = (
+    impl_block[:method_at]
+    + "static IOReturn bb_appender_dispatch(uint32_t selector, IOExternalMethodArguments *args)\n"
+    + impl_block[brace_at:]
+)
+impl_block = impl_block.replace("\nIOReturn\nstatic IOReturn bb_appender_dispatch", "\nstatic IOReturn bb_appender_dispatch", 1)
+for dropped in ("\t(void)dispatch;\n", "\t(void)target;\n", "\t(void)reference;\n"):
+    impl_block = impl_block.replace(dropped, "")
+
+APPENDER_HARNESS = r'''
+#include <assert.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+typedef int IOReturn;
+#define kIOReturnSuccess 0
+#define kIOReturnBadArgument 1
+#define kIOReturnUnsupported 2
+#define kIOReturnNoMemory 3
+typedef uint64_t io_user_reference_t;
+typedef io_user_reference_t OSAsyncReference64[4];
+#define kOSAsyncRef64Count 4
+#define MACH_PORT_NULL 0
+#define BB_FRAME_MAX 65536u
+struct IOMemoryDescriptor {
+    uint64_t len;
+    uint8_t *buf;
+    uint64_t getLength() const { return len; }
+};
+struct IOExternalMethodArguments {
+    uint32_t scalarInputCount = 0, scalarOutputCount = 0;
+    uint32_t structureInputSize = 0, structureOutputSize = 0, structureOutputDescriptorSize = 0;
+    uint64_t scalarInput[4] = {};
+    uint64_t scalarOutput[4] = {};
+    void *structureInput = nullptr;
+    void *structureOutput = nullptr;
+    IOMemoryDescriptor *structureOutputDescriptor = nullptr;
+    uint32_t asyncWakePort = 0;
+    io_user_reference_t *asyncReference = nullptr;
+    uint32_t asyncReferenceCount = 0;
+};
+static int bb_lock_stub;
+static int *bb_lock = &bb_lock_stub;
+#define IOLockLock(l) ((void)(l))
+#define IOLockUnlock(l) ((void)(l))
+#define IOLog(...) ((void)0)
+static void *IOMallocData(size_t n) { return malloc(n); }
+static void IOFreeData(void *p, size_t) { free(p); }
+static IOReturn bb_copy_out(IOExternalMethodArguments *args, const uint8_t *data, uint32_t len)
+{
+    if (args->structureOutputDescriptor != nullptr) {
+        IOMemoryDescriptor *m = args->structureOutputDescriptor;
+        uint32_t n = len < m->len ? len : (uint32_t)m->len;
+        memset(m->buf, 0, (size_t)m->len);
+        if (data != nullptr && n != 0) memcpy(m->buf, data, n);
+        args->structureOutputDescriptorSize = n;
+        return kIOReturnSuccess;
+    }
+    if (args->structureOutput != nullptr) {
+        uint32_t n = len < args->structureOutputSize ? len : args->structureOutputSize;
+        if (data != nullptr && n != 0) memcpy(args->structureOutput, data, n);
+        args->structureOutputSize = n;
+    }
+    return kIOReturnSuccess;
+}
+''' + state_block + impl_block + r'''
+static void reset_state(void) { memset(&bb_appender, 0, sizeof(bb_appender)); }
+int main(void)
+{
+    IOExternalMethodArguments a;
+    uint32_t in2[2];
+    uint8_t outbuf[64];
+    uint8_t descbuf[16];
+    IOMemoryDescriptor desc{sizeof(descbuf), descbuf};
+    io_user_reference_t refs[4] = {11, 22, 33, 44};
+
+    reset_state();
+    in2[0] = 3; in2[1] = 0x11223344u;
+    a.structureInput = in2; a.structureInputSize = sizeof(in2);
+    assert(bb_appender_dispatch(0, &a) == kIOReturnSuccess && bb_appender.flow_ids[3] == 0x11223344u);
+    a = IOExternalMethodArguments{};
+    a.scalarInputCount = 2; a.scalarInput[0] = 1; a.scalarInput[1] = 77;
+    assert(bb_appender_dispatch(0, &a) == kIOReturnSuccess && bb_appender.flow_ids[1] == 77);
+    a = IOExternalMethodArguments{};
+    a.scalarInputCount = 1; a.scalarInput[0] = 3; a.scalarOutputCount = 4;
+    assert(bb_appender_dispatch(1, &a) == kIOReturnSuccess && bb_appender.flow_ids[3] == 0);
+    a = IOExternalMethodArguments{};
+    a.scalarInputCount = 1; a.scalarInput[0] = 1; a.scalarOutputCount = 4;
+    assert(bb_appender_dispatch(2, &a) == kIOReturnSuccess && a.scalarOutput[0] == 77 && a.scalarOutputCount == 1);
+    a = IOExternalMethodArguments{};
+    a.scalarInputCount = 1; a.scalarInput[0] = 1; a.scalarOutputCount = 4;
+    assert(bb_appender_dispatch(3, &a) == kIOReturnSuccess && bb_appender.enabled && a.scalarOutput[0] == 1);
+    in2[0] = 100; in2[1] = 200;
+    a = IOExternalMethodArguments{};
+    a.structureInput = in2; a.structureInputSize = sizeof(in2);
+    assert(bb_appender_dispatch(4, &a) == kIOReturnSuccess && bb_appender.dormancy_interval == 100 && bb_appender.dormancy_param == 200);
+    a = IOExternalMethodArguments{};
+    a.scalarOutputCount = 4; a.scalarOutput[0] = 9;
+    assert(bb_appender_dispatch(5, &a) == kIOReturnSuccess && a.scalarOutput[0] == 0);
+    memset(outbuf, 0xff, sizeof(outbuf));
+    a = IOExternalMethodArguments{};
+    a.structureOutput = outbuf; a.structureOutputSize = sizeof(outbuf);
+    assert(bb_appender_dispatch(6, &a) == kIOReturnSuccess && outbuf[0] == 0 && outbuf[63] == 0);
+    memset(outbuf, 0xff, sizeof(outbuf));
+    a = IOExternalMethodArguments{};
+    a.structureOutput = outbuf; a.structureOutputSize = sizeof(outbuf);
+    assert(bb_appender_dispatch(7, &a) == kIOReturnSuccess && outbuf[0] == 1 && outbuf[1] == 0 && outbuf[63] == 0);
+    a = IOExternalMethodArguments{};
+    a.scalarInputCount = 1; a.scalarInput[0] = 0xffffffffffffffffULL;
+    assert(bb_appender_dispatch(8, &a) == kIOReturnSuccess && bb_appender.link_quality == -1);
+    assert(bb_appender_dispatch(9, &a) == kIOReturnSuccess);
+    assert(bb_appender_dispatch(11, &a) == kIOReturnSuccess);
+    memset(descbuf, 0xff, sizeof(descbuf));
+    a = IOExternalMethodArguments{};
+    a.scalarOutputCount = 2; a.scalarOutput[0] = 9; a.scalarOutput[1] = 9;
+    a.structureOutputDescriptor = &desc;
+    assert(bb_appender_dispatch(10, &a) == kIOReturnSuccess && a.scalarOutput[0] == 0 && a.scalarOutput[1] == 0);
+    assert(descbuf[0] == 0 && descbuf[15] == 0 && a.structureOutputDescriptorSize == 0);
+    a.structureOutputDescriptor = &desc;
+    assert(bb_appender_dispatch(12, &a) == kIOReturnSuccess);
+    assert(bb_appender_dispatch(18, &a) == kIOReturnSuccess);
+    a = IOExternalMethodArguments{};
+    a.scalarInputCount = 1; a.scalarInput[0] = 1;
+    assert(bb_appender_dispatch(13, &a) == kIOReturnSuccess && bb_appender.lp_throttle_en);
+    assert(bb_appender_dispatch(14, &a) == kIOReturnSuccess && bb_appender.lp_throttle_act);
+    memset(outbuf, 0xff, sizeof(outbuf));
+    a = IOExternalMethodArguments{};
+    a.structureOutput = outbuf; a.structureOutputSize = sizeof(outbuf);
+    assert(bb_appender_dispatch(15, &a) == kIOReturnSuccess && outbuf[0] == 0 && outbuf[63] == 0);
+    assert(bb_appender_dispatch(19, &a) == kIOReturnSuccess && outbuf[0] == 0);
+    a = IOExternalMethodArguments{};
+    a.scalarInputCount = 2; a.scalarInput[0] = 1; a.scalarInput[1] = 1;
+    assert(bb_appender_dispatch(16, &a) == kIOReturnSuccess && bb_appender.pdp_blocked_mask == 2u);
+    assert(annibale_bb_pdp_is_blocked(1) && !annibale_bb_pdp_is_blocked(0) && !annibale_bb_pdp_is_blocked(8));
+    a.scalarInput[0] = 9;
+    assert(bb_appender_dispatch(16, &a) == kIOReturnBadArgument);
+    a.scalarInputCount = 1;
+    assert(bb_appender_dispatch(16, &a) == kIOReturnBadArgument);
+    a.scalarInputCount = 2; a.scalarInput[0] = 1; a.scalarInput[1] = 0;
+    assert(bb_appender_dispatch(16, &a) == kIOReturnSuccess && bb_appender.pdp_blocked_mask == 0);
+    a = IOExternalMethodArguments{};
+    a.scalarInputCount = 1; a.scalarInput[0] = 1; a.scalarOutputCount = 1; a.scalarOutput[0] = 9;
+    assert(bb_appender_dispatch(17, &a) == kIOReturnSuccess && a.scalarOutput[0] == 0);
+    a.scalarInput[0] = 0;
+    assert(bb_appender_dispatch(3, &a) == kIOReturnSuccess && !bb_appender.enabled && a.scalarOutput[0] == 0);
+    a = IOExternalMethodArguments{};
+    assert(bb_appender_dispatch(20, &a) == kIOReturnSuccess && !bb_appender.filter_cb_set);
+    a.asyncWakePort = 0x1234; a.asyncReference = refs; a.asyncReferenceCount = 2;
+    assert(bb_appender_dispatch(20, &a) == kIOReturnSuccess && bb_appender.filter_cb_set);
+    assert(bb_appender.filter_cb_ref[0] == 11 && bb_appender.filter_cb_ref[1] == 22 && bb_appender.filter_cb_ref[2] == 0);
+    assert(bb_appender_dispatch(21, &a) == kIOReturnUnsupported);
+    assert(bb_appender_dispatch(999, &a) == kIOReturnUnsupported);
+    return 0;
+}
+'''
+
+with tempfile.TemporaryDirectory() as tmp:
+    source = Path(tmp) / "appender_test.cpp"
+    exe = source.with_suffix("")
+    source.write_text(APPENDER_HARNESS)
+    subprocess.run(["clang++", "-std=c++17", "-Wall", "-Wextra", "-Werror",
+                    "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+                    str(source), "-o", str(exe)], check=True)
+    result = subprocess.run([str(exe)], capture_output=True, text=True, timeout=20)
+    if result.returncode:
+        print(result.stderr, end="")
+        result.check_returncode()
+    print("PASS: AppleIPAppender 21-selector dispatch (extracted, stub-compiled)")

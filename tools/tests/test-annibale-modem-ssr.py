@@ -159,6 +159,8 @@ tz_tests = r'''
     bool term = false;
     const uint64_t waitq_ok[] = { (uint64_t)(int64_t)-3145800, (uint64_t)(int64_t)-3145800, 0 };
     assert(tz_call(waitq_ok, 3, true, &term) == 0 && term && tz_raw_calls == 3);
+    const uint64_t waitq_zext[] = { 0x00000000ffcfffb8ULL, 0 };
+    assert(tz_call(waitq_zext, 2, true, &term) == 0 && term && tz_raw_calls == 2);
     const uint64_t two[] = { 2 };
     assert(tz_call(two, 1, true, &term) == 2 && !term && tz_raw_calls == 1);
     const uint64_t unk[] = { (uint64_t)(int64_t)-100 };
@@ -290,8 +292,10 @@ static struct {{ bool queried; }} qmi_slots[SLOT_COUNT];
 static bool loc_rev_done, loc_reg_sent, loc_reg_ok, loc_min_retried, loc_probe_started, loc_probe_stopped;
 static uint16_t dms_pending_txn;
 static uint8_t dms_retry_count;
-static uint32_t dms_retry_at_tick, wds_pkt_handle, modem_wds_manual_arg, modem_no_wds_arg, modem_bb_arg;
-static bool wds_data_wanted;
+static uint32_t dms_retry_at_tick, modem_wds_manual_arg, modem_no_wds_arg, modem_bb_arg;
+#define MODEM_WDS_PDP_COUNT 4u
+struct modem_wds_pdp {{ uint32_t pkt_handle; bool wanted; bool queried; bool bound; bool failed; }};
+static struct modem_wds_pdp wds_pdp[MODEM_WDS_PDP_COUNT];
 static void modem_wds_diag_dms_mode(bool online) {{ assert(!online && modem_lock); }}
 static void modem_wds_diag_cancel(const char *status) {{ (void)status; assert(modem_lock); }}
 static bool modem_wds_route_clear(void) {{ assert(modem_lock); return false; }}
@@ -303,6 +307,7 @@ static void modem_uim_events_reset(void) {{ assert(modem_lock == 1); }}
 static bool modem_nas_trace_enabled(void) {{ return false; }}
 static void modem_nas_trace_ssr(void) {{ assert(0); }}
 static uint16_t wds_pending_txn;
+static uint8_t wds_pending_mux;
 {wds_refresh_decl}
 static struct {{
     uint32_t state, sim_state, reg_state, signal_bars, call_state;
@@ -357,6 +362,7 @@ static struct bbq_result get_nas_client(void) {{
     return r;
 }}
 
+static void annibale_ipa_modem_stop(void) {{}}
 static void annibale_bb_modem_reset(void) {{
     uint8_t sync[32];
     uint32_t size = bbq_restart(&bridge, sync, sizeof(sync));
@@ -395,6 +401,8 @@ static void modem_bringup_sequence(void) {{
 {read_slave}
 {glink_tick}
 static uint32_t modem_boot_arg = 3;
+static bool ipa_return_safe = true;
+static bool annibale_ipa_return_safe(void) {{ return ipa_return_safe; }}
 static void smp2p_mpss_set_stop(void) {{ ev("smp2p stop"); }}
 {pas_stop}
 static uint16_t modem_uim_config_txn;
@@ -503,7 +511,7 @@ int main(void) {{
     assert(previous_nas.slot >= 0);
     for (unsigned i = 0; i < SLOT_COUNT; i++) qmi_slots[i].queried = true;
     loc_rev_done = loc_reg_sent = loc_reg_ok = loc_probe_started = loc_probe_stopped = true;
-    dms_retry_count = 3; wds_pkt_handle = 9; wds_pending_txn = 13; nas_serving_txn = 14;
+    dms_retry_count = 3; wds_pdp[0].pkt_handle = 9; wds_pending_txn = 13; nas_serving_txn = 14;
     wds_refresh = WDS_REFRESH_NAS;
     modem_status.state = MODEM_STATE_REGISTERED; modem_status.reg_state = 1;
     modem_status.signal_bars = 3; modem_status.rsrp_dbm = -90;
@@ -533,7 +541,7 @@ int main(void) {{
     for (unsigned i = 0; i < SLOT_COUNT; i++) assert(!qmi_slots[i].queried);
     assert(!loc_rev_done && !loc_reg_sent && !loc_reg_ok && !loc_probe_started && !loc_probe_stopped);
     assert(nas_serving_txn == 0 && modem_status.reg_state == 0 && !modem_status.mcc && !modem_status.mnc);
-    assert(dms_retry_count == 0 && wds_pkt_handle == 0 && wds_pending_txn == 0 && !rmtfs_callers[1].open && !rmtfs_callers[2].open);
+    assert(dms_retry_count == 0 && wds_pdp[0].pkt_handle == 0 && wds_pending_txn == 0 && !rmtfs_callers[1].open && !rmtfs_callers[2].open);
     assert(wds_refresh == WDS_REFRESH_NONE);
     assert(modem_status.state == MODEM_STATE_OFF && modem_status.signal_bars == 0 && modem_status.rsrp_dbm == -140);
     assert(strcmp(modem_status.rat, "None") == 0 && modem_status.operator_name[0] == 0 && sysctl_syncs > 0);
@@ -620,6 +628,19 @@ int main(void) {{
     modem_ssr_tick(&sv);
     assert(find_ev("bringup") < 0 && mpss_offline && strstr(last_log, "left off: stop requested"));
 
+    /* Active IPA 5.5 hardware prevents MPSS SSR restart after clean PAS shutdown and resource release. */
+    running_state();
+    ipa_return_safe = false;
+    mock_tcsr_lock = MPSS_SMEM_HWLOCK_OWNER;
+    mpss_crashed = true;
+    modem_ssr_tick(&sv);
+    assert(find_ev("PAS_SHUTDOWN 4") >= 0 && find_ev("PAS_SHUTDOWN 38") > find_ev("PAS_SHUTDOWN 4"));
+    assert(find_ev("aoss off") >= 0 && find_ev("arc cx.lvl 0") >= 0 && find_ev("lock<-0") >= 0);
+    assert(find_ev("bringup") < 0 && mpss_offline && !mpss_pas_fw_authed && !mpss_pas_dtb_authed);
+    assert(mpss_proxy_held == 0 && mock_tcsr_lock == 0);
+    assert(strstr(last_log, "left off: IPA active") != NULL);
+    ipa_return_safe = true;
+
     /* 8. A restart whose image does not start gives the start's votes back and stays off. */
     running_state();
     bringup_starts = false;
@@ -633,11 +654,11 @@ int main(void) {{
     assert(mpss_offline && mpss_proxy_held == 0 && strstr(last_log, "did not start the image; left off"));
 
     modem_wds_manual_arg = 1;
-    wds_data_wanted = true;
-    wds_pkt_handle = 42;
+    wds_pdp[0].wanted = true;
+    wds_pdp[0].pkt_handle = 42;
     wds_refresh = WDS_REFRESH_NONE;
     modem_ssr_forget_clients();
-    assert(!wds_data_wanted && !wds_pkt_handle && wds_refresh == WDS_REFRESH_UIM);
+    assert(!wds_pdp[0].wanted && !wds_pdp[0].pkt_handle && wds_refresh == WDS_REFRESH_UIM);
 
     running_state();
     assert(get_nas_client().slot >= 0);

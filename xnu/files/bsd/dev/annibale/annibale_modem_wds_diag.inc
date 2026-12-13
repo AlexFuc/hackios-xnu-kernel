@@ -89,8 +89,13 @@ static enum wds_diag_phase
 modem_wds_diag_current(void)
 {
 	const struct qmi_svc_slot *wds = &qmi_slots[SLOT_WDS];
-	if (!wds->online || wds->node != QRTR_NODE_MPSS || modem_wds_diag.data_started ||
-	    wds_data_wanted || wds_pkt_handle != 0 || wds_pending_txn != 0) {
+	bool any_active = wds_pending_txn != 0;
+	unsigned i;
+
+	for (i = 0; i < MODEM_WDS_PDP_COUNT; i++) {
+		any_active |= wds_pdp[i].wanted || wds_pdp[i].pkt_handle != 0;
+	}
+	if (!wds->online || wds->node != QRTR_NODE_MPSS || modem_wds_diag.data_started || any_active) {
 		return WDS_DIAG_IDLE;
 	}
 	if (nas_trace.ready != 0 && nas_trace.ready == modem_wds_diag.registered_ready &&

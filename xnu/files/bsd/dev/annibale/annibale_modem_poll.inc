@@ -191,20 +191,25 @@ modem_wds_refresh_uim(void)
 		return;
 	}
 
-	/* The WDS endpoint still owns its handle. Reconfirm registration before using it. */
+	/* The WDS endpoint still owns its handles. Reconfirm registration before using them. */
 	wds_refresh = WDS_REFRESH_UIM;
 	if (modem_wds_manual_arg == 1) {
+		unsigned i;
+
 		modem_wds_route_clear();
 		modem_wds_clear_ipv4();
-		wds_data_wanted = false;
-		qmi_slots[SLOT_WDS].queried = false;
+		for (i = 0; i < MODEM_WDS_PDP_COUNT; i++) {
+			wds_pdp[i].wanted = false;
+			wds_pdp[i].queried = false;
+			wds_pdp[i].failed = false;
+		}
 	}
 	nas_serving_txn = 0;
 	qmi_slots[SLOT_NAS].queried = false;
 	if (wds_pending_txn != 0 && wds_pending_message == QMI_WDS_GET_RUNTIME_SETTINGS) {
+		wds_pdp[wds_pending_mux].queried = false;
 		wds_pending_txn = 0;
 		wds_pending_deadline = 0;
-		qmi_slots[SLOT_WDS].queried = false;
 	}
 }
 
@@ -306,6 +311,7 @@ modem_wds_receive(uint8_t flags, uint16_t txn, uint16_t message, const uint8_t *
 			return 0;
 		}
 	}
+	wds_last_rx_mux = wds_pending_mux;
 	wds_pending_txn = 0;
 	wds_pending_deadline = 0;
 	if (modem_wds_manual_arg == 1 && message == QMI_WDS_STOP_NET_IF) {
@@ -318,23 +324,35 @@ modem_wds_receive(uint8_t flags, uint16_t txn, uint16_t message, const uint8_t *
 		}
 	}
 	if (result != 0) {
-		if (message == QMI_WDS_START_NET_IF &&
-		    (modem_wds_route_clear() || modem_wds_manual_arg == 1)) {
-			/* A rejected manual Start needs a new explicit request. */
-			wds_data_wanted = false;
+		if (message == QMI_WDS_START_NET_IF) {
+			wds_pdp[wds_last_rx_mux].failed = true;
+			if (modem_wds_route_clear() || modem_wds_manual_arg == 1) {
+				/* A rejected manual Start needs a new explicit request. */
+				wds_pdp[wds_last_rx_mux].wanted = false;
+			}
+		}
+		if (message == QMI_WDS_BIND_MUX_DATA_PORT) {
+			wds_pdp[wds_last_rx_mux].failed = true;
 		}
 		return 0;
 	}
 	if (message == QMI_WDS_STOP_NET_IF) {
-		wds_pkt_handle = 0;
-		qmi_slots[SLOT_WDS].queried = false;
+		wds_pdp[wds_last_rx_mux].pkt_handle = 0;
+		wds_pdp[wds_last_rx_mux].bound = false;
+		wds_pdp[wds_last_rx_mux].queried = false;
 		return message;
 	}
-	if (message == QMI_WDS_GET_RUNTIME_SETTINGS) {
-		return wds_data_wanted ? message : 0;
+	if (message == QMI_WDS_BIND_MUX_DATA_PORT) {
+		wds_pdp[wds_last_rx_mux].bound = true;
+		wds_pdp[wds_last_rx_mux].queried = false;
+		return 0;
 	}
-	wds_pkt_handle = handle;
-	qmi_slots[SLOT_WDS].queried = false;
+	if (message == QMI_WDS_GET_RUNTIME_SETTINGS) {
+		return wds_pdp[wds_last_rx_mux].wanted ? message : 0;
+	}
+	wds_pdp[wds_last_rx_mux].pkt_handle = handle;
+	wds_pdp[wds_last_rx_mux].queried = false;
+	wds_pdp[wds_last_rx_mux].failed = false;
 	return 0;
 }
 
@@ -342,18 +360,18 @@ static void
 modem_wds_poll(void)
 {
 	static const uint8_t start_tlvs[] = { 0x19, 0x01, 0x00, 0x04 };
-	static const uint8_t rt_tlvs[] = { 0x10, 0x04, 0x00, 0x10, 0x23, 0x00, 0x00 };
+	static const uint8_t rt_mask_tlv[] = { 0x10, 0x04, 0x00, 0x10, 0x23, 0x00, 0x00 };
 	struct qmi_svc_slot *slot = &qmi_slots[SLOT_WDS];
-	uint16_t message;
-	int error;
+	unsigned idx;
 
 	/* The standalone WDS client stays silent in the boot-selected diagnostic. */
 	if (modem_no_wds_arg == 1) {
 		return;
 	}
-	if (wds_pending_txn != 0 && wds_pending_message == QMI_WDS_GET_RUNTIME_SETTINGS && !wds_data_wanted) {
+	if (wds_pending_txn != 0 && wds_pending_message == QMI_WDS_GET_RUNTIME_SETTINGS &&
+	    !wds_pdp[wds_pending_mux].wanted) {
+		wds_pdp[wds_pending_mux].queried = false;
 		wds_pending_txn = 0;
-		slot->queried = false;
 	}
 	if (wds_pending_txn != 0) {
 		if (wds_pending_deadline != 0 && mach_absolute_time() >= wds_pending_deadline) {
@@ -361,38 +379,80 @@ modem_wds_poll(void)
 			    wds_pending_message, wds_pending_txn, slot->node, slot->port);
 			wds_pending_deadline = 0;
 			if (wds_pending_message == QMI_WDS_GET_RUNTIME_SETTINGS) {
+				wds_pdp[wds_pending_mux].queried = true;
 				wds_pending_txn = 0;
-				slot->queried = true;
 			}
 		}
 		return;
 	}
-	if (!slot->online || slot->queried) {
+	if (!slot->online) {
 		return;
 	}
-	if (!wds_data_wanted) {
-		uint8_t stop_tlv[7] = { 0x01, 0x04, 0x00 };
+	for (idx = 0; idx < MODEM_WDS_PDP_COUNT; idx++) {
+		struct modem_wds_pdp *pdp = &wds_pdp[idx];
+		uint16_t message = 0;
+		const uint8_t *tlvs = NULL;
+		uint16_t tlv_len = 0;
+		uint8_t buf[16];
+		int error;
 
-		if (wds_pkt_handle == 0) {
-			return;
+		if (!pdp->wanted) {
+			if (pdp->pkt_handle == 0 || pdp->queried) {
+				continue;
+			}
+			buf[0] = 0x01; buf[1] = 0x04; buf[2] = 0x00;
+			memcpy(buf + 3, &pdp->pkt_handle, sizeof(pdp->pkt_handle));
+			message = QMI_WDS_STOP_NET_IF;
+			tlvs = buf;
+			tlv_len = 7;
+		} else if (wds_refresh != WDS_REFRESH_NONE || modem_status.reg_state != 1 || pdp->queried) {
+			continue;
+		} else if (pdp->pkt_handle == 0) {
+			if (pdp->profile == 0) {
+				tlvs = start_tlvs;
+				tlv_len = sizeof(start_tlvs);
+			} else {
+				buf[0] = 0x31; buf[1] = 0x01; buf[2] = 0x00; buf[3] = pdp->profile;
+				memcpy(buf + 4, start_tlvs, sizeof(start_tlvs));
+				tlvs = buf;
+				tlv_len = (uint16_t)(4 + sizeof(start_tlvs));
+			}
+			message = QMI_WDS_START_NET_IF;
+		} else if (idx > 0 && !pdp->bound) {
+			/* BindMuxDataPort: embedded endpoint (type 4, iface 1) to this mux. */
+			static const uint8_t ep_tlv[] = { 0x10, 0x08, 0x00,
+			    0x04, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00 };
+
+			memcpy(buf, ep_tlv, sizeof(ep_tlv));
+			buf[sizeof(ep_tlv)] = 0x11;
+			buf[sizeof(ep_tlv) + 1] = 0x01;
+			buf[sizeof(ep_tlv) + 2] = 0x00;
+			buf[sizeof(ep_tlv) + 3] = (uint8_t)(idx + 1);
+			tlvs = buf;
+			tlv_len = (uint16_t)(sizeof(ep_tlv) + 4);
+			message = QMI_WDS_BIND_MUX_DATA_PORT;
+		} else {
+			if (idx == 0) {
+				tlvs = rt_mask_tlv;
+				tlv_len = sizeof(rt_mask_tlv);
+			} else {
+				buf[0] = 0x01; buf[1] = 0x04; buf[2] = 0x00;
+				memcpy(buf + 3, &pdp->pkt_handle, sizeof(pdp->pkt_handle));
+				memcpy(buf + 7, rt_mask_tlv, sizeof(rt_mask_tlv));
+				tlvs = buf;
+				tlv_len = (uint16_t)(7 + sizeof(rt_mask_tlv));
+			}
+			message = QMI_WDS_GET_RUNTIME_SETTINGS;
 		}
-		memcpy(stop_tlv + 3, &wds_pkt_handle, sizeof(wds_pkt_handle));
-		message = QMI_WDS_STOP_NET_IF;
-		error = modem_qmi_send(SLOT_WDS, message, stop_tlv, sizeof(stop_tlv));
-	} else if (wds_refresh != WDS_REFRESH_NONE || modem_status.reg_state != 1) {
-		return;
-	} else if (wds_pkt_handle == 0) {
-		message = QMI_WDS_START_NET_IF;
-		error = modem_qmi_send(SLOT_WDS, message, start_tlvs, sizeof(start_tlvs));
-	} else {
-		message = QMI_WDS_GET_RUNTIME_SETTINGS;
-		error = modem_qmi_send(SLOT_WDS, message, rt_tlvs, sizeof(rt_tlvs));
-	}
-	if (error == 0) {
-		slot->queried = true;
-		wds_pending_message = message;
-		wds_pending_txn = slot->next_txn;
-		clock_interval_to_deadline(WDS_RESPONSE_SECONDS, NSEC_PER_SEC, &wds_pending_deadline);
+		error = modem_qmi_send(SLOT_WDS, message, tlvs, tlv_len);
+		if (error == 0) {
+			pdp->queried = true;
+			wds_pending_mux = (uint8_t)idx;
+			wds_pending_message = message;
+			wds_pending_txn = slot->next_txn;
+			clock_interval_to_deadline(WDS_RESPONSE_SECONDS, NSEC_PER_SEC, &wds_pending_deadline);
+		}
+		break;
 	}
 }
 
@@ -441,6 +501,7 @@ loc:
 	}
 }
 
+/* Explicit start/stop control for pdp_ip0 only (sysctl and the diagnostic test route). */
 static int
 modem_wds_request(bool wanted)
 {
@@ -454,15 +515,16 @@ modem_wds_request(bool wanted)
 		    !qmi_slots[SLOT_NAS].online || qmi_slots[SLOT_NAS].node != QRTR_NODE_MPSS) {
 			return EAGAIN;
 		}
-		if (!wds_data_wanted && (wds_pkt_handle != 0 || wds_pending_txn != 0)) {
+		if (!wds_pdp[0].wanted && (wds_pdp[0].pkt_handle != 0 || wds_pending_txn != 0)) {
 			return EBUSY;
 		}
 	}
 	if (!wanted) {
 		modem_wds_route_clear();
 	}
-	wds_data_wanted = wanted;
-	qmi_slots[SLOT_WDS].queried = false;
+	wds_pdp[0].wanted = wanted;
+	wds_pdp[0].queried = false;
+	wds_pdp[0].failed = false;
 	modem_qmi_poll_services();
 	return 0;
 }

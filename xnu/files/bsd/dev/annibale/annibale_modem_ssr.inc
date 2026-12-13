@@ -34,6 +34,7 @@ mpss_qrtr_stop(void)
 		MPSS_QRTR_TYPE_BYE,
 	};
 
+	annibale_ipa_modem_stop();
 	annibale_qrtr_input(bye, sizeof(bye));
 	annibale_qrtr_attach_node(QRTR_NODE_MPSS, NULL);
 	annibale_bb_modem_reset();
@@ -65,11 +66,17 @@ modem_ssr_forget_clients(void)
 	dms_pending_txn = 0;
 	modem_loc_diag.dms_mode = UINT8_MAX;
 	modem_wds_route_clear();
-	wds_pkt_handle = 0;
+	for (unsigned i = 0; i < MODEM_WDS_PDP_COUNT; i++) {
+		wds_pdp[i].pkt_handle = 0;
+		wds_pdp[i].queried = wds_pdp[i].bound = wds_pdp[i].failed = false;
+	}
 	wds_pending_txn = 0;
+	wds_pending_mux = 0;
 	wds_refresh = WDS_REFRESH_NONE;
 	if (modem_wds_manual_arg == 1 && modem_no_wds_arg != 1 && modem_bb_arg == 0) {
-		wds_data_wanted = false;
+		for (unsigned i = 0; i < MODEM_WDS_PDP_COUNT; i++) {
+			wds_pdp[i].wanted = false;
+		}
 		wds_refresh = WDS_REFRESH_UIM;
 	}
 	modem_status.state = MODEM_STATE_OFF;
@@ -154,6 +161,11 @@ modem_ssr_handle_crash(void)
 		outcome = "left off: PAS_SHUTDOWN failed";
 	} else if (mpss_stopping) {
 		outcome = "left off: stop requested";
+	} else if (!annibale_ipa_return_safe()) {
+		/* Restarting MPSS while IPA 5.5 hardware is active requires halting Q6 EE GSI channels
+		 * (stock ipam.ko ipa3_q6_post_shutdown_cleanup / ipa3_halt_q6_gsi_channels); otherwise a
+		 * second modem_bringup_sequence() triggers a SoC HARD_RESET. */
+		outcome = "left off: IPA active";
 	} else if (mpss_restart_count >= MPSS_SSR_MAX_RESTARTS) {
 		outcome = "left off: restart limit reached";
 	} else {

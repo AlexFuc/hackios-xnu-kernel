@@ -15,13 +15,13 @@ HARNESS = r'''
 #include "annibale_ipa_ep.inc"
 
 static uint32_t regs[0x2000 / 4];
-static uint32_t wr_off[16]; static uint32_t wr_val[16]; static unsigned wr_n;
+static uint32_t wr_off[32]; static uint32_t wr_val[32]; static unsigned wr_n;
 static uint32_t op_rd(uint32_t off) { assert(off % 4 == 0 && off < sizeof(regs)); return regs[off / 4]; }
 static void op_wr(uint32_t off, uint32_t v)
 {
     assert(off % 4 == 0 && off < sizeof(regs));
     regs[off / 4] = v;
-    if (wr_n < 16) { wr_off[wr_n] = off; wr_val[wr_n] = v; }
+    if (wr_n < 32) { wr_off[wr_n] = off; wr_val[wr_n] = v; }
     wr_n++;
 }
 static const struct ipa_ep_ops ops = { op_rd, op_wr };
@@ -30,8 +30,9 @@ __DEVICE_SETUP__
 
 static void test_mode_pack(void)
 {
-    assert(ipa_ep_mode_val(2, 24) == 0x182u);          /* mode 2, dst 24<<4 */
-    assert(ipa_ep_mode_val(7, 0xff) == (0x7u | 0xff0u)); /* fields saturate at their masks */
+    assert(IPA_EP_MODE_DMA == 3u && IPA_EP_MODE_BASIC == 0u);
+    assert(ipa_ep_mode_val(IPA_EP_MODE_DMA, 17) == 0x113u); /* mode 3 (DMA), dst 17<<4 */
+    assert(ipa_ep_mode_val(7, 0xff) == (0x7u | 0xff0u));    /* fields saturate at their masks */
     assert(ipa_ep_mode_val(0, 0) == 0);
 }
 static void test_hdr_pack(void)
@@ -139,6 +140,74 @@ static void test_wan_setup_requires_enabled_pair(void)
     assert(ipa_data_ep_setup() == 0 && wr_n == 16);
     assert(regs[IPA_EP_CTRL(2) / 4] == 0 && regs[IPA_EP_CTRL(24) / 4] == 0);
 }
+static int find_wr(uint32_t off)
+{ for (unsigned i = 0; i < wr_n && i < 32; i++) if (wr_off[i] == off) return (int)i; return -1; }
+static void test_wan_cfg_builder_and_hold(void)
+{
+    struct ipa_ep_cfg cfgs[2];
+    assert(ipa_ep_build_wan_cfgs(NULL, 4, 4, false, 0, 0) == EINVAL);
+    assert(ipa_ep_build_wan_cfgs(cfgs, 6, 4, false, 0, 0) == EINVAL);
+    assert(ipa_ep_build_wan_cfgs(cfgs, 4, 12, false, 0, 0) == EINVAL);
+
+    /* Default 4B QMAP v1 format: APPS_WAN_PROD SEQ=0x4 + STATUS=0x22d (Q6_WAN_CONS + suppress), APPS_WAN_CONS PROD_CFG=1 (DL) + STATUS=1 + HOLB=0. */
+    assert(ipa_ep_build_wan_cfgs(cfgs, 4, 4, false, 0, 0) == 0);
+    memset(regs, 0, sizeof(regs)); wr_n = 0;
+    annibale_ipa_ep_set_ops(&ops, cfgs, 2);
+    assert(ipa_data_ep_setup() == 0);
+    assert(regs[IPA_EP_SEQ(IPA_EP_WAN_TX) / 4] == IPA_EP_SEQ_2ND_PKT_NO_DEC_UCP);
+    assert(regs[IPA_EP_STATUS(IPA_EP_WAN_TX) / 4] == 0x22du);
+    assert(regs[IPA_EP_PROD_CFG(IPA_EP_WAN_RX) / 4] == IPA_EP_PROD_CFG_TX_SEL_DL);
+    assert(regs[IPA_EP_STATUS(IPA_EP_WAN_RX) / 4] == IPA_EP_STATUS_EN_BMSK);
+    assert(regs[IPA_EP_RSRC_GRP(IPA_EP_WAN_TX) / 4] == 0u);
+    assert(regs[IPA_EP_RSRC_GRP(IPA_EP_WAN_RX) / 4] == 1u);
+    assert(find_wr(IPA_EP_RSRC_GRP(IPA_EP_WAN_TX)) >= 0);
+    assert(find_wr(IPA_EP_RSRC_GRP(IPA_EP_WAN_RX)) >= 0);
+    assert(regs[IPA_EP_HOL_BLOCK_EN(IPA_EP_WAN_RX) / 4] == 0u);
+    assert(regs[IPA_EP_HDR_METADATA_MASK(IPA_EP_WAN_RX) / 4] == 0xff000000u);
+    /* Producer/consumer split: producer pipe 2 skips METADATA_MASK; consumer pipe 24 skips MODE & METADATA. */
+    assert(find_wr(IPA_EP_MODE(IPA_EP_WAN_TX)) >= 0);
+    assert(find_wr(IPA_EP_HDR_METADATA_MASK(IPA_EP_WAN_TX)) == -1);
+    assert(find_wr(IPA_EP_MODE(IPA_EP_WAN_RX)) == -1);
+    assert(find_wr(IPA_EP_HDR_METADATA(IPA_EP_WAN_RX)) == -1);
+    assert(regs[IPA_EP_CTRL(IPA_EP_WAN_TX) / 4] == 0u && regs[IPA_EP_CTRL(IPA_EP_WAN_RX) / 4] == 0u);
+
+    /* Producer pipe 14 (APPS_CMD_PROD < IPA_EP_CONS_MIN=16): programs MODE=3 (DMA) & RSRC_GRP=0, skips METADATA_MASK. */
+    memset(regs, 0, sizeof(regs)); wr_n = 0;
+    struct ipa_ep_cfg cmd = {
+        .ep = IPA_EP_CMD_TX, .mode = IPA_EP_MODE_DMA, .dst_pipe = IPA_EP_LAN_RX,
+        .rsrc_grp = 0u, .rsrc_grp_valid = true,
+        .status_valid = true, .status_en = false, .enable = true,
+    };
+    assert(ipa_ep_apply(&ops, &cmd) == 0);
+    assert(find_wr(IPA_EP_MODE(IPA_EP_CMD_TX)) >= 0);
+    assert(regs[IPA_EP_MODE(IPA_EP_CMD_TX) / 4] == 0x113u);
+    assert(find_wr(IPA_EP_RSRC_GRP(IPA_EP_CMD_TX)) >= 0);
+    assert(regs[IPA_EP_RSRC_GRP(IPA_EP_CMD_TX) / 4] == 0u);
+    assert(find_wr(IPA_EP_HDR_METADATA_MASK(IPA_EP_CMD_TX)) == -1);
+
+    /* 8B QMAP v5 checksum + aggregation configuration. */
+    assert(ipa_ep_build_wan_cfgs(cfgs, 8, 8, true, 16, 10) == 0);
+    assert(cfgs[0].cs_offload_en == IPA_EP_CS_OFFLOAD_UL && cfgs[0].aggr.aggr_en == IPA_EP_AGGR_DEAGGR);
+    assert(cfgs[1].cs_offload_en == IPA_EP_CS_OFFLOAD_DL_QMAP && cfgs[1].aggr.aggr_en == IPA_EP_AGGR_ENABLE);
+    assert(cfgs[1].status_en && cfgs[0].status_en && cfgs[0].status_pkt_suppress && cfgs[0].status_ep == IPA_EP_Q6_WAN_CONS);
+
+    /* Consumer teardown enables immediate HOLB drop before GSI channel STOP; producer is untouched. */
+    wr_n = 0;
+    ipa_ep_holb_drop(&ops, IPA_EP_WAN_TX);
+    assert(wr_n == 0);
+    regs[IPA_EP_HOL_BLOCK_TIMER(IPA_EP_WAN_RX) / 4] = 0x1234u;
+    ipa_ep_holb_drop(&ops, IPA_EP_WAN_RX);
+    assert(wr_n == 4 && wr_off[0] == IPA_EP_HOL_BLOCK_EN(IPA_EP_WAN_RX) && wr_val[0] == 0u);
+    assert(wr_off[1] == IPA_EP_HOL_BLOCK_TIMER(IPA_EP_WAN_RX) && wr_val[1] == 0u);
+    assert(wr_off[2] == IPA_EP_HOL_BLOCK_EN(IPA_EP_WAN_RX) && wr_val[2] == 1u);
+    assert(wr_off[3] == IPA_EP_HOL_BLOCK_EN(IPA_EP_WAN_RX) && wr_val[3] == 1u);
+
+    /* Hold puts both WAN endpoints back into ENDP_DELAY=1 after GSI stop completes. */
+    ipa_ep_hold(&ops, IPA_EP_WAN_TX);
+    ipa_ep_hold(&ops, IPA_EP_WAN_RX);
+    assert(regs[IPA_EP_CTRL(IPA_EP_WAN_TX) / 4] == IPA_EP_CTRL_DELAY_BMSK);
+    assert(regs[IPA_EP_CTRL(IPA_EP_WAN_RX) / 4] == IPA_EP_CTRL_DELAY_BMSK);
+}
 int main(void)
 {
     test_mode_pack();
@@ -150,7 +219,8 @@ int main(void)
     test_bad_args();
     test_wan_offsets();
     test_wan_setup_requires_enabled_pair();
-    printf("PASS: IPA 5.5 endpoint init register packing, configure-then-enable apply and validation\n");
+    test_wan_cfg_builder_and_hold();
+    printf("PASS: IPA 5.5 endpoint init packing, WAN v1/v5 builder, status/HOLB and hold validation\n");
     return 0;
 }
 '''

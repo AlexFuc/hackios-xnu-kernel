@@ -34,7 +34,7 @@ assert '#define QCOM_VMID_HLOS          3u' in ipa_src
 assert '#define QCOM_PERM_RW            6u' in ipa_src
 assert '#define IPA_TZ_HDR_SLOTS        3u' in ipa_src
 assert 'x0 = 1ULL;' in ipa_src and 'x5 = a3;' in ipa_src
-assert '(int64_t)rx0 == -12' in ipa_src
+assert 'sr0 == -12' in ipa_src
 assert '(int64_t)rx0 == -12' in adsp_fw_src
 assert 'kmem_alloc_contig(' in ipa_src
 assert '#define MPSS_DSM1_MEM_PHYS              0x84a00000ULL' in modem_src
@@ -481,10 +481,17 @@ static int64_t host_tz_smc(uint64_t fn, uint64_t arginfo, uint64_t a0, uint64_t 
 {discovery_inc}
 
 static uint32_t modem_boot_arg, modem_bb_arg, modem_uim_extended_arg, modem_no_wds_arg, modem_enroll_arg;
+static bool ipa_power_started;
+static bool annibale_ipa_return_safe(void) {{ return !ipa_power_started; }}
+static void annibale_ipa_modem_stop(void) {{}}
 static uint32_t modem_nas_trace_arg, modem_pin_verify_arg, modem_uim_config_arg, modem_nas_system_info_arg, nas_subscription_arg;
 static uint32_t modem_nas_usage_arg;
 static uint32_t modem_wds_manual_arg, modem_loc_probe_arg, boot_manual, boot_bb, boot_no_wds = 1;
-static bool wds_data_wanted = true;
+#define MODEM_WDS_PDP_COUNT 4u
+struct modem_wds_pdp {{ uint32_t pkt_handle; bool wanted; bool queried; bool bound; bool failed; }};
+static struct modem_wds_pdp wds_pdp[MODEM_WDS_PDP_COUNT] = {{
+    [0] = {{ .wanted = true }}, [1] = {{ .wanted = true }}, [2] = {{ .wanted = true }}, [3] = {{ .wanted = true }},
+}};
 static bool bb_started;
 static void annibale_bb_start(void) {{ bb_started = true; }}
 static bool modem_inited, worker_started;
@@ -874,6 +881,9 @@ static void test_glink_mpss(void) {{
     assert(smc_count == 2 && strcmp(smc_seq[0], "SHUTDOWN:4") == 0 && strcmp(smc_seq[1], "SHUTDOWN:38") == 0);
     assert((smem_rd(smp_at + 36u) & 1u) != 0 && ipcc_rings >= 1);
     assert(annibale_modem_return_quiesce() && smc_count == 2); /* no-op once already stopped */
+    ipa_power_started = true;
+    assert(!annibale_modem_return_quiesce() && smc_count == 2);
+    ipa_power_started = false;
     assert(rx_alloc_failures == UINT32_MAX);
     rx_alloc_failures = 0;
 
@@ -1154,50 +1164,7 @@ static void test_modem_qmi_services(void) {{
         assert(call_st == 2u);
     }}
 
-    /* 6g. QMI_LOC GET_SUPPORTED_MSGS/FIELDS, INFORM_CLIENT_REV, REG_EVENTS fallback, & indications. */
-    {{
-        bool rev_done = false, reg_ok = false, retry_min = false;
-        static const uint8_t sup_msgs[24] = {{ 0x16, 0x00, 0x00, 0x00, 0x00, 0xc0, 0xff, 0xff }};
-        static const uint8_t sup_flds[4] = {{ 0x02, 0x01, 0x00, 0x00 }};
-        tp = 0; svc_tlv_put_result(tlvs, sizeof(tlvs), &tp, 0u, 0u);
-        svc_tlv_put(tlvs, sizeof(tlvs), &tp, 0x10u, sup_msgs, (uint16_t)sizeof(sup_msgs));
-        modem_loc_handle_rx(0x02u, 11u, 0x001eu, tlvs, (uint16_t)tp, &rev_done, &reg_ok, &retry_min);
-        assert(!rev_done);
-        tp = 0; svc_tlv_put_result(tlvs, sizeof(tlvs), &tp, 0u, 0u);
-        svc_tlv_put(tlvs, sizeof(tlvs), &tp, 0x10u, sup_flds, (uint16_t)sizeof(sup_flds));
-        modem_loc_handle_rx(0x02u, 12u, 0x001fu, tlvs, (uint16_t)tp, &rev_done, &reg_ok, &retry_min);
-        tp = 0; svc_tlv_put_result(tlvs, sizeof(tlvs), &tp, 0u, 0u);
-        modem_loc_handle_rx(0x02u, 13u, 0x0020u, tlvs, (uint16_t)tp, &rev_done, &reg_ok, &retry_min);
-        assert(rev_done && modem_loc_diag.loc_rev == 2u);
-        tp = 0; svc_tlv_put_u32(tlvs, sizeof(tlvs), &tp, 0x01u, 3u);
-        modem_loc_handle_rx(0x04u, 0u, 0x0020u, tlvs, (uint16_t)tp, &rev_done, &reg_ok, &retry_min);
-
-        tp = 0; svc_tlv_put_result(tlvs, sizeof(tlvs), &tp, 1u, 48u);
-        modem_loc_handle_rx(0x02u, 14u, 0x0021u, tlvs, (uint16_t)tp, &rev_done, &reg_ok, &retry_min);
-        assert(!reg_ok && retry_min);
-
-        retry_min = false;
-        tp = 0; svc_tlv_put_result(tlvs, sizeof(tlvs), &tp, 0u, 0u);
-        modem_loc_handle_rx(0x02u, 15u, 0x0021u, tlvs, (uint16_t)tp, &rev_done, &reg_ok, &retry_min);
-        assert(reg_ok && !retry_min);
-
-        tp = 0; svc_tlv_put_u32(tlvs, sizeof(tlvs), &tp, 0x01u, 0u);
-        svc_tlv_put_u8(tlvs, sizeof(tlvs), &tp, 0x02u, 1u);
-        svc_tlv_put_u64(tlvs, sizeof(tlvs), &tp, 0x10u, 0x4042c00000000000ULL);
-        svc_tlv_put_u64(tlvs, sizeof(tlvs), &tp, 0x11u, 0x405e000000000000ULL);
-        modem_loc_handle_rx(0x04u, 0u, 0x0024u, tlvs, (uint16_t)tp, NULL, &reg_ok, NULL);
-        tp = 0; svc_tlv_put_u8(tlvs, sizeof(tlvs), &tp, 0x10u, 6u);
-        modem_loc_handle_rx(0x04u, 0u, 0x0025u, tlvs, (uint16_t)tp, NULL, &reg_ok, NULL);
-        tp = 0; svc_tlv_put(tlvs, sizeof(tlvs), &tp, 0x01u, "$GPGGA,123456.00,3723.2475,N,12158.3416,W", 41u);
-        modem_loc_handle_rx(0x04u, 0u, 0x0026u, tlvs, (uint16_t)tp, NULL, &reg_ok, NULL);
-        tp = 0; svc_tlv_put_u32(tlvs, sizeof(tlvs), &tp, 0x01u, 1u);
-        modem_loc_handle_rx(0x04u, 0u, 0x002bu, tlvs, (uint16_t)tp, NULL, &reg_ok, NULL);
-        modem_loc_handle_rx(0x04u, 0u, 0x002cu, tlvs, (uint16_t)tp, NULL, &reg_ok, NULL);
-
-        char loc_st[128] = {{ 0 }};
-        modem_format_loc_status(loc_st, sizeof(loc_st), reg_ok, true);
-        assert(strcmp(loc_st, "dms_mode=3 dms_err=58 uim_card=1 uim_err=0 loc_reg=1 loc_fb=1 loc_err=0 loc_rev=3 loc_sv=6 loc_eng=1 loc_fix=1") == 0);
-    }}
+{Path(__file__).with_name("annibale-modem-loader-loc.fixture.c").read_text()}
 
     for (unsigned i = 0; i < RMTFS_PART_COUNT; i++) {{
         free(rmtfs_parts[i].shadow);

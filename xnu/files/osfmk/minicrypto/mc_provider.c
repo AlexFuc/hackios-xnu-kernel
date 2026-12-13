@@ -11,10 +11,11 @@
  *   - the small non-cryptographic generator the VM layer asks for
  *
  *   - AES in ECB, CBC and CTR modes (mc_aes.c; the TCP stack needs it at boot)
+ *   - DES and Triple DES (TDEA EDE) in ECB and CBC modes, plus weak-key /
+ *     odd-parity helpers (mc_des.inc; IPsec / IMS-AKA ESP 3DES-CBC)
  *
- * NOT provided (function pointers left NULL; using them will fault): AES-XTS,
- * AES-GCM, DES/3DES, ChaCha20-Poly1305, RSA. Encrypted volumes, IPsec and
- * signature checks need those; the boot path to a ramdisk shell does not.
+ * NOT provided (function pointers left NULL; callers must guard against NULL):
+ * AES-XTS, AES-GCM, ChaCha20-Poly1305, RSA.
  */
 #include <mach/mach_types.h>
 #include <kern/debug.h>
@@ -24,6 +25,7 @@
 #include <libkern/crypto/register_crypto.h>
 #include <libkern/crypto/rand.h>
 #include <corecrypto/cc_priv.h>
+#include <corecrypto/ccdes.h>
 #include <corecrypto/ccdigest.h>
 #include <corecrypto/ccdrbg.h>
 #include <corecrypto/cchmac.h>
@@ -35,6 +37,7 @@
 
 #include "minicrypto.h"
 #include "mc_ce_arm64.h"
+#include "mc_des.inc"
 
 #ifndef MIN
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
@@ -465,6 +468,17 @@ static struct crypto_functions mc_funcs = {
 	.ccaes_cbc_decrypt = &mc_aes_cbc_decrypt,
 	.ccaes_ctr_crypt = &mc_aes_ctr_crypt,
 
+	.ccdes_ecb_encrypt = &mc_des_ecb_encrypt,
+	.ccdes_ecb_decrypt = &mc_des_ecb_decrypt,
+	.ccdes_cbc_encrypt = &mc_des_cbc_encrypt,
+	.ccdes_cbc_decrypt = &mc_des_cbc_decrypt,
+	.cctdes_ecb_encrypt = &mc_des3_ecb_encrypt,
+	.cctdes_ecb_decrypt = &mc_des3_ecb_decrypt,
+	.cctdes_cbc_encrypt = &mc_des3_cbc_encrypt,
+	.cctdes_cbc_decrypt = &mc_des3_cbc_decrypt,
+	.ccdes_key_is_weak_fn = mc_des_key_is_weak,
+	.ccdes_key_set_odd_parity_fn = mc_des_key_set_odd_parity,
+
 	.ccrng_fn = mc_ccrng,
 
 	.random_generate_fn = mc_random_generate,
@@ -501,6 +515,9 @@ minicrypto_init(void)
 	if (failed == NULL) {
 		failed = mc_aes_selftest();
 	}
+	if (failed == NULL) {
+		failed = mc_des_selftest();
+	}
 	if (failed != NULL) {
 		panic("minicrypto: %s self-test failed", failed);
 	}
@@ -514,6 +531,6 @@ minicrypto_init(void)
 	printf("minicrypto: CE caps: AES=%d PMULL=%d SHA1=%d SHA256=%d SHA512=%d RNDR=%d\n",
 	    mc_ce_has_aes(), mc_ce_has_pmull(), mc_ce_has_sha1(),
 	    mc_ce_has_sha256(), mc_ce_has_sha512(), mc_ce_has_rndr());
-	printf("minicrypto: registered (ARMv8/v9 CE: AES, PMULL, SHA256, SHA512, RNDR; per-CPU PRNG pool)\n");
+	printf("minicrypto: registered (ARMv8/v9 CE: AES, PMULL, SHA256, SHA512, RNDR; DES/3DES ECB/CBC; per-CPU PRNG pool)\n");
 }
 STARTUP(EARLY_BOOT, STARTUP_RANK_FIRST, minicrypto_init);
