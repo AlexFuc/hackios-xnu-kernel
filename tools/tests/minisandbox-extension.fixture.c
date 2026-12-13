@@ -30,6 +30,7 @@ typedef uint64_t user_addr_t;
 #define VDIR 2
 #define VNODE_LOOKUP_NOFOLLOW 1
 #define VCHR 3
+#define SANDBOX_SYSCALL_CHECK 2
 #define SANDBOX_SYSCALL_CONTAINER_PATH 4
 #define SANDBOX_SYSCALL_SET_CONTAINER_PATH 66
 #define KAUTH_VNODE_READ_DATA 2
@@ -182,6 +183,7 @@ static int minisandbox_set_container_path(struct proc *p, user_addr_t arg) {
     assert(p && arg == 123); set_calls++; return EPERM;
 }
 static int minisandbox_container_path(user_addr_t arg) { assert(arg == 456); get_calls++; return EFAULT; }
+static int minisandbox_check(user_addr_t arg) { (void)arg; return 0; }
 
 /* MINI_SANDBOX_IMPLEMENTATION */
 

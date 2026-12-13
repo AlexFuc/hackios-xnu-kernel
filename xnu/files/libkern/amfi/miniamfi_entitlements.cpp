@@ -48,6 +48,7 @@ kern_return_t miniamfi_osent_object(const void *os_entitlements, const char *nam
 kern_return_t miniamfi_entitlement_boolean(struct proc *proc, const char *name);
 kern_return_t miniamfi_entitlement_string(struct proc *proc, const char *name, const char *value);
 kern_return_t miniamfi_entitlement_object(struct proc *proc, const char *name, void **object);
+bool miniamfi_entitlement_present(struct proc *proc, const char *name);
 }
 
 static OSDictionary *
@@ -489,4 +490,28 @@ miniamfi_entitlement_object(struct proc *proc, const char *name, void **object)
 		entitlements->release();
 	}
 	return result;
+}
+
+bool
+miniamfi_entitlement_present(struct proc *proc, const char *name)
+{
+	OSDictionary *entitlements = copy_entitlements(proc);
+	bool present = false;
+
+	if (entitlements != NULL && name != NULL) {
+		OSObject *value = entitlements->getObject(name);
+		if (const OSString *s = OSDynamicCast(OSString, value)) {
+			present = s->getLength() > 0;
+		} else if (const OSArray *a = OSDynamicCast(OSArray, value)) {
+			present = a->getCount() > 0;
+		} else if (const OSBoolean *b = OSDynamicCast(OSBoolean, value)) {
+			present = b->isTrue();
+		} else if (value != NULL) {
+			present = true;
+		}
+	}
+	if (entitlements != NULL) {
+		entitlements->release();
+	}
+	return present;
 }

@@ -64,6 +64,7 @@ static uint64_t find_server(void *ctx, uint32_t service, uint32_t *node, uint32_
     switch (service) {
     case 0x01: *node = 0; *port = 40; return 1;
     case 0x03: *node = 0; *port = 41; return nas_generation;
+    case 0x04: *node = 0; *port = 43; return 1;
     case 0x0b: *node = 0; *port = 42; return 1;
     default: return 0;
     }
@@ -313,6 +314,26 @@ int main(void) {
         reg[0] = BBQ_REQUEST; reg[5] = 14;
         assert(bbq_mux_keep_indications(0x03, reg, sizeof(reg)) == 0);
     }
+    /* QOS BIND_DATA_PORT (0x04/0x002b): append TLV 0x10 ep_id={4,1} when TLV 0x11 mux_id is sent alone */
+    {
+        struct bbq_bridge b;
+        bbq_init(&b, find_server, (void *)0);
+        struct client qos = open_client(&b, 0, BBQ_SERVICE_QOS);
+        uint8_t bind[BBQ_HDR + BBQ_SDU_HDR + 4] = {
+            1, 16, 0, 0, BBQ_SERVICE_QOS, qos.cid,
+            BBQ_REQUEST, 5, 0, 0x2b, 0, 4, 0,
+            0x11, 1, 0, 2,
+        };
+        struct bbq_result r = bbq_host(&b, 0, bind, sizeof(bind), out, sizeof(out));
+        assert(r.action == BBQ_FORWARD && r.rewritten == 1 && r.port == 43 && r.len == BBQ_SDU_HDR + 15u);
+        const uint8_t *sdu = out + BBQ_HDR;
+        assert(bbq_rd16(sdu + 3) == BBQ_QOS_BIND_DATA_PORT && bbq_rd16(sdu + 5) == 15u);
+        uint32_t vlen = 0;
+        const uint8_t *ep = bbq_tlv(sdu + BBQ_SDU_HDR, 15u, 0x10u, &vlen);
+        assert(ep != NULL && vlen == 8u && bbq_rd32(ep) == 4u && bbq_rd32(ep + 4) == 1u);
+        const uint8_t *mux = bbq_tlv(sdu + BBQ_SDU_HDR, 15u, 0x11u, &vlen);
+        assert(mux != NULL && vlen == 1u && mux[0] == 2u);
+    }
     puts("bb shared port core: PASS");
     return 0;
 }
@@ -428,7 +449,7 @@ extern "C" bool annibale_qmi_wds_parse_runtime(const uint8_t *tlvs, size_t len, 
     return true;
 }
 
-struct got_t { unsigned channel; uint8_t service, cid, type; uint16_t txn, message; };
+struct got_t { unsigned channel; uint8_t service, cid, type; uint16_t txn, message, err; };
 /* Every frame queued for the host on both QMUX channels, oldest first. */
 static unsigned drain(got_t *got) {
     unsigned n = 0;
@@ -440,7 +461,14 @@ static unsigned drain(got_t *got) {
             assert(f.len >= BBQ_HDR + BBQ_CTL_HDR && n < 128);
             got[n].channel = q; got[n].service = f.data[4]; got[n].cid = f.data[5]; got[n].type = f.data[6];
             got[n].txn = (uint16_t)(f.data[4] == 0 ? f.data[7] : bbq_rd16(f.data + 7));
-            got[n++].message = (uint16_t)(f.data[4] == 0 ? bbq_rd16(f.data + 8) : bbq_rd16(f.data + 9));
+            got[n].message = (uint16_t)(f.data[4] == 0 ? bbq_rd16(f.data + 8) : bbq_rd16(f.data + 9));
+            got[n].err = 0xffffu;
+            if (f.data[4] != 0 && f.data[6] == BBQ_RESPONSE && f.len >= BBQ_HDR + BBQ_SDU_HDR + 7u) {
+                uint32_t rlen = 0;
+                const uint8_t *rv = bbq_tlv(f.data + BBQ_HDR + BBQ_SDU_HDR, bbq_rd16(f.data + 11), 0x02u, &rlen);
+                if (rv && rlen == 4u) got[n].err = (uint16_t)bbq_rd16(rv + 2);
+            }
+            n++;
             IOFreeData(f.data, f.len);
         }
     }
@@ -882,6 +910,22 @@ int main() {
         assert(got[0].txn == 62 && got[0].message == BBQ_WDS_START_NETWORK);
         assert(lines("local Start failure") == 1);
         ipa_ready_stub = true;
+    }
+    /* Apple private AUDIO (0xe1) NotifyIpVersion (0x0038) returns QMI success locally */
+    {
+        drain(got);
+        uint8_t audio_open[32];
+        host(0, audio_open, get_client(audio_open, 0xe1));
+        assert(drain(got) == 1);
+        uint8_t audio_req[32];
+        uint32_t an = qmi_request(audio_req, 0xe1, 1, 77, 0x0038u);
+        host(0, audio_req, an);
+        assert(drain(got) == 1 && got[0].service == 0xe1 && got[0].txn == 77 &&
+               got[0].message == 0x0038u && got[0].err == 0u);
+        an = qmi_request(audio_req, 0xe1, 1, 78, 0x0099u);
+        host(0, audio_req, an);
+        assert(drain(got) == 1 && got[0].service == 0xe1 && got[0].txn == 78 &&
+               got[0].message == 0x0099u && got[0].err == BBQ_ERR_NOT_SUPPORTED);
     }
     puts("bb shared port worker path: PASS");
     return 0;

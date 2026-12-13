@@ -501,6 +501,14 @@ bb_private(uint32_t channel, const struct bbq_result &r, const uint8_t *sdu)
 	if (bb_bsp(channel, r, sdu)) {
 		return;
 	}
+	/* Apple private AUDIO (0xe1) NotifyIpVersion (0x0038): AVCRTPStackController treats non-zero as RTPManager::stackError. */
+	if (r.service == 0xe1u && r.message == 0x0038u) {
+		n = bbq_service_message(BBQ_RESPONSE, bbq_rd16(sdu + 1), r.message, r.service, r.cid, 0u, NULL, 0, bb_out, sizeof(bb_out));
+		if (n != 0) {
+			bb_push(channel, bb_out, n);
+		}
+		return;
+	}
 	bb_private_unsupported++;
 	for (uint32_t i = 0; i < bb_private_count && !seen; i++) {
 		seen = bb_private_seen[i] == key;

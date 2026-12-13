@@ -31,7 +31,7 @@ typedef struct cred *kauth_cred_t;
 typedef struct proc *proc_t;
 struct label { intptr_t value; bool sealed; };
 struct cred { struct label *label; unsigned refs; unsigned cr_flags; };
-struct proc { int pid, version, refs; bool entitled; int p_lflag; bool locked, transition; kauth_cred_t cred; uintptr_t user_stack; size_t p_argslen; };
+struct proc { int pid, version, refs; bool entitled; bool sandbox_profile; int p_lflag; bool locked, transition; kauth_cred_t cred; uintptr_t user_stack; size_t p_argslen; };
 struct vnode {};
 struct os_refcnt { unsigned count; };
 static struct proc processes[3];
@@ -58,6 +58,9 @@ static void kauth_cred_unref(kauth_cred_t *c);
 static kauth_cred_t kauth_cred_proc_ref(proc_t p) { p->cred->refs++; return p->cred; }
 static int miniamfi_entitlement_boolean(proc_t p, const char *key) {
     assert(!strcmp(key, "com.apple.private.security.container-manager")); return p->entitled ? 0 : -1;
+}
+static bool miniamfi_entitlement_present(proc_t p, const char *key) {
+    return p->sandbox_profile && !strcmp(key, "com.apple.private.sandbox.profile:embedded");
 }
 static int copyin(user_addr_t source, void *dest, size_t n) {
     if (input_error) return input_error;
@@ -150,6 +153,10 @@ static int get_path(proc_t target, char *buffer, size_t size) {
 static void expect_path(proc_t target, const char *path) {
     char result[MAXPATHLEN]; assert(get_path(target, result, sizeof(result)) == 0); assert(!strcmp(path, result));
 }
+static int check_sandboxed(proc_t target, user_addr_t op, uint64_t flags, uint64_t version, uint64_t *out) {
+    struct minisandbox_check_args a = { (user_addr_t)out, target ? target->pid : 9999, op, 0, 0, flags, version };
+    return minisandbox_check((user_addr_t)&a);
+}
 static void exec_path(proc_t p, void *attributes, size_t size, int expected) {
     assert(minisandbox_check_exec(p->cred, NULL, 0, NULL, NULL, NULL, NULL, p, attributes, size));
     kauth_cred_t model = calloc(1, sizeof(*model)); model->refs = 1;
@@ -211,6 +218,19 @@ int main(void) {
     exec_path(child, attributes, 8, EINVAL);
     attributes[0] = 1; exec_path(child, attributes, sizeof(attributes), EINVAL);
     expect_path(child, path);
+    /* SANDBOX_SYSCALL_CHECK: operation!=NULL stays allowed; operation==NULL reports container or profile state. */
+    uint64_t check_res = 99;
+    assert(check_sandboxed(manager, 0, 0, 0, &check_res) == 0 && check_res == 0);
+    manager->sandbox_profile = true;
+    assert(check_sandboxed(manager, 0, 0, 0, &check_res) == 0 && check_res == 1);
+    assert(check_sandboxed(manager, 0, SANDBOX_CHECK_PIDVERSION_FLAG, manager->version, &check_res) == 0 && check_res == 1);
+    assert(check_sandboxed(manager, 0, SANDBOX_CHECK_PIDVERSION_FLAG, manager->version - 1, &check_res) == ESRCH);
+    manager->sandbox_profile = false;
+    assert(check_sandboxed(child, 0, 0, 0, &check_res) == 0 && check_res == 1);
+    check_res = 0;
+    assert(check_sandboxed(child, (user_addr_t)"file-read-data", 0, 0, &check_res) == 0 && check_res == 0);
+    assert(check_sandboxed(NULL, 0, 0, 0, &check_res) == ESRCH);
+    assert(check_sandboxed(manager, 0, 0, 0, NULL) == EFAULT);
     for (unsigned i = 0; i < 3; i++) { assert(processes[i].refs == 0); kauth_cred_unref(&processes[i].cred); }
     assert(allocations == 0);
     puts("PASS: setter/query, permissions, stale pidversion, copy/allocation errors, fork isolation, exec attributes, update retries and cleanup");
@@ -220,7 +240,7 @@ int main(void) {
 
 def main():
     source = (ROOT / 'xnu/files/bsd/kern/kern_minimac.c').read_text()
-    query = source[source.index('static int\nminisandbox_container_path('):source.index('/* Which request numbers')]
+    query = source[source.index('#define SANDBOX_SYSCALL_CHECK'):source.index('/* Which request numbers')]
     implementation = (ROOT / 'xnu/files/bsd/kern/kern_minisandbox_container.inc').read_text()
     with tempfile.TemporaryDirectory(prefix='minisandbox-container-') as directory:
         cfile, binary = Path(directory) / 'test.c', Path(directory) / 'test'

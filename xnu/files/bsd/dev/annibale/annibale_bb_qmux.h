@@ -65,6 +65,8 @@
 #define BBQ_CTL_SET_DATA_FORMAT 0x0026u
 #define BBQ_CTL_SYNC            0x0027u
 #define BBQ_SERVICE_WDS         0x01u
+#define BBQ_SERVICE_QOS         0x04u
+#define BBQ_QOS_BIND_DATA_PORT  0x002bu
 #define BBQ_WDS_STOP_NETWORK    0x0021u
 #define BBQ_WDS_GET_STATUS      0x0022u
 #define BBQ_WDS_GET_SETTINGS    0x002du
@@ -667,6 +669,20 @@ bbq_host(struct bbq_bridge *b, uint32_t channel, const uint8_t *f, uint32_t n, u
 			break;
 		default:
 			break;
+		}
+	}
+	if (service == BBQ_SERVICE_QOS && r.message == BBQ_QOS_BIND_DATA_PORT) {
+		const uint8_t *tlvs = s + BBQ_SDU_HDR;
+		uint32_t tlen = bbq_rd16(s + 5), vlen = 0;
+
+		if (bbq_tlv(tlvs, tlen, 0x11, &vlen) != BBQ_NULL) {
+			uint32_t new_len = bbq_wds_rebuild_bind(f, n, 1u, out, room);
+			if (new_len == 0) {
+				b->dropped++;
+				return r;
+			}
+			r.rewritten = 1;
+			r.len = new_len;
 		}
 	}
 	if (service == BBQ_SERVICE_WDA && r.message == 0x0020u) {

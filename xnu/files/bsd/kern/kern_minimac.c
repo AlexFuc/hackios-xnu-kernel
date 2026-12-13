@@ -290,13 +290,83 @@ SECURITY_READ_ONLY_LATE(static struct mac_policy_conf) miniamfi_conf = {
 SECURITY_READ_ONLY_LATE(static mac_policy_handle_t) miniamfi_handle;
 
 extern kern_return_t miniamfi_entitlement_boolean(struct proc *proc, const char *name);
+extern bool miniamfi_entitlement_present(struct proc *proc, const char *name);
 
 #include "kern_minisandbox_container.inc"
 #include "kern_minisandbox_extension.inc"
 
 /* Query the credential's container, then the exec environment for older launchers. */
+#define SANDBOX_SYSCALL_CHECK           2
+#define SANDBOX_CHECK_PIDVERSION_FLAG   0x40000000ULL
 #define SANDBOX_SYSCALL_CONTAINER_PATH  4
 #define SANDBOX_CONTAINER_VARIABLE      "CFFIXED_USER_HOME="
+
+/*
+ * libsystem_sandbox passes syscall 2 for both operation queries (operation != 0)
+ * and sandboxed-state queries (operation == 0, SANDBOX_FILTER_NONE). Operation
+ * checks stay allowed (0); state queries report 1 for processes with a container
+ * label or a Seatbelt profile entitlement (e.g. BlastDoor XPC services).
+ */
+struct minisandbox_check_args {
+	user_addr_t result;
+	int64_t     pid;
+	user_addr_t operation;
+	uint64_t    filter_type;
+	uint64_t    filter_arg;
+	uint64_t    flags;
+	uint64_t    pidversion;
+};
+
+_Static_assert(sizeof(struct minisandbox_check_args) == 0x38, "Sandbox request 2 ABI");
+
+static bool
+minisandbox_proc_is_sandboxed(proc_t target)
+{
+	kauth_cred_t cred = kauth_cred_proc_ref(target);
+	bool sandboxed = minisandbox_cred_container(cred) != NULL;
+	kauth_cred_unref(&cred);
+	if (sandboxed) {
+		return true;
+	}
+	return miniamfi_entitlement_present(target, "com.apple.private.sandbox.profile:embedded") ||
+	    miniamfi_entitlement_present(target, "com.apple.private.sandbox.profile") ||
+	    miniamfi_entitlement_present(target, "seatbelt-profiles");
+}
+
+static int
+minisandbox_check(user_addr_t arg)
+{
+	struct minisandbox_check_args args;
+	uint64_t sandboxed;
+	proc_t target;
+	int error;
+
+	error = copyin(arg, &args, sizeof(args));
+	if (error) {
+		return error;
+	}
+	if (args.operation != 0) {
+		return 0;
+	}
+	if (!args.result) {
+		return EFAULT;
+	}
+	if (args.pid <= 0 || args.pid > INT_MAX) {
+		return ESRCH;
+	}
+	target = proc_find((pid_t)args.pid);
+	if (target == PROC_NULL) {
+		return ESRCH;
+	}
+	if ((args.flags & SANDBOX_CHECK_PIDVERSION_FLAG) != 0 &&
+	    (uint64_t)proc_pidversion(target) != args.pidversion) {
+		proc_rele(target);
+		return ESRCH;
+	}
+	sandboxed = minisandbox_proc_is_sandboxed(target) ? 1ULL : 0ULL;
+	proc_rele(target);
+	return copyout(&sandboxed, args.result, sizeof(sandboxed));
+}
 
 static int
 minisandbox_container_path(user_addr_t arg)
@@ -394,7 +464,11 @@ minisandbox_policy_syscall(struct proc *p, int call, user_addr_t arg)
 	if (call >= 0 && call < 64 && (minisandbox_seen & (1ULL << call)) == 0) {
 		minisandbox_seen |= 1ULL << call;
 		printf("minisandbox: request %d (first seen from %s[%d]): %s\n", call, p->p_comm, proc_getpid(p),
-		    call >= SANDBOX_SYSCALL_CONTAINER_PATH && call <= SANDBOX_SYSCALL_EXTENSION_RELEASE ? "answered" : "allowed");
+		    call == SANDBOX_SYSCALL_CHECK ||
+		    (call >= SANDBOX_SYSCALL_CONTAINER_PATH && call <= SANDBOX_SYSCALL_EXTENSION_RELEASE) ? "answered" : "allowed");
+	}
+	if (call == SANDBOX_SYSCALL_CHECK) {
+		return minisandbox_check(arg);
 	}
 	if (call == SANDBOX_SYSCALL_EXTENSION_ISSUE) {
 		return minisandbox_extension_issue(p, arg);
