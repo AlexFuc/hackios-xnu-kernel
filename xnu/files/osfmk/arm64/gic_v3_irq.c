@@ -516,8 +516,9 @@ gic_v3_its_queue_test(void)
 	if (!os_atomic_cmpxchg(&gic_its_queue_state, GIC_ITS_QUEUE_IDLE, GIC_ITS_QUEUE_ACTIVE, acq_rel)) {
 		return KERN_RESOURCE_SHORTAGE;
 	}
-	kern_return_t ret = kmem_alloc_contig(kernel_map, &queue, GITS_QUEUE_SIZE, GITS_QUEUE_SIZE - 1, 0, 0,
-	    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT);
+	/* CBASER needs a 64 KiB physical base. The first mask only aligns the virtual mapping. */
+	kern_return_t ret = kmem_alloc_contig(kernel_map, &queue, GITS_QUEUE_SIZE, GITS_QUEUE_SIZE - 1, 0,
+	    (GITS_QUEUE_SIZE - 1) >> PAGE_SHIFT, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT);
 	if (ret == KERN_SUCCESS) {
 		uint64_t pa = ml_vtophys(queue);
 		if (pa == 0 || (pa & ~GITS_QUEUE_ADDR_MASK) != 0) {

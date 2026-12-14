@@ -365,7 +365,8 @@ station_state(struct lx_radio *radio, enum ieee80211_sta_state from, enum ieee80
 static void
 bss_changed(struct lx_radio *radio, u64 what)
 {
-	const u64 of_interface = BSS_CHANGED_ASSOC | BSS_CHANGED_IDLE | BSS_CHANGED_PS | BSS_CHANGED_ARP_FILTER | BSS_CHANGED_SSID;
+	/* ath12k reads vif->cfg.ps in link_info_changed, not vif_cfg_changed. */
+	const u64 of_interface = BSS_CHANGED_ASSOC | BSS_CHANGED_IDLE | BSS_CHANGED_ARP_FILTER | BSS_CHANGED_SSID;
 
 	mutex_lock(&radio->wiphy->mtx);
 	if (radio->ops->bss_info_changed != NULL) {

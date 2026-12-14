@@ -63,6 +63,7 @@ typedef size_t vm_size_t;
 typedef int kern_return_t;
 enum { KERN_SUCCESS, KERN_NOT_SUPPORTED, KERN_RESOURCE_SHORTAGE, KERN_FAILURE, KERN_MEMORY_ERROR };
 #define round_page(n) (((n) + 4095) & ~4095UL)
+#define PAGE_SHIFT 12
 #define VM_WIMG_IO 1
 #define VM_PROT_DEFAULT 3
 #define KMA_KOBJECT 1
@@ -93,8 +94,8 @@ static bool gic_v3_annibale_has_its(void) { return true; }
 static kern_return_t kmem_alloc_contig(int map, vm_offset_t *va, vm_size_t size, uint64_t align,
     int max_pnum, int pnum_mask, int flags, int tag)
 {
-    (void)map; (void)max_pnum; (void)pnum_mask; (void)flags; (void)tag;
-    assert(size == 65536 && align == 65535);
+    (void)map; (void)max_pnum; (void)flags; (void)tag;
+    assert(size == 65536 && align == 65535 && pnum_mask == 15);
     *va = 0x10000;
     return KERN_SUCCESS;
 }

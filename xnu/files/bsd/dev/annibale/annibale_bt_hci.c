@@ -357,7 +357,7 @@ download(const char *name, bool nvm)
 		mode = data[14];
 	}
 	bt_say("bt: %s: sending %u bytes in %u pieces, %s\n", name, size, (size + EDL_SEGMENT - 1) / EDL_SEGMENT,
-	    nvm || mode == 0 ? "each answered" : "unanswered");
+	    nvm || mode == 0 ? "waiting for a reply per piece" : "no per-piece reply expected");
 	cmd[0] = EDL_PATCH_TLV;
 	__atomic_store_n(&bt_piece, 0, __ATOMIC_RELAXED);
 	while (sent < size) {
