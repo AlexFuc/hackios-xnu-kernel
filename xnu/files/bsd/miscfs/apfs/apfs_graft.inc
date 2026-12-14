@@ -117,9 +117,7 @@ apfs_graft_attach(vnode_t dvp, struct apfs_graft_req *req, vfs_context_t ctx)
 	}
 	error = apfs_volume_open(host->am_mp, devvp, ctx, container, volume, true, &am, &dc);
 	if (error != 0) {
-		if (!shared) {
-			(void)VNOP_CLOSE(devvp, FREAD, ctx);
-		}
+		apfs_close_device(devvp, FREAD, ctx, shared);
 		vnode_put(devvp);
 		return error;
 	}
@@ -127,6 +125,7 @@ apfs_graft_attach(vnode_t dvp, struct apfs_graft_req *req, vfs_context_t ctx)
 	am->am_shares_devvp = shared;
 	am->am_open_mode = FREAD;
 	am->am_rdev = vnode_specrdev(devvp);
+	vnode_put(devvp);
 	g = kalloc_type(struct apfs_graft, Z_WAITOK | Z_ZERO);
 	if (g == NULL) {
 		apfs_volume_close(am, ctx);

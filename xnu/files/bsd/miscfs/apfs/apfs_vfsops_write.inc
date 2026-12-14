@@ -73,13 +73,17 @@ apfs_dev_write(void *ctx, uint64_t off, const void *buf, size_t len)
 	if ((off % dc->dc_devblock) != 0 || (len % dc->dc_devblock) != 0) {
 		return EINVAL;
 	}
+	int error = vnode_get(dc->dc_devvp);
+	if (error) {
+		return error;
+	}
 	while (len > 0) {
 		size_t n = len < APFS_DATA_MAX ? len : APFS_DATA_MAX;
 		buf_t bp = buf_alloc(dc->dc_devvp);
-		int error;
 
 		if (bp == NULL) {
-			return ENOMEM;
+			error = ENOMEM;
+			break;
 		}
 		buf_reset(bp, B_WRITE);
 		buf_setblkno(bp, (daddr64_t)(off / dc->dc_devblock));
@@ -96,13 +100,14 @@ apfs_dev_write(void *ctx, uint64_t off, const void *buf, size_t len)
 		}
 		buf_free(bp);
 		if (error) {
-			return error;
+			break;
 		}
 		in += n;
 		off += n;
 		len -= n;
 	}
-	return 0;
+	vnode_put(dc->dc_devvp);
+	return error;
 }
 
 /* What the device has been sent is on the medium: the commit's barriers. */
@@ -110,7 +115,12 @@ static int
 apfs_dev_flush(void *ctx)
 {
 	struct apfs_devctx *dc = ctx;
-	int error = VNOP_IOCTL(dc->dc_devvp, DKIOCSYNCHRONIZECACHE, NULL, FWRITE, vfs_context_kernel());
+	int error = vnode_get(dc->dc_devvp);
+	if (error) {
+		return error;
+	}
+	error = VNOP_IOCTL(dc->dc_devvp, DKIOCSYNCHRONIZECACHE, NULL, FWRITE, vfs_context_kernel());
+	vnode_put(dc->dc_devvp);
 
 	return (error == ENOTTY || error == ENOTSUP) ? 0 : error;
 }

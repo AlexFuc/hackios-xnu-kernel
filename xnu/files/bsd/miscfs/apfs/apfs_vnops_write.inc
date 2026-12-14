@@ -315,11 +315,20 @@ apfs_vnop_strategy(struct vnop_strategy_args *ap)
 {
 	buf_t bp = ap->a_bp;
 	struct apfs_mount *am = APFS_VP_MOUNT(buf_vnode(bp));
+	vnode_t devvp = am->am_devvp;
+	int error = vnode_get(devvp);
 
+	if (error) {
+		buf_seterror(bp, error);
+		buf_biodone(bp);
+		return error;
+	}
 	if (!(buf_flags(bp) & B_READ) && apfs_wtx_of(am) != NULL) {
 		apfs_wio_start(am, bp);
 	}
-	return buf_strategy(am->am_devvp, ap);
+	error = buf_strategy(devvp, ap);
+	vnode_put(devvp);
+	return error;
 }
 
 static int

@@ -19,9 +19,11 @@ test = r'''
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <strings.h>
 
 typedef const void *event_t;
 struct annibale_sta_scan { int tag; };
+struct annibale_sta_join { unsigned ssid_length; };
 struct annibale_sta_ops {
     int (*scan)(const struct annibale_sta_scan *);
     void (*heard)(void (*)(void), void *);
@@ -29,6 +31,8 @@ struct annibale_sta_ops {
 enum { ANNIBALE_STA_SCAN_DONE };
 static const struct annibale_sta_ops *sta_ops;
 static bool sta_on = true;
+static bool asked_join, asked_leave;
+static struct annibale_sta_join standing, fallback, asked_join_what;
 static int sta_lock;
 static unsigned heard_count, wakeups, completions;
 static int completed_tags[9];
@@ -44,7 +48,8 @@ static void annibale_apple80211_event(int event, int status) {
     completed_tags[completions++] = status;
 }
 ''' + section("#define ASKED_SCANS_MOST", "static struct annibale_sta_join asked_join_what") + \
-    section("int\nannibale_sta_ask_scan(", "int\nannibale_sta_ask_join_standing(") + r'''
+    section("int\nannibale_sta_ask_scan(", "int\nannibale_sta_ask_join_standing(") + \
+    section("int\nannibale_sta_ask_join(", "int\nannibale_sta_ask_leave(") + r'''
 static void run_next_scan(void) {
     const struct annibale_sta_ops *ops = sta_ops;
     struct annibale_sta_scan scan;
@@ -78,6 +83,19 @@ int main(void) {
     for (unsigned index = 0; index < completions; index++) {
         assert(completed_tags[index] == (int)index + 1);
     }
+
+    /* A join takes priority, but scans accepted on either side still need completions. */
+    completions = 0;
+    const struct annibale_sta_scan before = { 10 }, after = { 11 };
+    const struct annibale_sta_join join = { 1 };
+    assert(annibale_sta_ask_scan(&before) == 0);
+    assert(annibale_sta_ask_join(&join) == 0 && asked_join);
+    assert(annibale_sta_ask_scan(&after) == 0);
+    asked_join = false;
+    while (asked_scans_count != 0) {
+        run_next_scan();
+    }
+    assert(completions == 2 && completed_tags[0] == 10 && completed_tags[1] == 11);
     return 0;
 }
 '''

@@ -541,8 +541,8 @@ annibale_sta_ask_join(const struct annibale_sta_join *what)
 	}
 	bzero(&standing, sizeof(standing));     /* (whoever asks for a network now has the say) */
 	asked_join_what = *what;
+	/* sta_runs gives the join priority; wifid still expects each accepted scan to complete. */
 	asked_join = true;
-	asked_scans_count = 0;
 	asked_leave = false;
 	lck_mtx_unlock(&sta_lock);
 	thread_wakeup((event_t)&sta_ops);

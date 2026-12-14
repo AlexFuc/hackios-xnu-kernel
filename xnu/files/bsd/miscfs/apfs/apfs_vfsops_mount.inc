@@ -309,8 +309,8 @@ apfs_parse_spec(char *path, uint32_t *container, int *volume)
  * The block device at path, opened with mode.  *shared: it was mounted already -- by us,
  * another container of it (the root's RAM disk and the cryptex after the boot volume) -- and
  * is read through as it is open, not opened again; anything else mounted on a device stays
- * EBUSY.  On success the iocount from the lookup is the caller's, kept for as long as the
- * volume is in use, and the device is closed again (unless shared) when it no longer is.
+ * EBUSY.  Each mount keeps a usecount, including shared mounts. Drop the lookup iocount
+ * after setup: shutdown can drain devfs before the system volume is unmounted.
  */
 static int
 apfs_open_device(const char *path, int mode, vfs_context_t ctx, vnode_t *vpp, bool *shared)
@@ -323,10 +323,16 @@ apfs_open_device(const char *path, int mode, vfs_context_t ctx, vnode_t *vpp, bo
 		error = ENOTBLK;
 	}
 	if (error == 0) {
+		error = vnode_ref(vp);
+	}
+	if (error == 0) {
 		error = VNOP_OPEN(vp, mode, ctx);
 		if (error == EBUSY && apfs_device_held(vnode_specrdev(vp))) {
 			*shared = true;
 			error = 0;
+		}
+		if (error != 0) {
+			vnode_rele(vp);
 		}
 	}
 	if (error != 0 && vp != NULLVP) {
@@ -335,6 +341,16 @@ apfs_open_device(const char *path, int mode, vfs_context_t ctx, vnode_t *vpp, bo
 	}
 	*vpp = vp;
 	return error;
+}
+
+/* The caller holds an iocount. spec_close checks the remaining users of the device. */
+static void
+apfs_close_device(vnode_t vp, int mode, vfs_context_t ctx, bool shared)
+{
+	vnode_rele(vp);
+	if (!shared) {
+		(void)VNOP_CLOSE(vp, mode, ctx);
+	}
 }
 
 /*
@@ -409,11 +425,9 @@ apfs_mount(mount_t mp, vnode_t devvp, user_addr_t data, vfs_context_t ctx)
 					snprintf(vfs_statfs(mp)->f_mntfromname, MAXPATHLEN, "%s%s", path, opts);
 				}
 			} else {
-				if (!shared) {
-					(void)VNOP_CLOSE(vp, mode, ctx);
-				}
-				vnode_put(vp);
+				apfs_close_device(vp, mode, ctx, shared);
 			}
+			vnode_put(vp);
 		}
 	}
 	kfree_data(path, MAXPATHLEN);
@@ -436,9 +450,8 @@ apfs_volume_close(struct apfs_mount *am, vfs_context_t ctx)
 	}
 	lck_mtx_unlock(&apfs_pool_lock);
 	if (am->am_owns_devvp && am->am_devvp != NULLVP) {
-		if (!am->am_shares_devvp) {
-			(void)VNOP_CLOSE(am->am_devvp, am->am_open_mode, ctx);
-		}
+		vnode_getalways(am->am_devvp);
+		apfs_close_device(am->am_devvp, am->am_open_mode, ctx, am->am_shares_devvp);
 		vnode_put(am->am_devvp);
 	}
 	apfs_free_mount(am);

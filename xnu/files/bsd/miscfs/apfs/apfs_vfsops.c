@@ -36,7 +36,8 @@ static LCK_GRP_DECLARE(apfs_lck_grp, "apfs");
 /*
  * The device, as apfs_lib wants it.  Offsets and lengths are whole container blocks, and
  * a container block is a multiple of the device's block size (both are powers of two and
- * the container's is at least 4096), so every read lines up.
+ * the container's is at least 4096), so every read lines up. The mount pins the device's
+ * identity. Use vnode_get for each operation since mount-time reads already hold an iocount.
  */
 struct apfs_devctx {
 	vnode_t  dc_devvp;
@@ -54,17 +55,21 @@ apfs_dev_read(void *ctx, uint64_t off, void *buf, size_t len)
 	if ((off % dc->dc_devblock) != 0) {
 		return EINVAL;
 	}
+	int error = vnode_get(dc->dc_devvp);
+	if (error) {
+		return error;
+	}
 	while (len > 0) {
 		buf_t bp = NULL;
 		size_t chunk = len < APFS_META_CHUNK ? len : APFS_META_CHUNK;
-		int error = (int)buf_meta_bread(dc->dc_devvp,
+		error = (int)buf_meta_bread(dc->dc_devvp,
 		    (daddr64_t)(off / dc->dc_devblock), APFS_META_CHUNK, NOCRED, &bp);
 
 		if (error) {
 			if (bp != NULL) {
 				buf_brelse(bp);
 			}
-			return error;
+			break;
 		}
 		memcpy(out, (const void *)buf_dataptr(bp), chunk);
 		/*
@@ -78,7 +83,8 @@ apfs_dev_read(void *ctx, uint64_t off, void *buf, size_t len)
 		off += chunk;
 		len -= chunk;
 	}
-	return 0;
+	vnode_put(dc->dc_devvp);
+	return error;
 }
 /*
  * A file's contents, straight into the caller's memory: one buffer header of our own and
@@ -98,13 +104,17 @@ apfs_dev_read_data(void *ctx, uint64_t off, void *buf, size_t len)
 	if ((off % dc->dc_devblock) != 0 || (len % dc->dc_devblock) != 0) {
 		return EINVAL;
 	}
+	int error = vnode_get(dc->dc_devvp);
+	if (error) {
+		return error;
+	}
 	while (len > 0) {
 		size_t n = len < APFS_DATA_MAX ? len : APFS_DATA_MAX;
 		buf_t bp = buf_alloc(dc->dc_devvp);
-		int error;
 
 		if (bp == NULL) {
-			return ENOMEM;
+			error = ENOMEM;
+			break;
 		}
 		buf_reset(bp, B_READ);
 		buf_setblkno(bp, (daddr64_t)(off / dc->dc_devblock));
@@ -121,13 +131,14 @@ apfs_dev_read_data(void *ctx, uint64_t off, void *buf, size_t len)
 		}
 		buf_free(bp);
 		if (error) {
-			return error;
+			break;
 		}
 		out += n;
 		off += n;
 		len -= n;
 	}
-	return 0;
+	vnode_put(dc->dc_devvp);
+	return error;
 }
 
 /* ------------------------------------------------------------- where the time goes */
