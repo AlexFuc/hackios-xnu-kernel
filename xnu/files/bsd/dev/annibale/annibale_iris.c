@@ -96,8 +96,13 @@ iris_ioctl_get_info(struct iris_device_info *info)
 }
 
 static int
-iris_ioctl_open_session(struct iris_session_params *params, int pid)
+iris_ioctl_open_session(struct iris_session_params *params, int pid, const struct iris_encoder_params *enc)
 {
+	if (enc != NULL && (params->codec_type != IRIS_CODEC_H264 ||
+	    params->width > 1920 || params->height > 1920 || ((params->width | params->height) & 1u) ||
+	    params->width * params->height > IRIS_AVC_MAX_PIXELS ||
+	    enc->fps == 0 || enc->fps > 60 || enc->bitrate < IRIS_AVC_MIN_BITRATE || enc->bitrate > 50000000 ||
+	    enc->key_interval == 0 || enc->key_interval > IRIS_AVC_MAX_INTERVAL)) return EINVAL;
 	if ((params->codec_type != IRIS_CODEC_H264 && params->codec_type != IRIS_CODEC_HEVC) ||
 	    params->width < IRIS_MIN_DIM || params->width > IRIS_MAX_WIDTH ||
 	    params->height < IRIS_MIN_DIM || params->height > IRIS_MAX_HEIGHT) {
@@ -126,6 +131,11 @@ iris_ioctl_open_session(struct iris_session_params *params, int pid)
 	slot->width = params->width;
 	slot->height = params->height;
 	slot->owner_pid = pid;
+	if (enc != NULL) {
+		slot->bitrate = enc->bitrate;
+		slot->fps = enc->fps;
+		slot->key_interval = enc->key_interval;
+	}
 	/* Reserve the slot before OPEN publishes any session or DMA addresses. */
 	slot->active = true;
 
@@ -157,6 +167,8 @@ iris_dev_ioctl(dev_t dev __unused, u_long cmd, caddr_t data, int flags __unused,
 		switch (cmd) {
 		case IRIS_IOC_GET_INFO:
 		case IRIS_IOC_OPEN_SESSION:
+		case IRIS_IOC_OPEN_ENCODER:
+		case IRIS_IOC_ENCODE_FRAME:
 		case IRIS_IOC_DECODE_FRAME:
 		case IRIS_IOC_FLUSH_SESSION:
 		case IRIS_IOC_CLOSE_SESSION:
@@ -173,24 +185,36 @@ iris_dev_ioctl(dev_t dev __unused, u_long cmd, caddr_t data, int flags __unused,
 		err = iris_ioctl_get_info((struct iris_device_info *)data);
 		break;
 	case IRIS_IOC_OPEN_SESSION:
-		err = iris_ioctl_open_session((struct iris_session_params *)data, iris_caller_pid(p));
+		err = iris_ioctl_open_session((struct iris_session_params *)data, iris_caller_pid(p), NULL);
 		break;
+	case IRIS_IOC_OPEN_ENCODER: {
+		struct iris_encoder_params *enc = (struct iris_encoder_params *)data;
+		err = iris_ioctl_open_session(&enc->session, iris_caller_pid(p), enc);
+		break;
+	}
+	case IRIS_IOC_ENCODE_FRAME: {
+		struct iris_encode_frame *req = (struct iris_encode_frame *)data;
+		struct iris_session *s = iris_find_session(req->session_id);
+		err = s != NULL && s->bitrate && s->owner_pid == iris_caller_pid(p) ?
+		    iris_hfi_encode_frame(s, req) : EINVAL;
+		break;
+	}
 	case IRIS_IOC_DECODE_FRAME: {
 		struct iris_decode_frame *req = (struct iris_decode_frame *)data;
 		struct iris_session *s = iris_find_session(req->session_id);
-		err = (s != NULL) ? iris_hfi_decode_frame(s, req) : EINVAL;
+		err = (s != NULL && !s->bitrate) ? iris_hfi_decode_frame(s, req) : EINVAL;
 		break;
 	}
 	case IRIS_IOC_FLUSH_SESSION: {
 		uint32_t sid = *(const uint32_t *)data;
 		struct iris_session *s = iris_find_session(sid);
-		err = (s != NULL) ? iris_hfi_session_flush(s) : EINVAL;
+		err = (s != NULL && !s->bitrate) ? iris_hfi_session_flush(s) : EINVAL;
 		break;
 	}
 	case IRIS_IOC_CLOSE_SESSION: {
 		uint32_t sid = *(const uint32_t *)data;
 		struct iris_session *s = iris_find_session(sid);
-		if (s == NULL) {
+		if (s == NULL || (s->bitrate && s->owner_pid != iris_caller_pid(p))) {
 			err = EINVAL;
 		} else {
 			err = iris_hfi_session_close(s);

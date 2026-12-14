@@ -59,6 +59,36 @@ struct iris_decode_frame {
 #define IRIS_IOC_GET_INFO       _IOR('V', 4, struct iris_device_info)
 #define IRIS_IOC_FLUSH_SESSION  _IOW('V', 5, uint32_t)
 
+/* Low-latency AVC: one NV12 frame in, one Annex B access unit out. */
+#define IRIS_MIN_DIM 64
+#define IRIS_MAX_BITSTREAM_BYTES (4u * 1024u * 1024u)
+#define IRIS_AVC_MAX_PIXELS (1920 * 1080)
+#define IRIS_AVC_MIN_BITRATE 64000
+#define IRIS_AVC_MAX_INTERVAL 600
+
+struct iris_encoder_params {
+	struct iris_session_params session;
+	uint32_t bitrate;
+	uint32_t fps;
+	uint32_t key_interval;
+};
+
+#define IRIS_ENCODE_FORCE_IDR 1u
+struct iris_encode_frame {
+	uint32_t session_id;
+	uint32_t flags;
+	uint64_t y;
+	uint64_t uv;
+	uint32_t y_stride;
+	uint32_t uv_stride;
+	uint64_t output;
+	uint32_t capacity;
+	uint32_t bytes;
+};
+
+#define IRIS_IOC_OPEN_ENCODER   _IOWR('V', 6, struct iris_encoder_params)
+#define IRIS_IOC_ENCODE_FRAME   _IOWR('V', 7, struct iris_encode_frame)
+
 #ifdef KERNEL
 void annibale_iris_init(void);
 #endif

@@ -634,6 +634,23 @@ m2StoreSinglePlaneRGBA16(uint32_t fmt, uint8_t * p0, uint32_t bpr0, uint32_t x, 
 	}
 }
 
+/* 420f -> 420v changes code range only. An RGB intermediate clips saturated chroma. */
+template <unsigned Span>
+static bool
+m2VideoRange(const uint8_t *src, uint32_t srcPitch, uint8_t *dst, uint32_t dstPitch,
+    uint32_t width, uint32_t rows, const volatile uint32_t *abortGen, uint32_t startGen)
+{
+	for (uint32_t y = 0; y < rows; y++) {
+		if (m2Aborted(abortGen, startGen)) return false;
+		const uint8_t *in = src + (size_t)y * srcPitch;
+		uint8_t *out = dst + (size_t)y * dstPitch;
+		for (uint32_t x = 0; x < width; x++) {
+			out[x] = (uint8_t)(16u + (Span * in[x] + 127u) / 255u);
+		}
+	}
+	return true;
+}
+
 static IOReturn
 m2ExecuteTransfer(const struct m2scaler_req * req, MiniIOSurface * src, MiniIOSurface * dst,
     const volatile uint32_t * abortGen, uint32_t startGen)
@@ -692,6 +709,40 @@ m2ExecuteTransfer(const struct m2scaler_req * req, MiniIOSurface * src, MiniIOSu
 	uint32_t xform = (uint32_t) (req->flags & 7ULL);
 
 	m2LogTransfer(req, sfmt, sw0, sh0, dfmt, dw0, dh0, dx0, dy0, dw, dh);
+
+	/* Full-frame BGRA writeback. Match the general path's sample positions,
+	 * computing chroma only for the top left pixel in each 2x2 block. */
+	if (sfmt == FOURCC('B', 'G', 'R', 'A') && dfmt == FOURCC('4', '2', '0', 'f') &&
+	    !xform && !dx0 && !dy0 && !sx16 && !sy16 && ((dw | dh) & 1u) == 0 &&
+	    sw16 == maxSX && sh16 == maxSY && sbpe0 == 4 && dbpe0 == 1 && dbpe1 == 2 &&
+	    dw1p >= dw / 2 && dh1p >= dh / 2) {
+		for (uint32_t y = 0; y < dh; y++) {
+			if (m2Aborted(abortGen, startGen)) return kIOReturnAborted;
+			const uint8_t *row = sp0 + ((uint64_t)y * sh0 / dh) * sbpr0;
+			uint8_t *luma = dp0 + (size_t)y * dbpr0;
+			uint8_t *uv = dp1 + (size_t)(y / 2) * dbpr1;
+			for (uint32_t x = 0; x < dw; x++) {
+				const uint8_t *pixel = row + ((uint64_t)x * sw0 / dw) * 4;
+				int b = pixel[0], g = pixel[1], r = pixel[2];
+				luma[x] = (uint8_t)((77 * r + 150 * g + 29 * b + 128) >> 8);
+				if (((x | y) & 1u) == 0) {
+					uv[x] = (uint8_t)clampS32(((-43 * r - 85 * g + 128 * b + 128) >> 8) + 128, 0, 255);
+					uv[x + 1] = (uint8_t)clampS32(((128 * r - 107 * g - 21 * b + 128) >> 8) + 128, 0, 255);
+				}
+			}
+		}
+		return kIOReturnSuccess;
+	}
+
+	if (sfmt == FOURCC('4', '2', '0', 'f') && dfmt == FOURCC('4', '2', '0', 'v') &&
+	    !xform && !dx0 && !dy0 && !sx16 && !sy16 && ((dw | dh) & 1u) == 0 &&
+	    sw16 == ((uint64_t)dw << 16) && sh16 == ((uint64_t)dh << 16) &&
+	    sbpe0 == 1 && dbpe0 == 1 && sbpe1 == 2 && dbpe1 == 2 &&
+	    sw1p >= dw / 2 && dw1p >= dw / 2 && sh1p >= dh / 2 && dh1p >= dh / 2) {
+		return m2VideoRange<219>(sp0, sbpr0, dp0, dbpr0, dw, dh, abortGen, startGen) &&
+		    m2VideoRange<224>(sp1, sbpr1, dp1, dbpr1, dw, dh / 2, abortGen, startGen) ?
+		    kIOReturnSuccess : kIOReturnAborted;
+	}
 
 	/* Fast biplanar YUV -> YUV path (covers 420f/420v/xf20/x420 pyramid, rotation & encoder transfers). */
 	if (sbi && dbi && sfull == dfull) {

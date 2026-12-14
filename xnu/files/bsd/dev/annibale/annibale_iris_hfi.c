@@ -4,12 +4,6 @@
 #include "annibale_iris_private.h"
 
 static inline uint32_t
-iris_align(uint32_t v, uint32_t a)
-{
-	return (v + a - 1u) & ~(a - 1u);
-}
-
-static inline uint32_t
 mmio_r32(vm_offset_t base, uint32_t off)
 {
 	uint32_t v = *(volatile const uint32_t *)(base + off);
@@ -121,11 +115,6 @@ iris_drain_dbgq(void)
 }
 
 /* ---- Packet Builder & Queue Ring I/O --------------------------------------------------------- */
-
-struct iris_pkt_buf {
-	uint8_t  bytes[1024];
-	uint32_t used;
-};
 
 static void
 pkt_begin(struct iris_pkt_buf *b, uint32_t session_id)
@@ -487,6 +476,8 @@ iris_internal_sizes(const struct iris_session *s, uint32_t w, uint32_t h, uint32
 	sizes[5] = iris_align(s->dpb_frame_size * IRIS_DPB_POOL_COUNT, 65536u);
 }
 
+static void iris_encoder_sizes(const struct iris_session *s, uint32_t sizes[6]);
+
 static int
 iris_alloc_session_buffers(struct iris_session *s)
 {
@@ -499,7 +490,8 @@ iris_alloc_session_buffers(struct iris_session *s)
 	    s->uv_stride * s->uv_scanlines, (uint32_t)PAGE_SIZE);
 	s->dpb_frame_size = iris_qc08c_size(s);
 	uint32_t sizes[6];
-	iris_internal_sizes(s, s->width, s->height, sizes);
+	if (s->bitrate) iris_encoder_sizes(s, sizes);
+	else iris_internal_sizes(s, s->width, s->height, sizes);
 	uint64_t total = 0;
 	for (uint32_t i = 0; i < 6u; i++) total += sizes[i];
 	if (total > IRIS_IOVA_SESSION_STRIDE ||
@@ -519,7 +511,7 @@ iris_alloc_session_buffers(struct iris_session *s)
 	uint32_t bs = IRIS_IOVA_BITSTREAM_BASE + slot * IRIS_IOVA_BITSTREAM_STRIDE;
 	if (!iris_dma_alloc_map(&s->bitstream, bs, IRIS_MAX_BITSTREAM_BYTES, true)) return ENOMEM;
 	cur = IRIS_IOVA_RAW_BASE + slot * IRIS_IOVA_RAW_SESSION_STRIDE;
-	for (uint32_t i = 0; i < IRIS_RAW_POOL_COUNT; i++) {
+	for (uint32_t i = 0; i < (s->bitrate ? 1u : IRIS_RAW_POOL_COUNT); i++) {
 		if (!iris_dma_alloc_map(&s->raw[i], cur, s->raw_frame_size, true)) return ENOMEM;
 		cur += s->raw[i].size;
 		s->raw_count = i + 1u;
@@ -595,9 +587,10 @@ iris_start_port(struct iris_session *s, uint32_t port)
 {
 	struct iris_pkt_buf b;
 	pkt_begin(&b, s->wire_session_id);
-	if (!iris_subscribe_port(&b, s, port) || !iris_cmdq_write(&b) ||
+	if ((!s->bitrate && (!iris_subscribe_port(&b, s, port) || !iris_cmdq_write(&b))) ||
 	    !iris_send_command(s, HFI_CMD_START, port,
-	    HFI_HOST_FLAGS_INTR_REQUIRED | HFI_HOST_FLAGS_RESPONSE_REQUIRED, 0, NULL)) return false;
+	    HFI_HOST_FLAGS_INTR_REQUIRED | HFI_HOST_FLAGS_RESPONSE_REQUIRED, 0,
+	    s->bitrate ? &s->encoder_start_id : NULL)) return false;
 	/* Gen2 START has no synchronous session completion in the native driver. */
 	s->started_ports |= 1u << port;
 	return true;
@@ -799,7 +792,8 @@ iris_dispatch_message(const uint8_t *msg, uint32_t len, struct iris_session *tar
 		}
 		if ((pkt->flags & HFI_FW_FLAGS_SESSION_ERROR) != 0 ||
 		    (pkt->type > HFI_SESSION_ERROR_BEGIN && pkt->type < HFI_SESSION_ERROR_END)) {
-			iris_say("session error sid=%u type=0x%x flags=0x%x\n", hdr->session_id, pkt->type, pkt->flags);
+			iris_say("session error sid=%u type=0x%x flags=0x%x id=%u port=%u bytes=%u\n",
+			    hdr->session_id, pkt->type, pkt->flags, pkt->packet_id, pkt->port, pkt->size);
 			iris_drain_dbgq();
 			if (s != NULL) s->error = EIO;
 		}
@@ -811,7 +805,7 @@ iris_dispatch_message(const uint8_t *msg, uint32_t len, struct iris_session *tar
 	bool psc = false, data_corrupt = false;
 	for (uint32_t off = sizeof(*hdr); off < len; ) {
 		const struct hfi_packet *pkt = (const struct hfi_packet *)(msg + off);
-		psc |= pkt->type == HFI_CMD_SETTINGS_CHANGE && pkt->port == HFI_PORT_BITSTREAM;
+		psc |= !s->bitrate && pkt->type == HFI_CMD_SETTINGS_CHANGE && pkt->port == HFI_PORT_BITSTREAM;
 		data_corrupt |= pkt->type == HFI_INFO_DATA_CORRUPT;
 		off += pkt->size;
 	}
@@ -873,8 +867,10 @@ iris_dispatch_message(const uint8_t *msg, uint32_t len, struct iris_session *tar
 	for (uint32_t off = sizeof(*hdr); off < len; ) {
 		const struct hfi_packet *pkt = (const struct hfi_packet *)(msg + off);
 		if (pkt->type == HFI_CMD_BUFFER) s->error = iris_return_buffer(s, pkt, data_corrupt);
+		/* VPU35 echoes the final AVC START id for both STOP replies. */
+		bool enc_stop = s->bitrate && pkt->type == HFI_CMD_STOP && pkt->packet_id == s->encoder_start_id;
 		if (wait != NULL && hdr->session_id == wait->session_id && pkt->type == wait->type &&
-		    pkt->packet_id == wait->packet_id && pkt->port == wait->port) {
+		    (pkt->packet_id == wait->packet_id || enc_stop) && pkt->port == wait->port) {
 			if ((pkt->flags & HFI_FW_FLAGS_SUCCESS) != 0) wait->done = true;
 			else s->error = EIO;
 		}
@@ -921,6 +917,8 @@ iris_wait_reply(struct iris_session *s, uint32_t type, uint32_t id, uint32_t por
 	return ETIMEDOUT;
 }
 
+#include "annibale_iris_encode.inc"
+
 int
 iris_hfi_session_open(struct iris_session *s)
 {
@@ -942,6 +940,7 @@ iris_hfi_session_open(struct iris_session *s)
 		return EIO;
 	}
 	s->opened = true;
+	if (s->bitrate) return iris_start_encoder(s);
 	pkt_begin(&b, s->wire_session_id);
 	/* Decoder resolution uses U32; the encoder uses the 32_PACKED payload type. */
 	/* The synchronous single-input interface uses native vpu35's low-latency STAGE=1. */

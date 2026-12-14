@@ -450,9 +450,38 @@ int main(void) {
     (void)srcPlanar;
     (void)dstRefused;
 
+    // Full -> video range: preserve neutral and saturated chroma, including row padding.
+    auto * full = makeBiplanar(12, FOURCC('4','2','0','f'), 6, 4, false);
+    auto * video = makeBiplanar(13, FOURCC('4','2','0','v'), 6, 4, false);
+    const uint8_t codes[] = {0, 255, 128, 128, 64, 192};
+    const uint8_t expected[2][6] = {{16, 235, 126, 126, 71, 181}, {16, 240, 128, 128, 72, 185}};
+    for (auto &p : full->planes) {
+        for (unsigned row = 0; row < p.height; ++row)
+            memcpy(full->kpixels + p.offset + row * p.bytesPerRow, codes, sizeof(codes));
+    }
+    memset(rawReq, 0, sizeof(rawReq));
+    uint32_t generation = 1;
+    assert(m2ExecuteTransfer(req, full, video, &generation, 0) == kIOReturnAborted);
+    assert(m2ExecuteTransfer(req, full, video, &generation, 1) == kIOReturnSuccess);
+    for (unsigned i = 0; i < 2; ++i) {
+        auto &p = video->planes[i];
+        for (unsigned row = 0; row < p.height; ++row) {
+            const uint8_t *out = video->kpixels + p.offset + row * p.bytesPerRow;
+            assert(!memcmp(out, expected[i], 6) && out[6] == 0);
+        }
+    }
+    // A 1/65536-pixel crop selects the general path without changing any 13:6 samples.
+    auto * screen = makeSingle(14, FOURCC('B','G','R','A'), 13, 9, 4);
+    auto * reference = makeBiplanar(15, FOURCC('4','2','0','f'), 6, 4, false);
+    for (unsigned i = 0; i < screen->info.allocSize; i++)
+        screen->kpixels[i] = (uint8_t)(i * 71 + i / 3);
+    assert(m2ExecuteTransfer(req, screen, full, &generation, 1) == kIOReturnSuccess);
+    req->srcWFixed16 = (13u << 16) - 1;
+    assert(m2ExecuteTransfer(req, screen, reference, &generation, 1) == kIOReturnSuccess);
+    assert(!memcmp(full->kpixels, reference->kpixels, full->info.allocSize));
     assert(uc->clientClose() == kIOReturnSuccess);
     uc->release();
-    for (int i = 1; i <= 11; i++) { gSurfs[i]->release(); gSurfs[i] = nullptr; }
+    for (int i = 1; i <= 15; i++) { gSurfs[i]->release(); gSurfs[i] = nullptr; }
     printf("MiniM2Scaler host test: P010->NV12, NV12->BGRA CSC, L00h half-float, ZeroFill, CW90, 444f->RGBA, "
            "unsupported refusal, SharedEvent & AsyncCallback PASS\n");
     return 0;

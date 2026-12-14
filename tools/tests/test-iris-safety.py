@@ -100,6 +100,10 @@ int iris_hfi_decode_frame(struct iris_session *s, struct iris_decode_frame *req)
 	req->flags = IRIS_FRAME_DECODED;
 	return 0;
 }
+int iris_hfi_encode_frame(struct iris_session *s, struct iris_encode_frame *req) {
+	assert(s->bitrate && s->session_id == req->session_id);
+	return 0;
+}
 int iris_hfi_session_flush(struct iris_session *s) {
 	(void)s;
 	hardware_accesses++;
@@ -131,17 +135,26 @@ int main(void) {
 	/* NULL data and unknown command safety without touching hardware */
 	const u_long cmds[] = {
 		IRIS_IOC_GET_INFO, IRIS_IOC_OPEN_SESSION, IRIS_IOC_DECODE_FRAME,
-		IRIS_IOC_FLUSH_SESSION, IRIS_IOC_CLOSE_SESSION, 0xdeadbeefUL
+		IRIS_IOC_FLUSH_SESSION, IRIS_IOC_CLOSE_SESSION, IRIS_IOC_OPEN_ENCODER,
+		IRIS_IOC_ENCODE_FRAME, 0xdeadbeefUL
 	};
 	unsigned char scratch[128], orig[128];
 	memset(scratch, 0xa5, sizeof(scratch));
 	memcpy(orig, scratch, sizeof(orig));
 	for (unsigned i = 0; i < sizeof(cmds) / sizeof(cmds[0]); i++) {
 		int rc = iris_cdevsw.d_ioctl(0, cmds[i], NULL, 0, &p1);
-		assert(rc == (i < 5 ? EINVAL : ENOTTY));
+		assert(rc == (cmds[i] == 0xdeadbeefUL ? ENOTTY : EINVAL));
 	}
 	assert(iris_cdevsw.d_ioctl(0, 0xdeadbeefUL, (caddr_t)scratch, 0, &p1) == ENOTTY);
 	assert(memcmp(scratch, orig, sizeof(scratch)) == 0);
+	assert(hardware_accesses == 0);
+
+	struct iris_encoder_params enc = { .session = {IRIS_CODEC_H264, 1920, 1920, 0},
+	    .bitrate = 4000000, .fps = 30, .key_interval = 60 };
+	assert(iris_cdevsw.d_ioctl(0, IRIS_IOC_OPEN_ENCODER, (caddr_t)&enc, 0, &p1) == EINVAL);
+	enc.session.height = 1080;
+	enc.fps = 0;
+	assert(iris_cdevsw.d_ioctl(0, IRIS_IOC_OPEN_ENCODER, (caddr_t)&enc, 0, &p1) == EINVAL);
 	assert(hardware_accesses == 0);
 
 	/* Hardware offline: GET_INFO omits HW_READY, OPEN_SESSION returns EOPNOTSUPP */
@@ -1138,4 +1151,3 @@ with tempfile.TemporaryDirectory(prefix='iris-safety-') as tmp:
         result = run_vt(directory, vt_code.replace(old, new, 1), args=('corrupt',), label=label)
         assert result.returncode != 0, label
     print(f'PASS: {len(vt_mutations)} compiled per-frame error regressions are rejected')
-

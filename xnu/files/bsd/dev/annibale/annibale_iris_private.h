@@ -231,6 +231,17 @@ extern int32_t adreno8_scm_call(uint64_t function, uint64_t arginfo, uint64_t ar
 #define HFI_PROP_NO_OUTPUT               0x0300016au
 #define HFI_PROP_OPB_ENABLE              0x03000184u
 #define HFI_PROP_COMV_BUFFER_COUNT      0x03000193u
+#define HFI_PROP_RAW_RESOLUTION         0x03000178u
+#define HFI_PROP_FRAME_RATE             0x0300010cu
+#define HFI_PROP_RATE_CONTROL           0x0300012au
+#define HFI_PROP_TOTAL_BITRATE          0x0300013bu
+#define HFI_PROP_REQUEST_SYNC_FRAME     0x03000145u
+#define HFI_PROP_MAX_GOP_FRAMES         0x03000146u
+#define HFI_PROP_MAX_B_FRAMES           0x03000147u
+#define HFI_PROP_SEQ_HEADER_MODE        0x03000149u
+#define HFI_PAYLOAD_Q16                 8u
+#define HFI_CODEC_ENCODE_AVC            2u
+#define HFI_BUFFER_ARP                  9u
 
 #define HFI_PAYLOAD_NONE                0u
 #define HFI_PAYLOAD_U32                 1u
@@ -282,10 +293,8 @@ extern int32_t adreno8_scm_call(uint64_t function, uint64_t arginfo, uint64_t ar
 #define IRIS_DEC_COMV_COUNT             8u
 /* Initial DPB pool count at session open; PSC may negotiate up to IRIS_RAW_POOL_MAX within IOVA bounds. */
 #define IRIS_RAW_POOL_MAX               16u
-#define IRIS_MAX_BITSTREAM_BYTES        (4u * 1024u * 1024u)
 #define IRIS_MAX_WIDTH                  4096u
 #define IRIS_MAX_HEIGHT                 4096u
-#define IRIS_MIN_DIM                    64u
 #define IRIS_SMMU_MAX_TABLES            256u
 
 struct hfi_queue_table_header {
@@ -314,6 +323,17 @@ struct hfi_queue_header {
 	uint32_t read_idx;
 	uint32_t write_idx;
 } __attribute__((packed));
+
+static inline uint32_t
+iris_align(uint32_t v, uint32_t a)
+{
+	return (v + a - 1u) & ~(a - 1u);
+}
+
+struct iris_pkt_buf {
+	uint8_t  bytes[1024];
+	uint32_t used;
+};
 
 struct hfi_header {
 	uint32_t size;
@@ -364,6 +384,13 @@ struct iris_smmu_table {
 };
 
 struct iris_session {
+	uint32_t            bitrate;        /* Zero for decoders. */
+	uint32_t            fps;
+	uint32_t            key_interval;
+	uint32_t            encoded_bytes;
+	uint32_t            encoded_offset;
+	bool                bitstream_queued;
+	uint32_t            encoder_start_id;
 	bool                active;
 	bool                opened;
 	bool                closing;
@@ -460,6 +487,7 @@ bool iris_hw_ensure_ready(void);
 bool iris_hfi_sys_init(void);
 int  iris_hfi_session_open(struct iris_session *s);
 int  iris_hfi_decode_frame(struct iris_session *s, struct iris_decode_frame *req);
+int  iris_hfi_encode_frame(struct iris_session *s, struct iris_encode_frame *req);
 int  iris_hfi_session_flush(struct iris_session *s);
 int  iris_hfi_session_close(struct iris_session *s);
 

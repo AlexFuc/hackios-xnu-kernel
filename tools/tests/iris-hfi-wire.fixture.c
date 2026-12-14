@@ -118,6 +118,11 @@ static void firmware_packet(uint32_t sid, const uint8_t *p)
 	uint32_t type = get32(p + 4), port = get32(p + 16), id = get32(p + 20);
 	if (sid == psc_retained_sid && sid != 0 && (type == 0x01000006u || type == 0x01000004u))
 		assert(free_calls == 0 && g_iris.sessions[0].raw[0].kva);
+#ifndef IRIS_LEGACY_WIRE
+	static uint32_t avc_start;
+	if (type == 0x01000005u && port == 1 && g_iris.sessions[0].bitrate) avc_start = id;
+	if (type == 0x01000006u && avc_start) id = avc_start;
+#endif
 	if (type == 0x01000006u) reply(sid, type, id, port, port == stop_port ? stop_mode : 0);
 	if (type == 0x01000004u) {
 		last_close_id = id;
@@ -893,6 +898,52 @@ static void input_return_order_check(struct iris_session *s, const char *name)
 }
 #endif
 
+#ifndef IRIS_LEGACY_WIRE
+static void encode_check(struct iris_session *s, const char *name)
+{
+	s->bitrate = 4000000; s->fps = 30; s->key_interval = 60;
+	assert(iris_hfi_session_open(s) == 0);
+	bool dpb = false, avc = false;
+	for (size_t j = 0; j < tx_size; j += get32(tx + j)) {
+		for (size_t i = j + 32; i < j + get32(tx + j); i += get32(tx + i)) {
+			const uint8_t *p = tx + i;
+			if (get32(p + 4) == 0x03000100) avc = get32(p + 32) == 2;
+			if (get32(p + 4) == 0x01000009 && get32(p + 32) == 6)
+				dpb = get32(p + 16) == 1 && get32(p + 52) >= 4 * (640 * (480 + 256) + 8192) + 4096;
+		}
+	}
+	assert(avc && dpb);
+	uint8_t *pixels = calloc(480 + 240, 672);
+	uint8_t dest[16] = {0};
+	struct iris_encode_frame req = {1, 0, (uintptr_t)pixels, (uintptr_t)(pixels + 480 * 672),
+	    672, 672, (uintptr_t)dest, sizeof(dest), 0};
+	pixels[479 * 672 + 639] = 101;
+	pixels[480 * 672] = 81;
+	memcpy((void *)s->bitstream.kva, "encoded", 7);
+	bool wrong = !strcmp(name, "encode-wrong-address"), short_out = !strcmp(name, "encode-short");
+	if (short_out) req.capacity = 6;
+	emit_buffer(s->wire_session_id, 1, 1, 0, s->bitstream.iova + wrong, s->bitstream.size, 7, 0, 0);
+	emit_buffer(s->wire_session_id, 2, 2, 0, s->raw[0].iova, s->raw[0].size, 0, 0, 0);
+	int rc = iris_hfi_encode_frame(s, &req);
+	free(pixels);
+	assert(*(uint8_t *)(s->raw[0].kva + 480 * 640 - 1) == 101);
+	assert(*(uint8_t *)(s->raw[0].kva + 480 * 640) == 81);
+	if (wrong || short_out) {
+		assert(rc == (wrong ? EIO : ENOSPC) && !req.bytes && !copyout_calls);
+	} else {
+		assert(rc == 0 && req.bytes == 7 && !memcmp(dest, "encoded", 7));
+	}
+	if (!strcmp(name, "encode-wrong-stop")) {
+		stop_port = 2;
+		stop_mode = 4;
+		assert(iris_hfi_session_close(s) == ETIMEDOUT && !free_calls);
+		stop_mode = 0;
+	}
+	if (wrong) assert(s->bitstream_queued && iris_hfi_session_close(s) == EIO && !free_calls);
+	else assert(!s->input_queued && !s->bitstream_queued && iris_hfi_session_close(s) == 0);
+}
+#endif
+
 int main(int argc, char **argv)
 {
 	assert(argc == 4); const char *name = argv[1]; psc_path = argv[2];
@@ -906,6 +957,7 @@ int main(int argc, char **argv)
 		wire_check(s, argv[3]);
 	}
 #ifndef IRIS_LEGACY_WIRE
+	else if (strncmp(name, "encode-", 7) == 0) encode_check(s, name);
 	else if (strncmp(name, "buffer-", 7) == 0) return_check(s, name);
 	else if (strcmp(name, "close-timeout-reuse") == 0) close_timeout_reuse_check(s);
 	else if (strncmp(name, "stop-", 5) == 0 || strncmp(name, "close-", 6) == 0 || strcmp(name, "tlb-failure") == 0) {

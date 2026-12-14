@@ -58,6 +58,22 @@ iris_return_buffer(struct iris_session *s, const struct hfi_packet *pkt, bool da
 	const struct hfi_buffer *hb = (const struct hfi_buffer *)((const uint8_t *)pkt + sizeof(*pkt));
 	if (hb->addr_offset != 0 || hb->data_offset > hb->buffer_size ||
 	    hb->data_size > hb->buffer_size - hb->data_offset) return EIO;
+	if (s->bitrate && (hb->type == HFI_BUFFER_RAW || hb->type == HFI_BUFFER_BITSTREAM)) {
+		if (data_corrupt || (hb->flags & HFI_BUF_FW_FLAG_READONLY) != 0 ||
+		    hb->index != s->next_input_idx - 1u) return EIO;
+		if (hb->type == HFI_BUFFER_RAW) {
+			if (pkt->port != HFI_PORT_RAW || !s->input_queued ||
+			    hb->base_address != s->raw[0].iova || hb->buffer_size != s->raw[0].size) return EIO;
+			s->input_queued = false;
+		} else {
+			if (pkt->port != HFI_PORT_BITSTREAM || !s->bitstream_queued ||
+			    hb->base_address != s->bitstream.iova || hb->buffer_size != s->bitstream.size) return EIO;
+			s->encoded_bytes = hb->data_size;
+			s->encoded_offset = hb->data_offset;
+			s->bitstream_queued = false;
+		}
+		return 0;
+	}
 	if (hb->type == HFI_BUFFER_BITSTREAM) {
 		if (pkt->port != HFI_PORT_BITSTREAM || !s->input_queued ||
 		    hb->index != s->next_input_idx - 1u || hb->base_address != s->bitstream.iova ||
@@ -116,8 +132,17 @@ iris_return_buffer(struct iris_session *s, const struct hfi_packet *pkt, bool da
 		return 0;
 	case HFI_BUFFER_NON_COMV: buf = &s->intern_non_comv; break;
 	case HFI_BUFFER_LINE: buf = &s->intern_line; break;
-	case HFI_BUFFER_PERSIST: buf = &s->intern_persist; port = HFI_PORT_NONE; break;
+	case HFI_BUFFER_ARP:
+	case HFI_BUFFER_PERSIST:
+		if (hb->type != (s->bitrate ? HFI_BUFFER_ARP : HFI_BUFFER_PERSIST)) return EIO;
+		buf = &s->intern_persist;
+		port = HFI_PORT_NONE;
+		break;
 	case HFI_BUFFER_DPB:
+		if (s->bitrate) {
+			buf = &s->intern_dpb;
+			break;
+		}
 		port = HFI_PORT_RAW;
 		if (hb->index >= s->dpb_count || hb->base_address !=
 		    (uint64_t)s->intern_dpb.iova + hb->index * s->dpb_frame_size ||

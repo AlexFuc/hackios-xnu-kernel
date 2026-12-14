@@ -12,6 +12,7 @@ import tempfile
 
 HFI = Path('xnu/files/bsd/dev/annibale/annibale_iris_hfi.c')
 BUFFERS = HFI.with_name('annibale_iris_buffers.inc')
+ENCODE = HFI.with_name('annibale_iris_encode.inc')
 PRIVATE = HFI.with_name('annibale_iris_private.h')
 SESSION = HFI.with_name('annibale_iris.c')
 PUBLIC = Path('xnu/files/bsd/sys/annibale_iris.h')
@@ -227,6 +228,8 @@ def write_fixtures(directory):
         cases.append(('wire-psc-' + label + '-native', native_path, output))
     default = directory / 'psc-1.bin'
     expected = directory / 'open-1.bin'
+    for name in ('encode-normal', 'encode-wrong-address', 'encode-short', 'encode-wrong-stop'):
+        cases.append((name, default, expected))
     for codec, width, height in [('h264', 320, 192), ('h264', 1280, 720),
                                  ('hevc', 1280, 720), ('hevc', 1920, 1080)]:
         cases.append((f'stage-{codec}-{width}-{height}', default, expected))
@@ -325,10 +328,11 @@ def write_fixtures(directory):
 
 def compile_variant(root, directory, sources=None, legacy=False, buffer_diagnostics=False):
     directory.mkdir(parents=True, exist_ok=True)
-    sources = sources or {path: (root / path).read_text() for path in (HFI, BUFFERS, PRIVATE, SESSION, PUBLIC)
+    sources = sources or {path: (root / path).read_text() for path in (HFI, BUFFERS, ENCODE, PRIVATE, SESSION, PUBLIC)
                           if (root / path).exists()}
     (directory / 'annibale_iris_private.h').write_text(sources[PRIVATE])
     (directory / BUFFERS.name).write_text(sources.get(BUFFERS, ''))
+    (directory / ENCODE.name).write_text(sources.get(ENCODE, ''))
     (directory / 'sys').mkdir(exist_ok=True)
     (directory / 'sys/annibale_iris.h').write_text(sources[PUBLIC])
     (directory / 'sys/ioccom.h').write_text(
@@ -402,7 +406,8 @@ def raw_mutations():
         ['raw-alloc-fail-second-retained'])
     add('allocation-failure', allocation, '(void)iris_dma_alloc_map(&s->raw[i], address, s->raw_frame_size, true);',
         ['raw-alloc-fail-first'])
-    add('repeat-psc', 's->closing || (s->started_ports & (1u << HFI_PORT_RAW)) != 0', 's->closing', ['raw-repeat'])
+    add('repeat-psc', 'bool runtime_psc = psc && !s->closing && (s->started_ports & (1u << HFI_PORT_RAW)) != 0;',
+        'bool runtime_psc = false;', ['raw-repeat'])
     return variants
 
 
@@ -497,9 +502,9 @@ def mutations():
                         '* 4u;', '* 2u;', ['wire-h264']),
         'buffer_input_index': (BUFFERS, 'static int\niris_return_buffer', None,
                                'hb->index != s->next_input_idx - 1u ||', '', ['buffer-input-index']),
-        'buffer_input_base': (BUFFERS, 'static int\niris_return_buffer', None,
+        'buffer_input_base': (BUFFERS, 'if (hb->type == HFI_BUFFER_BITSTREAM) {', None,
                               'hb->base_address != s->bitstream.iova ||', '', ['buffer-input-base']),
-        'buffer_input_size': (BUFFERS, 'static int\niris_return_buffer', None,
+        'buffer_input_size': (BUFFERS, 'if (hb->type == HFI_BUFFER_BITSTREAM) {', None,
                               'hb->buffer_size != s->bitstream.size', 'false', ['buffer-input-size']),
         'raw_readonly': (BUFFERS, 'static int\niris_return_buffer', None,
                          '(returned.flags & HFI_BUF_FW_FLAG_READONLY) != 0', 'false', ['buffer-raw-readonly']),
@@ -513,7 +518,7 @@ def mutations():
                                        'draining || poll || !s->input_queued', 'true',
                                        ['input-order-raw-first', 'input-order-wrong-index']),
         'reply_packet_id': (HFI, 'static int\niris_dispatch_message', 'static int\niris_receive',
-                           'pkt->packet_id == wait->packet_id && ', '', ['stop-bs-4', 'close-timeout-reuse']),
+                           'pkt->packet_id == wait->packet_id || enc_stop', 'true || enc_stop', ['stop-bs-4', 'close-timeout-reuse']),
         'reply_port': (HFI, 'static int\niris_dispatch_message', 'static int\niris_receive',
                       'pkt->port == wait->port', 'true', ['stop-bs-3']),
         'reply_success': (HFI, 'static int\niris_dispatch_message', 'static int\niris_receive',
@@ -632,7 +637,7 @@ def mutations():
 
 def verify(args, directory):
     cases = write_fixtures(directory / 'fixtures')
-    source = {path: (args.source_root / path).read_text() for path in (HFI, BUFFERS, PRIVATE, SESSION, PUBLIC)}
+    source = {path: (args.source_root / path).read_text() for path in (HFI, BUFFERS, ENCODE, PRIVATE, SESSION, PUBLIC)}
     report = {'source_manifest': {str(p): hashlib.sha256(v.encode()).hexdigest() for p, v in source.items()},
               'native_commit': json.loads(NATIVE_SIZES.read_text())['commit'], 'variants': {}}
     binary = compile_variant(args.source_root, directory / 'candidate', source)
