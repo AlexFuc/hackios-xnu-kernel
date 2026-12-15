@@ -716,8 +716,9 @@ adreno8_step_gx_power(void)
  *  - back to the floor, adreno8_floor (default 1, 160 MHz), once it would have stayed below 10% at
  *    speed 1 for 500 ms, or down to speed 3 after 500 ms when a higher speed is no longer needed;
  *  - a thermal limit moved a step at a time, as annibale_cpufreq.c does for the processors: one
- *    speed down each tick that a GPU sensor reads 70 C or more, one up every 2 ticks while all read
- *    under 60 C; at 75 C, or without a reading, speed 1 at once. The limit goes under the floor.
+ *    speed down each tick that a GPU sensor reads 90 C or more, one up every 2 ticks while all read
+ *    under 85 C; at 95 C, or without a reading, speed 1 at once. Battery >= 42 C caps at step_floor
+ *    (release < 40 C) and >= 45 C caps at speed 1 (release < 43 C). The limit goes under the floor.
  * A vote the GMU does not acknowledge ends the changes for the run.
  */
 #define SPEED_TICK_NS           100000000ull
@@ -725,14 +726,19 @@ adreno8_step_gx_power(void)
 #define SPEED_TARGET_PERMILLE   350
 #define SPEED_DOWN_PERMILLE     100
 #define SPEED_DOWN_NS           500000000ull
-#define SPEED_HOT_TENTHS        700
-#define SPEED_COOL_TENTHS       600
-#define SPEED_CUT_TENTHS        750
+#define SPEED_HOT_TENTHS        900
+#define SPEED_COOL_TENTHS       850
+#define SPEED_CUT_TENTHS        950
+#define SPEED_BATT_WARM_C       42
+#define SPEED_BATT_WARM_REL_C   40
+#define SPEED_BATT_HOT_C        45
+#define SPEED_BATT_HOT_REL_C    43
 #define SPEED_RISE_TICKS        2
 #define SPEED_DRAIN_US          20000
 
 uint32_t adreno8_speed_floor = 1, adreno8_touch_ms = 300;
 static uint32_t adreno8_speed_now = 1, adreno8_speed_changes, adreno8_speed_limit, adreno8_speed_cool_ticks;
+static uint8_t adreno8_speed_batt_state;
 static uint64_t adreno8_speed_ticked, adreno8_speed_busy_seen, adreno8_speed_light_since;
 
 /* For AnnibaleGPU's statistics: the speed voted last (the step 15 vote until a change) and the changes since. */
@@ -789,6 +795,22 @@ adreno8_speed_tick(void)
 	}
 	floor = adreno8_speed_floor < 1 ? 1 : adreno8_speed_floor > adreno8_speed_asked ? adreno8_speed_asked : adreno8_speed_floor;
 	step_floor = MIN(MAX(floor, 3u), adreno8_speed_asked);
+	{
+		int batt_c = annibale_battery_temperature();
+		uint8_t next = adreno8_speed_batt_state;
+		if (batt_c > -100) {
+			if (batt_c >= SPEED_BATT_HOT_C) {
+				next = 2;
+			} else if (batt_c >= SPEED_BATT_WARM_C) {
+				next = next == 2 && batt_c >= SPEED_BATT_HOT_REL_C ? 2 : 1;
+			} else if (batt_c < SPEED_BATT_WARM_REL_C) {
+				next = 0;
+			} else if (next == 2 && batt_c < SPEED_BATT_HOT_REL_C) {
+				next = 1;
+			}
+			adreno8_speed_batt_state = next;
+		}
+	}
 	if (permille >= SPEED_UP_PERMILLE || interactive_boost) {
 		load_want = touch_boost ? adreno8_speed_asked : step_floor;
 		while (load_want < adreno8_speed_asked &&
@@ -815,7 +837,9 @@ adreno8_speed_tick(void)
 	} else {
 		adreno8_speed_light_since = 0;
 	}
-	want = MIN(MAX(want, floor), adreno8_speed_limit);
+	uint32_t batt_limit = adreno8_speed_batt_state == 2 ? 1u :
+	    adreno8_speed_batt_state == 1 ? step_floor : adreno8_speed_asked;
+	want = MIN(MAX(want, floor), MIN(adreno8_speed_limit, batt_limit));
 	if (want == adreno8_speed_now) {
 		return;
 	}

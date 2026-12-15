@@ -110,6 +110,8 @@ static void thread_wakeup(event_t e) { (void)e; wakeups++; }
 static wait_result_t assert_wait_timeout(event_t e, int i, uint32_t interval, uint64_t scale) { (void)e; (void)i; assert(interval * scale == 50000000ULL); return 0; }
 static bool ml_cpu_idle_time(int cpu, uint64_t *idle) { *idle = idle_ns[cpu]; return true; }
 /* annibale_threads.c's freeze watchdog runs from this thread's tick; it has no part in the governor. */
+static int batt_temp_c = 25;
+static int annibale_battery_temperature(void) { return batt_temp_c; }
 static uint64_t annibale_touch_last(void) { return 0; }
 static void annibale_freeze_check(uint64_t touched) { (void)touched; }
 static void AnnibaleGPUIdleSpeed(void) {}
@@ -142,7 +144,7 @@ static uint32_t blank[3];
 
 /* What cluster 1 is to read from a given tick on, so that one run() can hold a whole 30 s window. */
 typedef struct { unsigned tick; int32_t tenths; uint32_t blank; } temp_step;
-static temp_step script[8];
+static temp_step script[16];
 static unsigned nscript;
 
 static void put_reading(unsigned group, unsigned sensor, int32_t tenths)
@@ -250,6 +252,8 @@ static void reset(uint32_t m)
     memset(perf_domain, 0, sizeof(perf_domain));
     memset(tsens_seen, 0, sizeof(tsens_seen));
     memset(blank, 0, sizeof(blank));
+    batt_thermal_state = 0;
+    batt_temp_c = 25;
     for (unsigned g = 0; g < 3; g++)
         for (unsigned s = 0; s < 0x18; s++)
             own[g][s] = OWN_NONE;
@@ -273,52 +277,70 @@ int main(void)
     reset(1);
     annibale_cpufreq_init();
     assert(threads == 1 && perf_domain[1].ours && !perf_domain[0].ours);
-    assert(perf_domain[1].boot == 0 && perf_domain[1].ceiling == 9 && perf_domain[1].boost == 6);
+    assert(perf_domain[1].boot == 0 && perf_domain[1].ceiling == 15 && perf_domain[1].boost == 6);
     run(40);
     assert(sets == 0 && now_mhz() == 1017);
 
-    /* busy: a quarter more than it used each tick, up to the ceiling (3072 MHz, the cpufreq_mhz default) */
+    /* busy: a quarter more than it used each tick, up to the full SCMI ceiling (4320 MHz) */
     busy_now = 1000;
     run(1); assert(sets == 1 && set_domain[0] == 1 && set_key[0] == 2);
     run(1); assert(set_key[1] == 4);
     run(1); assert(set_key[2] == 7);
-    run(1); assert(set_key[3] == 9);
-    run(5); assert(sets == 4 && now_mhz() == 3072);
+    run(1); assert(set_key[3] == 11);
+    run(1); assert(set_key[4] == 15);
+    run(5); assert(sets == 5 && now_mhz() == 4320);
 
     /* idle again: only after 200 ms of wanting less, then straight down */
     busy_now = 50;
-    run(4); assert(sets == 4);
-    run(1); assert(sets == 5 && set_key[4] == 0);
-    run(20); assert(sets == 5);
+    run(4); assert(sets == 5);
+    run(1); assert(sets == 6 && set_key[5] == 0);
+    run(20); assert(sets == 6);
 
     /* a touch: woken at once, at least 2438 MHz until 300 ms after it; a second touch within that wakes nothing */
     annibale_cpufreq_touch();
     assert(wakeups == 1);
-    run(1); assert(sets == 6 && set_key[5] == 6);
+    run(1); assert(sets == 7 && set_key[6] == 6);
     now_ns += 1000000; annibale_cpufreq_touch();
     assert(wakeups == 1);
-    run(9); assert(sets == 6);
-    run(2); assert(sets == 7 && set_key[6] == 0);
+    run(9); assert(sets == 7);
+    run(2); assert(sets == 8 && set_key[7] == 0);
 
-    /* 70 C: a level down each tick, busy or not; 75 C: slowest at once; 65 C: held; under 65 C: a level up every 4 ticks */
+    /* 90 C: a level down each tick, busy or not; 95 C: slowest at once; 82 C: held; under 82 C: a level up every 4 ticks */
     busy_now = 1000;
-    run(6); assert(now_mhz() == 3072);
-    temp_now = 700;
-    run(1); assert(now_mhz() == 2841 && perf_domain[1].hot && perf_domain[1].hot_entries == 1);
-    run(1); assert(now_mhz() == 2649);
-    temp_now = 750;
+    run(8); assert(now_mhz() == 4320);
+    temp_now = 900;
+    run(1); assert(now_mhz() == 4204 && perf_domain[1].hot && perf_domain[1].hot_entries == 1);
+    run(1); assert(now_mhz() == 4089);
+    temp_now = 950;
     run(1); assert(now_mhz() == 1017 && perf_domain[1].hot && perf_domain[1].hot_entries == 1);
-    temp_now = 650;
+    temp_now = 820;
     run(5); assert(now_mhz() == 1017 && !perf_domain[1].hot);
-    temp_now = 649;
+    temp_now = 819;
     run(3); assert(now_mhz() == 1017);
     run(1); assert(now_mhz() == 1209);
-    run(32); assert(now_mhz() == 3072);
+    run(56); assert(now_mhz() == 4320);
+
+    /* battery temperature guardrail: >= 42 C caps to boost (2438 MHz) until < 40 C; >= 45 C caps to level 0 until < 43 C */
+    batt_temp_c = 42;
+    run(1); assert(now_mhz() == 2438);
+    batt_temp_c = 40;
+    run(2); assert(now_mhz() == 2438);
+    batt_temp_c = 45;
+    run(1); assert(now_mhz() == 1017);
+    batt_temp_c = 43;
+    run(2); assert(now_mhz() == 1017);
+    batt_temp_c = 42;
+    run(6); assert(now_mhz() == 2438);
+    batt_temp_c = 39;
+    run(6); assert(now_mhz() == 4320);
+    batt_temp_c = -273;
+    run(2); assert(now_mhz() == 4320);
+    batt_temp_c = 25;
 
     /* no reading of its own: the last one stands in for TSENS_STALE_MS, then the domain goes to its slowest */
     temp_now = -2000;
-    run(1); assert(now_mhz() == 3072 && !perf_domain[1].hot);           /* (50 ms after the last 64.9 C) */
-    run(2); assert(now_mhz() == 3072 && !perf_domain[1].hot);           /* (100, 150 ms: it still stands in) */
+    run(1); assert(now_mhz() == 4320 && !perf_domain[1].hot);           /* (50 ms after the last 81.9 C) */
+    run(2); assert(now_mhz() == 4320 && !perf_domain[1].hot);           /* (100, 150 ms: it still stands in) */
     run(3); assert(now_mhz() == 1017 && perf_domain[1].hot && perf_domain[1].hot_by_no_reading == 1);
 
     /* the 30 s report */
@@ -344,51 +366,51 @@ int main(void)
     reset(1);
     annibale_cpufreq_init();
     temp_now = 450; busy_now = 1000;
-    script[0] = (temp_step){ 100, 720, 0 };
+    script[0] = (temp_step){ 100, 920, 0 };
     script[1] = (temp_step){ 110, 450, 0 };
     script[2] = (temp_step){ 300, -2000, 0 };
     script[3] = (temp_step){ 320, 450, 0 };
     nscript = 4;
     run(700);
-    assert(strstr(last_of("cpufreq: domain 1 in 30 s:"), "hottest 72.0 C") != NULL);
+    assert(strstr(last_of("cpufreq: domain 1 in 30 s:"), "hottest 92.0 C") != NULL);
     assert(strstr(last_of("cpufreq: domain 1 window"),
         "window 1: coolest 45.0 C; 1 by temperature, 1 without a reading; "
-        "600 ticks, sensor sets changed 2; largest step 27.0 C, 2 ticks stepped 5.0 C or more, "
+        "600 ticks, sensor sets changed 2; largest step 47.0 C, 2 ticks stepped 5.0 C or more, "
         "6 of 6 sensors spread 10.0 C or more") != NULL);
     assert(strstr(last_of("cpufreq: domain 1 hot ticks"),
-        "hot ticks 10 of 600, 500 ms of 30000 ms: 1017 MHz ") != NULL);
+        "hot ticks 10 of 600, 500 ms of 30000 ms: ") != NULL);
     /* every sensor of the group read the same, so each of them produced the maximum on those ticks,
        and each of them moved between the window's two temperatures */
-    assert(strstr(last_of("cpufreq: domain 1 sensors"), " 1 45.0-72.0 C") != NULL);
-    assert(strstr(last_of("cpufreq: domain 1 sensors"), " 6 45.0-72.0 C") != NULL);
+    assert(strstr(last_of("cpufreq: domain 1 sensors"), " 1 45.0-92.0 C") != NULL);
+    assert(strstr(last_of("cpufreq: domain 1 sensors"), " 6 45.0-92.0 C") != NULL);
     /* a report the 256-byte buffer cut would come out exactly 255 characters long */
     for (unsigned k = 0; k < LINES && k < nlines; k++)
         assert(strlen(lines[(nlines - 1 - k) % LINES]) < 255);
 
-    /* the same cap reached by a ramp instead: six moves of 4.5 C, so no tick stepped 5.0 C or more */
+    /* the same cap reached by a ramp instead: ten moves of 4.5 C, so no tick stepped 5.0 C or more */
     reset(1);
     annibale_cpufreq_init();
     temp_now = 450; busy_now = 1000;
-    for (unsigned k = 0; k < 6; k++)
+    for (unsigned k = 0; k < 10; k++)
         script[k] = (temp_step){ 100 + 10 * k, 495 + 45 * k, 0 };
-    nscript = 6;
+    nscript = 10;
     run(700);
     assert(strstr(last_of("cpufreq: domain 1 window"),
         "window 1: coolest 45.0 C; 1 by temperature, 0 without a reading; "
         "600 ticks, sensor sets changed 0; largest step 4.5 C, 0 ticks stepped 5.0 C or more, "
         "6 of 6 sensors spread 10.0 C or more") != NULL);
-    assert(strstr(last_of("cpufreq: domain 1 hot ticks"), "hot ticks 451 of 600") != NULL);
+    assert(strstr(last_of("cpufreq: domain 1 hot ticks"), "hot ticks 411 of 600") != NULL);
 
     /* a hot sensor whose valid bit drops out: its reading still holds the cap for TSENS_STALE_MS */
     reset(1);
     annibale_cpufreq_init();
-    temp_now = 450; busy_now = 1000; own[1][1] = own[1][2] = 750;       /* (two of cluster 1's sensors) */
+    temp_now = 450; busy_now = 1000; own[1][1] = own[1][2] = 950;       /* (two of cluster 1's sensors) */
     run(1); assert(now_mhz() == 1017 && perf_domain[1].hot && perf_domain[1].hot_by_temp == 1);
     blank[1] = 1u << 1 | 1u << 2;
-    run(1); assert(now_mhz() == 1017 && perf_domain[1].hot && perf_domain[1].hottest == 750);
+    run(1); assert(now_mhz() == 1017 && perf_domain[1].hot && perf_domain[1].hottest == 950);
     run(2); assert(now_mhz() == 1017 && perf_domain[1].hot && perf_domain[1].hot_entries == 1);
     run(4); assert(!perf_domain[1].hot && now_mhz() == 1017);           /* (out of date: the 45.0 C decides) */
-    run(1); assert(now_mhz() == 1209);                                  /* (a level up after 4 ticks under 65 C) */
+    run(1); assert(now_mhz() == 1209);                                  /* (a level up after 4 ticks under 82 C) */
 
     /* a valid bit that flaps: the set of sensors with a reading of their own changes, the level does not */
     reset(1);
@@ -453,11 +475,11 @@ int main(void)
     /* cpufreq=3: the ceiling at once, under the same thermal limit */
     reset(3);
     annibale_cpufreq_init();
-    run(1); assert(sets == 1 && now_mhz() == 3072);
-    temp_now = 720;
-    run(1); assert(now_mhz() == 2841);
+    run(1); assert(sets == 1 && now_mhz() == 4320);
+    temp_now = 920;
+    run(1); assert(now_mhz() == 4204);
 
-    /* cpufreq_mhz=2000: ceiling 1958 MHz and the boost no higher; cpufreq_mhz=0: the sustained frequency */
+    /* cpufreq_mhz=2000: ceiling 1958 MHz and the boost no higher; cpufreq_mhz=0: full SCMI table */
     reset(1);
     cap_given = 1; cap_mhz = 2000;
     annibale_cpufreq_init();
@@ -465,7 +487,7 @@ int main(void)
     reset(1);
     cap_mhz = 0;
     annibale_cpufreq_init();
-    assert(perf_domain[1].ceiling == 13 && perf_domain[1].boost == 6);
+    assert(perf_domain[1].ceiling == 15 && perf_domain[1].boost == 6);
     cap_given = 0;
 
     /* a refused request: not asked again */
@@ -479,7 +501,7 @@ int main(void)
     reset(1);
     version = 0x30000; indexing = 0; batch = 1; descending = 1; level_key[1] = device_khz[0];
     annibale_cpufreq_init();
-    assert(perf_domain[1].count == 16 && perf_domain[1].khz[0] == 1017600 && perf_domain[1].ceiling == 9);
+    assert(perf_domain[1].count == 16 && perf_domain[1].khz[0] == 1017600 && perf_domain[1].ceiling == 15);
     busy_now = 1000;
     run(1);
     assert(sets == 1 && set_key[0] == device_khz[2]);

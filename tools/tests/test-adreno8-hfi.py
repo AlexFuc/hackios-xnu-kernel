@@ -318,9 +318,11 @@ struct adreno8_gpu_level { uint32_t hz, level, bus; };
 ''' + BOOT_DATA + r'''
 static const struct adreno8_gpu_level *adreno8_speeds = adreno8_boot_speeds;
 static uint64_t clock_now = 1, hot = 450; static bool hot_read = true;
+static int batt_temp_c = 25;
 static uint64_t mach_absolute_time(void) { return clock_now; }
 static void absolutetime_to_nanoseconds(uint64_t a, uint64_t *n) { *n = a; }
 static bool annibale_gpu_temperature(int32_t *t) { *t = (int32_t)hot; return hot_read; }
+static int annibale_battery_temperature(void) { return batt_temp_c; }
 static uint64_t adreno8_retired_total, touched_at;
 static uint64_t annibale_cpufreq_touched(void) { return touched_at; }
 static bool perfctl_interactive_mock, gpu_focal_mock;
@@ -519,12 +521,12 @@ int main(void) {
     clock_now += 100000000; touched_at = clock_now - 300000000; adreno8_speed_tick(); assert(send_count == 2);
     clock_now += 100000000; touched_at = clock_now - 299999999; adreno8_speed_tick();
     assert(send_count == 3 && sent[2][1] == 3);
-    clock_now += 100000000; hot = 700; adreno8_speed_tick();
+    clock_now += 100000000; hot = 900; adreno8_speed_tick();
     assert(send_count == 4 && sent[3][1] == 2);
     clock_now += 100000000; adreno8_speed_tick();
     assert(send_count == 5 && sent[4][1] == 1);
-    clock_now += 100000000; hot = 650; touched_at = clock_now; adreno8_speed_tick(); assert(send_count == 5);
-    clock_now += 100000000; hot = 599; touched_at = clock_now; adreno8_speed_tick(); assert(send_count == 5);
+    clock_now += 100000000; hot = 850; touched_at = clock_now; adreno8_speed_tick(); assert(send_count == 5);
+    clock_now += 100000000; hot = 849; touched_at = clock_now; adreno8_speed_tick(); assert(send_count == 5);
     clock_now += 100000000; touched_at = clock_now; adreno8_speed_tick();
     assert(send_count == 6 && sent[5][1] == 2);
     clock_now += 100000000; touched_at = clock_now; adreno8_speed_tick(); assert(send_count == 6);
@@ -553,6 +555,17 @@ int main(void) {
     clock_now += 100000000; touched_at = clock_now; adreno8_speed_tick();
     assert(wait_idle_calls == 1 && send_count == 0 && adreno8_speed_now == 1);
     context_idle_ok = true;
+    /* Battery temperature guardrail: >= 42 C caps at step_floor (3); >= 45 C caps at level 1 until < 43 C. */
+    adreno8_speed_now = 1; send_count = 0; batt_temp_c = 42;
+    clock_now += 100000000; touched_at = clock_now; adreno8_speed_tick();
+    assert(send_count == 1 && sent[0][1] == 3);
+    batt_temp_c = 45; clock_now += 100000000; touched_at = clock_now; adreno8_speed_tick();
+    assert(send_count == 2 && sent[1][1] == 1);
+    batt_temp_c = 43; clock_now += 100000000; touched_at = clock_now; adreno8_speed_tick();
+    assert(send_count == 2);
+    batt_temp_c = 39; clock_now += 100000000; touched_at = clock_now; adreno8_speed_tick();
+    assert(send_count == 3 && sent[2][1] == 4);
+    batt_temp_c = 25;
     puts("HFI version, perf/BW payloads, ACV threshold, AB=0, minimum DCVS and the load, touch and temperature speed rules: PASS");
 }
 '''
@@ -592,8 +605,8 @@ vote_mutations = [
     ("incorrect GMU runtime level", "{ 0, 0x40, 0x80 }", "{ 0, 0x10, 0x80 }"),
 ]
 speed_mutations = [
-    ("70 C kept at speed", "tenths >= SPEED_HOT_TENTHS", "tenths > SPEED_HOT_TENTHS"),
-    ("cooling below 60 C not needed", "tenths < SPEED_COOL_TENTHS", "tenths < SPEED_HOT_TENTHS"),
+    ("90 C kept at speed", "tenths >= SPEED_HOT_TENTHS", "tenths > SPEED_HOT_TENTHS"),
+    ("cooling below 85 C not needed", "tenths < SPEED_COOL_TENTHS", "tenths < SPEED_HOT_TENTHS"),
     ("load at the speed it ran, not at the slowest", "* adreno8_gx_hz[adreno8_speed_now] / adreno8_gx_hz[1]", "* 1"),
     ("20% busy kept slow", "permille >= SPEED_UP_PERMILLE", "permille > SPEED_UP_PERMILLE"),
     ("down at once when light", "light >= SPEED_DOWN_NS", "light >= 0"),

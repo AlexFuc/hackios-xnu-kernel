@@ -12,15 +12,16 @@
  *   - the busiest of its cores decides: the slowest level that would have left it 80% busy, at once
  *     when that is faster, and only after DOWN_MS of wanting less when it is slower;
  *   - a touch keeps it at BOOST_MHZ or faster for BOOST_MS;
- *   - never faster than cpufreq_mhz=N (default CEILING_MHZ) or the sustained frequency the firmware
- *     gives (its sustained level index names another level: 4320 MHz for 4089.6);
+ *   - never faster than cpufreq_mhz=N when set (default CEILING_MHZ = 0 allows the firmware's full
+ *     SCMI table, up to 3532 MHz on domain 0 and 4320 MHz on domain 1);
  *   - a thermal limit caps the level, moved a step at a time the way Linux's step_wise thermal
  *     governor moves a cooling device: one level down each tick that any sensor of the cluster reads
  *     HOT_TENTHS or more, one level up every RISE_TICKS ticks under RELEASE_TENTHS, held in between;
  *     at CUT_TENTHS, or without a valid reading, the limit is the slowest level at once. A sensor whose valid bit is clear
  *     stands by its last reading for TSENS_STALE_MS before it leaves the maximum, because that bit
- *     follows the sensor's own measurement cycle and not its health. These are far under the stock
- *     trips (95 C for cpu-1-*): the phone is not to get near those.
+ *     follows the sensor's own measurement cycle and not its health. CUT_TENTHS (95 C) matches the
+ *     stock K90 emerg0 passive trip (95 C, 8 C hysteresis), paired with a battery temperature ceiling
+ *     (42 C warm cap to boost level, 45 C hot cap to level 0, 2 C hysteresis).
  * cpufreq=3 keeps the domain at the ceiling instead (still under the same temperature rule), to
  * compare with.
  *
@@ -80,7 +81,7 @@ extern bool ml_cpu_idle_time(int cpu_id, uint64_t *idle);
 #define DOWN_MS                 200
 #define BOOST_MS                300
 #define BOOST_MHZ               2500            /* (2438 on the phone: the desktop's frame times at 3072 were no better) */
-#define CEILING_MHZ             3100
+#define CEILING_MHZ             0               /* 0: full SCMI level table (3532 / 4320 MHz); override with cpufreq_mhz=N */
 #define BUSY_TARGET             800             /* thousandths */
 #define REPORT_MS               30000
 
@@ -88,9 +89,13 @@ extern bool ml_cpu_idle_time(int cpu_id, uint64_t *idle);
 #define TSENS_VALID             (1u << 21)
 #define TSENS_STALE_MS          200     /* a reading older than this no longer stands in for a missing one */
 #define TSENS_SENSORS           15      /* sensors are numbered from 1 and the widest group ends at 14 */
-#define HOT_TENTHS              700
-#define RELEASE_TENTHS          650
-#define CUT_TENTHS              750
+#define HOT_TENTHS              900
+#define RELEASE_TENTHS          820
+#define CUT_TENTHS              950
+#define BATT_WARM_C             42
+#define BATT_WARM_RELEASE_C     40
+#define BATT_HOT_C              45
+#define BATT_HOT_RELEASE_C      43
 #define RISE_TICKS              4       /* 200 ms a level on the way back up */
 #define STEP_TENTHS             50      /* a tick-to-tick move of the group maximum this large is counted */
 #define SWING_TENTHS            100     /* a sensor whose own spread over a window reaches this is counted */
@@ -122,6 +127,7 @@ static uint64_t wi_min_boost_abs, wi_max_boost_abs, wi_overrun_abs, wi_wake_gap_
  */
 static uint64_t wi_frame_at[4][2];
 static bool governing;
+static uint8_t batt_thermal_state;      /* 0: normal, 1: >=42 C (cap at boost), 2: >=45 C (cap at level 0) */
 
 /* domain N is cluster N, whose sensors are tsens_groups[N]; levels slowest first */
 static struct {
@@ -400,9 +406,9 @@ perf_describe(uint32_t d, uint32_t version)
 		return;
 	}
 	attributes = out[0];
-	ceiling = out[2];
+	ceiling = 0;
 	PE_parse_boot_argn("cpufreq_mhz", &cap, sizeof(cap));
-	if (cap != 0 && (ceiling == 0 || cap * 1000 < ceiling)) {
+	if (cap != 0) {
 		ceiling = cap * 1000;
 	}
 	indexing = entry == 5 && (attributes & PERF_LEVEL_INDEXING);
@@ -500,6 +506,31 @@ perf_go(uint32_t d, uint32_t i, uint64_t now, uint64_t *then, uint32_t boosts)
 	    boosts & 1, (boosts >> 1) & 1, (boosts >> 2) & 1);
 }
 
+static uint32_t
+batt_thermal_cap(uint32_t d)
+{
+	__typeof__(perf_domain[0]) *pd = &perf_domain[d];
+	int batt_c = annibale_battery_temperature();
+	uint8_t next = batt_thermal_state;
+
+	if (batt_c > -100) {
+		if (batt_c >= BATT_HOT_C) {
+			next = 2;
+		} else if (batt_c >= BATT_WARM_C) {
+			next = next == 2 && batt_c >= BATT_HOT_RELEASE_C ? 2 : 1;
+		} else if (batt_c < BATT_WARM_RELEASE_C) {
+			next = 0;
+		} else if (next == 2 && batt_c < BATT_HOT_RELEASE_C) {
+			next = 1;
+		}
+		if (next != batt_thermal_state) {
+			batt_thermal_state = next;
+			tell("cpufreq: battery %d C -> thermal cap state %u\n", batt_c, next);
+		}
+	}
+	return batt_thermal_state == 2 ? 0 : batt_thermal_state == 1 ? pd->boost : pd->ceiling;
+}
+
 /* The level the governor wants for domain d, given its busiest core's thousandths busy. */
 static uint32_t
 perf_want(uint32_t d, uint32_t busy, uint64_t now, uint64_t boost_abs, bool valid, int32_t t,
@@ -507,6 +538,7 @@ perf_want(uint32_t d, uint32_t busy, uint64_t now, uint64_t boost_abs, bool vali
 {
 	__typeof__(perf_domain[0]) *pd = &perf_domain[d];
 	uint32_t want = 0, khz = (uint32_t)((uint64_t)pd->khz[pd->now] * busy / BUSY_TARGET);
+	uint32_t effective_limit;
 	uint64_t touched = os_atomic_load(&touch_at, relaxed);
 	bool was_hot = pd->hot;
 
@@ -530,8 +562,9 @@ perf_want(uint32_t d, uint32_t busy, uint64_t now, uint64_t boost_abs, bool vali
 		pd->limit++;
 		pd->cool_ticks = 0;
 	}
+	effective_limit = MIN(pd->limit, batt_thermal_cap(d));
 	if (mode == 3) {
-		return pd->limit;
+		return effective_limit;
 	}
 	while (want < pd->ceiling && pd->khz[want] < khz) {
 		want++;
@@ -542,7 +575,7 @@ perf_want(uint32_t d, uint32_t busy, uint64_t now, uint64_t boost_abs, bool vali
 	if (overrun_boost && want < pd->ceiling) {
 		want = pd->ceiling;
 	}
-	return MIN(want, pd->limit);
+	return MIN(want, effective_limit);
 }
 
 /*
@@ -829,7 +862,7 @@ governor_thread(void *arg __unused, wait_result_t wr __unused)
 				continue;
 			}
 			want = perf_want(d, busy[d], now, boost_abs, valid, t, wi_boost, overrun_boost);
-			if (want > pd->now || pd->limit < pd->now) {
+			if (want > pd->now || pd->limit < pd->now || (batt_thermal_state != 0 && want < pd->now)) {
 				pd->low_since = 0;
 				perf_go(d, want, now, &level_since[d], boosts);
 			} else if (want < pd->now) {
