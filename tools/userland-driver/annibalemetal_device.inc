@@ -27,6 +27,31 @@ rw_image_uuid(const void *addr, char *out, size_t out_size)
 	}
 }
 
+/* A private or version-dependent boolean/integer property of a descriptor, with the public
+ * default as the answer when the object does not implement it. GLD uses the internal
+ * descriptor class, which implements the whole set; keeping the fallback here lets the same
+ * driver compile pipelines from the public object as well.
+ */
+static BOOL
+rw_descriptor_bool(id object, const char *name, BOOL fallback)
+{
+	SEL sel = sel_getUid(name);
+	if (![object respondsToSelector:sel]) {
+		return fallback;
+	}
+	return ((BOOL (*)(id, SEL))objc_msgSend)(object, sel);
+}
+
+static NSUInteger
+rw_descriptor_integer(id object, const char *name, NSUInteger fallback)
+{
+	SEL sel = sel_getUid(name);
+	if (![object respondsToSelector:sel]) {
+		return fallback;
+	}
+	return ((NSUInteger (*)(id, SEL))objc_msgSend)(object, sel);
+}
+
 @implementation AnnibaleMetalDevice
 
 + (void)load
@@ -277,9 +302,23 @@ rw_image_uuid(const void *addr, char *out, size_t out_size)
 	NSData *vertex_air = vertex != nil ?
 	    ((NSData *(*)(id, SEL))objc_msgSend)(vertex, bitcode) : nil;
 	const char *fragment_name = fragment != nil ? [[fragment name] UTF8String] : "(none)";
+	char air_why[256] = { 0 };
 
 	if (fragment != nil && (fragment_air == nil || [fragment_air length] == 0)) {
 		return [self fail:error with:@"the fragment function has no bitcode"];
+	}
+	/* GLD's GLSL functions carry libGLProgrammability's builder stream in
+	 * bitcodeData. Decode it before the cache key and the compiler library see it:
+	 * both have to describe the same LLVM module, and the stream's own first dword
+	 * would otherwise hash as though it were a module. */
+	fragment_air = rw_glvm_air(fragment_air, air_why, sizeof(air_why));
+	if (fragment != nil && fragment_air == nil) {
+		return [self fail:error with:[NSString stringWithFormat:@"the fragment module: %s", air_why]];
+	}
+	air_why[0] = '\0';
+	vertex_air = rw_glvm_air(vertex_air, air_why, sizeof(air_why));
+	if (vertex != nil && vertex_air == nil) {
+		return [self fail:error with:[NSString stringWithFormat:@"the vertex module: %s", air_why]];
 	}
 
 	struct rwa_render_shape shape = { .sample_count = rw_one_sample() ? 1u : (unsigned)[descriptor sampleCount] };
@@ -379,6 +418,33 @@ rw_image_uuid(const void *addr, char *out, size_t out_size)
 	 * name instead of this driver picking one of them. */
 	shape.depth_format = (unsigned)[descriptor depthAttachmentPixelFormat];
 	shape.stencil_format = (unsigned)[descriptor stencilAttachmentPixelFormat];
+
+	/* GLD lowers fixed-function GL state into these private pipeline properties. Pass
+	 * them through even when a particular bit is still only partly served in Mesa: the
+	 * cache key and the prewarm harvest have to describe the pipeline GLD actually asked
+	 * for, and each implemented bit then takes effect without another ABI change. */
+	shape.opengl_mode_enabled =
+	    rw_descriptor_bool(descriptor, "openGLModeEnabled", NO) ? 1 : 0;
+	shape.rasterization_disabled =
+	    rw_descriptor_bool(descriptor, "isRasterizationEnabled", YES) ? 0 : 1;
+	shape.logic_operation_enabled =
+	    rw_descriptor_bool(descriptor, "isLogicOperationEnabled", NO) ? 1 : 0;
+	shape.logic_operation =
+	    (unsigned)rw_descriptor_integer(descriptor, "logicOperation", 0);
+	shape.alpha_test_enabled =
+	    rw_descriptor_bool(descriptor, "isAlphaTestEnabled", NO) ? 1 : 0;
+	shape.alpha_test_function =
+	    (unsigned)rw_descriptor_integer(descriptor, "alphaTestFunction", 0);
+	shape.point_smooth_enabled =
+	    rw_descriptor_bool(descriptor, "isPointSmoothEnabled", NO) ? 1 : 0;
+	shape.clip_distance_enable_mask =
+	    (unsigned)rw_descriptor_integer(descriptor, "clipDistanceEnableMask", 0xff);
+	shape.alpha_to_coverage_enabled =
+	    rw_descriptor_bool(descriptor, "isAlphaToCoverageEnabled", NO) ? 1 : 0;
+	shape.alpha_to_one_enabled =
+	    rw_descriptor_bool(descriptor, "isAlphaToOneEnabled", NO) ? 1 : 0;
+	shape.depth_stencil_write_disabled =
+	    rw_descriptor_bool(descriptor, "isDepthStencilWriteDisabled", NO) ? 1 : 0;
 
 	/*
 	 * THE VERTEX DESCRIPTOR, which is what the window server asked this driver for and

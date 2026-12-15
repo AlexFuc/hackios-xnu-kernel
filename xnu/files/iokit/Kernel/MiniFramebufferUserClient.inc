@@ -403,6 +403,8 @@ publishDisplayNode(void)
 /* Metal's step 2 reads exactly these two, in this order, off this service (docs/metal.md 1). */
 #define kAcceleratorPluginNameKey      "MetalPluginName"
 #define kAcceleratorPluginClassNameKey "MetalPluginClassName"
+/* OpenGLES composes /System/Library/Extensions/<name>.bundle/<name> from this one. */
+#define kAcceleratorGLESMetalBundleNameKey "IOGLESMetalBundleName"
 
 static bool gAcceleratorTakesProperties;        /* boot-arg metal=1 */
 
@@ -522,6 +524,7 @@ publishAccelerator(IOService * provider)
 		if (gAcceleratorTakesProperties && metal_native != 0) {
 			accelerator->setProperty(kAcceleratorPluginNameKey, "AnnibaleMetal");
 			accelerator->setProperty(kAcceleratorPluginClassNameKey, "AnnibaleMetalDevice");
+			accelerator->setProperty(kAcceleratorGLESMetalBundleNameKey, "AppleMetalGLRenderer");
 		}
 		accelerator->registerService();
 		if (gAcceleratorTakesProperties) {

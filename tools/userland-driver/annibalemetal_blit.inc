@@ -42,7 +42,8 @@ rw_run_copy(AnnibaleMetalWork *work, char *why, size_t why_size)
 			.clear_color = work->clears ? &work->clearColor[0][0] : NULL,
 			.discard = work->discards, .depth = depth,
 			.clear_depth = work->clearsDepth ? &work->clearDepth : NULL,
-			.clear_stencil = work->clearsStencil ? &work->clearStencil : NULL };
+			.clear_stencil = work->clearsStencil ? &work->clearStencil : NULL,
+			.resolve_yinvert_mask = work->resolveYInvertMask };
 		if (mesa.render_clear)
 			return mesa.render_clear([[owner device] mesaDevice], &pass, why, why_size);
 		snprintf(why, why_size, "AIR library lacks render-pass clear support");

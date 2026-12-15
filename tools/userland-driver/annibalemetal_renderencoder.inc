@@ -378,6 +378,13 @@ rw_g31_trace_draw(AnnibaleMetalRenderPipeline *pipeline, id const *color, unsign
 	BOOL _hasScissorRect;
 	float _blendColor[4];
 	BOOL _hasBlendColor;
+	unsigned _provokingVertexMode;
+	BOOL _viewportTransformEnabled;
+	unsigned _primitiveRestartMode;
+	unsigned _resolveYInvertMask;
+	BOOL _passOpenGLModeEnabled;
+	BOOL _pointCoordYFlipEnabled;
+	float _alphaTestReference;
 	id _vertexBuffers[RW_MAX_BUFFERS];
 	NSUInteger _vertexBufferOffsets[RW_MAX_BUFFERS];
 	id _fragmentBuffers[RW_MAX_BUFFERS];
@@ -397,6 +404,10 @@ rw_g31_trace_draw(AnnibaleMetalRenderPipeline *pipeline, id const *color, unsign
 		return nil;
 	}
 	_commandBuffer = commandBuffer;
+	_viewportTransformEnabled = YES;
+	_passOpenGLModeEnabled = rw_descriptor_bool(descriptor, "openGLModeEnabled", NO);
+	_pointCoordYFlipEnabled = rw_descriptor_bool(descriptor, "pointCoordYFlipEnabled", NO);
+	_alphaTestReference = 0.0f;
 	/* What the pass is drawing into, and whether it begins by clearing. Metal keeps this in
 	 * the pass descriptor rather than in the pipeline, so it belongs to the encoder. */
 	for (unsigned i = 0; i < 8; i++) {
@@ -728,6 +739,7 @@ rw_bind_slot(id *slots, unsigned *count, id object, NSUInteger index)
 	work->clearStencil = _clearStencil;
 	work->clearsDepth = _clearsDepth;
 	work->clearsStencil = _clearsStencil;
+	work->resolveYInvertMask = _resolveYInvertMask;
 	_clears = _clearsDepth = _clearsStencil = NO;
 	_discards = 0;
 	[_commandBuffer recordWork:work];
@@ -808,6 +820,13 @@ rw_bind_slot(id *slots, unsigned *count, id object, NSUInteger index)
 		work->blendColor[i] = _blendColor[i];
 	}
 	work->hasBlendColor = _hasBlendColor;
+	work->provokingVertexMode = _provokingVertexMode;
+	work->viewportTransformEnabled = _viewportTransformEnabled;
+	work->primitiveRestartMode = _primitiveRestartMode;
+	work->resolveYInvertMask = _resolveYInvertMask;
+	work->passOpenGLModeEnabled = _passOpenGLModeEnabled;
+	work->pointCoordYFlipEnabled = _pointCoordYFlipEnabled;
+	work->alphaTestReference = _alphaTestReference;
 	work->primitive = (unsigned)primitive;
 	work->vertexStart = (unsigned)start;
 	work->vertexCount = (unsigned)count;

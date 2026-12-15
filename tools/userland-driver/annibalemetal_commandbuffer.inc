@@ -760,6 +760,13 @@ rw_pixel_probe(AnnibaleMetalWork *work, unsigned commit, unsigned index)
 		.resolve = resolve,
 		.discard = work->discards,
 		.blend_color = work->hasBlendColor ? work->blendColor : NULL,
+		.provoking_vertex_mode = work->provokingVertexMode,
+		.viewport_transform_disabled = work->viewportTransformEnabled ? 0u : 1u,
+		.primitive_restart_mode = work->primitiveRestartMode,
+		.resolve_yinvert_mask = work->resolveYInvertMask,
+		.pass_opengl_mode_enabled = work->passOpenGLModeEnabled ? 1u : 0u,
+		.point_coord_yflip_enabled = work->pointCoordYFlipEnabled ? 1u : 0u,
+		.alpha_test_reference = work->alphaTestReference,
 	};
 
 	if (work->indexBuffer != nil && draw.index_buffer == NULL) {

@@ -114,6 +114,89 @@
 /* The SPI spelling of -setDepthClipMode:, which already says what it cannot do. */
 - (void)setDepthClipModeSPI:(NSUInteger)mode { [self setDepthClipMode:mode]; }
 
+- (void)setViewportTransformEnabled:(BOOL)enabled
+{
+	_viewportTransformEnabled = enabled;
+}
+- (void)setPrimitiveRestartEnabled:(BOOL)enabled
+{
+	_primitiveRestartMode = enabled ? 2u : 1u;
+}
+- (void)setProvokingVertexMode:(NSUInteger)mode
+{
+	_provokingVertexMode = (unsigned)mode;
+}
+
+/* GLD reports a clear through these two after issuing it. The attachment's own load action
+ * is already recorded on this encoder, so there is no second clear for the draw to make. */
+- (void)setDepthCleared   { }
+- (void)setStencilCleared { }
+- (void)setCommandDataCorruptModeSPI:(NSUInteger)mode { (void)mode; }
+
+/* GLES1 fixed-function alpha test reaches this encoder through GLD's state upload.
+ * The reference value is dynamic state, recorded with the draw like the stencil reference. */
+- (void)setAlphaTestReferenceValue:(float)ref
+{
+	_alphaTestReference = ref;
+}
+
+/* The pass descriptor supplies the initial orientation and this encoder method overrides it. */
+- (void)setPointCoordYFlipEnabled:(BOOL)enabled
+{
+	_pointCoordYFlipEnabled = enabled;
+}
+
+static id
+rw_resolve_view(id texture, NSUInteger slice, NSUInteger depthPlane, NSUInteger level)
+{
+	if (texture == nil || (slice == 0 && depthPlane == 0 && level == 0)) {
+		return texture;
+	}
+	NSUInteger plane = depthPlane != 0 ? depthPlane : slice;
+	if (depthPlane != 0 && [texture textureType] != MTLTextureType3D) {
+		RW_ONCE("a color resolve depthPlane on a non-3D texture is not implemented\n");
+		return nil;
+	}
+	id view = [texture newTextureViewWithPixelFormat:[texture pixelFormat]
+				       textureType:[texture textureType]
+					    levels:NSMakeRange(level, 1)
+					    slices:NSMakeRange(plane, 1)];
+	return view != nil ? [view autorelease] : nil;
+}
+
+- (void)setColorResolveTexture:(id)texture
+			 slice:(NSUInteger)slice
+		     depthPlane:(NSUInteger)depthPlane
+			 level:(NSUInteger)level
+		       atIndex:(NSUInteger)index
+{
+	[self setColorResolveTexture:texture slice:slice depthPlane:depthPlane
+	                       level:level yInvert:NO atIndex:index];
+}
+
+- (void)setColorResolveTexture:(id)texture
+			 slice:(NSUInteger)slice
+		     depthPlane:(NSUInteger)depthPlane
+			 level:(NSUInteger)level
+		       yInvert:(BOOL)yInvert
+		       atIndex:(NSUInteger)index
+{
+	if (index >= 8) {
+		return;
+	}
+	id view = rw_resolve_view(texture, slice, depthPlane, level);
+	[view retain];
+	[_resolve[index] release];
+	_resolve[index] = view;
+	_resolveLevel[index] = (unsigned)level;
+	_resolveSlice[index] = (unsigned)(depthPlane != 0 ? depthPlane : slice);
+	if (yInvert) {
+		_resolveYInvertMask |= 1u << index;
+	} else {
+		_resolveYInvertMask &= ~(1u << index);
+	}
+}
+
 /*
  * Served by construction, which is a different thing from ignored.
  *
