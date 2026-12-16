@@ -37,6 +37,7 @@ bool annibale_rpmh_tcs_reserve_diagnostic_locked(unsigned slot, const uint32_t a
 void annibale_rpmh_tcs_finish_diagnostic_locked(unsigned slot, uint32_t retained_address);
 void annibale_rpmh_arc_record_diagnostic_floors(const uint32_t addresses[2], const uint32_t levels[2]);
 bool annibale_rpmh_tcs_send(const uint32_t *addrs, const uint32_t *vals, unsigned count);
+bool annibale_rpmh_tcs_send_any(const uint32_t *addrs, const uint32_t *vals, unsigned count);
 bool annibale_rpmh_tcs_send_fixed(unsigned slot, const uint32_t *addrs, const uint32_t *vals, unsigned count,
     bool wait_idle);
 bool annibale_rpmh_regulator(const char *name, uint32_t mv, bool enable, uint32_t mode);

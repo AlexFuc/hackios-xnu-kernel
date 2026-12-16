@@ -331,7 +331,13 @@ rpmh_tcs_send_slots(const uint32_t *addrs, const uint32_t *vals, unsigned count,
 				if (i == 0 && foreign && rpmh_tcs0_inherited_idle(identity, &layout, control, status, enabled)) {
 					foreign = false;
 				}
-				conflict |= foreign;
+				/*
+				 * waffle (OnePlus 12): the boot firmware leaves a finished request in slot 0 (trigger and
+				 * active-mode bits still set, the slot idle). It is not ours to reuse, but a finished
+				 * request blocks nothing: count it as a conflict only while the slot is busy.
+				 */
+				bool idle_foreign = foreign && status == 1 && annibale_platform_is_waffle();
+				conflict |= foreign && !idle_foreign;
 				if (!foreign && (slots & (1u << i)) != 0 && slot == RSC_ACTIVE_SLOTS && status == 1) {
 					slot = i;
 				}
@@ -406,6 +412,14 @@ static enum rpmh_tcs_result
 rpmh_tcs_send(const uint32_t *addrs, const uint32_t *vals, unsigned count)
 {
 	return rpmh_tcs_send_slots(addrs, vals, count, TCS_WAIT_ALL, (1u << RSC_ACTIVE_SLOTS) - 1u, 200u, 50u, 25u);
+}
+
+/* Any free active slot; a waffle slot the firmware left finished is skipped, not waited for. */
+bool
+annibale_rpmh_tcs_send_any(const uint32_t *addrs, const uint32_t *vals, unsigned count)
+{
+	return rpmh_tcs_send_slots(addrs, vals, count, TCS_WAIT_ALL, (1u << RSC_ACTIVE_SLOTS) - 1u, 2001u, 100u, 100u) ==
+	       RPMH_TCS_COMPLETED;
 }
 
 bool

@@ -190,9 +190,16 @@ io_supply_on(void)
 	}
 	printf(TOUCH_BUS_NAME ": RPMh: %s is at %#x; slot status %#x, control %#x, irq enable %#x status %#x\n", supply_name, base,
 	    rd(TCS(TCS_STATUS)), rd(TCS(TCS_CONTROL)), rd(TCS(TCS_IRQ_ENABLE)), rd(TCS(TCS_IRQ_STATUS)));
+#ifdef TOUCH_BUS_WAFFLE
+	/* OnePlus 12: slot 0 holds the firmware's finished request; any other free active slot will do */
+	if (!annibale_rpmh_tcs_send_any(address, data, 3u)) {
+		return false;
+	}
+#else
 	if (!annibale_rpmh_tcs_send_fixed(0u, address, data, 3u, true)) {
 		return false;
 	}
+#endif
 	printf(TOUCH_BUS_NAME ": I/O supply on (1.8 V)\n");
 	return true;
 }
