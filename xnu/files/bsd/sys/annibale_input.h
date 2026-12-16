@@ -55,6 +55,8 @@ void annibale_touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y)
 
 /* The loader's GIC description of annibale, whose EPSS and RPMh blocks an annibale driver does drive. */
 bool annibale_platform_is_annibale(void);
+/* The loader's GIC description of waffle (OnePlus 12, SM8650): no annibale driver is started there. */
+bool annibale_platform_is_waffle(void);
 void annibale_input_init(void);
 void annibale_virtio_input_init(void);   /* boot-arg virtio_input=1: QEMU's virtio pointer and keyboard */
 void annibale_goodix_init(void);         /* boot-arg touchscreen=1: the phone's Goodix touch screen */

@@ -24,6 +24,7 @@ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern "C" vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 extern "C" boolean_t pmap_valid_address(uint64_t pa);
 extern "C" void loader_set_scanout_pa(uint64_t pa);
+extern "C" bool annibale_platform_is_waffle(void);
 extern "C" void loader_set_scanout_mode(uint64_t pa, uint32_t width, uint32_t height, uint32_t stride, uint32_t format);
 static void dpu_scale_report_scanout(uint64_t pa);
 
@@ -360,6 +361,14 @@ flip_start(uint64_t fb, uint8_t * fbBase, uint32_t bytes, uint32_t rows)
 {
 	uint64_t b;
 
+	/*
+	 * waffle (OnePlus 12): the clock branches, MDSS and DSI offsets here are SM8750's, and fb_dcs is on
+	 * (DCS_DEFAULT) without any boot-arg. The kernel only draws into the boot framebuffer there.
+	 */
+	if (annibale_platform_is_waffle()) {
+		IOLog("MiniIOMobileFramebuffer: waffle (OnePlus 12): no flip, dim or DCS; drawing on the boot framebuffer\n");
+		return;
+	}
 	if ((gFlip == 0 && gDim == 0 && gDcs == 0) || !flip_clocks() ||
 	    (flip.mdss = ml_io_map(FLIP_MDSS_PHYS, FLIP_MDSS_SIZE)) == 0) {
 		return;

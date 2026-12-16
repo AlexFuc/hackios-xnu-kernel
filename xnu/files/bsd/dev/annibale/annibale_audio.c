@@ -37,6 +37,7 @@
 #include <sys/errno.h>
 #include <sys/proc.h>
 #include <sys/annibale_audio.h>
+#include <sys/annibale_input.h>
 #include <sys/systm.h>
 #include <sys/sysctl.h>
 #include <sys/uio.h>
@@ -390,6 +391,15 @@ annibale_audio_init(void)
 		return;
 	}
 	report_call = thread_call_allocate(audio_report, NULL);
+	if (annibale_platform_is_waffle()) {
+		/*
+		 * waffle (OnePlus 12): /dev/annibale-audio stays, with nothing behind it. None of the K90
+		 * drivers below starts: the ADSP's would write its SMP2P entry into SMEM and ring LPASS
+		 * at once, before any boot-arg is read; the others drive SM8750 blocks and PMIC registers.
+		 */
+		printf("annibale-audio: waffle (OnePlus 12): audio, power, camera, GPU and PCIe drivers not started\n");
+		return;
+	}
 	audio_recording_init();
 	annibale_virtio_sound_init();
 	annibale_haptic_init();

@@ -143,8 +143,10 @@ latency_lines(void)
  * panic "Device tree pointer outside of device tree region").
  */
 static int8_t is_annibale = -1;
+static int8_t is_waffle = -1;
 
 static bool platform_is_annibale(void);
+static bool platform_is_waffle(void);
 
 bool
 annibale_platform_is_annibale(void)
@@ -153,6 +155,22 @@ annibale_platform_is_annibale(void)
 		is_annibale = platform_is_annibale();
 	}
 	return is_annibale;
+}
+
+/*
+ * waffle: the OnePlus 12 (SM8650). Its GIC distributor is at 0x17100000 and its redistributors at
+ * 0x17180000 (span 0x200000), so the loader's reg entry reads {0x16D00000, 0x10000, 0x16D80000,
+ * 0x200000}. None of the annibale (SM8750, Redmi K90) drivers has been checked against this SoC:
+ * on waffle they are not started at all, whatever the command line or the boot defaults ask for.
+ * Worked out once, first by annibale_input_init(), for the reason given above.
+ */
+bool
+annibale_platform_is_waffle(void)
+{
+	if (is_waffle < 0) {
+		is_waffle = platform_is_waffle();
+	}
+	return is_waffle;
 }
 
 /* annibale's GIC distributor is at 0x16000000 and its redistributors at 0x16080000
@@ -174,6 +192,23 @@ platform_is_annibale(void)
 
 	return pe_arm_get_soc_base_phys() == 0x00400000 && reg[1] == 0x10000 && reg[3] == 0x200000 &&
 	    reg[0] == 0x15C00000 && reg[2] == 0x15C80000;
+}
+
+static bool
+platform_is_waffle(void)
+{
+	DTEntry entry;
+	const void *property;
+	unsigned int size;
+
+	if (SecureDTLookupEntry(NULL, "/arm-io/gic", &entry) != kSuccess ||
+	    SecureDTGetProperty(entry, "reg", &property, &size) != kSuccess || size != 4 * sizeof(uint64_t)) {
+		return false;
+	}
+	const uint64_t *reg = property;
+
+	return pe_arm_get_soc_base_phys() == 0x00400000 && reg[1] == 0x10000 && reg[3] == 0x200000 &&
+	    reg[0] == 0x16D00000 && reg[2] == 0x16D80000;
 }
 
 static LCK_GRP_DECLARE(touch_lck_grp, "annibale-touch");
@@ -422,6 +457,11 @@ annibale_input_init(void)
 		printf("annibale-touch: cannot create the device\n");
 	}
 	exit_call = thread_call_allocate(exit_hold_elapsed, NULL);
+	if (annibale_platform_is_waffle()) {
+		/* /dev/annibale-touch stays (nothing feeds it yet); no K90 driver touches this phone */
+		printf("annibale-touch: waffle (OnePlus 12): touch, storage, network and Bluetooth drivers not started\n");
+		return;
+	}
 	if (annibale_platform_is_annibale()) {
 		annibale_cpufreq_init();
 	}
