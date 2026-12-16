@@ -16,6 +16,7 @@ def section(file: str, start: str, end: str) -> str:
 
 
 rpmb_wl = section("annibale_ufshc_rpmb.inc", "#define UPIU_QUERY_REQUEST", "static int\nhc_wait_slot_done(")
+rpmb_io = section("annibale_ufshc_rpmb.inc", "int\nufshc_rpmb_get_info(", "#endif /* _ANNIBALE_UFSHC_RPMB_INC_")
 hc_refusal_src = section("annibale_ufshc_rw.inc", "static const char *\nhc_refusal(", "static bool\nufshc_permitted(")
 qtee_fs_src = (ANN / "annibale_qtee_fs.inc").read_text()
 qmi_codec_src = (
@@ -79,28 +80,6 @@ static void clock_get_calendar_nanotime(clock_sec_t *s, clock_nsec_t *ns) {
     *ns = mock_nsec;
 }
 
-/* Mock UFS RPMB + persist partition */
-static uint8_t mock_rpmb_last_spo[4096];
-static uint32_t mock_rpmb_last_spo_len;
-static uint32_t mock_rpmb_spo_calls;
-static uint32_t mock_rpmb_spi_calls;
-
-static int ufshc_rpmb_get_info(uint32_t *size_mult, uint32_t *rel_wr) {
-    *size_mult = 0x2000u;
-    *rel_wr = 64u;
-    return 0;
-}
-static int ufshc_rpmb_spo(const uint8_t *buf, uint32_t len) {
-    mock_rpmb_spo_calls++;
-    mock_rpmb_last_spo_len = len;
-    if (len <= sizeof(mock_rpmb_last_spo)) memcpy(mock_rpmb_last_spo, buf, len);
-    return 0;
-}
-static int ufshc_rpmb_spi(uint8_t *buf, uint32_t len) {
-    mock_rpmb_spi_calls++;
-    memset(buf, 0x5a, len);
-    return 0;
-}
 static int annibale_ufs_part_read(const char *part, uint64_t off, void *buf, uint64_t len) {
     (void)part; (void)off; (void)buf; (void)len;
     return ENXIO;
@@ -118,6 +97,12 @@ static int annibale_ufs_part_read(const char *part, uint64_t off, void *buf, uin
 #define UPIU_FLAG_WRITE 0x20
 #define LUN_WELL_KNOWN  0x80
 #define BLOCK           4096u
+#define UTRD_INT        (1u << 24)
+#define OCS_SUCCESS     0
+#define UPIU_RESPONSE   0x21
+#define UCD_RESPONSE    512
+
+static uint32_t hc_slot_buffer = 256u << 10;
 
 static bool hc_write_enabled = false;
 static uint8_t hc_write_lun = 0;
@@ -126,7 +111,50 @@ static bool hc_write_inside(uint8_t lun, uint64_t lba, uint64_t blocks) {
     return false;
 }
 static const char *hc_refusal_rpmb_or_query(const uint8_t *upiu, uint32_t dw0);
-''' + hc_refusal_src + "\n" + rpmb_wl + "\n" + qtee_fs_src + r'''
+''' + hc_refusal_src + "\n" + rpmb_wl + r'''
+
+/* Exercise the real RPMB commands and whitelist, mocking only the controller. */
+#define FlushPoC_DcacheRegion(addr, len) ((void)0)
+#ifndef __DECONST
+#define __DECONST(type, ptr) ((type)(uintptr_t)(ptr))
+#endif
+struct hc_cmd { uint8_t upiu[32]; uint32_t dw0; };
+struct hc_slot { uint32_t number, utrd[8]; uint8_t ucd[1024], data[256u << 10]; };
+static struct hc_slot slot;
+static bool hc_usable = true, hc_in = true, hc_dead, hc_closed;
+static int hc_lock;
+static uint8_t mock_rw = 64;
+static uint32_t mock_rpmb_spo_calls, mock_rpmb_spi_calls, mock_spi_len;
+
+static int ufshc_query_read_desc(uint8_t idn, uint8_t idx, uint8_t *out, uint16_t len, uint16_t *actual) {
+    (void)idx;
+    *actual = len;
+    if (idn == UFS_DESC_IDN_DEVICE) { out[16] = 4; out[17] = 0x10; }
+    if (idn == UFS_DESC_IDN_GEOMETRY) out[23] = mock_rw;
+    if (idn == UFS_DESC_IDN_UNIT) out[19] = 0x70;
+    return 0;
+}
+static int ufshc_rpmb_request_sense(void) { return 0; }
+static struct hc_slot *hc_take(bool wait) { (void)wait; return &slot; }
+static void hc_give(struct hc_slot *s) { (void)s; }
+static int hc_ring(struct hc_slot *s) { (void)s; return 0; }
+static int hc_wait_slot_done(struct hc_slot *s, const char *what) { (void)s; (void)what; return 0; }
+#define hc_say printf
+static int hc_place(struct hc_slot *s, const struct hc_cmd *c, uint32_t len) {
+    assert(len <= hc_slot_buffer);
+    assert(hc_refusal(c->upiu, c->dw0, 1u, false) == NULL);
+    if (c->upiu[16] == 0xa2) {
+        mock_rpmb_spi_calls++;
+        mock_spi_len = len;
+        memset(s->data, 0x5a, len);
+    } else {
+        assert(c->upiu[16] == 0xb5);
+        mock_rpmb_spo_calls++;
+    }
+    s->ucd[UCD_RESPONSE] = UPIU_RESPONSE;
+    return 0;
+}
+''' + rpmb_io + "\n" + qtee_fs_src + r'''
 
 /* Mock QRTR & QTEE for qteels_v01 wire test */
 struct annibale_qrtr_port { int dummy; };
@@ -231,7 +259,7 @@ static void test_rpmb_listener(void) {
     assert(qtee_rd_u32(buf + 0) == 257u);
     assert(qtee_rd_u32(buf + 4) == 2u);
     assert((int32_t)qtee_rd_u32(buf + 8) == 0);
-    assert(qtee_rd_u32(buf + 12) == 0x2000u);
+    assert(qtee_rd_u32(buf + 12) == 28672u);
     assert(qtee_rd_u32(buf + 16) == 63u); /* clamped to (32768-20)/512 */
     assert(qtee_rd_u32(buf + 20) == 9u);  /* UFS */
 
@@ -247,6 +275,43 @@ static void test_rpmb_listener(void) {
     assert(qtee_rd_u32(buf + 12) == 20u);
     assert(buf[20] == 0x5a && buf[20 + 1023] == 0x5a);
     assert(mock_rpmb_spo_calls == 1u && mock_rpmb_spi_calls == 1u);
+}
+
+static void test_rpmb_large_read(uint8_t rw) {
+    uint8_t buf[65536] = {0};
+    /* QTEE can send RPMB_READ without RPMB_INIT. Only the 64-frame part needs two requests. */
+    qtee_rpmb_inited = false;
+    mock_rw = rw;
+    mock_rpmb_spo_calls = mock_rpmb_spi_calls = 0;
+    qtee_wr_u32(buf, 258u);
+    qtee_wr_u32(buf + 4, 82u);
+    qtee_wr_u32(buf + 12, 64u);
+    buf[64 + 507] = rw == 64 ? 64 : 82;
+    buf[64 + 511] = 4;
+    if (rw == 64) {
+        buf[64 + 512 + 505] = 64;
+        buf[64 + 512 + 507] = 18;
+        buf[64 + 512 + 511] = 4;
+    }
+    qtee_listener_dispatch_rpmb(buf, sizeof(buf));
+    assert(qtee_rd_u32(buf + 4) == 0);
+    assert(qtee_rd_u32(buf + 8) == 41984u);
+    if (rw == 64) {
+        assert(mock_rpmb_spo_calls == 2 && mock_rpmb_spi_calls == 2 && mock_spi_len == 18 * 512u);
+        assert(ufshc_rpmb_spi(buf, 65 * 512u) == EINVAL);
+    } else {
+        assert(mock_rpmb_spo_calls == 1 && mock_rpmb_spi_calls == 1 && mock_spi_len == 41984u);
+    }
+    assert(buf[20] == 0x5a && buf[20 + 41983] == 0x5a && buf[20 + 41984] == 0);
+
+    qtee_wr_u32(buf, 257u);
+    qtee_wr_u32(buf + 4, 2u);
+    qtee_listener_dispatch_rpmb(buf, sizeof(buf));
+    assert(qtee_rd_u32(buf + 16) == (rw == 64 ? 64u : 127u));
+    hc_slot_buffer = 4096u;
+    assert(ufshc_rpmb_spi(buf, 9 * 512u) == EINVAL);
+    assert(ufshc_rpmb_spo(buf, 9 * 512u) == EINVAL);
+    hc_slot_buffer = sizeof(slot.data);
 }
 
 static void test_fs_and_time_listeners(void) {
@@ -378,6 +443,8 @@ static void test_qteels_wire(void) {
 int main(void) {
     test_ufs_whitelist();
     test_rpmb_listener();
+    test_rpmb_large_read(248); /* Issue #20 */
+    test_rpmb_large_read(64);
     test_fs_and_time_listeners();
     test_qteels_wire();
     printf("PASS: test-annibale-qtee\n");

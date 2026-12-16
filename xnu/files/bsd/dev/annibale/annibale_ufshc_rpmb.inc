@@ -18,7 +18,16 @@
 
 #define UFS_WLUN_RPMB           0xc4u
 #define UFS_RPMB_FRAME_SIZE     512u
-#define UFS_RPMB_MAX_BYTES      (64u * UFS_RPMB_FRAME_SIZE)
+
+/* Allow only single frames until the Geometry descriptor supplies bRPMB_ReadWriteSize. */
+static uint32_t hc_rpmb_max_bytes = UFS_RPMB_FRAME_SIZE;
+
+static bool
+hc_rpmb_valid_length(uint32_t len)
+{
+	return len != 0 && len <= hc_rpmb_max_bytes && len <= hc_slot_buffer &&
+	       len % UFS_RPMB_FRAME_SIZE == 0;
+}
 
 /*
  * Narrow whitelist extension for UFS RPMB (W-LUN 0xC4) and read-only
@@ -74,8 +83,7 @@ hc_refusal_rpmb_or_query(const uint8_t *upiu, uint32_t dw0)
 			if (cdb[1] != 0xecu || cdb[2] != 0x00u || cdb[3] != 0x01u) {
 				return "RPMB SPI with invalid security protocol header";
 			}
-			if (expected == 0 || expected > UFS_RPMB_MAX_BYTES ||
-			    (expected % UFS_RPMB_FRAME_SIZE) != 0 || cdb_len != expected) {
+			if (!hc_rpmb_valid_length(expected) || cdb_len != expected) {
 				return "RPMB SPI with invalid transfer length";
 			}
 			return NULL;
@@ -88,8 +96,7 @@ hc_refusal_rpmb_or_query(const uint8_t *upiu, uint32_t dw0)
 			if (cdb[1] != 0xecu || cdb[2] != 0x00u || cdb[3] != 0x01u) {
 				return "RPMB SPO with invalid security protocol header";
 			}
-			if (expected == 0 || expected > UFS_RPMB_MAX_BYTES ||
-			    (expected % UFS_RPMB_FRAME_SIZE) != 0 || cdb_len != expected) {
+			if (!hc_rpmb_valid_length(expected) || cdb_len != expected) {
 				return "RPMB SPO with invalid transfer length";
 			}
 			return NULL;
@@ -291,6 +298,7 @@ ufshc_rpmb_get_info(uint32_t *size_mult_out, uint32_t *rel_wr_out)
 	/* Match librpmb rpmb_ufs_init_cfi(): clear initial UNIT ATTENTION on W-LUN 0xC4. */
 	(void)ufshc_rpmb_request_sense();
 
+	hc_rpmb_max_bytes = (rel_wr ? rel_wr : 1u) * UFS_RPMB_FRAME_SIZE;
 	*size_mult_out = size_mult;
 	*rel_wr_out = rel_wr;
 	hc_say("ufs: native: RPMB info: spec=%u.%u size_mult=%u rel_wr_sec_c=%u (desc lens %u/%u/%u)\n",
@@ -306,7 +314,7 @@ ufshc_rpmb_xfer(bool is_out, uint8_t *buf, uint32_t len)
 	if (!hc_usable || !hc_in || hc_dead || hc_closed) {
 		return ENXIO;
 	}
-	if (buf == NULL || len == 0 || len > UFS_RPMB_MAX_BYTES || (len % UFS_RPMB_FRAME_SIZE) != 0) {
+	if (buf == NULL || !hc_rpmb_valid_length(len)) {
 		return EINVAL;
 	}
 
