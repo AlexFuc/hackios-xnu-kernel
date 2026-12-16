@@ -399,6 +399,13 @@ annibale_audio_init(void)
 		 */
 		printf("annibale-audio: waffle (OnePlus 12): audio, power, camera, GPU and PCIe drivers not started\n");
 		annibale_battery_loader_init();         /* battery=1: the loader's readings of UEFI's charger drivers */
+		/*
+		 * buttons=1: the same keys as the K90's -- power and volume down on the PMK8550's power-on
+		 * block (slave 0, 0x1300, ppid 0x013), volume up on GPIO6 of the PM8550 (slave 1, 0x8d00,
+		 * ppid 0x18d), as this phone's device tree has them -- read, never written, through the
+		 * same v7 arbiter; the driver checks each ppid against the arbiter's own table first.
+		 */
+		annibale_buttons_init();
 		return;
 	}
 	audio_recording_init();
