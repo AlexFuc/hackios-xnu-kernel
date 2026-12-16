@@ -24,11 +24,21 @@ concurrency:
 
 jobs:
   kernel:
-    runs-on: xcode-27
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # the Xcode the K90 v0.3.3 kernel was built with (LC_BUILD_VERSION sdk 27.1, ld 27037.1)
+          - runner: xcode-27
+            xcode: '27.1'
+          # the standard image, in case no xcode-27 runner takes the job
+          - runner: macos-26
+            xcode: '26.6'
+    name: kernel (Xcode ${{ matrix.xcode }})
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 300
     env:
-      # the Xcode the K90 v0.3.3 kernel was built with (LC_BUILD_VERSION sdk 27.1, ld 27037.1)
-      DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
+      DEVELOPER_DIR: /Applications/Xcode_${{ matrix.xcode }}.app/Contents/Developer
       MAKE: gmake
     steps:
       - uses: actions/checkout@v4
@@ -81,7 +91,7 @@ jobs:
           ls -l out/kernel.bin
           strings out/kernel.bin | grep -m1 "Darwin Kernel Version" || true
           {
-            echo "### kernel.bin"
+            echo "### kernel.bin (Xcode ${{ matrix.xcode }})"
             echo "- commit: \`${GITHUB_SHA}\`"
             echo "- size: $(stat -f %z out/kernel.bin) bytes"
             echo "- sha256: \`$sum\`"
@@ -102,6 +112,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: kernel-${{ github.sha }}
+          name: kernel-xcode${{ matrix.xcode }}-${{ github.sha }}
           path: out/
           retention-days: 30
