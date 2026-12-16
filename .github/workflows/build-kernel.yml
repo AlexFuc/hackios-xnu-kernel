@@ -34,7 +34,11 @@ jobs:
           # the standard image, in case no xcode-27 runner takes the job
           - runner: macos-26
             xcode: '26.6'
-    name: kernel (Xcode ${{ matrix.xcode }})
+          # Intel: the arm64 Macs were too busy to take a job twice in a row (runs 49809458213 and
+          # 49812718918); the kernel is cross-built for arm64 either way
+          - runner: macos-26-intel
+            xcode: '26.6'
+    name: kernel (${{ matrix.runner }}, Xcode ${{ matrix.xcode }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 300
     env:
@@ -91,7 +95,7 @@ jobs:
           ls -l out/kernel.bin
           strings out/kernel.bin | grep -m1 "Darwin Kernel Version" || true
           {
-            echo "### kernel.bin (Xcode ${{ matrix.xcode }})"
+            echo "### kernel.bin (${{ matrix.runner }}, Xcode ${{ matrix.xcode }})"
             echo "- commit: \`${GITHUB_SHA}\`"
             echo "- size: $(stat -f %z out/kernel.bin) bytes"
             echo "- sha256: \`$sum\`"
@@ -112,6 +116,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: kernel-xcode${{ matrix.xcode }}-${{ github.sha }}
+          name: kernel-${{ matrix.runner }}-xcode${{ matrix.xcode }}-${{ github.sha }}
           path: out/
           retention-days: 30
