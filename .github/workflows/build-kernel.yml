@@ -1,0 +1,107 @@
+name: build-kernel
+
+# Builds the xnu-12377 kernel of this repository on a GitHub-hosted Mac, following README.md:
+# apply.sh -> deps stage1 -> exporthdrs/installhdrs -> deps stage2 -> mk-ath12k.sh -> build-macos.sh.
+# Everything it downloads is public: Apple's open sources on GitHub, Linux and FreeBSD releases.
+
+on:
+  push:
+    branches: [oneplus12]
+    paths-ignore: ['**.md']
+  workflow_dispatch:
+    inputs:
+      expect_sha256:
+        description: 'SHA-256 the kernel should have (empty: only report it)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-kernel-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  kernel:
+    runs-on: xcode-27
+    timeout-minutes: 300
+    env:
+      # the Xcode the K90 v0.3.3 kernel was built with (LC_BUILD_VERSION sdk 27.1, ld 27037.1)
+      DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer
+      MAKE: gmake
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Tools
+        run: |
+          sw_vers
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun --sdk iphoneos ld -v 2>&1 | head -3 || true
+          command -v gmake || brew install make
+          gmake --version | head -1
+          sysctl -n hw.ncpu hw.memsize
+          df -h .
+
+      - name: Download cache (Linux and FreeBSD sources for ath12k)
+        uses: actions/cache@v4
+        with:
+          path: |
+            xnu-deps/build/ath12k/*.tar.xz
+            xnu-deps/build/ath12k/*.txz
+          key: ath12k-src-${{ hashFiles('tools/mk-ath12k.sh') }}
+
+      - name: Apple xnu-12377.121.6 + patches
+        run: bash xnu26/apply.sh
+
+      - name: Dependencies, stage 1
+        run: bash xnu26/deps-macos.sh --stage1
+
+      - name: Kernel headers
+        run: bash xnu26/build-macos.sh exporthdrs installhdrs > headers.log 2>&1 || { tail -200 headers.log; exit 1; }
+
+      - name: Dependencies, stage 2
+        run: bash xnu26/deps-macos.sh --stage2
+
+      - name: Wi-Fi driver (ath12k.o)
+        run: bash tools/mk-ath12k.sh > ath12k.log 2>&1 || { tail -200 ath12k.log; exit 1; }
+
+      - name: Kernel
+        run: bash xnu26/build-macos.sh > kernel.log 2>&1 || { grep -n -E "error:|Error [0-9]" kernel.log | head -60; tail -150 kernel.log; exit 1; }
+
+      - name: Result
+        id: result
+        run: |
+          k=xnu-src/xnu-12377.121.6/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837
+          mkdir -p out
+          cp "$k" out/kernel.bin
+          sum=$(shasum -a 256 out/kernel.bin | cut -d' ' -f1)
+          echo "$sum  kernel.bin" > out/kernel.bin.sha256
+          ls -l out/kernel.bin
+          strings out/kernel.bin | grep -m1 "Darwin Kernel Version" || true
+          {
+            echo "### kernel.bin"
+            echo "- commit: \`${GITHUB_SHA}\`"
+            echo "- size: $(stat -f %z out/kernel.bin) bytes"
+            echo "- sha256: \`$sum\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          want='${{ github.event.inputs.expect_sha256 }}'
+          if [ -n "$want" ]; then
+            if [ "$want" = "$sum" ]; then echo "- matches the expected sha256" >> "$GITHUB_STEP_SUMMARY";
+            else echo "- **differs** from the expected $want" >> "$GITHUB_STEP_SUMMARY"; echo "::warning::sha256 $sum differs from $want"; fi
+          fi
+
+      - name: Logs
+        if: always()
+        run: |
+          mkdir -p out
+          for f in headers.log ath12k.log kernel.log; do [ -f "$f" ] && gzip -c "$f" > "out/$f.gz"; done
+          [ -f xnu-deps/build/ath12k/out/stubs.txt ] && cp xnu-deps/build/ath12k/out/stubs.txt out/ || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: kernel-${{ github.sha }}
+          path: out/
+          retention-days: 30
