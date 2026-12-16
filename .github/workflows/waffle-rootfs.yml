@@ -1,0 +1,67 @@
+name: waffle-rootfs
+
+# The bring-up RAM disk of the OnePlus 12 (waffle) port: an APFS image whose only program is
+# tools/waffle/rootfs/waffle_init.c as /sbin/launchd, built static against the K90 userland's
+# libmini (hackios-xnu-userland, pinned below) and packed with that repository's mkapfs.py.
+# Nothing from iOS is in it.
+
+on:
+  push:
+    branches: [waffle-gate]
+    paths: ['tools/waffle/rootfs/**', '.github/workflows/waffle-rootfs.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  USERLAND_REPO: https://github.com/iola1999/hackios-xnu-userland.git
+  USERLAND_COMMIT: 3b33f37545ece83102a58a774d26643a8dde10ba   # k90-port, as in the K90 v0.3.3 release
+
+jobs:
+  rootfs:
+    runs-on: macos-26-intel
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: K90 userland (libmini, mkapfs.py)
+        run: |
+          git init -q userland
+          git -C userland fetch -q --depth 1 "$USERLAND_REPO" "$USERLAND_COMMIT"
+          git -C userland checkout -q FETCH_HEAD
+          git -C userland log -1 --format='%H %cd'
+
+      - name: waffle_init as /sbin/launchd
+        run: |
+          set -x
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          L=userland/userland/libmini
+          CC="xcrun --sdk iphoneos clang -target arm64-apple-ios26.0 -isysroot $SDK -Os -static -nostdlib -ffreestanding -fno-stack-protector -fno-builtin -Wall -Wextra -I$L"
+          mkdir -p build root/sbin root/dev root/private/var root/tmp
+          $CC -c $L/mini.c -o build/mini.o
+          $CC -c $L/start.S -o build/start.o
+          $CC -Wl,-e,_start -Wl,-pagezero_size,0x100000000 -o root/sbin/launchd \
+            tools/waffle/rootfs/waffle_init.c build/mini.o build/start.o
+          codesign --force --sign - root/sbin/launchd
+          file root/sbin/launchd
+          otool -hl root/sbin/launchd | grep -E 'cmd |filetype|platform|minos|sdk' | head -40
+          codesign -dv root/sbin/launchd 2>&1 | head -5
+
+      - name: APFS image
+        run: |
+          python3 userland/tools/apfs/mkapfs.py -o waffle-root.apfs "Boot=root"
+          ls -l waffle-root.apfs
+          shasum -a 256 waffle-root.apfs root/sbin/launchd | tee waffle-root.sha256
+          {
+            echo "### waffle bring-up root"
+            echo '```'; cat waffle-root.sha256; ls -l waffle-root.apfs; echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: waffle-root-${{ github.sha }}
+          path: |
+            waffle-root.apfs
+            waffle-root.sha256
+            root/sbin/launchd
