@@ -55,6 +55,14 @@ jobs:
           xcrun --sdk iphoneos ld -v 2>&1 | head -3 || true
           command -v gmake || brew install make
           gmake --version | head -1
+          # xnu26/patches/01-Makefile.patch asks $(shell nproc); not every image has it (macos-26-intel did not)
+          if ! command -v nproc; then
+            mkdir -p "$HOME/.local/bin"
+            printf '#!/bin/sh\nexec sysctl -n hw.ncpu\n' > "$HOME/.local/bin/nproc"
+            chmod +x "$HOME/.local/bin/nproc"
+            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+            "$HOME/.local/bin/nproc"
+          fi
           sysctl -n hw.ncpu hw.memsize
           df -h .
 
