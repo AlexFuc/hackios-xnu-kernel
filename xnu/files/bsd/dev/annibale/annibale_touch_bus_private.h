@@ -1,4 +1,11 @@
-/* Private GPIO, RPMh, clock and SPI implementation for annibale_goodix.c. */
+/*
+ * Private GPIO, RPMh, clock and SPI implementation for the touch drivers: annibale_goodix.c (REDMI K90,
+ * annibale, SM8750) and, with TOUCH_BUS_WAFFLE defined before the include, annibale_syna_tcm.c (OnePlus 12,
+ * waffle, SM8650). Only the constants differ; every value is chosen at compile time by the including file.
+ */
+#ifndef TOUCH_BUS_NAME
+#define TOUCH_BUS_NAME          "goodix"
+#endif
 static vm_offset_t tlmm, gcc, se, rsc, cmd_db;
 
 static inline uint32_t
@@ -42,6 +49,7 @@ static uint32_t touch_steps = 5;  /* touch_hv_steps=1..5: database, GPIO, suppli
 #define PULL_NONE               0
 #define PULL_UP                 3
 
+#ifndef TOUCH_BUS_WAFFLE
 /* the pins of this phone, from its device tree (qup1_se2) */
 #define PIN_MISO                40u
 #define PIN_MOSI                41u
@@ -51,6 +59,18 @@ static uint32_t touch_steps = 5;  /* touch_hv_steps=1..5: database, GPIO, suppli
 #define PIN_RESET               161u      /* low = in reset */
 #define PIN_AVDD                114u      /* high = analog supply on */
 #define PIN_FUNCTION_SPI        1         /* "qup1_se2": the first non-GPIO function of these pins */
+#else
+/* OnePlus 12: qupv3_se4_spi_pins of its device tree (mainline sm8650.dtsi qup_spi4_*), and the
+ * synaptics_tcm_hbp@0 node: irq-gpio 162 (low active), reset-gpio 161, avdd-gpio 108 */
+#define PIN_MISO                48u
+#define PIN_MOSI                49u
+#define PIN_CLK                 50u
+#define PIN_CS                  51u
+#define PIN_INT                 162u      /* low = the chip has a message */
+#define PIN_RESET               161u      /* low = in reset */
+#define PIN_AVDD                108u      /* high = analog supply on */
+#define PIN_FUNCTION_SPI        1         /* "qup1_se4": the first non-GPIO function of gpio48..51 (pinctrl-sm8650.c) */
+#endif
 static void
 gpio_configure(unsigned pin, unsigned function, unsigned pull, unsigned ma, bool output)
 {
@@ -80,7 +100,11 @@ gpio_output(unsigned pin, bool high, unsigned pull, unsigned ma)
 
 #define CMD_DB_PHYS             0x81c60000UL            /* aop_cmd_db_region, qcom,cmd-db */
 #define CMD_DB_SIZE             0x20000UL
+#ifndef TOUCH_BUS_WAFFLE
 #define RSC_PHYS                0x16520000UL            /* apps_rsc "drv-2"; its slots start at 0xd00 */
+#else
+#define RSC_PHYS                0x17a20000UL            /* SM8650 apps_rsc "drv-2" (rsc@17a00000), tcs-offset 0xd00 */
+#endif
 static unsigned rsc_version;
 #define RSC_SIZE                0x10000UL
 #define TCS(reg)                (rsc + 0xd00 + (reg))           /* command slot set 0, an "active" one */
@@ -119,7 +143,7 @@ rpmh_address(const char *name)
 	char id[8] = { 0 };
 
 	if (db->magic[0] != 0xdb || db->magic[1] != 0x30 || db->magic[2] != 0x03 || db->magic[3] != 0x0c) {
-		printf("goodix: no command database (magic %02x %02x %02x %02x)\n", db->magic[0], db->magic[1], db->magic[2],
+		printf(TOUCH_BUS_NAME ": no command database (magic %02x %02x %02x %02x)\n", db->magic[0], db->magic[1], db->magic[2],
 		    db->magic[3]);
 		return 0;
 	}
@@ -140,8 +164,13 @@ rpmh_address(const char *name)
 	return 0;
 }
 
+#ifndef TOUCH_BUS_WAFFLE
 /* The chip's I/O supply, by its name in this phone's command database: L12B of its PMIC ("ldob12", the goodix vdd-supply). */
 static const char *supply_name = "ldob12";
+#else
+/* OnePlus 12: vdd-supply of synaptics_tcm_hbp@0 is pm_humu_l4, RPMh resource "ldob4", 1.8 V */
+static const char *supply_name = "ldob4";
+#endif
 
 static bool
 io_supply_on(void)
@@ -153,18 +182,18 @@ io_supply_on(void)
 	/* addresses of regulators ("VRM") have 4 in bits 19:16; a newer phone may encode them differently,
 	 * so that this is only worth complaining about, not refusing over */
 	if (base == 0) {
-		printf("goodix: RPMh: no regulator \"%s\"\n", supply_name);
+		printf(TOUCH_BUS_NAME ": RPMh: no regulator \"%s\"\n", supply_name);
 		return false;
 	}
 	if ((base >> 16 & 0xf) != 4) {
-		printf("goodix: RPMh: \"%s\" address %#x is not tagged as a regulator, trying it anyway\n", supply_name, base);
+		printf(TOUCH_BUS_NAME ": RPMh: \"%s\" address %#x is not tagged as a regulator, trying it anyway\n", supply_name, base);
 	}
-	printf("goodix: RPMh: %s is at %#x; slot status %#x, control %#x, irq enable %#x status %#x\n", supply_name, base,
+	printf(TOUCH_BUS_NAME ": RPMh: %s is at %#x; slot status %#x, control %#x, irq enable %#x status %#x\n", supply_name, base,
 	    rd(TCS(TCS_STATUS)), rd(TCS(TCS_CONTROL)), rd(TCS(TCS_IRQ_ENABLE)), rd(TCS(TCS_IRQ_STATUS)));
 	if (!annibale_rpmh_tcs_send_fixed(0u, address, data, 3u, true)) {
 		return false;
 	}
-	printf("goodix: I/O supply on (1.8 V)\n");
+	printf(TOUCH_BUS_NAME ": I/O supply on (1.8 V)\n");
 	return true;
 }
 
@@ -174,12 +203,22 @@ io_supply_on(void)
 #define GCC_SIZE                0x60000UL
 #define GCC_VOTE                (gcc + 0x52008)         /* the application processor's votes */
 #define VOTE_QUP_BUS            (1u << 18 | 1u << 19 | 1u << 20 | 1u << 21)
+#ifndef TOUCH_BUS_WAFFLE
 #define VOTE_SE                 (1u << 24)              /* gcc_qupv3_wrap1_s2_clk: the engine's branch */
+#else
+#define VOTE_SE                 (1u << 26)              /* gcc_qupv3_wrap1_s4_clk (gcc-sm8650.c) */
+#endif
+#ifndef TOUCH_BUS_WAFFLE
 #define GCC_QUP1_M_AHB_CBCR     (gcc + 0x23140)         /* bit 31: the clock is off */
 #define GCC_QUP1_S_AHB_CBCR     (gcc + 0x23144)
+#else
+#define GCC_QUP1_M_AHB_CBCR     (gcc + 0x2313c)         /* gcc-sm8650.c halt_reg; bit 31: the clock is off */
+#define GCC_QUP1_S_AHB_CBCR     (gcc + 0x23140)
+#endif
 #define CLOCK_OFF               (1u << 31)
 #define XO_HZ                   19200000
 
+#ifndef TOUCH_BUS_WAFFLE
 /* annibale: its engine (serial engine 6, the second of the second group) hangs off a fixed divider,
  * which hangs off a rate-selectable source; the names are mainline gcc-sm8750.c's */
 #define A_SE2_HALT              (gcc + 0x1827c)         /* bit 31: the engine's clock is off */
@@ -187,6 +226,19 @@ io_supply_on(void)
 #define A_QSPI_REF_CFG          (gcc + 0x188c4)         /* [4:0] 2*divider-1, [10:8] source, [13:12] m/n */
 #define A_QSPI_REF_M            (gcc + 0x188cc)
 #define A_QSPI_REF_N            (gcc + 0x188d0)
+#define TB_SE_HALT              A_SE2_HALT
+#define TB_RCG_CFG              A_QSPI_REF_CFG
+#define TB_RCG_M                A_QSPI_REF_M
+#define TB_RCG_N                A_QSPI_REF_N
+#define TB_SRC_DIV              A_S2_CLK_SRC_DIV
+#else
+/* waffle: gcc_qupv3_wrap1_s4_clk (halt 0x183bc) straight off gcc_qupv3_wrap1_s4_clk_src, an RCG2 whose
+ * command register is at 0x183c8: CFG +4, M +8, N +0xc (gcc-sm8650.c); no fixed divider in between */
+#define TB_SE_HALT              (gcc + 0x183bc)
+#define TB_RCG_CFG              (gcc + 0x183cc)
+#define TB_RCG_M                (gcc + 0x183d0)
+#define TB_RCG_N                (gcc + 0x183d4)
+#endif
 
 static uint32_t se_source_hz, se_clock_select;
 
@@ -209,8 +261,15 @@ rcg_rate(const uint32_t *parent, uint32_t cfg, uint32_t m, uint32_t not_n_minus_
 	return (uint32_t)hz;
 }
 
+#ifndef TOUCH_BUS_WAFFLE
 /* annibale's parent set for the source of the fixed divider above its engine (mainline gcc_qupv3_wrap1_qspi_ref_clk_src) */
 static const uint32_t annibale_parent[8] = { XO_HZ, 600000000, 500000000, 0, 0, 0, 300000000, 0 };
+#define TB_PARENTS              annibale_parent
+#else
+/* waffle: gcc_parent_map_0 of gcc-sm8650.c: 0 the crystal, 1 GPLL0 (600 MHz), 6 GPLL0 even (300 MHz) */
+static const uint32_t waffle_parent[8] = { XO_HZ, 600000000, 0, 0, 0, 0, 300000000, 0 };
+#define TB_PARENTS              waffle_parent
+#endif
 
 /* annibale: no rate selection at all — vote the branch on and take the rate the divider says.
  * Reading rather than writing the divider is deliberate: the boot loader or a started touch
@@ -219,29 +278,39 @@ static bool
 clocks_on(void)
 {
 	wr(GCC_VOTE, rd(GCC_VOTE) | VOTE_QUP_BUS);
-	se_source_hz = rcg_rate(annibale_parent, rd(A_QSPI_REF_CFG), rd(A_QSPI_REF_M), rd(A_QSPI_REF_N));
-	se_source_hz /= (rd(A_S2_CLK_SRC_DIV) & 0xf) + 1;
+	se_source_hz = rcg_rate(TB_PARENTS, rd(TB_RCG_CFG), rd(TB_RCG_M), rd(TB_RCG_N));
+#ifdef TB_SRC_DIV
+	se_source_hz /= (rd(TB_SRC_DIV) & 0xf) + 1;
+#endif
 	if (se_source_hz == 0) {
-		printf("goodix: engine clock source %#x reads as no rate at all\n", rd(A_QSPI_REF_CFG));
+		printf(TOUCH_BUS_NAME ": engine clock source %#x reads as no rate at all\n", rd(TB_RCG_CFG));
 		return false;
 	}
 	se_clock_select = 0;
 	wr(GCC_VOTE, rd(GCC_VOTE) | VOTE_SE);
 	for (int i = 0; i < 1000; i++) {
-		if (!(rd(A_SE2_HALT) & CLOCK_OFF)) {
-			printf("goodix: engine clock %u Hz (source %#x, divider %#x)\n", se_source_hz, rd(A_QSPI_REF_CFG),
-			    rd(A_S2_CLK_SRC_DIV));
+		if (!(rd(TB_SE_HALT) & CLOCK_OFF)) {
+#ifdef TB_SRC_DIV
+			printf(TOUCH_BUS_NAME ": engine clock %u Hz (source %#x, divider %#x)\n", se_source_hz, rd(TB_RCG_CFG),
+			    rd(TB_SRC_DIV));
+#else
+			printf(TOUCH_BUS_NAME ": engine clock %u Hz (source %#x)\n", se_source_hz, rd(TB_RCG_CFG));
+#endif
 			return true;
 		}
 		sleep_us(10);
 	}
-	printf("goodix: engine clock stays halted (%#x)\n", rd(A_SE2_HALT));
+	printf(TOUCH_BUS_NAME ": engine clock stays halted (%#x)\n", rd(TB_SE_HALT));
 	return false;
 }
 
 /* ---- SPI through the serial engine (GENI) ---------------------------------------------------------- */
 
+#ifndef TOUCH_BUS_WAFFLE
 #define SE_PHYS                 0x00a88000UL            /* serial engine 6: "qup1_se2", the touch chip's SPI */
+#else
+#define SE_PHYS                 0x00a90000UL            /* OnePlus 12: "qup1_se4", spi@a90000 */
+#endif
 #define SE_SIZE                 0x4000UL
 #define GENI_FORCE_DEFAULT      (se + 0x020)
 #define GENI_OUTPUT_CTRL        (se + 0x024)
@@ -438,7 +507,7 @@ geni_transfer(const uint8_t *tx, uint8_t *rx, uint32_t length)
 		}
 	}
 	if (complaints++ < 8) {
-		printf("goodix: SPI transfer of %u bytes failed: status %#x, sent %u, received %u\n", length, status, sent,
+		printf(TOUCH_BUS_NAME ": SPI transfer of %u bytes failed: status %#x, sent %u, received %u\n", length, status, sent,
 		    received);
 	}
 	geni_recover();

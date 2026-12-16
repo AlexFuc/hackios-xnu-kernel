@@ -458,8 +458,9 @@ annibale_input_init(void)
 	}
 	exit_call = thread_call_allocate(exit_hold_elapsed, NULL);
 	if (annibale_platform_is_waffle()) {
-		/* /dev/annibale-touch stays (nothing feeds it yet); no K90 driver touches this phone */
-		printf("annibale-touch: waffle (OnePlus 12): touch, storage, network and Bluetooth drivers not started\n");
+		/* no K90 driver touches this phone; its own touch driver feeds /dev/annibale-touch */
+		printf("annibale-touch: waffle (OnePlus 12): K90 touch, storage, network and Bluetooth drivers not started\n");
+		annibale_syna_tcm_init();
 		return;
 	}
 	if (annibale_platform_is_annibale()) {

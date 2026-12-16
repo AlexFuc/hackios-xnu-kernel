@@ -8,6 +8,7 @@
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <sys/annibale_rpmh.h>
+#include <sys/annibale_input.h>
 #include <sys/systm.h>
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
@@ -15,7 +16,9 @@ extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 
 #define CMD_DB_PHYS         0x81c60000UL
 #define CMD_DB_SIZE         0x00020000UL
-#define RSC_PHYS            0x16520000UL
+/* annibale (SM8750): apps_rsc drv-2 at 0x16520000; waffle (OnePlus 12, SM8650): rsc@17a00000 drv-2 at 0x17a20000.
+ * Both put their TCS slots at 0xd00 and keep the command database at 0x81c60000. */
+#define RSC_PHYS            (annibale_platform_is_waffle() ? 0x17a20000UL : 0x16520000UL)
 #define RSC_SIZE            0x00010000UL
 #define RSC_TCS_BASE        0x0d00u
 #define RSC_IRQ_ENABLE      (RSC_TCS_BASE + 0x00u)

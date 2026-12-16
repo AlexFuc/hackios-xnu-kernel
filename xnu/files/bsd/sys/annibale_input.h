@@ -60,6 +60,7 @@ bool annibale_platform_is_waffle(void);
 void annibale_input_init(void);
 void annibale_virtio_input_init(void);   /* boot-arg virtio_input=1: QEMU's virtio pointer and keyboard */
 void annibale_goodix_init(void);         /* boot-arg touchscreen=1: the phone's Goodix touch screen */
+void annibale_syna_tcm_init(void);       /* waffle, boot-arg touchscreen=1: the OnePlus 12's Synaptics S3910 */
 void annibale_ufs_init(void);           /* ufs=2 to xnuloader: the phone's storage, read only, through the loader (ufs_shared_pa=) */
 void annibale_ufs_report(const char *when); /* where reading the storage has spent its time so far */
 bool annibale_ufs_dev(dev_t dev);           /* one of the storage's devices */
