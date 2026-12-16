@@ -705,8 +705,14 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		}
 		if (n < BOOT_LINE_LENGTH - 1) ba->commandLine[n++] = ' ';
 	}
-	for (const char *c = pi.cmdline; *c && n < BOOT_LINE_LENGTH - 1; c++) {
-		ba->commandLine[n++] = *c;
+	const char *dropped = pi.cmdline;
+	for (; *dropped && n < BOOT_LINE_LENGTH - 1; dropped++) {
+		ba->commandLine[n++] = *dropped;
+	}
+	if (*dropped) {
+		/* mkpayload.py refuses a command line this long; one made some other way says so here */
+		print("cmdline: the kernel takes %d bytes; dropped the rest of the payload's: %s\n",
+		    (uint64_t)(BOOT_LINE_LENGTH - 1), dropped);
 	}
 	if (usb_run_requested) {
 		int own_autounlock = 0;

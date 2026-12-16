@@ -91,3 +91,4 @@
 89-bsd%netinet%in_var.h.patch
 90-bsd%netinet%raw_ip.c.patch
 91-bsd%netinet6%esp_core.c.patch
+92-pexpert%gen%bootargs.c.patch

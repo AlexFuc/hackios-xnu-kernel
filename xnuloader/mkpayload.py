@@ -25,7 +25,9 @@ token is wifi_mac=@factory; assembly replaces it with the validated address
 from that file. --exact-cmd includes the symbolic token in this case.
 --forbid-entry NAME (repeatable) refuses any payload entry, item- or
 flag-derived; an approved experiment command uses it to forbid rdfile/rdres or
-any other out-of-scope entry explicitly. Validation failures exit before
+any other out-of-scope entry explicitly. A command line longer than
+CMDLINE_MAX bytes (after the address replaces @factory) is refused: the
+loader would cut it off. Validation failures exit before
 writing the output; if the output write itself fails, an existing file may be
 left damaged. The payload's sha256 is printed so the run record can bind it.
 
@@ -37,6 +39,13 @@ kernel=/ramdisk= items plus flags build unchanged.
 """
 import argparse, hashlib, os, struct, sys
 from pathlib import Path
+
+# The kernel's boot_args command line is BOOT_LINE_LENGTH (1024) bytes with its NUL. The loader
+# (loader_05_layout_run_kernel.inc) writes at most these words of its own around the payload's and
+# drops whatever does not fit.
+LOADER_WORDS = ("debug=0x8 serial=3 cpus=1 rootdev=md0 hv_wdt_pet=1 ufs_shared_pa=0x0000000000000000 "
+                "battery_shared_pa=0x0000000000000000 lowdma=0x0000000000000000 lowdma_mb=128  autounlock=1")
+CMDLINE_MAX = 1024 - 1 - len(LOADER_WORDS)
 
 FLAG_OWNED = ('cmdline', 'physbase', 'rdres', 'rdfile', 'usb', 'checkpoint', 'memsize', 'identity')
 
@@ -161,6 +170,9 @@ if args.cmdline:
     cmdline = args.cmdline
     if factory_mac is not None:
         cmdline = cmdline.removesuffix('wifi_mac=@factory') + 'wifi_mac=' + factory_mac
+    if len(cmdline.encode()) > CMDLINE_MAX:
+        sys.exit(f'cmdline is {len(cmdline.encode())} bytes; with the loader\'s own arguments the kernel '
+                 f'takes {CMDLINE_MAX}')
     add('cmdline', cmdline.encode() + b'\0')
 if args.physbase:
     add('physbase', args.physbase.lower().replace('0x', '').encode() + b'\0')

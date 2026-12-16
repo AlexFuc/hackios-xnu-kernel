@@ -399,15 +399,19 @@ class TestStandalonePackager(unittest.TestCase):
             self.assertNotIn('rdres', entries)
             self.assertTrue(entries['cmdline'].endswith(b'\0'))
             args = entries['cmdline'][:-1].decode().split()
-            for expected in ('rootdev=md0', 'root_apfs=ufs_darwin', 'ufs=2', 'ufs_native=1', 'ufs_write=1',
-                             'touchscreen=2', 'buttons=1', 'battery=1', 'metal=1', 'cpufreq=1',
-                             'pcie=10', 'wifi=1', 'wifi_mlo=1', 'wifi_station=1', 'wifi_awdl=1',
-                             'bt=4', 'cam=5', 'torch=1',
+            for expected in ('rootdev=md0', 'root_apfs=ufs_darwin', 'ufs=2', 'ufs_native=1',
+                             'battery=1', 'pcie=10', 'wifi_awdl=1', 'dl_max=1', 'cam=5', 'torch=1',
                              'modem=3', 'bb=1', 'ipa_data=1', 'modem_no_wds=0',
                              'bb_sim_activation=1', 'modem_nas_usage=2'):
                 key = expected.split('=', 1)[0]
                 self.assertEqual([arg for arg in args if arg.split('=', 1)[0] == key], [expected])
             self.assertEqual([arg for arg in args if arg.split('=', 1)[0] == 'rd'], [])
+            # the rest of the release comes from the kernel's defaults, never from both places
+            defaults = module.kernel_boot_defaults().decode().split()
+            for expected in ('touchscreen=2', 'buttons=1', 'metal=1', 'cpufreq=1', 'wifi_mlo=1',
+                             'wifi_station=1', 'bt=4', 'ufs_native_auto_hibern8=2'):
+                self.assertIn(expected, defaults)
+            self.assertFalse({a.split('=', 1)[0] for a in args} & {a.split('=', 1)[0] for a in defaults})
 
     def test_invalid_boot_size_refused_before_output_or_subprocess(self):
         module = self.packager()
@@ -491,6 +495,34 @@ class TestStandalonePackager(unittest.TestCase):
                 run.assert_not_called()
                 compress.assert_not_called()
             self.assertFalse(output.parent.exists())
+
+    def test_macho_kernel_without_boot_defaults_rejected(self):
+        module = self.packager()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            kernel, helper, boot = (root / name for name in ('kernel', 'helper', 'boot'))
+            kernel.write_bytes(b'\xcf\xfa\xed\xfe' + b'_adreno8_return_quiesce' + b'\x00' * 1048576)
+            helper.write_bytes(b'NXSB' + b'\x00' * 1024)
+            boot.write_bytes(b'NXSB' + b'\x00' * 1024)
+            output = root / 'new-directory' / 'payload.bin'
+            with patch.object(module.subprocess, 'run') as run:
+                with self.assertRaisesRegex(ValueError, 'ANNIBALE_BOOT_DEFAULTS'):
+                    module.build_standalone_payload(kernel, helper, output, boot_image=boot)
+                run.assert_not_called()
+            self.assertFalse(output.parent.exists())
+
+    def test_cmdline_the_loader_would_cut_refused(self):
+        # 1023 bytes for the kernel less the 174 the loader can add (mkpayload.py LOADER_WORDS)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'kernel').write_bytes(b'kernel fixture')
+            for length, refused in ((849, False), (850, True)):
+                result = subprocess.run(['python3', str(HERE / 'mkpayload.py'), '-o', str(root / 'p.bin'),
+                                         'kernel=' + str(root / 'kernel'), '--cmdline', 'x=' + 'y' * (length - 2)],
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode != 0, refused, result.stdout + result.stderr)
+                if refused:
+                    self.assertIn('the kernel takes 849', result.stderr)
 
     def test_mkstandalone_script(self):
         script = HERE / "mkstandalone.py"

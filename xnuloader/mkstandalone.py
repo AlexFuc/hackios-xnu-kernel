@@ -8,6 +8,7 @@ by init after the kernel starts from the boot volume.
 import argparse
 import hashlib
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -15,18 +16,23 @@ import sys
 MAX_RESIDENT_BOOT_BYTES = 64 * 1024 * 1024
 DEFAULT_IDENTITY = "v57"
 DEFAULT_MEMSIZE = "340000000"
+# Arguments the kernel does not take from its own defaults (ANNIBALE_BOOT_DEFAULTS in
+# xnu/files/pexpert/gen/annibale_boot_defaults.h): the loader reads cpus=, bootcpu=, battery=, pcie=,
+# ufs=, ufs_native=, cam= and torch=, init, launchd and the injected libraries read root_apfs=,
+# launchd_unsecure_cache=, dl_max= and wifi_awdl=, and debug= must follow the loader's own. The
+# modem set stays here as well: it is right only for modem=3.
 DEFAULT_CMDLINE = (
     "debug=0x10e rootdev=md0 root_apfs=ufs_darwin launchd_unsecure_cache=1 cpus=4 bootcpu=7 "
-    "small_cores_after=0 adreno8=23 adreno8_pause=0 adreno8_fine=0 adreno8_watch=0 "
-    "adreno8_keep=1 adreno8_return=0 adreno8_speed=14 adreno8_secure_preflight=4 "
-    "touchscreen=2 buttons=1 battery=1 gpu_log=0 metal=1 cpufreq=1 fb_threads=2 "
-    "touch_lat=0 gpu_coherent=1 fb_flip=2 fb_beat=0 fb_hz=120 fb_ca_hz=120 fb_idle_probe=3 dl_max=1 "
-    "touch_poll_us=4000 pcie=10 pcie_power=1 pcie_sleep_clock=board pcie_bdf=bd_p11.elf "
-    "pcie_smps_hpm=1 pcie_bt_en=1 pcie_aop_pdc=1 pcie_rddm=1 wifi=1 wifi_mlo=1 "
-    "wifi_station=1 wifi_awdl=1 ufs=2 ufs_native=1 ufs_write=1 "
-    "bt=4 cam=5 torch=1 fbwidth=1206 fbheight=2622 fbpitch=460 "
+    "battery=1 dl_max=1 pcie=10 wifi_awdl=1 ufs=2 ufs_native=1 cam=5 torch=1 "
     "modem=3 bb=1 ipa_data=1 modem_no_wds=0 bb_sim_activation=1 modem_nas_usage=2"
 )
+BOOT_DEFAULTS_HEADER = Path(__file__).resolve().parents[1] / "xnu/files/pexpert/gen/annibale_boot_defaults.h"
+
+
+def kernel_boot_defaults() -> bytes:
+    """ANNIBALE_BOOT_DEFAULTS as a kernel built from this tree stores it."""
+    body = BOOT_DEFAULTS_HEADER.read_text().split("#define ANNIBALE_BOOT_DEFAULTS", 1)[1].split("#endif", 1)[0]
+    return "".join(re.findall(r'"([^"]*)"', body)).encode()
 
 
 def find_default_kernel(root_dir: Path) -> Path:
@@ -109,6 +115,9 @@ def build_standalone_payload(
         kbytes = kernel.read_bytes()
         if kbytes[:4] == b"\xcf\xfa\xed\xfe" and b"_adreno8_return_quiesce" not in kbytes:
             raise ValueError(f"kernel {kernel} lacks _adreno8_return_quiesce and would hang in wfe on loader_return")
+        if kbytes[:4] == b"\xcf\xfa\xed\xfe" and kernel_boot_defaults() not in kbytes:
+            raise ValueError(f"kernel {kernel} lacks this tree's ANNIBALE_BOOT_DEFAULTS; the short "
+                             "command line would start it without Wi-Fi, the modem and the GPU settings")
     if not ramdisk.is_file():
         raise FileNotFoundError(f"ramdisk not found at {ramdisk}")
     if boot_image is None:
