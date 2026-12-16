@@ -75,6 +75,17 @@ struct rwa_render_reflection {
    const struct rwa_compute_reflection *fragment;
 };
 
+/* An air.visible ([[stitchable]] or [[visible]]) function's signature, from its
+ * air.stitching_info. return_type is NULL for a void function. Argument i has
+ * argument_names[i] and argument_types[i], in declaration order.
+ */
+struct rwa_function_reflection {
+   const struct rwa_reflection_type *return_type;
+   unsigned argument_count;
+   const char *const *argument_names;
+   const struct rwa_reflection_type *const *argument_types;
+};
+
 /* Returns 0 and immutable metadata owned by compute, valid until its destroy.
  * Returns -1 and a reason if the complete argument declaration or layout cannot
  * be described. out is set to NULL on failure; no partial array is returned.
@@ -95,6 +106,18 @@ int rwa_render_get_reflection(struct rwa_render *render,
 
 __attribute__((visibility("default")))
 unsigned rwa_compute_imageblock_data_size(struct rwa_compute *compute);
+
+/* The signature of the air.visible function name in bitcode, one module as
+ * -[_MTLFunction bitcodeData] gives it. Returns 0 and a result to release with
+ * rwa_function_reflection_destroy, or -1 and a reason; *out is NULL on failure.
+ */
+__attribute__((visibility("default")))
+int rwa_function_get_reflection(const void *bitcode, size_t size, const char *name,
+                                struct rwa_function_reflection **out,
+                                char *why, size_t why_size);
+
+__attribute__((visibility("default")))
+void rwa_function_reflection_destroy(struct rwa_function_reflection *reflection);
 
 __attribute__((visibility("default")))
 int rwa_dispatch_nowait_imageblock(struct rwa_compute *compute,

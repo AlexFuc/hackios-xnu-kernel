@@ -1037,6 +1037,7 @@ AnnibaleGPUUserClient::memoryBuffer(struct annibale_memory * request, struct gpu
 			return kIOReturnNoMemory;
 		}
 		ret = memory->prepare();
+		/* Mapped without ADRENO8_MEM_WRITE; adreno8_bo_map records it for the SMMU fault report. */
 		flags = MSM_BO_GPU_READONLY;
 	}
 	if (ret != kIOReturnSuccess) {

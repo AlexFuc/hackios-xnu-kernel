@@ -1176,7 +1176,7 @@ adreno8_smmu_tlb_invalidate_range(struct adreno8_gpu_space *space, uint64_t va, 
 	if (!space || !space->is_on || size == 0) return true;
 	uint64_t start = va & ~SMMU_GRANULE_MASK;
 	uint64_t end = (va + size + SMMU_GRANULE - 1) & ~SMMU_GRANULE_MASK;
-	if ((end - start) / SMMU_GRANULE > 64)
+	if (!adreno8_tlb_by_address || (end - start) / SMMU_GRANULE > 64)
 		return adreno8_space_sync(space);
 	uint32_t cb = (adreno8_smmu_pages + space->context) * adreno8_smmu_page;
 	for (uint64_t addr = start; addr < end; addr += SMMU_GRANULE) {

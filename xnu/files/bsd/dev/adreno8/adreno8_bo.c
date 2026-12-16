@@ -197,6 +197,7 @@ static struct bo_record {
 	uint64_t address, size;
 	int pid;
 	uint64_t reserved, released;    /* mach_absolute_time; released is 0 while the BO is live */
+	bool read_only;                 /* the pages are mapped without ADRENO8_MEM_WRITE */
 } bo_history[BO_HISTORY];
 static uint32_t bo_history_next;
 
@@ -207,6 +208,21 @@ bo_note_reserve(uint64_t address, uint64_t size)
 		.address = address, .size = size, .pid = proc_selfpid(),
 		.reserved = mach_absolute_time(),
 	};
+}
+
+/*
+ * Whether a holder's pages were mapped read-only, for the fault report: G43 is a write permission
+ * fault on a page the tables map read-write when the report is printed. The pages of a buffer are
+ * mapped right after its reservation and under the same lock, so the newest record is the one
+ * being mapped.
+ */
+static void
+bo_note_read_only(uint64_t address)
+{
+	struct bo_record *r = &bo_history[(bo_history_next - 1) % BO_HISTORY];
+
+	if (r->reserved != 0 && address >= r->address && address - r->address < r->size)
+		r->read_only = true;
 }
 
 static void
@@ -230,8 +246,9 @@ bo_say_record(uint64_t fault, const char *what, const struct bo_record *r, uint6
 	absolutetime_to_nanoseconds(now - r->reserved, &reserved);
 	if (r->released != 0)
 		absolutetime_to_nanoseconds(now - r->released, &released);
-	printf("adreno8: fault %#llx: %s BO %#llx+%#llx (fault at offset %lld), pid %d, reserved %llu ms ago, "
-	    "released %lld ms ago (-1: live)\n", fault, what, r->address, r->size,
+	printf("adreno8: fault %#llx: %s %s BO %#llx+%#llx (fault at offset %lld), pid %d, reserved %llu ms ago, "
+	    "released %lld ms ago (-1: live)\n", fault, what, r->read_only ? "read-only" : "read-write",
+	    r->address, r->size,
 	    (long long)fault - (long long)r->address, r->pid, reserved / NSEC_PER_MSEC,
 	    r->released != 0 ? (long long)(released / NSEC_PER_MSEC) : -1ll);
 }
@@ -353,6 +370,8 @@ adreno8_bo_map(uint64_t address, uint64_t phys, bool read_only)
 		return bo_fail("physical page");
 	uint32_t prot = ADRENO8_MEM_READ | ADRENO8_MEM_EXEC | (read_only ? 0 : ADRENO8_MEM_WRITE);
 	*entry = phys | adreno8_bo_attributes(prot) | ADRENO8_PTE_EXTERNAL;
+	if (read_only)
+		bo_note_read_only(address);
 	if (address < bo_mapped_low) bo_mapped_low = address;
 	if (address + SMMU_GRANULE > bo_mapped_high) bo_mapped_high = address + SMMU_GRANULE;
 	return true;

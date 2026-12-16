@@ -48,6 +48,8 @@ static struct {
 	__typeof__(&rwa_compute_create_stitched) compute_create_stitched;
 	void (*compute_destroy)(struct rwa_compute *);
 	__typeof__(&rwa_compute_get_reflection) compute_get_reflection;
+	__typeof__(&rwa_function_get_reflection) function_get_reflection;
+	__typeof__(&rwa_function_reflection_destroy) function_reflection_destroy;
 	__typeof__(&rwa_render_get_reflection) render_get_reflection;
 	__typeof__(&rwa_compute_imageblock_data_size) compute_imageblock_data_size;
 	__typeof__(&rwa_dispatch_nowait_imageblock) dispatch_nowait_imageblock;
@@ -172,6 +174,8 @@ mesa_available(void)
 	*(void **)&mesa.compute_create_stitched = dlsym(mesa.handle, "rwa_compute_create_stitched");
 	*(void **)&mesa.compute_destroy = dlsym(mesa.handle, "rwa_compute_destroy");
 	*(void **)&mesa.compute_get_reflection = dlsym(mesa.handle, "rwa_compute_get_reflection");
+	*(void **)&mesa.function_get_reflection = dlsym(mesa.handle, "rwa_function_get_reflection");
+	*(void **)&mesa.function_reflection_destroy = dlsym(mesa.handle, "rwa_function_reflection_destroy");
 	*(void **)&mesa.render_get_reflection = dlsym(mesa.handle, "rwa_render_get_reflection");
 	*(void **)&mesa.compute_imageblock_data_size = dlsym(mesa.handle, "rwa_compute_imageblock_data_size");
 	*(void **)&mesa.dispatch_nowait_imageblock = dlsym(mesa.handle, "rwa_dispatch_nowait_imageblock");

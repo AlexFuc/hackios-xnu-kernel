@@ -498,6 +498,7 @@ static void rw_print(const char *fmt, ...) __attribute__((format(printf, 1, 2)))
 /* and the one method this driver installs into Metal's own function class, whose reason
  * is a measurement and is written where it is done (the end of this file) */
 static void ensure_function_encoder(void);
+static void ensure_function_reflection(void);
 
 #include "annibalemetal_console.inc"
 
@@ -901,6 +902,7 @@ ensure_spi(Class cls)
 	 * installed here for the same reason the protocol is declared here, and the whole of
 	 * why it is installed at all is at the end of this file. */
 	ensure_function_encoder();
+	ensure_function_reflection();
 }
 
 /* One request of this port's own gpu client, shaped like the msm ioctl it stands for
@@ -1148,6 +1150,7 @@ static volatile unsigned commit_in_flight;   /* defined in annibalemetal_command
 #include "annibalemetal_pipecache.inc"
 #include "annibalemetal_prewarm.inc"   /* pipeline harvest and the boot-time replay of it */
 #include "annibalemetal_reflection.inc"
+#include "annibalemetal_function_reflection.inc"   /* arguments of [[stitchable]] functions */
 #include "annibalemetal_glvm.inc"
 
 
