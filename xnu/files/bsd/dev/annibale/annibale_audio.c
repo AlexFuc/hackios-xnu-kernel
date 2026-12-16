@@ -409,6 +409,9 @@ annibale_audio_init(void)
 		/* adreno7=N: the Adreno 750's own stepper (bsd/dev/adreno8/adreno7_waffle.c); reads only so far */
 		extern void adreno7_init(void);
 		adreno7_init();
+		/* waffle_display=1: what the boot firmware left the display doing, read only */
+		extern void annibale_waffle_display_probe(void);
+		annibale_waffle_display_probe();
 		return;
 	}
 	audio_recording_init();
