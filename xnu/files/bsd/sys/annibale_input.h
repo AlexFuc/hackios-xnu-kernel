@@ -85,8 +85,10 @@ struct annibale_battery_state {
 	int32_t usb_voltage_uv, usb_current_ua;                 /* what the port gives */
 };
 void annibale_battery_report(const struct annibale_battery_state *state);
+void annibale_battery_loader_init(void);  /* waffle, battery=1: the battery as the loader reads it (annibale_battery_loader.c) */
 void annibale_net_init(void);            /* en0, if there is something to carry its frames: sys/annibale_net.h */
 void annibale_bt_probe_init(void);       /* boot-arg bt_probe=1: the control sockets BlueTool looks for, answered with a log only */
+void annibale_epss_init(void);           /* waffle, cpufreq=1/2/3: the OnePlus 12's EPSS clock hardware (annibale_epss.c) */
 void annibale_cpufreq_init(void);       /* ... on annibale: cpufreq=1 a governor, 2 a report, 3 the ceiling (bsd/dev/annibale_cpufreq.c) */
 void annibale_cpufreq_touch(void);      /* a touch: the governor's boost */
 bool annibale_gpu_temperature(int32_t *tenths); /* the hottest GPU sensor; false without cpufreq=N or a valid reading */

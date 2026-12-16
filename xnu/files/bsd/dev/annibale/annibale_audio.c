@@ -398,6 +398,7 @@ annibale_audio_init(void)
 		 * at once, before any boot-arg is read; the others drive SM8750 blocks and PMIC registers.
 		 */
 		printf("annibale-audio: waffle (OnePlus 12): audio, power, camera, GPU and PCIe drivers not started\n");
+		annibale_battery_loader_init();         /* battery=1: the loader's readings of UEFI's charger drivers */
 		return;
 	}
 	audio_recording_init();

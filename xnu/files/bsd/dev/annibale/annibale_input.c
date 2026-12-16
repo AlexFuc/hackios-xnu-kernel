@@ -458,9 +458,15 @@ annibale_input_init(void)
 	}
 	exit_call = thread_call_allocate(exit_hold_elapsed, NULL);
 	if (annibale_platform_is_waffle()) {
-		/* no K90 driver touches this phone; its own touch driver feeds /dev/annibale-touch */
-		printf("annibale-touch: waffle (OnePlus 12): K90 touch, storage, network and Bluetooth drivers not started\n");
+		/*
+		 * No K90 hardware driver touches this phone. Its own touch driver feeds /dev/annibale-touch;
+		 * the storage is read through the loader's UEFI block service (ufs=2), which on this phone
+		 * refuses every write itself; this kernel's own UFS controller path stays behind ufs_native=1.
+		 */
+		printf("annibale-touch: waffle (OnePlus 12): K90 touch, network and Bluetooth drivers not started\n");
 		annibale_syna_tcm_init();
+		annibale_ufs_init();
+		annibale_epss_init();
 		return;
 	}
 	if (annibale_platform_is_annibale()) {
