@@ -406,6 +406,9 @@ annibale_audio_init(void)
 		 * same v7 arbiter; the driver checks each ppid against the arbiter's own table first.
 		 */
 		annibale_buttons_init();
+		/* adreno7=N: the Adreno 750's own stepper (bsd/dev/adreno8/adreno7_waffle.c); reads only so far */
+		extern void adreno7_init(void);
+		adreno7_init();
 		return;
 	}
 	audio_recording_init();

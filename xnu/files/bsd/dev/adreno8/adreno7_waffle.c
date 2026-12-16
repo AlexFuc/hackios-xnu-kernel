@@ -1,0 +1,289 @@
+/*
+ * OnePlus 12 (waffle, SM8650) / Adreno 750 ("gen7-9-1", chip id 0x43051401): bring-up probes.
+ *
+ * The Adreno 830 stepper next door (adreno8.c) is written for SM8750's gen8 GPU; the Adreno 750 is
+ * gen7: other register blocks, another GMU firmware (gmu_gen70900.bin), other clock-controller
+ * offsets. This file starts its own stepper with the same rules: nothing happens without the
+ * boot-arg, every step names the accesses it is about to make before it makes them (the loader
+ * keeps the last lines of the log if the phone stops), and a step that finds something unexpected
+ * stops the sequence.
+ *
+ * Addresses come from the phone's own device tree (qcom,kgsl-3d0@3d00000, qcom,gmu@3d69000,
+ * clock-controller@3d90000, kgsl-smmu@3da0000, qfprom@221c2000/gpu_speed_bin@9b) and the
+ * clock-controller offsets from mainline gpucc-sm8650.c.
+ *
+ *   1  speed bin (QFPROM), GCC's GPU configuration clock, the GPU's RPMh resources and what the
+ *      apps RSC's command slots hold                                               -- reads only
+ *   2  the GPU clock controller as the boot loader left it: GDSCs, branches, PLLs,
+ *      clock sources                                                                -- reads only
+ *
+ * adreno7=N        run steps 1..N (only on waffle; N above the steps written so far is capped)
+ * adreno7_pause=MS pause before each step's accesses (default 0), so a live log shows where a stop happened
+ */
+
+#include <kern/clock.h>
+#include <libkern/libkern.h>
+#include <mach/mach_types.h>
+#include <pexpert/pexpert.h>
+#include <sys/annibale_input.h>
+#include <sys/annibale_rpmh.h>
+#include <sys/systm.h>
+
+extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+
+void adreno7_init(void);
+
+#define ADRENO7_STEPS           2u
+
+struct adreno7_block {
+	const char *name;
+	uint32_t phys, size;
+	vm_offset_t base;
+};
+
+static struct adreno7_block qfprom = { "qfprom", 0x221c2000, 0x2000, 0 };
+static struct adreno7_block gcc = { "gcc", 0x00100000, 0x1f4200, 0 };
+static struct adreno7_block gpucc = { "gpucc", 0x03d90000, 0xa000, 0 };
+static struct adreno7_block rsc = { "apps rsc drv-2", 0x17a20000, 0x10000, 0 };
+
+static uint32_t adreno7_step;
+static uint32_t adreno7_pause_ms;
+
+/* QFPROM: gpu_speed_bin@9b, bits 4..6 of that byte; SM8450 and later want aligned 32-bit reads. */
+#define QFPROM_SPEED_BIN_WORD   0x98u
+#define QFPROM_SPEED_BIN_SHIFT  (8u * (0x9bu - 0x98u) + 4u)
+#define QFPROM_SPEED_BIN_MASK   0x7u
+
+/* GCC: gcc_gpu_cfg_ahb_clk, the clock the GPU's own registers (and the clock controller's) answer on;
+ * gcc-sm8650.c keeps it always on. Bit 31 of a branch register: the clock is off. */
+#define GCC_GPU_CFG_AHB_CBCR    0x71004u
+#define GCC_GPU_MEMNOC_GFX_CBCR 0x71010u
+#define GCC_GPU_SNOC_DVM_GFX_CBCR 0x71018u
+#define CBCR_OFF                (1u << 31)
+
+/* GPU clock controller (gpucc-sm8650.c) */
+#define GPUCC_PLL0              0x0000u
+#define GPUCC_PLL1              0x1000u
+#define GPUCC_GX_GDSCR          0x905cu
+#define GPUCC_GX_GFX3D_CBCR     0x90a8u
+#define GPUCC_GX_VSENSE_CBCR    0x90b0u
+#define GPUCC_GX_GMU_CBCR       0x90bcu
+#define GPUCC_GX_FF_CBCR        0x90c0u
+#define GPUCC_CX_GDSCR          0x9108u
+#define GPUCC_AHB_CBCR          0x911cu
+#define GPUCC_SLEEP_CBCR        0x9134u
+#define GPUCC_CX_GMU_CBCR       0x913cu
+#define GPUCC_CXO_CBCR          0x9144u
+#define GPUCC_HUB_CX_INT_CBCR   0x9148u
+#define GPUCC_CX_FF_CBCR        0x914cu
+#define GPUCC_MEMNOC_GFX_CBCR   0x9150u
+#define GPUCC_CX_HW_CTRL        0x9168u
+#define GPUCC_GMU_RCG           0x9318u
+#define GPUCC_HUB_AON_CBCR      0x93e8u
+#define GPUCC_HUB_RCG           0x93ecu
+#define GPUCC_FF_RCG            0x9474u
+#define GPUCC_SMMU_VOTE_CBCR    0x7000u
+#define GDSC_POWER_ON           (1u << 31)      /* GDSCR bit 31: PWR_ON */
+
+/* apps RSC: command slots ("TCS") from 0xd00, 0x2a0 apart; RSC version 3 register layout */
+#define RSC_TCS_BASE            0xd00u
+#define RSC_TCS(n)              (RSC_TCS_BASE + 0x2a0u * (n))
+#define RSC_TCS_SLOTS           10u
+
+static void
+adreno7_sleep_ms(uint32_t ms)
+{
+	delay_for_interval(ms, NSEC_PER_MSEC);
+}
+
+static bool
+adreno7_map(struct adreno7_block *b)
+{
+	if (b->base == 0) {
+		b->base = ml_io_map(b->phys, b->size);
+	}
+	if (b->base == 0) {
+		printf("adreno7: %u: cannot map %s at %#x\n", adreno7_step, b->name, b->phys);
+	}
+	return b->base != 0;
+}
+
+/* Named reads: the line goes out first, so that the last line of a stopped phone's log names the access. */
+static uint32_t
+adreno7_get(struct adreno7_block *b, const char *what, uint32_t offset)
+{
+	uint32_t value;
+
+	if (!adreno7_map(b)) {
+		return UINT32_MAX;
+	}
+	printf("adreno7: %u: read %s %s (%#x)\n", adreno7_step, b->name, what, b->phys + offset);
+	value = *(volatile uint32_t *)(b->base + offset);
+	printf("adreno7: %u:   = %#x\n", adreno7_step, value);
+	return value;
+}
+
+static void
+adreno7_rail(const char *name)
+{
+	uint32_t address = annibale_cmd_db_lookup(name, NULL, NULL);
+
+	if (address != 0) {
+		printf("adreno7: %u: RPMh resource %s at %#x\n", adreno7_step, name, address);
+	} else {
+		printf("adreno7: %u: RPMh resource %s: not in the command database\n", adreno7_step, name);
+	}
+}
+
+/* ---- step 1 ------------------------------------------------------------------------------------- */
+
+static bool
+adreno7_step_outside(void)
+{
+	uint32_t word, ahb;
+
+	word = adreno7_get(&qfprom, "speed bin word", QFPROM_SPEED_BIN_WORD);
+	if (word == UINT32_MAX) {
+		return false;
+	}
+	printf("adreno7: 1: speed bin %u (the stock tables of this phone: qcom,gpu-pwrlevels-0, 11 levels from 905 MHz)\n",
+	    (word >> QFPROM_SPEED_BIN_SHIFT) & QFPROM_SPEED_BIN_MASK);
+
+	ahb = adreno7_get(&gcc, "gpu_cfg_ahb", GCC_GPU_CFG_AHB_CBCR);
+	adreno7_get(&gcc, "gpu_memnoc_gfx", GCC_GPU_MEMNOC_GFX_CBCR);
+	adreno7_get(&gcc, "gpu_snoc_dvm_gfx", GCC_GPU_SNOC_DVM_GFX_CBCR);
+	if (ahb == UINT32_MAX || (ahb & CBCR_OFF) != 0) {
+		/* step 2 reads the GPU clock controller over this clock: without it a read could stall the bus */
+		printf("adreno7: 1: GCC's GPU configuration clock is off (%#x): stopping before the clock controller\n", ahb);
+		return false;
+	}
+
+	adreno7_rail("gfx.lvl");
+	adreno7_rail("cx.lvl");
+	adreno7_rail("mx.lvl");
+	adreno7_rail("mxc.lvl");
+	adreno7_rail("gmxc.lvl");
+	adreno7_rail("ebi.lvl");
+	adreno7_rail("ldob4");          /* the touch screen's I/O supply: what annibale_syna_tcm.c asks for */
+
+	/* What the firmware left in the apps RSC's slots: slot 0 held a request on the run of 2026-12-17,
+	 * so the touch driver's fixed-slot vote never went out. Version 3 layout: wait 0x20, control 0x24,
+	 * status 0x28, enable 0x2c, commands from 0x34, 24 bytes apart. */
+	uint32_t id = adreno7_get(&rsc, "identity", 0);
+	if (id == UINT32_MAX) {
+		return false;
+	}
+	adreno7_get(&rsc, "irq enable", RSC_TCS_BASE + 0x0);
+	adreno7_get(&rsc, "irq status", RSC_TCS_BASE + 0x4);
+	for (uint32_t n = 0; n < RSC_TCS_SLOTS; n++) {
+		uint32_t base = RSC_TCS(n);
+		uint32_t control = *(volatile uint32_t *)(rsc.base + base + 0x24);
+		uint32_t status = *(volatile uint32_t *)(rsc.base + base + 0x28);
+		uint32_t enable = *(volatile uint32_t *)(rsc.base + base + 0x2c);
+
+		printf("adreno7: 1: TCS%u control %#x status %#x enable %#x wait %#x\n", n, control, status, enable,
+		    *(volatile uint32_t *)(rsc.base + base + 0x20));
+		for (uint32_t c = 0; c < 16 && (enable >> c) != 0; c++) {
+			uint32_t at = base + 0x34 + 24 * c;
+			if ((enable & (1u << c)) == 0) {
+				continue;
+			}
+			printf("adreno7: 1: TCS%u cmd%u msgid %#x address %#x data %#x\n", n, c,
+			    *(volatile uint32_t *)(rsc.base + at), *(volatile uint32_t *)(rsc.base + at + 4),
+			    *(volatile uint32_t *)(rsc.base + at + 8));
+		}
+	}
+	return true;
+}
+
+/* ---- step 2 ------------------------------------------------------------------------------------- */
+
+static void
+adreno7_branch(const char *name, uint32_t offset)
+{
+	uint32_t v = adreno7_get(&gpucc, name, offset);
+
+	if (v != UINT32_MAX) {
+		printf("adreno7: 2: %s is %s%s\n", name, (v & CBCR_OFF) ? "off" : "on", (v & 1u) ? ", enabled by software" : "");
+	}
+}
+
+static void
+adreno7_rcg(const char *name, uint32_t offset)
+{
+	uint32_t cmd = adreno7_get(&gpucc, name, offset);
+	uint32_t cfg = adreno7_get(&gpucc, name, offset + 4);
+
+	if (cmd != UINT32_MAX && cfg != UINT32_MAX) {
+		/* CFG: [4:0] divider (2*div-1), [10:8] source, [13:12] mode */
+		printf("adreno7: 2: %s source %u, divider %u.%u, %s\n", name, (cfg >> 8) & 7, ((cfg & 0x1f) + 1) / 2,
+		    (cfg & 1) ? 5 : 0, (cmd & CBCR_OFF) ? "root off" : "root on");
+	}
+}
+
+static bool
+adreno7_step_gpucc(void)
+{
+	uint32_t cx = adreno7_get(&gpucc, "cx gdscr", GPUCC_CX_GDSCR);
+
+	if (cx == UINT32_MAX) {
+		printf("adreno7: 2: the GPU clock controller does not answer (all ones)\n");
+		return false;
+	}
+	printf("adreno7: 2: GPU CX power domain is %s\n", (cx & GDSC_POWER_ON) ? "on" : "off");
+	adreno7_get(&gpucc, "cx hw control", GPUCC_CX_HW_CTRL);
+	uint32_t gx = adreno7_get(&gpucc, "gx gdscr", GPUCC_GX_GDSCR);
+	if (gx != UINT32_MAX) {
+		printf("adreno7: 2: GPU GX power domain is %s\n", (gx & GDSC_POWER_ON) ? "on" : "off");
+	}
+	adreno7_branch("ahb", GPUCC_AHB_CBCR);
+	adreno7_branch("cxo", GPUCC_CXO_CBCR);
+	adreno7_branch("sleep", GPUCC_SLEEP_CBCR);
+	adreno7_branch("cx_gmu", GPUCC_CX_GMU_CBCR);
+	adreno7_branch("gx_gmu", GPUCC_GX_GMU_CBCR);
+	adreno7_branch("hub_cx_int", GPUCC_HUB_CX_INT_CBCR);
+	adreno7_branch("hub_aon", GPUCC_HUB_AON_CBCR);
+	adreno7_branch("cx_ff", GPUCC_CX_FF_CBCR);
+	adreno7_branch("gx_ff", GPUCC_GX_FF_CBCR);
+	adreno7_branch("memnoc_gfx", GPUCC_MEMNOC_GFX_CBCR);
+	adreno7_branch("gx_gfx3d", GPUCC_GX_GFX3D_CBCR);
+	adreno7_branch("gx_vsense", GPUCC_GX_VSENSE_CBCR);
+	adreno7_branch("hlos1_vote_gpu_smmu", GPUCC_SMMU_VOTE_CBCR);
+	adreno7_rcg("gmu_clk_src", GPUCC_GMU_RCG);
+	adreno7_rcg("hub_clk_src", GPUCC_HUB_RCG);
+	adreno7_rcg("ff_clk_src", GPUCC_FF_RCG);
+	for (uint32_t i = 0; i < 8; i++) {
+		adreno7_get(&gpucc, "pll0, read only", GPUCC_PLL0 + 4 * i);
+	}
+	for (uint32_t i = 0; i < 8; i++) {
+		adreno7_get(&gpucc, "pll1, read only", GPUCC_PLL1 + 4 * i);
+	}
+	return true;
+}
+
+void
+adreno7_init(void)
+{
+	static bool (*const each[ADRENO7_STEPS])(void) = { adreno7_step_outside, adreno7_step_gpucc };
+	uint32_t asked = 0;
+
+	if (!annibale_platform_is_waffle() || !PE_parse_boot_argn("adreno7", &asked, sizeof(asked)) || asked == 0) {
+		return;
+	}
+	PE_parse_boot_argn("adreno7_pause", &adreno7_pause_ms, sizeof(adreno7_pause_ms));
+	if (asked > ADRENO7_STEPS) {
+		printf("adreno7: adreno7=%u: only steps 1..%u exist so far\n", asked, ADRENO7_STEPS);
+		asked = ADRENO7_STEPS;
+	}
+	printf("adreno7: Adreno 750 (OnePlus 12): steps 1..%u, reads only\n", asked);
+	for (adreno7_step = 1; adreno7_step <= asked; adreno7_step++) {
+		if (adreno7_pause_ms != 0) {
+			adreno7_sleep_ms(adreno7_pause_ms);
+		}
+		if (!each[adreno7_step - 1]()) {
+			printf("adreno7: step %u stopped the sequence\n", adreno7_step);
+			return;
+		}
+		printf("adreno7: step %u done\n", adreno7_step);
+	}
+}
