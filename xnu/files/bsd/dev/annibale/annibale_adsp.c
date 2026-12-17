@@ -25,6 +25,7 @@
 #include <sys/errno.h>
 #include <sys/kauth.h>
 #include <sys/annibale_audio.h>
+#include <sys/annibale_input.h>
 #include <sys/annibale_rpmh.h>
 #include <sys/sysctl.h>
 #include <sys/systm.h>
@@ -88,11 +89,12 @@ LCK_MTX_DECLARE(annibale_smem_alloc_lock, &annibale_ipc_lock_group);
 #define IPCC_CLIENT_LPASS         3u
 #define IPCC_SIGNAL_GLINK         0u
 #define IPCC_SIGNAL_SMP2P         2u
-#define ADSP_DTB_MEMORY           0x9ed80000u
+/* waffle (OnePlus 12, SM8650): its reserved-memory q6_adsp_dtb_region@9de80000 and adspslpi_region@9df00000 */
+#define ADSP_DTB_MEMORY           (annibale_platform_is_waffle() ? 0x9de80000u : 0x9ed80000u)
 #define ADSP_DTB_MEMORY_SIZE      0x00080000u
 #define PAS_ADSP_DTB              0x24u
-#define ADSP_MEMORY               0x9ee00000u
-#define ADSP_MEMORY_SIZE          0x04580000u
+#define ADSP_MEMORY               (annibale_platform_is_waffle() ? 0x9df00000u : 0x9ee00000u)
+#define ADSP_MEMORY_SIZE          (annibale_platform_is_waffle() ? 0x05280000u : 0x04580000u)
 #define PAS_ADSP                  1u
 #define SCM_PAS_INIT_IMAGE        0x42000201UL
 #define SCM_PAS_MEM_SETUP         0x42000202UL
@@ -694,7 +696,9 @@ static void glink_poll_rx(void)
 			glink_send_cmd2(GLINK_VERSION_ACK, param, w1 & 1u);
 		} else if (cmd == GLINK_VERSION_ACK) {
 			adsp_ipcrtr_request_open();
-			adsp_fastrpc_request_open();
+			if (!annibale_platform_is_waffle()) {
+				adsp_fastrpc_request_open();
+			}
 		} else if (cmd == GLINK_CLOSE_ACK || cmd == GLINK_RX_INTENT_REQ_ACK) {
 			/* Fixed 8-byte acknowledgment messages. */
 		} else if (cmd == GLINK_OPEN) {
@@ -709,6 +713,7 @@ static void glink_poll_rx(void)
 					smem_peek(glink_their_q + (((uint64_t)r + 8ULL + i) % glink_their_q_size), &name[i], 1);
 				}
 				glink_send_cmd2(GLINK_OPEN_ACK, param, 0);
+				say("glink: the ADSP opens \"%s\" (its channel %u)\n", name, param);
 				if (strcmp(name, "adsp_apps") == 0 || strcmp(name, "apr_audio_svc") == 0) {
 					glink_gpr_their_cid = param;
 					if (glink_gpr_our_cid == 0) {
@@ -730,7 +735,7 @@ static void glink_poll_rx(void)
 					adsp_ipcrtr_their_cid = param;
 					adsp_ipcrtr_request_open();
 					ipcrtr_attach = adsp_ipcrtr_note_ready() || ipcrtr_attach;
-				} else {
+				} else if (!annibale_platform_is_waffle()) {
 					adsp_fastrpc_on_open(name, param);
 				}
 			}
@@ -1171,6 +1176,17 @@ static void annibale_adsp_boot_thread(void *arg __unused, wait_result_t w __unus
 		say("ADSP is not ready; audio transport unavailable\n");
 		thread_terminate(current_thread());
 		return;
+	}
+	if (annibale_platform_is_waffle()) {
+		/*
+		 * waffle_adsp=1 (OnePlus 12): the ADSP up and GLINK answered, nothing more yet -- its channels
+		 * go to the log as it opens them. The K90's FastRPC (its SMMU streams) and TFTP are not this phone's.
+		 */
+		say("waffle: the ADSP is up; GLINK only\n");
+		for (;;) {
+			glink_poll_rx();
+			sleep_ms(20);
+		}
 	}
 	annibale_tftp_start(TFTP_INST_ADSP);
 	for (;;) {

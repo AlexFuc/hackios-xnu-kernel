@@ -406,6 +406,18 @@ annibale_audio_init(void)
 		 * same v7 arbiter; the driver checks each ppid against the arbiter's own table first.
 		 */
 		annibale_buttons_init();
+		{
+			/*
+			 * waffle_adsp=1: the ADSP, from this phone's modem volume (adsp_dtb.mdt, adsp.mdt), into its own
+			 * regions (annibale_adsp.c), and GLINK; off by default until a run shows what it does
+			 */
+			uint32_t adsp = 0;
+
+			if (PE_parse_boot_argn("waffle_adsp", &adsp, sizeof(adsp)) && adsp == 1) {
+				extern void annibale_adsp_init(void);
+				annibale_adsp_init();
+			}
+		}
 		/*
 		 * hv_haptic=N (4 by default): the motor, on the PM8550B's hv-haptics block -- slave 7, 0xf000, the K90's
 		 * own block and base -- with this phone's motor numbers (annibale_haptic_data.h)
