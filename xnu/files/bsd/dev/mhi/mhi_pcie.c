@@ -1032,6 +1032,55 @@ mhi_pcie_radio_registers(uint64_t *pa, uint64_t *size)
  * with pcie_fw=3, mhi_pcie_fw.c). Those that ath12k can do without (board-2.bin, firmware-2.bin, calibration) are not
  * there.
  */
+/*
+ * pcie_board=: the board data ath12k gets for board.bin, over pcie_bdf= (whose default, bd_p11.elf, is the
+ * K90's; the stage scripts may also put a pcie_bdf= of their own after the run's). pcie_board=auto picks it
+ * by the board id the firmware gave the driver, by cnss2's names for the files on the phone's own modem
+ * partition: bdwlan.elf for no board id (0xff), bdwlan.eNN below that, and for a larger id the first of
+ * bdwlan.<id in hex>, bdwlan.b<low byte>, bdwlan.e<low byte> that fw/ has, else bdwlan.elf; any other
+ * value is a file name in fw/. Without it, pcie_bdf= as before.
+ */
+static const char *
+radio_board(char *board, size_t size)
+{
+	char wanted[32] = "", candidates[4][32];
+	unsigned id, count = 0;
+	uint64_t length = 0;
+	int disk = 0;
+
+	if (!PE_parse_boot_argn("pcie_board", wanted, sizeof(wanted)) || wanted[0] == '\0') {
+		return board;
+	}
+	if (strcmp(wanted, "auto") != 0) {
+		strlcpy(board, wanted, size);
+		printf("pcie: pcie_board=%s: board data fw/%s\n", wanted, board);
+		return board;
+	}
+	id = annibale_lx_board_id();
+	if (id == ~0u || id == 0xff) {
+		snprintf(candidates[count++], sizeof(candidates[0]), "bdwlan.elf");
+	} else if (id < 0xff) {
+		snprintf(candidates[count++], sizeof(candidates[0]), "bdwlan.e%02x", id);
+	} else {
+		snprintf(candidates[count++], sizeof(candidates[0]), "bdwlan.%03x", id);
+		snprintf(candidates[count++], sizeof(candidates[0]), "bdwlan.b%02x", id & 0xff);
+		snprintf(candidates[count++], sizeof(candidates[0]), "bdwlan.e%02x", id & 0xff);
+	}
+	snprintf(candidates[count++], sizeof(candidates[0]), "bdwlan.elf");
+	for (unsigned i = 0; i < count; i++) {
+		bool there = annibale_image_file("fw", candidates[i], &length, &disk) != NULL;
+
+		printf("pcie: pcie_board=auto: board id %#x%s: fw/%s %s\n", id, id == ~0u ? " (not known)" : "",
+		    candidates[i], there ? "is there: taken" : "is not there");
+		if (there) {
+			strlcpy(board, candidates[i], size);
+			return board;
+		}
+	}
+	printf("pcie: pcie_board=auto: none of those is in fw/; pcie_bdf=%s stays\n", board);
+	return board;
+}
+
 const uint8_t *
 mhi_pcie_radio_file(const char *name, uint64_t *size)
 {
@@ -1043,7 +1092,7 @@ mhi_pcie_radio_file(const char *name, uint64_t *size)
 	last = last == NULL ? name : last + 1;
 	if (strcmp(last, "board.bin") == 0) {
 		(void)PE_parse_boot_argn("pcie_bdf", board, sizeof(board));
-		file = board;
+		file = radio_board(board, sizeof(board));
 	} else if (strcmp(last, "regdb.bin") == 0) {
 		file = "regdb.bin";
 	} else if (strcmp(last, "m3.bin") == 0) {

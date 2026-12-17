@@ -490,7 +490,7 @@ load_board(void)
 	int disk = 0;
 	const uint8_t *image;
 	uint8_t *copy;
-	char name[24];
+	char name[24] = "";
 
 	bzero(&cap, sizeof(cap));
 	if (!ask("target capability", QMI_WLANFW_CAP_REQ_V01, QMI_WLANFW_CAP_REQ_MSG_V01_MAX_LEN,
@@ -507,7 +507,14 @@ load_board(void)
 		return false;
 	}
 	/* cnss2's names: bdwlan.elf when the firmware gives no board id (0xff), else bdwlan.eNN; pcie_bdf=NAME picks one */
-	if (!PE_parse_boot_argn("pcie_bdf", name, sizeof(name))) {
+	/* pcie_board=NAME is taken over pcie_bdf= (as for the driver, mhi_pcie.c); pcie_board=auto: cnss2's name */
+	if (PE_parse_boot_argn("pcie_board", name, sizeof(name)) && strcmp(name, "auto") == 0) {
+		if (board_id == ATH12K_BOARD_ID_DEFAULT || board_id < 0xff) {
+			snprintf(name, sizeof(name), board_id == ATH12K_BOARD_ID_DEFAULT ? "bdwlan.elf" : "bdwlan.e%02x", board_id);
+		} else {
+			snprintf(name, sizeof(name), "bdwlan.%03x", board_id);
+		}
+	} else if (name[0] == '\0' && !PE_parse_boot_argn("pcie_bdf", name, sizeof(name))) {
 		snprintf(name, sizeof(name), board_id == ATH12K_BOARD_ID_DEFAULT ? "bdwlan.elf" : "bdwlan.e%02x",
 		    board_id & 0xff);
 	}

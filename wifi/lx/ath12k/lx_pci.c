@@ -678,6 +678,20 @@ si_meminfo(struct sysinfo *info)
 /* ---- the entries ---------------------------------------------------------------------------------- */
 
 static struct ath12k_base *volatile driver;	/* the driver, while it is up: between lx_start() and lx_stop() */
+static struct ath12k_base *volatile probed;	/* the driver from probe() on, before it is registered */
+
+/*
+ * The board id the firmware gave in its target capability (qmi.c: ath12k_qmi_request_target_cap(), 0xff
+ * when it gave none), for the kernel's choice of board data (bsd/dev/mhi/mhi_pcie.c, pcie_board=auto):
+ * the driver asks for its board data right after that answer. ~0u: no driver, or no answer yet.
+ */
+unsigned
+lx_board_id(void)
+{
+	struct ath12k_base *ab = probed;
+
+	return ab == NULL || (ab->qmi.target.chip_id == 0 && ab->qmi.target.board_id == 0) ? ~0u : ab->qmi.target.board_id;
+}
 
 /* After the driver is registered: what the firmware said of the radio. */
 static void
@@ -777,6 +791,7 @@ probe(struct ath12k_base **out)
 		return (-ret);
 	}
 	printf("lx: the driver (\"%s\") is set up; its exchange with the firmware begins\n", ab->hw_params->name);
+	probed = ab;
 	*out = ab;
 	return (0);
 }
