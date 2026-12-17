@@ -102,14 +102,22 @@
 #define HAP_BOOST_EN_CTL        0xf246                  /* bit 7: the module's enable */
 #define HAP_BOOST_EN            (1u << 7)
 
-#define VIB_CAL_F0_DECIDHZ      1737                    /* K90 persist calibration vib_cal_f0 = 173.7 Hz */
+/*
+ * The motor's numbers, per phone. The K90's from its device tree and persist calibration; the OnePlus 12's
+ * (waffle) from its own device tree's qcom,hv-haptics@f000 under pm8550b@7 -- the same block at the same
+ * slave and base: lra-period-us 0x1e0c (7692 us, 130 Hz, no calibration read: f0 taken as 1 / period),
+ * vmax-mv 0x960, wf-vmax-mv 0xe10, fifo-vmax-mv 0x1edc as the streamed ceiling, brake-mode 0 (open loop).
+ */
+#define HAP_WAFFLE              annibale_platform_is_waffle()
+#define VIB_CAL_F0_DECIDHZ      (HAP_WAFFLE ? 1300u : 1737u)    /* K90 persist calibration vib_cal_f0 = 173.7 Hz */
 #define VIB_CAL_Z_MOHM          8000                    /* K90 persist calibration vib_cal_z = 8000 mOhm */
-#define LRA_PERIOD_US           5714                    /* the device tree's lra-period-us 0x1652 */
-#define LRA_F0_MIN_HZ           160                     /* its lra-f0-min 0xa0: the lowest f0 the vendor takes from calibration */
+#define LRA_PERIOD_US           (HAP_WAFFLE ? 7692u : 5714u)    /* the device tree's lra-period-us (K90 0x1652) */
+#define LRA_F0_MIN_HZ           (HAP_WAFFLE ? 120u : 160u)      /* K90 lra-f0-min 0xa0: the lowest f0 the vendor takes from calibration */
 #define DRIVE_MAX_US            (LRA_PERIOD_US * 3 / 2) /* the vendor's farthest drive off resonance (haptics_measure_realtime_lra_impedance) */
-#define VMAX_MV                 1300                    /* its vmax-mv 0x514: DIRECT_PLAY's (Android's constant effect) */
-#define WF_VMAX_MV              3600                    /* its wf-vmax-mv 0xe10: every effect_N and primitive_N */
-#define CUSTOM_VMAX_MV          8300                    /* its custom_vmax_mv 0x206c: the vendor's streamed FIFO effects */
+#define VMAX_MV                 (HAP_WAFFLE ? 2400u : 1300u)    /* its vmax-mv: DIRECT_PLAY's (Android's constant effect) */
+#define WF_VMAX_MV              3600                    /* its wf-vmax-mv 0xe10: every effect_N and primitive_N (both phones) */
+#define CUSTOM_VMAX_MV          (HAP_WAFFLE ? 7900u : 8300u)    /* K90 custom_vmax_mv 0x206c; waffle fifo-vmax-mv 0x1edc */
+#define BRAKE_MODE_BITS         (HAP_WAFFLE ? 0u : (1u << 6))   /* [7:6] of HAP_CFG_BRAKE_MODE: waffle open loop, K90 closed loop */
 #define VMAX_STEP_MV            50
 
 static uint8_t brake_samples[8] = { 0xff, 0x3f, 0x1f, 0x00, 0x00, 0x00, 0x00, 0x00 };

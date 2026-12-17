@@ -406,6 +406,11 @@ annibale_audio_init(void)
 		 * same v7 arbiter; the driver checks each ppid against the arbiter's own table first.
 		 */
 		annibale_buttons_init();
+		/*
+		 * hv_haptic=N (4 by default): the motor, on the PM8550B's hv-haptics block -- slave 7, 0xf000, the K90's
+		 * own block and base -- with this phone's motor numbers (annibale_haptic_data.h)
+		 */
+		annibale_haptic_init();
 		/* adreno7=N: the Adreno 750's own stepper (bsd/dev/adreno8/adreno7_waffle.c); reads only so far */
 		extern void adreno7_init(void);
 		adreno7_init();

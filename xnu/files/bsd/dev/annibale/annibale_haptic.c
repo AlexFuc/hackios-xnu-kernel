@@ -589,7 +589,7 @@ configure(void)
 	if (!set_period(period_us)) {
 		return false;
 	}
-	if (!hap_put(HAP_DRIVER, HAP_CFG_BRAKE_MODE, (1u << 6) | 0x01, false)) {  /* closed-loop brake, sine-shaped, gain 0 */
+	if (!hap_put(HAP_DRIVER, HAP_CFG_BRAKE_MODE, BRAKE_MODE_BITS | 0x01, false)) {  /* the device tree's brake mode, sine-shaped, gain 0 */
 		return false;
 	}
 	memcpy(eight, brake_samples, sizeof(eight));
@@ -856,7 +856,7 @@ serve(void)
 	while (!broken) {
 		uint64_t now = now_us();
 		uint32_t queued;
-		uint16_t period_us = LRA_PERIOD_US;
+		uint16_t period_us = (uint16_t)LRA_PERIOD_US;
 		uint8_t amp = 0;
 		bool burst, stop;
 
@@ -1019,7 +1019,7 @@ annibale_haptic_init(void)
 	thread_t thread;
 	int haptic_arg = -1;
 
-	if (!annibale_platform_is_annibale()) {
+	if (!annibale_platform_is_annibale() && !annibale_platform_is_waffle()) {
 		return;
 	}
 	if (PE_parse_boot_argn("hv_haptic", &level, sizeof(level))) {
