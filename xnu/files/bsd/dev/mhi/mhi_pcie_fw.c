@@ -44,6 +44,14 @@
 #include "mhi_pcie_private.h"
 #include "../annibale/annibale_apps_smmu_private.h"
 
+/* the card's fault and its dump, for the run's-end report (mhi_pcie_run_end_report()) */
+static bool syserr_seen;
+static uint64_t syserr_ms;
+static uint32_t syserr_dbg[4];
+static uint64_t rddm_fetch_pa;
+static uint32_t rddm_fetch_len;
+void mhi_pcie_run_end_report(void);
+
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern vm_offset_t io_map(vm_map_offset_t phys_addr, vm_size_t size, unsigned int flags, vm_prot_t prot, bool unmappable);
 extern uint64_t kvtophys(vm_offset_t va);
@@ -649,7 +657,28 @@ rddm_collect(void)
 		return;
 	}
 	memcpy((void *)copy, rddm.va, used);
+	rddm_fetch_pa = kvtophys(copy);
+	rddm_fetch_len = used;
 	printf("pcie: rddm: copied for the host; fetch: rddm %#llx %#x\n", kvtophys(copy), used);
+}
+
+/*
+ * At the run's end (annibale_wifi_quiesce()): the card's last word again, where the loader's copy of the
+ * log keeps it. That copy is the first 256 KB and the last 1 MB; R11's SYS_ERR and its "fetch: rddm" line
+ * fell in between and were lost, and with them the dump.
+ */
+void
+mhi_pcie_run_end_report(void)
+{
+	if (syserr_seen) {
+		printf("pcie: at the run's end: the card's firmware stopped (SYS_ERR) at %llu ms: ERRCODE %#x ERRDBG1 %#x "
+		    "ERRDBG2 %#x ERRDBG3 %#x\n", syserr_ms, syserr_dbg[0], syserr_dbg[1], syserr_dbg[2], syserr_dbg[3]);
+	} else {
+		printf("pcie: at the run's end: no SYS_ERR from the card\n");
+	}
+	if (rddm_fetch_len != 0) {
+		printf("pcie: at the run's end: fetch: rddm %#llx %#x\n", rddm_fetch_pa, rddm_fetch_len);
+	}
 }
 
 bool
@@ -886,6 +915,17 @@ event(unsigned r, const uint8_t *el)
 		printf("pcie: step 8: SYS_ERR: MHI status %#x, execution environment %u; BHI ERRCODE %#x ERRDBG1 %#x ERRDBG2 %#x "
 		    "ERRDBG3 %#x\n", rd(bar + 0x48), rd(bar + bhi + 0x28), rd(bar + bhi + 0x30), rd(bar + bhi + 0x34),
 		    rd(bar + bhi + 0x38), rd(bar + bhi + 0x3c));
+		if (!syserr_seen) {
+			uint64_t ns;
+
+			absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+			syserr_seen = true;
+			syserr_ms = ns / NSEC_PER_MSEC;
+			syserr_dbg[0] = rd(bar + bhi + 0x30);
+			syserr_dbg[1] = rd(bar + bhi + 0x34);
+			syserr_dbg[2] = rd(bar + bhi + 0x38);
+			syserr_dbg[3] = rd(bar + bhi + 0x3c);
+		}
 		rddm_collect();
 	}
 }

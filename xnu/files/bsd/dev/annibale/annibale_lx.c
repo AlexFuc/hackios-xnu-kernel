@@ -147,6 +147,9 @@ annibale_wifi_stop(void)
 void
 annibale_wifi_quiesce(void)
 {
+	extern void mhi_pcie_run_end_report(void);
+
+	mhi_pcie_run_end_report();
 	leaving = true;
 	annibale_apple80211_summary();
 }
