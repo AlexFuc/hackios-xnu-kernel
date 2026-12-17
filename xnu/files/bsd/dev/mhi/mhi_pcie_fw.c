@@ -725,49 +725,86 @@ mhi_pcie_firmware(const struct mhi_pcie_card *card)
 		printf("pcie: step 7: the card's streams cannot be passed through; stopped before its power-up\n");
 		return false;
 	}
-	mhi_pcie_pause("step 7: the card's power-up");
-	card_power_up();
-	card_link_setup(sink_pa);
-	if (mhi_boot_open(&boot, &io) != 0) {
-		printf("pcie: step 7: MHI registers out of shape (BHI %#x, BHIe %#x)\n", rd(bar + 0x28), rd(bar + 0x2c));
-		return false;
-	}
-	contexts(ctx_pa);
-	mhi_pcie_pause("step 7: the boot loader through BHI");
-	phase = mhi_boot_begin(&boot, 0, seg_pa[0], MIN(SEGMENT, size), table_pa,
-	    entries * (uint32_t)sizeof(MhiBhieEntry), 0x5eed);
-	printf("pcie: step 7: boot loader asked for (execution environment %u, state %u): %s\n", boot.ee, boot.state,
-	    phases[phase]);
-	last = phase;
-	start = since = uptime_ms();
-	while (phase != MhiDone && phase != MhiFailed && uptime_ms() - start < RUN_LIMIT_MS) {
-		if (phase == MhiNeedContexts) {
-			contexts(ctx_pa);               /* the boot loader clears the MHI registers when it starts */
-			phase = mhi_boot_contexts_done(&boot);
-		} else {
-			phase = mhi_boot_step(&boot);
+	/*
+	 * pcie_fw_retry=N: when the load fails (R14 on the OnePlus 12: its boot loader went to SYS_ERR 5 ms
+	 * into the image's transfer, where R12, the same code, got through), the card is reset and the load
+	 * run again, up to N more times, while that is within 2 s of the first power-up (Bluetooth, below). 0 (the
+	 * default): once, as before.
+	 */
+	uint32_t retries = 0;
+	uint64_t first_power = 0;
+	(void)PE_parse_boot_argn("pcie_fw_retry", &retries, sizeof(retries));
+	retries = MIN(retries, 5u);
+	for (uint32_t attempt = 0;; attempt++) {
+		if (attempt != 0) {
+			printf("pcie: step 7: pcie_fw_retry=%u: the card reset and the load run again (attempt %u of %u)\n",
+			    retries, attempt + 1, retries + 1);
+			acks = 0;
 		}
-		if (phase != MhiNeedContexts && phase != MhiDone && phase != MhiFailed) {
-			acks += events_ack();
+		mhi_pcie_pause("step 7: the card's power-up");
+		card_power_up();
+		first_power = attempt == 0 ? uptime_ms() : first_power;
+		card_link_setup(sink_pa);
+		if (mhi_boot_open(&boot, &io) != 0) {
+			printf("pcie: step 7: MHI registers out of shape (BHI %#x, BHIe %#x)\n", rd(bar + 0x28), rd(bar + 0x2c));
+			return false;
 		}
-		if (phase != last) {
-			printf("pcie: step 7: %s after %llu ms (execution environment %u, state %u, status %#x)\n",
-			    phases[phase], uptime_ms() - start, boot.ee, boot.state, boot.last_status);
-			last = phase;
-			since = uptime_ms();
-		} else if (uptime_ms() - since > PHASE_LIMIT_MS) {
-			phase = mhi_boot_timeout(&boot);
+		contexts(ctx_pa);
+		mhi_pcie_pause("step 7: the boot loader through BHI");
+		phase = mhi_boot_begin(&boot, 0, seg_pa[0], MIN(SEGMENT, size), table_pa,
+		    entries * (uint32_t)sizeof(MhiBhieEntry), 0x5eed);
+		printf("pcie: step 7: boot loader asked for (execution environment %u, state %u): %s\n", boot.ee, boot.state,
+		    phases[phase]);
+		last = phase;
+		start = since = uptime_ms();
+		while (phase != MhiDone && phase != MhiFailed && uptime_ms() - start < RUN_LIMIT_MS) {
+			if (phase == MhiNeedContexts) {
+				contexts(ctx_pa);               /* the boot loader clears the MHI registers when it starts */
+				phase = mhi_boot_contexts_done(&boot);
+			} else {
+				phase = mhi_boot_step(&boot);
+			}
+			if (phase != MhiNeedContexts && phase != MhiDone && phase != MhiFailed) {
+				acks += events_ack();
+			}
+			if (phase != last) {
+				printf("pcie: step 7: %s after %llu ms (execution environment %u, state %u, status %#x)\n",
+				    phases[phase], uptime_ms() - start, boot.ee, boot.state, boot.last_status);
+				last = phase;
+				since = uptime_ms();
+			} else if (uptime_ms() - since > PHASE_LIMIT_MS) {
+				phase = mhi_boot_timeout(&boot);
+			}
+			ms(5);
 		}
-		ms(5);
+		printf("pcie: step 7: the end after %llu ms: %s (error %u in %s; execution environment %u, state %u, BHI status "
+		    "%#x error %#x; %u event ring moves)\n", uptime_ms() - start, phases[MIN(phase, 9u)], boot.error,
+		    phases[MIN(boot.failed_phase, 9u)], mhi_boot_ee(&boot), mhi_boot_state(&boot),
+		    rd(bar + boot.bhi + 0x2c), rd(bar + boot.bhi + 0x30), acks);
+		if (phase == MhiDone) {
+			rddm_prepare(boot.bhie);
+			return true;
+		}
+		/* the card's own account of the failure (Linux drivers/bus/mhi/host/boot.c: BHI_ERRCODE, BHI_ERRDBG1..3) */
+		printf("pcie: step 7: the card's word on it: MHI status %#x; BHI ERRCODE %#x ERRDBG1 %#x ERRDBG2 %#x ERRDBG3 %#x; "
+		    "BHIe transmit status %#x (sequence %#x asked)\n", rd(bar + 0x48), rd(bar + boot.bhi + 0x30),
+		    rd(bar + boot.bhi + 0x34), rd(bar + boot.bhi + 0x38), rd(bar + boot.bhi + 0x3c),
+		    boot.bhie != 0 ? rd(bar + boot.bhie + MHI_BHIE_TXVECSTATUS) : 0, boot.seq);
+		if (attempt >= retries) {
+			return false;
+		}
+		/*
+		 * card_power_up() started the Bluetooth half (annibale_bt_start(), once), whose thread waits bt_delay_ms
+		 * (3 s) before it talks to the chip; another global reset after that would take the chip's Bluetooth
+		 * back to its ROM with nothing to bring it up again. So the load runs again only within 2 s of the first.
+		 */
+		if (uptime_ms() - first_power > 2000) {
+			printf("pcie: step 7: pcie_fw_retry=%u: not run again, %llu ms after the first power-up (Bluetooth "
+			    "may be talking to the chip by now)\n", retries, uptime_ms() - first_power);
+			return false;
+		}
+		ms(50);
 	}
-	printf("pcie: step 7: the end after %llu ms: %s (error %u in %s; execution environment %u, state %u, BHI status "
-	    "%#x error %#x; %u event ring moves)\n", uptime_ms() - start, phases[MIN(phase, 9u)], boot.error,
-	    phases[MIN(boot.failed_phase, 9u)], mhi_boot_ee(&boot), mhi_boot_state(&boot),
-	    rd(bar + boot.bhi + 0x2c), rd(bar + boot.bhi + 0x30), acks);
-	if (phase == MhiDone) {
-		rddm_prepare(boot.bhie);
-	}
-	return phase == MhiDone;
 }
 
 /*
