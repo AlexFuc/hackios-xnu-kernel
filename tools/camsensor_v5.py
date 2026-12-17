@@ -21,8 +21,11 @@ class Module:
         self.data = data
         require(len(data) >= 216, 'short V5 header')
         require(data.startswith(b'QTI Chromatix Header\0'), 'module signature')
-        label = b'Parameter Parser V5.2.1 (2408261003)\0'
-        require(data[0x28:0x28 + len(label)] == label, 'unsupported V5 parser version')
+        # V5.0.2 is the OnePlus 12's (SM8650) camera stack; its SensorDriverData layout is read by
+        # waffle/imx615_tab.py, inspect() below knows only V5.2.1's
+        labels = (b'Parameter Parser V5.2.1 (2408261003)\0', b'Parameter Parser V5.0.2 (2311081932)\0')
+        require(any(data[0x28:0x28 + len(label)] == label for label in labels), 'unsupported V5 parser version')
+        self.parser = data[0x28:0x28 + 40].split(b'\0', 1)[0].decode('ascii')
         require(self.words(data, 0x1c, 1)[0] == len(data) - 4, 'declared module length')
         require(self.words(data, len(data) - 4, 1)[0] == zlib.crc32(data[:-4]), 'module CRC32')
         require(struct.unpack_from('<HHI', data, 0x20) == (5, 0, 0), 'unsupported binary version')

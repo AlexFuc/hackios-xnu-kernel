@@ -22,6 +22,10 @@
  *      then the sensor's model id (Sony: 16-bit register 0x0016, IMX615 = 0x0615) at each likely address;
  *      everything put back off afterwards
  *   3  as 2, but left powered (the next steps' start)
+ *   4  the sensor's own stream: fw/imx615.tab from the RAM disk (tools/waffle/imx615_tab.py makes it out
+ *      of the phone's sensor module), power up in the module's order, the init and mode registers,
+ *      stream on, the sensor's frame counter read while it streams, stream off, everything off again.
+ *      Nothing on the SoC receives the frames yet (CSIPHY4, CSID-lite, IFE-lite are the next step).
  *
  * The reset pin, like SDA and SCL, is an eGPIO: it must be claimed (CFG bit 12) or it does not move;
  * waffle_cam_egpio=0 skips that for the reset pin, to compare with the runs before it was found.
@@ -422,11 +426,234 @@ probe_id(void)
 	}
 }
 
+/* one register at 7-bit address addr: a 16-bit address, then one or two data bytes */
+static bool
+sensor_write(uint8_t addr, uint16_t reg, uint16_t value, unsigned bytes)
+{
+	bool ok;
+
+	if (!i2c_start()) {
+		return false;
+	}
+	ok = i2c_write_byte((uint8_t)(addr << 1)) && i2c_write_byte((uint8_t)(reg >> 8)) &&
+	    i2c_write_byte((uint8_t)reg);
+	if (ok && bytes == 2) {
+		ok = i2c_write_byte((uint8_t)(value >> 8));
+	}
+	ok = ok && i2c_write_byte((uint8_t)value);
+	return i2c_stop() && ok;
+}
+
+static bool
+sensor_read8(uint8_t addr, uint16_t reg, uint8_t *value)
+{
+	uint16_t two = 0;
+
+	/* the 16-bit read's first byte is reg's own, its second the next register's */
+	if (!sensor_read16(addr, reg, &two)) {
+		return false;
+	}
+	*value = (uint8_t)(two >> 8);
+	return true;
+}
+
+/* ---- waffle_cam=4: the sensor's own stream, by its register table (tools/waffle/imx615_tab.py) --------- */
+
+extern const uint8_t *annibale_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
+
+#define TAB_MAGIC               "WCAMTAB1"
+#define SONY_FRAME_COUNT        0x0005u
+#define SONY_MODE_SELECT        0x0100u
+
+struct wcam_tab {
+	char     magic[8];
+	uint32_t bytes, slave, id_reg, id, mode, width, height, lanes, data_type, fps_milli;
+	uint32_t line_length, frame_length, output_pixel_clock;
+	uint32_t pwrup_count, init_count, mode_count, on_count, off_count;
+	uint8_t  source_sha256[32];
+};
+struct wcam_power {
+	uint32_t type, value, delay_ms;
+};
+struct wcam_reg {
+	uint16_t addr, value;
+	uint8_t  bytes, pad[3];
+	uint32_t delay_us;
+};
+_Static_assert(sizeof(struct wcam_tab) == 112, "WCAMTAB1 header");
+_Static_assert(sizeof(struct wcam_power) == 12, "WCAMTAB1 power entry");
+_Static_assert(sizeof(struct wcam_reg) == 12, "WCAMTAB1 register entry");
+
+static const struct wcam_tab *
+tab_load(const struct wcam_power **pwr, const struct wcam_reg **regs)
+{
+	const struct wcam_tab *t;
+	uint64_t size = 0, need;
+	int disk = -1;
+	uint32_t nregs;
+
+	t = (const struct wcam_tab *)annibale_image_file("fw", "imx615.tab", &size, &disk);
+	if (t == NULL) {
+		say("fw/imx615.tab is not on the RAM disk (tools/waffle/imx615_tab.py makes it)\n");
+		return NULL;
+	}
+	if (size < sizeof(*t) || memcmp(t->magic, TAB_MAGIC, 8) != 0 || t->bytes != size ||
+	    t->pwrup_count > 16 || t->init_count > 1024 || t->mode_count > 512 || t->on_count > 16 ||
+	    t->off_count > 16) {
+		say("fw/imx615.tab (%llu bytes) is not a WCAMTAB1 table\n", (unsigned long long)size);
+		return NULL;
+	}
+	nregs = t->init_count + t->mode_count + t->on_count + t->off_count;
+	need = sizeof(*t) + (uint64_t)t->pwrup_count * sizeof(struct wcam_power) + (uint64_t)nregs * sizeof(struct wcam_reg);
+	if (need != size || t->slave > 0x7f) {
+		say("fw/imx615.tab: %llu bytes, its counts say %llu\n", (unsigned long long)size, (unsigned long long)need);
+		return NULL;
+	}
+	*pwr = (const struct wcam_power *)(t + 1);
+	*regs = (const struct wcam_reg *)(*pwr + t->pwrup_count);
+	for (uint32_t i = 0; i < nregs; i++) {
+		if ((*regs)[i].bytes < 1 || (*regs)[i].bytes > 2 || (*regs)[i].delay_us > 100000) {
+			say("fw/imx615.tab: register entry %u is not a one- or two-byte write\n", i);
+			return NULL;
+		}
+	}
+	say("fw/imx615.tab (disk %d): mode %u %ux%u at %u.%03u fps, %u lanes, data type %#x, pixel clock %u; "
+	    "%u init, %u mode, %u on, %u off registers\n", disk, t->mode, t->width, t->height, t->fps_milli / 1000,
+	    t->fps_milli % 1000, t->lanes, t->data_type, t->output_pixel_clock, t->init_count, t->mode_count,
+	    t->on_count, t->off_count);
+	return t;
+}
+
+static bool
+tab_write(const struct wcam_tab *t, const struct wcam_reg *r, uint32_t count, const char *what)
+{
+	for (uint32_t i = 0; i < count; i++) {
+		bool ok = sensor_write((uint8_t)t->slave, r[i].addr, r[i].value, r[i].bytes);
+
+		if (!ok) {  /* one retry: a NAK in a long run is more likely the bus than the sensor */
+			ok = sensor_write((uint8_t)t->slave, r[i].addr, r[i].value, r[i].bytes);
+		}
+		if (!ok) {
+			say("%s: register %u of %u (%#06x = %#x) not acknowledged\n", what, i + 1, count, r[i].addr, r[i].value);
+			return false;
+		}
+		if (r[i].delay_us != 0) {
+			delay_for_interval(r[i].delay_us, NSEC_PER_USEC);
+		}
+	}
+	say("%s: %u registers written\n", what, count);
+	return true;
+}
+
+/* the module's power-up order: 1 VANA (ldon4 2.8 V), 3 VIO (ldon3 1.8 V), 2 VDIG (ldon2 1.1 V), 0 MCLK,
+ * 8 the reset; each entry's delay after it */
+static bool
+tab_power_up(const struct wcam_power *p, uint32_t count)
+{
+	bool ok = annibale_rpmh_arc_vote("mmcx.lvl", ANNIBALE_RPMPD_LEVEL_NOM) &&
+	    annibale_rpmh_arc_vote("mxc.lvl", ANNIBALE_RPMPD_LEVEL_NOM) && gdsc_on();
+
+	reset_line(false);
+	for (uint32_t i = 0; ok && i < count; i++) {
+		switch (p[i].type) {
+		case 0:
+			ok = p[i].value == 19200000u && mclk_on();
+			break;
+		case 1:
+			ok = annibale_rpmh_regulator("ldon4", 2800u, p[i].value != 0, ANNIBALE_RPMH_MODE_HPM);
+			break;
+		case 2:
+			ok = annibale_rpmh_regulator("ldon2", 1100u, p[i].value != 0, ANNIBALE_RPMH_MODE_HPM);
+			break;
+		case 3:
+			ok = annibale_rpmh_regulator("ldon3", 1800u, p[i].value != 0, ANNIBALE_RPMH_MODE_HPM);
+			break;
+		case 8:
+			reset_line(p[i].value != 0);
+			break;
+		default:
+			say("power-up entry %u: type %u is not one this driver knows\n", i, p[i].type);
+			ok = false;
+		}
+		if (!ok) {
+			say("power-up entry %u (type %u value %u) failed\n", i, p[i].type, p[i].value);
+		}
+		ms(p[i].delay_ms + 1);
+	}
+	ms(10);
+	return ok;
+}
+
+static void
+frame_counts(const struct wcam_tab *t, const char *when)
+{
+	uint8_t c[4] = { 0 };
+	bool ok = true;
+
+	for (unsigned i = 0; i < 4; i++) {
+		ok = sensor_read8((uint8_t)t->slave, SONY_FRAME_COUNT, &c[i]) && ok;
+		ms(t->fps_milli ? (2000000u / t->fps_milli) : 70);     /* about two frames */
+	}
+	say("%s: frame count (0x0005) %u %u %u %u%s\n", when, c[0], c[1], c[2], c[3], !ok ? " (a read failed)" :
+	    (c[0] != c[1] || c[1] != c[2] || c[2] != c[3]) ? " -- THE SENSOR IS STREAMING" : " -- not counting");
+}
+
+static void
+stream_test(void)
+{
+	const struct wcam_power *pwr = NULL;
+	const struct wcam_reg *regs = NULL;
+	const struct wcam_tab *t = tab_load(&pwr, &regs);
+	const struct wcam_reg *init, *mode, *on, *off;
+	uint16_t id = 0;
+	uint8_t v = 0;
+
+	if (t == NULL) {
+		return;
+	}
+	init = regs;
+	mode = init + t->init_count;
+	on = mode + t->mode_count;
+	off = on + t->on_count;
+	say("stream test: power up as the module says (%u entries)\n", t->pwrup_count);
+	if (!tab_power_up(pwr, t->pwrup_count)) {
+		goto down;
+	}
+	(void)i2c_recover();
+	if (!sensor_read16((uint8_t)t->slave, (uint16_t)t->id_reg, &id) || id != t->id) {
+		say("stream test: id at %#04x reads %#06x, %#06x expected\n", t->slave, id, t->id);
+		goto down;
+	}
+	say("stream test: %#04x is the IMX615 (%#06x)\n", t->slave, id);
+	if (!tab_write(t, init, t->init_count, "init") || !tab_write(t, mode, t->mode_count, "mode")) {
+		goto down;
+	}
+	if (sensor_read8((uint8_t)t->slave, 0x0114, &v)) {
+		say("stream test: lanes register (0x0114) %u (%u lanes)\n", v, v + 1u);
+	}
+	frame_counts(t, "standing by");
+	if (!tab_write(t, on, t->on_count, "stream on")) {
+		goto down;
+	}
+	ms(50);
+	frame_counts(t, "streaming");
+	(void)tab_write(t, off, t->off_count, "stream off");
+	ms(50);
+	frame_counts(t, "stopped");
+down:
+	reset_line(false);
+	mclk_off();
+	(void)supplies(false);
+	show("put back");
+}
+
 static void
 camera_thread(void *arg __unused, wait_result_t wr_ __unused)
 {
 	show("as found");
-	if (cam_level >= 2) {
+	if (cam_level >= 4) {
+		stream_test();
+	} else if (cam_level >= 2) {
 		bool powered = supplies(true);
 		bool clocked = gdsc_on() && mclk_on();
 
