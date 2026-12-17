@@ -86,7 +86,7 @@ annibale_gpu_parameter(uint32_t which, uint64_t *value)
 	case 0x09:                                      /* FAULTS: unhealthy state is rejected above */
 	case 0x0a:                                      /* SUSPENDS: no suspend transition */
 	case 0x11: *value = 0; break;                   /* RAYTRACING: unavailable */
-	case 0x10: *value = 16; break;                  /* HIGHEST_BANK_BIT: vendor gen8_0_1 */
+	case 0x10: *value = annibale_platform_is_waffle() ? adreno8_gpu7_hbb : 16; break; /* HIGHEST_BANK_BIT: vendor gen8_0_1; gpu_hbb= on the A750 */
 	/* UBWC_SWIZZLE (levels 2 and 3) and MACROTILE_MODE (8 channels): what Mesa's A7xx entries assume
 	 * and adreno8_gpu.c's gen7 start programs; said only there, the K90's answers stay as they were */
 	case 0x12: if (!annibale_platform_is_waffle()) return false; *value = 0x6; break;

@@ -459,6 +459,8 @@ gpu7_powerup_list(void)
 static bool
 gpu7_register_config(void)
 {
+	const uint32_t hbb = adreno8_gpu7_hbb - 13u, hbb_lo = hbb & 3u, hbb_hi = (hbb >> 2) & 1u;
+
 	for (unsigned i = 0; i < A8_COUNT(a7_gbif); i++)
 		gpu_write(a7_gbif[i].reg, a7_gbif[i].value);
 	gpu_write(A7_UCHE_GBIF_GX_CONFIG, 0x10240e0);
@@ -477,15 +479,21 @@ gpu7_register_config(void)
 	gpu_write(A7_UCHE_DBG_CNTL_1, gpu_read(A7_UCHE_DBG_CNTL_1) | (1u << 30));
 	gpu_write(A7_UCHE_CMDQ_CONFIG, (6u << 16) | (6u << 12) | (9u << 8) | (1u << 3) | (1u << 2) | 2u);
 	gpu_gmu_write(GMU(A7_GMU_POWER_COUNTER_SELECT_1), 4);
-	gpu_write(A7_RB_NC_MODE_CNTL, (1u << 11) | (1u << 4) | (3u << 1));
-	gpu_write(A7_TPL1_NC_MODE_CNTL, 3u << 1);
+	/*
+	 * Linux's a6xx_set_ubwc_config for the A7xx (amsbc 1, rgb565 predicator 1, uavflagprd_inv 2,
+	 * swizzle 0x6, min access length 32), from the highest bank bit: 16 by default, as Linux's
+	 * a740 family and the vendor's table; gpu_hbb=N sets another, and HIGHEST_BANK_BIT answers the
+	 * same (annibale_gpu_dispatch.c), since what the GPU is told and what Mesa tiles with must agree.
+	 */
+	gpu_write(A7_RB_NC_MODE_CNTL, (1u << 11) | (hbb_hi << 10) | (1u << 4) | (hbb_lo << 1));
+	gpu_write(A7_TPL1_NC_MODE_CNTL, (hbb_hi << 4) | (hbb_lo << 1));
 	gpu_write(A7_TPL1_BICUBIC_WEIGHTS_TABLE_1, 0x3fe05ff4);
 	gpu_write(A7_TPL1_BICUBIC_WEIGHTS_TABLE_1 + 1, 0x3fa0ebee);
 	gpu_write(A7_TPL1_BICUBIC_WEIGHTS_TABLE_1 + 2, 0x3f5193ed);
 	gpu_write(A7_TPL1_BICUBIC_WEIGHTS_TABLE_1 + 3, 0x3f0243f0);
-	gpu_write(A7_SP_NC_MODE_CNTL, (2u << 4) | (3u << 1));
-	gpu_write(A7_GRAS_NC_MODE_CNTL, 3u << 5);
-	gpu_write(A7_UCHE_MODE_CNTL, 3u << 21);
+	gpu_write(A7_SP_NC_MODE_CNTL, (hbb_hi << 10) | (2u << 4) | (hbb_lo << 1));
+	gpu_write(A7_GRAS_NC_MODE_CNTL, hbb_lo << 5);
+	gpu_write(A7_UCHE_MODE_CNTL, hbb_lo << 21);
 	/*
 	 * The macrotile mode: 1, eight channels, as Linux's a6xx_calc_ubwc_config sets for the A750 and as
 	 * Mesa's FD750 entry (A6xxGPUInfo's default macrotile_mode 1) lays out tiled images, the CPU's

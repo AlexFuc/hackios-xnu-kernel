@@ -399,6 +399,80 @@ static uint32_t smem_item(uint32_t wanted, uint32_t *size_out)
 	return at != 0 ? at : smem_item_in_partition(SMEM_GLOBAL, SMEM_GLOBAL, wanted, size_out);
 }
 
+/*
+ * waffle (OnePlus 12): the DDR details the boot firmware leaves in SMEM item 603, read only, for the
+ * highest bank bit the A750's UBWC setup needs (adreno8_gpu.c, gpu_hbb=). The layouts are Linux's
+ * (soc: qcom: smem: Expose DDR data from SMEM, v3, 2026-01): no version field, natural alignment,
+ * the version told by the item's size; v4 keeps the bit per channel and rank, v5 to v7 in the
+ * regions block. Nothing is written and nothing is applied: the log says what is there.
+ */
+struct waffle_ddr_part { uint16_t rev1, rev2, width, density; };
+struct waffle_ddr_freq { uint32_t khz; uint8_t enabled; };
+struct waffle_ddr_plan_v3 { struct waffle_ddr_freq freq[13]; uint8_t count; uint64_t clk_period; };
+struct waffle_ddr_plan_v5 { struct waffle_ddr_freq freq[14]; uint8_t count; uint64_t clk_period; uint32_t max_nom; };
+struct waffle_ddr_v4 {
+	uint8_t manufacturer, type;
+	struct waffle_ddr_part part[8];
+	struct waffle_ddr_plan_v3 plan;
+	uint8_t channels, ranks[8], hbb[8][2];
+};
+struct waffle_ddr_regions_v5 {
+	uint32_t count;
+	uint64_t rank0_size, rank1_size, cs0_start, cs1_start;
+	uint32_t hbb;
+};
+struct waffle_ddr_region_v5 {
+	uint64_t start, size, controller;
+	uint32_t granule_mb;
+	uint8_t rank, segment_index;
+	uint64_t segment_offset;
+};
+struct waffle_ddr_v5 {
+	uint8_t manufacturer, type;
+	struct waffle_ddr_part part[8];
+	struct waffle_ddr_plan_v5 plan;
+	uint8_t channels, sct_or_pad;
+	struct waffle_ddr_regions_v5 regions;
+};
+
+void
+annibale_waffle_ddr_report(void)
+{
+	uint32_t size = 0, at = smem_item(603, &size);
+	uint8_t raw[1024] = { 0 };
+	uint32_t n = size < sizeof(raw) ? size : (uint32_t)sizeof(raw);
+
+	if (at == 0 || size == 0) {
+		printf("waffle: ddr: no SMEM item 603\n");
+		return;
+	}
+	if (!smem_peek(at, raw, n)) {
+		printf("waffle: ddr: SMEM item 603 (%u B) not readable\n", size);
+		return;
+	}
+	printf("waffle: ddr: SMEM item 603: %u B, manufacturer %#x, type %u (v4 is %u B; v5 is %u B and %u per region)\n",
+	    size, raw[0], raw[1], (unsigned)sizeof(struct waffle_ddr_v4), (unsigned)sizeof(struct waffle_ddr_v5),
+	    (unsigned)sizeof(struct waffle_ddr_region_v5));
+	if (n >= sizeof(struct waffle_ddr_v5)) {
+		const struct waffle_ddr_v5 *v5 = (const struct waffle_ddr_v5 *)(const void *)raw;
+		printf("waffle: ddr: as v5..v7: %u channels, %u regions, rank sizes %#llx %#llx, highest bank bit %u\n",
+		    v5->channels, v5->regions.count, v5->regions.rank0_size, v5->regions.rank1_size, v5->regions.hbb);
+	}
+	if (n >= sizeof(struct waffle_ddr_v4)) {
+		const struct waffle_ddr_v4 *v4 = (const struct waffle_ddr_v4 *)(const void *)raw;
+		printf("waffle: ddr: as v4: %u channels, ranks %u %u, highest bank bit (ch0 rank0) %u, (ch0 rank1) %u\n",
+		    v4->channels, v4->ranks[0], v4->ranks[1], v4->hbb[0][0], v4->hbb[0][1]);
+	}
+	for (uint32_t i = 0; i < n; i += 32) {
+		char line[3 * 32 + 1];
+		uint32_t k, pos = 0;
+		for (k = 0; k < 32 && i + k < n; k++) {
+			pos += (uint32_t)snprintf(line + pos, sizeof(line) - pos, "%02x ", raw[i + k]);
+		}
+		printf("waffle: ddr: %03x: %s\n", i, line);
+	}
+}
+
 static uint32_t smem_alloc_item(uint32_t item, uint32_t size)
 {
 	uint32_t existing_sz = 0, at = smem_item(item, &existing_sz);

@@ -267,6 +267,7 @@ extern uint32_t adreno8_inflight;
 extern uint32_t adreno8_gmu_from_pll;
 extern bool adreno8_gpu_stall;
 extern bool adreno8_gpu_coherent;
+extern uint32_t adreno8_gpu7_hbb;
 extern bool adreno8_gpu_recover_enabled;
 extern bool adreno8_tlb_by_address;
 extern uint32_t adreno8_step;

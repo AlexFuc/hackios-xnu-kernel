@@ -115,6 +115,7 @@ uint32_t adreno8_gmu_from_pll;                 /* adreno8_gmuclk */
 bool adreno8_direct_ring;                      /* cold-boot ordinary HFI/CP_INIT diagnostic */
 bool adreno8_gpu_stall;                        /* adreno8_gpu_stall=1 */
 bool adreno8_gpu_coherent;                     /* gpu_coherent=1 */
+uint32_t adreno8_gpu7_hbb = 16;               /* gpu_hbb=13..19: the A750's highest bank bit */
 bool adreno8_gpu_recover_enabled;              /* gpu_recover=1 */
 bool adreno8_tlb_by_address = true;            /* adreno8_tlbiva=0 invalidates the whole context instead */
 
@@ -444,6 +445,15 @@ adreno8_init(void)
 	adreno8_gpu_stall = PE_parse_boot_argn("adreno8_gpu_stall", &one, sizeof(one)) && one == 1;
 	one = 0;
 	adreno8_gpu_coherent = PE_parse_boot_argn("gpu_coherent", &one, sizeof(one)) && one == 1;
+	one = 0;
+	if (PE_parse_boot_argn("gpu_hbb", &one, sizeof(one))) {
+		if (one >= 13 && one <= 19) {
+			adreno8_gpu7_hbb = one;
+			printf("adreno8: gpu_hbb=%u: the A750's UBWC registers and HIGHEST_BANK_BIT use it\n", one);
+		} else {
+			printf("adreno8: gpu_hbb=%u is outside 13..19; 16 stays\n", one);
+		}
+	}
 	one = 0;
 	adreno8_gpu_recover_enabled = PE_parse_boot_argn("gpu_recover", &one, sizeof(one)) && one == 1;
 	one = 1;
