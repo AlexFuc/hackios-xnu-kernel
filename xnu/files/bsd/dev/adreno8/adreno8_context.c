@@ -190,6 +190,64 @@ context_slot_health(uint32_t slot)
 	return true;
 }
 
+/*
+ * The end of every submission on the Adreno 750 (waffle): what Linux's a7xx_submit() puts after the
+ * user's command buffers, and nothing here did -- the CCU cleaned and invalidated, the GPU's L2
+ * (UCHE) cleaned to memory, the pipe idle. Mesa's freedreno leaves that to the kernel: its GMEM pass
+ * ends with CCU_CLEAN_BLIT_CACHE alone. Without it the last of what a submission drew stayed in the
+ * GPU's caches after its fence fired, and a processor reading it then (iconservicesagent reading back
+ * the icons it had drawn) found the bottom-right of every picture missing (R8-R11). Event numbers:
+ * Mesa adreno_pm4.xml, A7XX. gpu_tail=0 leaves it out.
+ */
+static struct adreno8_memory *context_tail;
+static uint32_t context_tail_words;
+
+static bool
+context_tail_prepare(void)
+{
+	uint32_t on = 1, *w, n = 0;
+
+	if (context_tail != NULL || !adreno8_gen7) {
+		return context_tail != NULL;
+	}
+	(void)PE_parse_boot_argn("gpu_tail", &on, sizeof(on));
+	if (on == 0) {
+		printf("adreno8: gpu_tail=0: submissions end as the user's command buffers end\n");
+		return false;
+	}
+	context_tail = adreno8_gpu_alloc("submission tail", 4096, 4096, ADRENO8_MEM_READ);
+	if (context_tail == NULL) {
+		printf("adreno8: no memory for the submission tail; submissions end without it\n");
+		return false;
+	}
+	w = (uint32_t *)context_tail->memory;
+	w[n++] = adreno8_pm4_type7(0x17, 1);    /* CP_THREAD_CONTROL */
+	w[n++] = (1u << 31) | 1u;               /* SYNC_THREADS, BR */
+	w[n++] = adreno8_pm4_type7(0x46, 1);    /* CP_EVENT_WRITE7 */
+	w[n++] = 0x21;                          /* CCU_CLEAN_COLOR */
+	w[n++] = adreno8_pm4_type7(0x46, 1);
+	w[n++] = 0x20;                          /* CCU_CLEAN_DEPTH */
+	w[n++] = adreno8_pm4_type7(0x46, 1);
+	w[n++] = 0x19;                          /* CCU_INVALIDATE_COLOR */
+	w[n++] = adreno8_pm4_type7(0x46, 1);
+	w[n++] = 0x18;                          /* CCU_INVALIDATE_DEPTH */
+	w[n++] = adreno8_pm4_type7(0x46, 1);
+	w[n++] = 0x31;                          /* CACHE_CLEAN: UCHE to memory */
+	w[n++] = adreno8_pm4_type7(0x26, 0);    /* CP_WAIT_FOR_IDLE */
+	w[n++] = adreno8_pm4_type7(0x17, 1);
+	w[n++] = 3u;                            /* both threads again */
+	context_tail_words = n;
+	if (!adreno8_memory_publish(context_tail, 0, 4096)) {
+		printf("adreno8: the submission tail could not be published; submissions end without it\n");
+		context_tail = NULL;
+		context_tail_words = 0;
+		return false;
+	}
+	printf("adreno8: submission tail at GPU %#x, %u words: CCU cleaned and invalidated, UCHE cleaned, idle\n",
+	    context_tail->gpu_address, n);
+	return true;
+}
+
 static bool
 context_prepare_slot(uint32_t slot)
 {
@@ -234,6 +292,7 @@ context_prepare_slot(uint32_t slot)
 	s->state = CONTEXT_PREPARED;
 	printf("adreno8: context %u pages ready: queue GMU %#x timestamps GPU %#x\n",
 	    s->id, s->queue->gmu_address, s->timestamps->gpu_address);
+	(void)context_tail_prepare();
 	return true;
 }
 
@@ -575,8 +634,9 @@ adreno8_context_drained(const char *what, uint32_t limit_us)
 uint32_t
 adreno8_context_submit_slot(uint32_t slot, const uint64_t *addresses, const uint32_t *words, uint32_t count)
 {
-	uint32_t msg[8 + ADRENO8_CONTEXT_MAX_IBS * 3] = {0};
+	uint32_t msg[8 + (ADRENO8_CONTEXT_MAX_IBS + 1) * 3] = {0};
 	uint32_t write, length, aligned, timestamp, depth;
+	bool tail;
 
 	if (slot >= context_slot_count()) {
 		context_fail("slot index");
@@ -605,7 +665,8 @@ adreno8_context_submit_slot(uint32_t slot, const uint64_t *addresses, const uint
 	depth = adreno8_context_depth();
 	if (!context_register_slot(slot) || (s->last >= depth && !context_wait_slot(slot, s->last - depth + 1)))
 		return 0;
-	length = 8 + count * 3;
+	tail = context_tail != NULL && context_tail_words != 0 && count < ADRENO8_CONTEXT_MAX_IBS;
+	length = 8 + (count + (tail ? 1u : 0u)) * 3;
 	aligned = (length + 3) & ~3u;
 	if (!context_room(s, slot, aligned, &write)) return 0;
 	timestamp = s->last + 1;
@@ -615,11 +676,16 @@ adreno8_context_submit_slot(uint32_t slot, const uint64_t *addresses, const uint
 	msg[1] = s->id;
 	msg[2] = CONTEXT_NOTIFY;
 	msg[3] = timestamp;
-	msg[6] = count;
+	msg[6] = count + (tail ? 1u : 0u);
 	for (uint32_t i = 0; i < count; i++) {
 		msg[8 + i * 3] = (uint32_t)addresses[i];
 		msg[9 + i * 3] = (uint32_t)(addresses[i] >> 32);
 		msg[10 + i * 3] = words[i] * 4;
+	}
+	if (tail) {
+		msg[8 + count * 3] = context_tail->gpu_address;
+		msg[9 + count * 3] = 0;
+		msg[10 + count * 3] = context_tail_words * 4;
 	}
 	adreno8_reset_required = true;
 	for (uint32_t i = 0; i < aligned; i++) {
