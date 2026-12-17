@@ -17,6 +17,10 @@
  *   2  the GPU clock controller as the boot loader left it: GDSCs, branches, PLLs,
  *      clock sources                                                                -- reads only
  *
+ *   adreno7_gcc=1 lets step 1 turn GCC's GPU configuration clock on when it finds it off: the one write
+ *      so far, the one Linux's gcc-sm8650.c makes at probe for every boot (qcom_branch_set_clk_en(0x71004),
+ *      bit 0 of the branch). The OnePlus 12's boot loader leaves it off (run of 2026-12-17, 0x80000003).
+ *
  * adreno7=N        run steps 1..N (only on waffle; N above the steps written so far is capped)
  * adreno7_pause=MS pause before each step's accesses (default 0), so a live log shows where a stop happened
  */
@@ -48,6 +52,7 @@ static struct adreno7_block rsc = { "apps rsc drv-2", 0x17a20000, 0x10000, 0 };
 
 static uint32_t adreno7_step;
 static uint32_t adreno7_pause_ms;
+static uint32_t adreno7_gcc;
 
 /* QFPROM: gpu_speed_bin@9b, bits 4..6 of that byte; SM8450 and later want aligned 32-bit reads. */
 #define QFPROM_SPEED_BIN_WORD   0x98u
@@ -152,6 +157,16 @@ adreno7_step_outside(void)
 	ahb = adreno7_get(&gcc, "gpu_cfg_ahb", GCC_GPU_CFG_AHB_CBCR);
 	adreno7_get(&gcc, "gpu_memnoc_gfx", GCC_GPU_MEMNOC_GFX_CBCR);
 	adreno7_get(&gcc, "gpu_snoc_dvm_gfx", GCC_GPU_SNOC_DVM_GFX_CBCR);
+	if (ahb != UINT32_MAX && (ahb & CBCR_OFF) != 0 && adreno7_gcc) {
+		printf("adreno7: 1: write gcc gpu_cfg_ahb (%#x) = %#x: enable, as Linux's gcc-sm8650 probe does\n",
+		    gcc.phys + GCC_GPU_CFG_AHB_CBCR, ahb | 1u);
+		*(volatile uint32_t *)(gcc.base + GCC_GPU_CFG_AHB_CBCR) = ahb | 1u;
+		__builtin_arm_dsb(0xf);
+		for (uint32_t i = 0; i < 100 && ((ahb = *(volatile uint32_t *)(gcc.base + GCC_GPU_CFG_AHB_CBCR)) & CBCR_OFF); i++) {
+			delay(10);
+		}
+		printf("adreno7: 1:   gpu_cfg_ahb now %#x (%s)\n", ahb, (ahb & CBCR_OFF) ? "still off" : "on");
+	}
 	if (ahb == UINT32_MAX || (ahb & CBCR_OFF) != 0) {
 		/* step 2 reads the GPU clock controller over this clock: without it a read could stall the bus */
 		printf("adreno7: 1: GCC's GPU configuration clock is off (%#x): stopping before the clock controller\n", ahb);
@@ -271,11 +286,13 @@ adreno7_init(void)
 		return;
 	}
 	PE_parse_boot_argn("adreno7_pause", &adreno7_pause_ms, sizeof(adreno7_pause_ms));
+	PE_parse_boot_argn("adreno7_gcc", &adreno7_gcc, sizeof(adreno7_gcc));
 	if (asked > ADRENO7_STEPS) {
 		printf("adreno7: adreno7=%u: only steps 1..%u exist so far\n", asked, ADRENO7_STEPS);
 		asked = ADRENO7_STEPS;
 	}
-	printf("adreno7: Adreno 750 (OnePlus 12): steps 1..%u, reads only\n", asked);
+	printf("adreno7: Adreno 750 (OnePlus 12): steps 1..%u, %s\n", asked,
+	    adreno7_gcc ? "reads, and GCC's GPU configuration clock on if off" : "reads only");
 	for (adreno7_step = 1; adreno7_step <= asked; adreno7_step++) {
 		if (adreno7_pause_ms != 0) {
 			adreno7_sleep_ms(adreno7_pause_ms);
