@@ -757,11 +757,29 @@ static uint8_t adreno8_speed_batt_state;
 static uint64_t adreno8_speed_ticked, adreno8_speed_busy_seen, adreno8_speed_light_since;
 
 /* For AnnibaleGPU's statistics: the speed voted last (the step 15 vote until a change) and the changes since. */
+/*
+ * Why the ticks since the last report changed nothing: off (adreno8_speed not asked, or out of the table, or
+ * no tables sent), too soon after the last measure, already at the speed wanted, the GPU not drained in
+ * SPEED_DRAIN_US, the vote refused. With the last measure's load, temperature and limits. (R3 on the OnePlus 12
+ * ran the whole time at 231 MHz with 8-10 ms of GPU work a frame and no line saying why.)
+ */
+static uint32_t speed_why[5], speed_last_permille, speed_last_want, speed_last_limit;
+static int32_t speed_last_tenths;
+static bool speed_last_temp;
+
 void
 adreno8_speed_state(uint32_t *mhz, uint32_t *changes)
 {
 	*mhz = adreno8_gx_count > 1 ? adreno8_gx_hz[adreno8_speed_now] / 1000000 : 0;
 	*changes = adreno8_speed_changes;
+	if (speed_why[0] + speed_why[1] + speed_why[2] + speed_why[3] + speed_why[4] != 0) {
+		printf("adreno8: speed ticks: off %u, too soon %u, as wanted %u, not drained %u, refused %u; asked %u of %u, "
+		    "load %u permille, want %u, limit %u, GPU %s %d.%d C, tables %s\n", speed_why[0], speed_why[1], speed_why[2],
+		    speed_why[3], speed_why[4], adreno8_speed_asked, adreno8_gx_count, speed_last_permille, speed_last_want,
+		    speed_last_limit, speed_last_temp ? "at" : "unread,", speed_last_tenths / 10, speed_last_tenths % 10,
+		    adreno8_hfi_tables_sent ? "sent" : "not sent");
+		memset(speed_why, 0, sizeof(speed_why));
+	}
 }
 
 void
@@ -775,6 +793,7 @@ adreno8_speed_tick(void)
 	bool touch_boost, interactive_boost;
 
 	if (adreno8_speed_asked <= 1 || adreno8_speed_asked >= adreno8_gx_count || !adreno8_hfi_tables_sent) {
+		speed_why[0]++;
 		return;
 	}
 	touched = annibale_cpufreq_touched();
@@ -784,6 +803,7 @@ adreno8_speed_tick(void)
 	absolutetime_to_nanoseconds(now - adreno8_speed_ticked, &since);
 	if (adreno8_speed_ticked != 0 && since < SPEED_TICK_NS) {
 		if (!interactive_boost || adreno8_speed_now > 1 || adreno8_speed_limit == 1) {
+			speed_why[1]++;
 			return;
 		}
 		permille = 0;
@@ -797,7 +817,9 @@ adreno8_speed_tick(void)
 	if (adreno8_speed_limit == 0) {
 		adreno8_speed_limit = adreno8_speed_asked;
 	}
-	if (!annibale_gpu_temperature(&tenths) || tenths >= SPEED_CUT_TENTHS) {
+	speed_last_temp = annibale_gpu_temperature(&tenths);
+	speed_last_tenths = tenths;
+	if (!speed_last_temp || tenths >= SPEED_CUT_TENTHS) {
 		adreno8_speed_limit = 1;
 		adreno8_speed_cool_ticks = 0;
 	} else if (tenths >= SPEED_HOT_TENTHS) {
@@ -855,18 +877,24 @@ adreno8_speed_tick(void)
 	uint32_t batt_limit = adreno8_speed_batt_state == 2 ? 1u :
 	    adreno8_speed_batt_state == 1 ? step_floor : adreno8_speed_asked;
 	want = MIN(MAX(want, floor), MIN(adreno8_speed_limit, batt_limit));
+	speed_last_permille = (uint32_t)MIN(permille, 100000ULL);
+	speed_last_want = want;
+	speed_last_limit = MIN(adreno8_speed_limit, batt_limit);
 	if (want == adreno8_speed_now) {
+		speed_why[2]++;
 		return;
 	}
 	/* HFI changes the GX clock, voltage and DDR bandwidth with no batch in flight. A batch that
 	 * runs longer than the limit keeps the speed as it is; the next tick asks again. */
 	if (!adreno8_context_drained("GPU speed", SPEED_DRAIN_US)) {
+		speed_why[3]++;
 		return;
 	}
 	msg[0] = 1;
 	msg[1] = want;
 	msg[2] = adreno8_speeds[want - 1].bus;
 	if (!adreno8_hfi_send(30, msg, 3, "GPU speed")) {
+		speed_why[4]++;
 		printf("adreno8: the GPU speed vote for %u MHz was not acknowledged; staying at %u MHz\n",
 		    adreno8_gx_hz[want] / 1000000, adreno8_gx_hz[adreno8_speed_now] / 1000000);
 		adreno8_speed_asked = 1;

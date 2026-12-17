@@ -14,6 +14,8 @@
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 
+extern bool annibale_platform_is_waffle(void);
+
 #define rd mhi_pcie_rd
 #define wr mhi_pcie_wr
 
@@ -23,11 +25,13 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 #define GCC_SIZE                0x53000UL
 #define GCC_QUP_VOTE            0x52010         /* wrapper 2: core 0, s_ahb 1, m_ahb 2, core_2x 3, s6 10 */
 #define GCC_QUP_VOTE_BITS       (1u << 0 | 1u << 1 | 1u << 2 | 1u << 3 | 1u << 10)
-#define GCC_QUP2_M_AHB_CBCR     0x23298
-#define GCC_QUP2_S_AHB_CBCR     0x2329c
-#define GCC_QUP2_CORE_CBCR      0x232a0
-#define GCC_QUP2_S6_CBCR        0x1e76c
-#define GCC_QUP2_S6_RCG         0x1e77c         /* CMD; CFG +4, M +8, NOT(N-M) +0xc, NOT(D) +0x10 */
+/* SM8750 (gcc-sm8750.c) or, waffle, SM8650 (gcc-sm8650.c): the same SE14 and votes, other offsets */
+#define BT_WAFFLE               annibale_platform_is_waffle()
+#define GCC_QUP2_M_AHB_CBCR     (BT_WAFFLE ? 0x2328cu : 0x23298u)
+#define GCC_QUP2_S_AHB_CBCR     (BT_WAFFLE ? 0x23290u : 0x2329cu)
+#define GCC_QUP2_CORE_CBCR      (BT_WAFFLE ? 0x23294u : 0x232a0u)
+#define GCC_QUP2_S6_CBCR        (BT_WAFFLE ? 0x1e754u : 0x1e76cu)
+#define GCC_QUP2_S6_RCG         (BT_WAFFLE ? 0x1e760u : 0x1e77cu) /* CMD; CFG +4, M +8, NOT(N-M) +0xc, NOT(D) +0x10 */
 #define RCG_DFSR                0x14            /* bit 0: the engine picks one of eight preset rates (GENI_CLK_SEL) */
 #define RCG_PERF_CFG(l)         (0x1c + 4 * (l))
 #define RCG_PERF_M(l)           (0x5c + 4 * (l))

@@ -21,6 +21,43 @@ struct mhi_pcie_card {
 	uint32_t bar0;
 };
 
+/*
+ * What differs between the two phones that carry the WCN7850 on root complex 0: the K90 (annibale,
+ * SM8750) and the OnePlus 12 (waffle, SM8650). The same card and the same controller family, but other
+ * windows, pins, supplies, clock offsets and PHY layout (docs: D:\IOS-OnePlus12\WiFi蓝牙移植笔记.md for
+ * waffle's sources). mhi_pcie_board() picks one by annibale_platform_is_waffle() on first use.
+ */
+struct mhi_pcie_supply {
+	const char *name, *what;
+	uint32_t mv, min_uv, max_uv;
+	bool ldo;
+};
+
+struct mhi_pcie_board {
+	const char *name;
+	uint32_t dm_core;                       /* DBI; ELBI at +0xf20, iATU at +0x1000 */
+	uint32_t conf;                          /* the window config accesses go through */
+	uint32_t mem_base, mem_end;             /* inbound memory, cpu == pci */
+	uint32_t msi;                           /* the MSI sink, outside BAR0 */
+	uint32_t phy_status, phy_sw_reset, phy_start; /* QMP PCS: PCS_STATUS1 (PHYSTATUS bit 6), SW_RESET, START_CONTROL */
+	unsigned pin_perst, pin_clkreq, pin_wake;
+	int pin_bt_en;                          /* a TLMM pin; -1: the K90's PMIC GPIO */
+	/* GCC halt registers (CBCR) */
+	uint32_t cbcr_cfg_ahb, cbcr_slv_axi, cbcr_mstr_axi, cbcr_aux, cbcr_slv_q2a, cbcr_pipe, cbcr_rchng, cbcr_cnoc;
+	uint32_t rcg_aux, rcg_rchng, pipe_mux;
+	uint64_t tcsr_clkref;                   /* the TCSR word whose bit 0 is PCIE_0_CLKREF_EN */
+	bool rscc_vote;                         /* gcc_pcie_rscc_{cfg_ahb,xo} at 0x52010 bits 20, 21 (SM8750 only) */
+	bool cesta_clkreq;                      /* PARF 0x2c48, the vendor's CESTA_CLKREQ_SEL (SM8750 only) */
+	const struct mhi_pcie_supply *supplies;
+	unsigned nsupplies;
+	const char *const *pdc;                 /* the WLAN PDC messages for AOP */
+	unsigned npdc;
+	const uint16_t (*phy_seq)[2];
+	unsigned nphy_seq;
+};
+
+const struct mhi_pcie_board *mhi_pcie_board(void);
+
 int mhi_pcie_say(const char *format, ...) __printflike(1, 2);
 void mhi_pcie_pause(const char *what);
 bool mhi_pcie_power_up(const struct mhi_pcie_windows *windows);

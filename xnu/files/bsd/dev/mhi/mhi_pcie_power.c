@@ -38,6 +38,9 @@
 
 #include "mhi_pcie_private.h"
 #include "mhi_pcie_phy_seq.h"
+#include "mhi_pcie_phy_seq_waffle.h"
+
+extern bool annibale_platform_is_waffle(void);
 
 #define printf mhi_pcie_say
 #define rd mhi_pcie_rd
@@ -47,6 +50,7 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 
 static const struct mhi_pcie_windows *w;
+static const struct mhi_pcie_board *B;
 static vm_offset_t rsc, cmd_db, tcsr;
 
 static void
@@ -137,11 +141,7 @@ rpmh_address(const char *name)
  * The switching regulators get no mode vote unless pcie_smps_hpm=1, which votes them into high-power mode (PWM; 7 on
  * PMIC5, the same number as an LDO's HPM), as mainline's sm8750-mtp.dts starts s5f, s4d, s1d and s7i.
  */
-static const struct supply {
-	const char *name, *what;
-	uint32_t mv, min_uv, max_uv;
-	bool ldo;
-} supplies[] = {
+static const struct mhi_pcie_supply supplies_k90[] = {
 	{ "ldof1", "PHY vdda-phy (L1F)", 880, 880000, 920000, true },
 	{ "ldog3", "PHY vdda-pll (L3G)", 1200, 1200000, 1256000, true },
 	{ "ldof3", "card vdd-wlan-io (L3F)", 1800, 1800000, 1800000, true },
@@ -153,6 +153,25 @@ static const struct supply {
 	{ "smpg3", "card vdd-wlan-rfa1 (S3G)", 1866, 1864000, 2000000, false },
 	{ "smpi7", "card vdd-wlan-rfa2 (S7I)", 1316, 1316000, 1340000, false },
 };
+
+/*
+ * waffle (OnePlus 12): the PHY's two from mainline sm8650-qrd/mtp.dts (vreg_l1i_0p88, vreg_l3i_1p2; the
+ * vendor's device tree leaves root complex 0's to its PCIe state manager and names none), the card's
+ * seven from its own device tree's cnss-kiwi node (qcom,vdd-wlan-*-config against the regulators' ranges;
+ * this board has no ant-share supply), in cnss2's order.
+ */
+static const struct mhi_pcie_supply supplies_waffle[] = {
+	{ "ldoi1", "PHY vdda-phy (L1I)", 880, 880000, 912000, true },
+	{ "ldoi3", "PHY vdda-pll (L3I)", 1200, 1200000, 1200000, true },
+	{ "ldob15", "card vdd-wlan-io (L15B)", 1800, 1800000, 1800000, true },
+	{ "ldoc3", "card vdd-wlan-io12 (L3C)", 1200, 1200000, 1200000, true },
+	{ "smpi4", "card vdd-wlan (S4I)", 940, 940000, 1004000, false },
+	{ "smpc2", "card vdd-wlan-aon (S2C)", 976, 976000, 1036000, false },
+	{ "smpc3", "card vdd-wlan-dig (S3C)", 916, 916000, 1064000, false },
+	{ "smpc6", "card vdd-wlan-rfa1 (S6C)", 1864, 1864000, 2000000, false },
+	{ "smpc1", "card vdd-wlan-rfa2 (S1C)", 1316, 1316000, 1340000, false },
+};
+#define MHI_PCIE_SUPPLIES_MAX   12
 #define XO_NAME                 "rfclka1"           /* RPMH_RF_CLK1, the card's crystal (clk-rpmh.c) */
 #define VRM_CLOCK_ENABLE        4
 
@@ -161,9 +180,9 @@ supplies_found(uint32_t *found, uint32_t *xo)
 {
 	bool all = true;
 
-	for (unsigned i = 0; i < sizeof(supplies) / sizeof(supplies[0]); i++) {
-		found[i] = rpmh_address(supplies[i].name);
-		printf("pcie: power: %s for the %s at RPMh %#x\n", supplies[i].name, supplies[i].what, found[i]);
+	for (unsigned i = 0; i < B->nsupplies; i++) {
+		found[i] = rpmh_address(B->supplies[i].name);
+		printf("pcie: power: %s for the %s at RPMh %#x\n", B->supplies[i].name, B->supplies[i].what, found[i]);
 		if (found[i] == 0 || (found[i] >> 16 & 0xf) != CMD_DB_VRM) {
 			all = false;
 		}
@@ -185,8 +204,8 @@ supplies_on(const uint32_t *found, uint32_t xo)
 	uint32_t smps_hpm = 0;
 
 	(void)PE_parse_boot_argn("pcie_smps_hpm", &smps_hpm, sizeof(smps_hpm));
-	for (unsigned i = 0; i < sizeof(supplies) / sizeof(supplies[0]); i++) {
-		const struct supply *s = &supplies[i];
+	for (unsigned i = 0; i < B->nsupplies; i++) {
+		const struct mhi_pcie_supply *s = &B->supplies[i];
 		uint32_t address[3] = { found[i] + VRM_VOLTAGE, found[i] + VRM_ENABLE, found[i] + VRM_MODE };
 		uint32_t data[3] = { s->mv, 1, VRM_MODE_LDO_HPM };
 
@@ -245,7 +264,7 @@ supplies_on(const uint32_t *found, uint32_t xo)
 #define QMP_UP                  0x0000ffffu
 #define QMP_MESSAGE             64                  /* cnss2's CNSS_MBOX_MSG_MAX_LEN */
 
-static const char *const pdc_messages[] = {
+static const char *const pdc_k90[] = {
 	"{class: wlan_pdc, ss: rf, res: s3g.v, upval: 1856}",
 	"{class: wlan_pdc, ss: rf, res: s3g.v, dwnval: 1844}",
 	"{class: wlan_pdc, ss: rf, res: s7i.v, upval: 1316}",
@@ -269,6 +288,66 @@ static const char *const pdc_messages[] = {
 	"{class: wlan_pdc, ss: rf, res: s7i.v, upval: 1314}",
 	"{class: wlan_pdc, ss: rf, res: s3g.v, upval: 1866}",
 };
+
+/*
+ * waffle (OnePlus 12): its own device tree's cnss-kiwi qcom,pdc_init_table -- the rf rails s3c, s1c and s6c,
+ * the bb rails s2c and s4i. No .m (mode) lines there, unlike the K90's. Its OL CPR voltages are this chip's
+ * own and not in the device tree; none are sent until a ColorOS log gives them.
+ */
+static const char *const pdc_waffle[] = {
+	"{class: wlan_pdc, ss: rf, res: s3c.v, upval: 916}",
+	"{class: wlan_pdc, ss: rf, res: s3c.v, dwnval: 612}",
+	"{class: wlan_pdc, ss: rf, res: s1c.v, upval: 1316}",
+	"{class: wlan_pdc, ss: rf, res: s1c.v, dwnval: 944}",
+	"{class: wlan_pdc, ss: rf, res: s6c.v, upval: 1864}",
+	"{class: wlan_pdc, ss: rf, res: s6c.v, dwnval: 1820}",
+	"{class: wlan_pdc, ss: bb, res: s2c.v, upval: 976}",
+	"{class: wlan_pdc, ss: bb, res: s2c.v, dwnval: 512}",
+	"{class: wlan_pdc, ss: bb, res: s4i.v, upval: 940}",
+	"{class: wlan_pdc, ss: bb, res: s4i.v, dwnval: 420}",
+};
+
+#define COUNT(a)        ((unsigned)(sizeof(a) / sizeof((a)[0])))
+
+static const struct mhi_pcie_board board_k90 = {
+	.name = "K90 (SM8750)",
+	.dm_core = 0x40000000, .conf = 0x40100000, .mem_base = 0x40300000, .mem_end = 0x44000000, .msi = 0x40200000,
+	.phy_status = 0x414, .phy_sw_reset = 0x400, .phy_start = 0x444,
+	.pin_perst = 102, .pin_clkreq = 103, .pin_wake = 104, .pin_bt_en = -1,
+	.cbcr_cfg_ahb = 0x6b040, .cbcr_slv_axi = 0x6b020, .cbcr_mstr_axi = 0x6b030, .cbcr_aux = 0x6b044,
+	.cbcr_slv_q2a = 0x6b01c, .cbcr_pipe = 0x6b054, .cbcr_rchng = 0x6b064, .cbcr_cnoc = 0x10058,
+	.rcg_aux = 0x6b084, .rcg_rchng = 0x6b068, .pipe_mux = 0x6b080,
+	.tcsr_clkref = 0x0f204008, .rscc_vote = true, .cesta_clkreq = true,
+	.supplies = supplies_k90, .nsupplies = COUNT(supplies_k90),
+	.pdc = pdc_k90, .npdc = COUNT(pdc_k90),
+	.phy_seq = pcie0_phy_sequence, .nphy_seq = COUNT(pcie0_phy_sequence),
+};
+
+/*
+ * waffle (OnePlus 12, SM8650): windows, pins and PHY from its device tree (pcie@1c00000: dm_core 0x60000000,
+ * conf 0x60100000, ranges io 0x60200000 and memory 0x60300000 + 0x3d00000; perst 94, clkreq 95, wake 96; BT_EN on
+ * TLMM 17, bt_kiwi), clock offsets from mainline gcc-sm8650.c (no pcie_rscc clocks), the reference clock from
+ * tcsrcc-sm8650.c (0x1fc0000 + 0x31100). The domains, their votes and the resets are the K90's.
+ */
+static const struct mhi_pcie_board board_waffle = {
+	.name = "OnePlus 12 (SM8650)",
+	.dm_core = 0x60000000, .conf = 0x60100000, .mem_base = 0x60300000, .mem_end = 0x64000000, .msi = 0x60200000,
+	.phy_status = 0x214, .phy_sw_reset = 0x200, .phy_start = 0x244,
+	.pin_perst = 94, .pin_clkreq = 95, .pin_wake = 96, .pin_bt_en = 17,
+	.cbcr_cfg_ahb = 0x6b038, .cbcr_slv_axi = 0x6b020, .cbcr_mstr_axi = 0x6b02c, .cbcr_aux = 0x6b03c,
+	.cbcr_slv_q2a = 0x6b01c, .cbcr_pipe = 0x6b048, .cbcr_rchng = 0x6b054, .cbcr_cnoc = 0x10058,
+	.rcg_aux = 0x6b074, .rcg_rchng = 0x6b058, .pipe_mux = 0x6b070,
+	.tcsr_clkref = 0x01ff1100, .rscc_vote = false, .cesta_clkreq = false,
+	.supplies = supplies_waffle, .nsupplies = COUNT(supplies_waffle),
+	.pdc = pdc_waffle, .npdc = COUNT(pdc_waffle),
+	.phy_seq = pcie0_phy_sequence_waffle, .nphy_seq = COUNT(pcie0_phy_sequence_waffle),
+};
+
+const struct mhi_pcie_board *
+mhi_pcie_board(void)
+{
+	return annibale_platform_is_waffle() ? &board_waffle : &board_k90;
+}
 
 static vm_offset_t aoss, ipcc;
 
@@ -330,12 +409,12 @@ aop_pdc(void)
 {
 	uint32_t box = aop_open(), taken = 0;
 
-	for (unsigned m = 0; box != 0 && m < sizeof(pdc_messages) / sizeof(pdc_messages[0]); m++) {
+	for (unsigned m = 0; box != 0 && m < B->npdc; m++) {
 		uint32_t words[QMP_MESSAGE / 4] = { 0 };
 
-		strlcpy((char *)words, pdc_messages[m], sizeof(words));
+		strlcpy((char *)words, B->pdc[m], sizeof(words));
 		if (rd(aoss + box) != 0) {
-			printf("pcie: power: our mailbox still holds %u bytes; \"%s\" not sent\n", rd(aoss + box), pdc_messages[m]);
+			printf("pcie: power: our mailbox still holds %u bytes; \"%s\" not sent\n", rd(aoss + box), B->pdc[m]);
 			break;
 		}
 		for (unsigned i = 0; i < QMP_MESSAGE / 4; i++) {
@@ -351,7 +430,7 @@ aop_pdc(void)
 		taken++;
 	}
 	printf("pcie: power: AOP took %u of the %u WLAN PDC messages\n", taken,
-	    (unsigned)(sizeof(pdc_messages) / sizeof(pdc_messages[0])));
+	    (unsigned)(B->npdc));
 }
 
 /* ---- A and H: two PMIC GPIOs the card's side of the board uses ---------------------------------- */
@@ -473,9 +552,9 @@ pmic_gpio(const struct pmic_gpio *pin, bool set)
 #define PIN_IO(p)               (PIN_CTL(p) + 4)
 #define PIN_IO_OUT_HIGH         (1u << 1)
 #define PIN_WLAN_EN             16
-#define PIN_PERST               102
-#define PIN_CLKREQ              103
-#define PIN_WAKE                104
+#define PIN_PERST               (B->pin_perst)
+#define PIN_CLKREQ              (B->pin_clkreq)
+#define PIN_WAKE                (B->pin_wake)
 #define CTL_OUT_LOW_2MA         0x201               /* pull-down, gpio, 2 mA, output enable */
 #define CTL_OUT_LOW_8MA         0x2c1               /* pull-down, gpio, 8 mA, output enable */
 #define CTL_CLKREQ_FUNCTION     0x007               /* pull-up, function 1 (pcie0_clk_req_n) */
@@ -494,15 +573,15 @@ pmic_gpio(const struct pmic_gpio *pin, bool set)
 #define GDSC_POWER_UP_COMPLETE  (1u << 16)          /* in the CFG register right after the GDSCR */
 #define GCC_PCIE0_BCR           0x6b000
 #define GCC_PCIE0_PHY_BCR       0x6c01c
-#define GCC_AUX_RCG             0x6b084             /* CMD; CFG follows */
-#define GCC_RCHNG_RCG           0x6b068
-#define GCC_PIPE_MUX            0x6b080             /* [1:0] 0: the PHY's pipe clock */
+#define GCC_AUX_RCG             (B->rcg_aux)        /* CMD; CFG follows */
+#define GCC_RCHNG_RCG           (B->rcg_rchng)
+#define GCC_PIPE_MUX            (B->pipe_mux)       /* [1:0] 0: the PHY's pipe clock */
 #define RCG_UPDATE              (1u << 0)
 #define RCG_ROOT_EN             (1u << 1)
 #define RCG_ROOT_OFF            (1u << 31)
 #define CBCR_CLK_OFF            (1u << 31)
-#define TCSR_CLKREF_PHYS        0x0f204000UL        /* TCSR_PCIE_0_CLKREF_EN at +8, bit 0 */
-#define TCSR_CLKREF_EN          0x8
+#define TCSR_CLKREF_PHYS        (B->tcsr_clkref & ~0xfffULL)   /* TCSR_PCIE_0_CLKREF_EN, bit 0 */
+#define TCSR_CLKREF_EN          (B->tcsr_clkref & 0xfffULL)
 
 static bool
 gdsc_on(uint32_t gdscr, uint32_t vote_bit, const char *name)
@@ -539,10 +618,12 @@ rcg_set(uint32_t cmd, uint32_t cfg, const char *name)
 static bool
 clocks_on(void)
 {
-	static const uint32_t branches[] = { 0x6b020, 0x6b040, 0x6b044, 0x6b01c, 0x6b064, 0x10058 };
+	const uint32_t branches[] = { B->cbcr_slv_axi, B->cbcr_cfg_ahb, B->cbcr_aux, B->cbcr_slv_q2a, B->cbcr_rchng, B->cbcr_cnoc };
 	vm_offset_t g = w->gcc;
 
-	wr(g + GCC_RSCC_VOTE, rd(g + GCC_RSCC_VOTE) | (1u << 20) | (1u << 21));
+	if (B->rscc_vote) {
+		wr(g + GCC_RSCC_VOTE, rd(g + GCC_RSCC_VOTE) | (1u << 20) | (1u << 21));
+	}
 	if (!gdsc_on(GCC_GDSC_CORE, 1u << 0, "root complex 0's power domain") ||
 	    !gdsc_on(GCC_GDSC_PHY, 1u << 2, "the PHY's power domain")) {
 		return false;
@@ -587,9 +668,9 @@ parf_setup(void)
 
 	wr(p + 0x1000, 0x4);                                    /* DEVICE_TYPE: root complex */
 	wr(p + 0x040, rd(p + 0x040) & ~1u);                     /* PHY_CTRL: PHY_TEST_PWR_DOWN off */
-	wr(p + 0x350, 0x40000000);                              /* DBI_BASE_ADDR_V2 */
+	wr(p + 0x350, (uint32_t)B->dm_core);                    /* DBI_BASE_ADDR_V2 */
 	wr(p + 0x354, 0);
-	wr(p + 0x634, 0x40001000);                              /* ATU_BASE_ADDR */
+	wr(p + 0x634, (uint32_t)B->dm_core + 0x1000);           /* ATU_BASE_ADDR */
 	wr(p + 0x638, 0);
 	wr(p + 0x358, 0);                                       /* SLV_ADDR_SPACE_SIZE_V2 */
 	wr(p + 0x35c, 0x80000000);
@@ -597,14 +678,16 @@ parf_setup(void)
 	wr(p + 0x174, rd(p + 0x174) | (1u << 4));               /* MHI_CLOCK_RESET_CTRL: BYPASS */
 	wr(p + 0x020, rd(p + 0x020) & ~(1u << 5));              /* PM_CTRL: REQ_NOT_ENTR_L1 */
 	wr(p + 0x1a8, rd(p + 0x1a8) | (1u << 31));              /* AXI_MSTR_WR_ADDR_HALT_V2: EN */
-	wr(p + 0x2c48, rd(p + 0x2c48) & ~1u);                   /* vendor CESTA_CLKREQ_SEL off (qcom,pcie-clkreq-offset) */
+	if (B->cesta_clkreq) {
+		wr(p + 0x2c48, rd(p + 0x2c48) & ~1u);           /* vendor CESTA_CLKREQ_SEL off (qcom,pcie-clkreq-offset) */
+	}
 }
 
 /* ---- G: the PHY --------------------------------------------------------------------------------- */
 
-#define PHY_SW_RESET            0x400
-#define PHY_START_CONTROL       0x444
-#define PHY_PCS_STATUS1         0x414
+#define PHY_SW_RESET            (B->phy_sw_reset)
+#define PHY_START_CONTROL       (B->phy_start)
+#define PHY_PCS_STATUS1         (B->phy_status)
 #define PHY_PHYSTATUS           (1u << 6)
 
 static bool
@@ -612,8 +695,8 @@ phy_start(void)
 {
 	vm_offset_t g = w->gcc;
 
-	for (unsigned i = 0; i < sizeof(pcie0_phy_sequence) / sizeof(pcie0_phy_sequence[0]); i++) {
-		wr(w->phy + pcie0_phy_sequence[i][0], pcie0_phy_sequence[i][1]);
+	for (unsigned i = 0; i < B->nphy_seq; i++) {
+		wr(w->phy + B->phy_seq[i][0], B->phy_seq[i][1]);
 	}
 	wr(g + GCC_PIPE_MUX, rd(g + GCC_PIPE_MUX) & ~3u);
 	wr(g + GCC_BRANCH_VOTE, rd(g + GCC_BRANCH_VOTE) | (1u << 4));
@@ -624,8 +707,7 @@ phy_start(void)
 		return false;
 	}
 	printf("pcie: power: PHY started (%u writes), pipe clock %s\n",
-	    (unsigned)(sizeof(pcie0_phy_sequence) / sizeof(pcie0_phy_sequence[0])),
-	    (rd(g + 0x6b054) & CBCR_CLK_OFF) ? "still off" : "running");
+	    B->nphy_seq, (rd(g + B->cbcr_pipe) & CBCR_CLK_OFF) ? "still off" : "running");
 	return true;
 }
 
@@ -661,10 +743,15 @@ root_port_setup(void)
 bool
 mhi_pcie_power_up(const struct mhi_pcie_windows *windows)
 {
-	uint32_t found[sizeof(supplies) / sizeof(supplies[0])], xo, ltssm = 0xff;
+	uint32_t found[MHI_PCIE_SUPPLIES_MAX], xo, ltssm = 0xff;
 	bool up = false;
 
 	w = windows;
+	B = mhi_pcie_board();
+	printf("pcie: power: board %s\n", B->name);
+	if (B->nsupplies > MHI_PCIE_SUPPLIES_MAX) {
+		return false;
+	}
 	rsc = ml_io_map(RSC_PHYS, RSC_SIZE);
 	cmd_db = ml_io_map_wcomb(CMD_DB_PHYS, CMD_DB_SIZE);
 	tcsr = ml_io_map(TCSR_CLKREF_PHYS, 0x1000);
@@ -719,7 +806,18 @@ mhi_pcie_power_up(const struct mhi_pcie_windows *windows)
 		uint32_t bt_en = 0;
 
 		(void)PE_parse_boot_argn("pcie_bt_en", &bt_en, sizeof(bt_en));
-		if (bt_en != 0) {
+		if (B->pin_bt_en >= 0) {
+			/* waffle: BT_EN is TLMM 17 (bt_kiwi qcom,bt-reset-gpio; bt_en_sleep: gpio, 2 mA, pull-down) */
+			unsigned bt = (unsigned)B->pin_bt_en;
+
+			printf("pcie: power: BT_EN (GPIO%u) was ctl %#x io %#x\n", bt, rd(PIN_CTL(bt)), rd(PIN_IO(bt)));
+			if (bt_en != 0) {
+				wr(PIN_IO(bt), 0);
+				wr(PIN_CTL(bt), CTL_OUT_LOW_2MA);
+				delay_for_interval(20, NSEC_PER_MSEC);
+				wr(PIN_IO(bt), PIN_IO_OUT_HIGH);
+			}
+		} else if (bt_en != 0) {
 			/* Pulse BT_EN low before WLAN_EN so warm reboots reset WCN7850 BT back to ROM 115200. */
 			pmic_gpio(&bt_en_pin_low, true);
 			delay_for_interval(20, NSEC_PER_MSEC);

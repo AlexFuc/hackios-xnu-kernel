@@ -141,10 +141,10 @@ wr(vm_offset_t address, uint32_t value)
 #define PARF_SIZE                 0x003000UL
 #define PHY_PHYS                  0x01c06000UL      /* "phy", 0x2000 */
 #define PHY_SIZE                  0x002000UL
-#define DM_CORE_PHYS              0x40000000UL      /* "dm_core" 0xf1d, "elbi" 0xa8, "iatu" at +0x1000 for 0x1000 */
+#define DM_CORE_PHYS              (mhi_pcie_board()->dm_core)     /* "dm_core" 0xf1d, "elbi" 0xa8, "iatu" at +0x1000 for 0x1000 */
 #define DM_CORE_SIZE              0x002000UL        /* one mapping covers all three */
 #define IATU_OFF                  0x00001000UL
-#define CONF_PHYS                 0x40100000UL      /* "conf": the window config accesses go through */
+#define CONF_PHYS                 (mhi_pcie_board()->conf)     /* "conf": the window config accesses go through */
 #define CONF_SIZE                 0x0001000UL       /* the vendor's remapped window is 4 KiB (pci-msm.c 3619) */
 #define PCIE_SM_PHYS              0x01d07000UL      /* "pcie_sm", 0x7000 */
 #define PCIE_SM_SIZE              0x0007000UL
@@ -159,8 +159,8 @@ wr(vm_offset_t address, uint32_t value)
 #define TLMM_SIZE                 0x00102000UL
 
 /* inbound memory, mapped without translation: the device tree's ranges, cpu == pci */
-#define PCIE_MEM_BASE             0x40300000UL
-#define PCIE_MEM_END              0x44000000UL      /* + 0x3d00000 */
+#define PCIE_MEM_BASE             (mhi_pcie_board()->mem_base)
+#define PCIE_MEM_END              (mhi_pcie_board()->mem_end)     /* + 0x3d00000 */
 
 /* DesignWare PCIe Root Complex MSI receiver registers */
 #define PCIE_MSI_ADDR_LO          0x0820
@@ -168,7 +168,7 @@ wr(vm_offset_t address, uint32_t value)
 #define PCIE_MSI_INTR_ENABLE(g)   (0x0828 + (g) * 12)
 #define PCIE_MSI_INTR_MASK(g)     (0x082c + (g) * 12)
 #define PCIE_MSI_INTR_STATUS(g)   (0x0830 + (g) * 12)
-#define PCIE_MSI_PHYS             0x40200000UL      /* dedicated MSI address outside WCN7850 BAR0 (0x40400000) */
+#define PCIE_MSI_PHYS             (mhi_pcie_board()->msi)     /* dedicated MSI address outside WCN7850 BAR0 (0x40400000) */
 #define PARF_INT_ALL_STATUS       0x0224
 #define PARF_INT_ALL_MASK         0x022c
 #define PARF_INT_ALL_2_STATUS     0x0500
@@ -191,10 +191,9 @@ wr(vm_offset_t address, uint32_t value)
  * which USB cannot recover, so step 2 reads none of them otherwise.
  */
 #define CBCR_CLK_OFF              (1u << 31)
-static const struct { uint32_t offset; const char *name; } pcie0_clocks[] = {
-	{ 0x6b040, "cfg_ahb" }, { 0x6b020, "slv_axi" }, { 0x6b030, "mstr_axi" }, { 0x6b044, "aux" },
-	{ 0x6b01c, "slv_q2a_axi" }, { 0x6b054, "pipe" },
-};
+#define PCIE0_CLOCKS(b) { { (b)->cbcr_cfg_ahb, "cfg_ahb" }, { (b)->cbcr_slv_axi, "slv_axi" }, \
+	{ (b)->cbcr_mstr_axi, "mstr_axi" }, { (b)->cbcr_aux, "aux" }, { (b)->cbcr_slv_q2a, "slv_q2a_axi" }, \
+	{ (b)->cbcr_pipe, "pipe" } }
 #define PCIE0_CLOCKS_NEEDED       4                 /* cfg_ahb, slv_axi, mstr_axi and aux */
 
 /* the state machine and the vendor's status words (pci-msm.c 92, 143-145, 3459, 3504) */
@@ -202,7 +201,7 @@ static const struct { uint32_t offset; const char *name; } pcie0_clocks[] = {
 #define PCIE20_DEVCTRLSTATUS      0x0078            /* the express capability at its fixed spot */
 #define PCIE20_LINKCTRLSTATUS     0x0080
 #define LINK_ACTIVE               (1u << 29)        /* the data link layer: pci-msm.c 3459 */
-#define PHY_STATUS                0x0414            /* device tree line 34483... */
+#define PHY_STATUS                (mhi_pcie_board()->phy_status)           /* device tree line 34483... */
 #define PHY_NOT_READY             (1u << 6)         /* ... and its bit 6: PHYSTATUS of the QMP PCS, 0 once the PHY is ready */
 
 /* iATU, the vendor's layout (pci-msm.c 173-180); the window holds outbound regions 0 through 7 */
@@ -341,6 +340,8 @@ pcie_regs_readable(bool report)
 		printf("pcie: the clock controller's PCIe power domains: root complex %#010x is %s, the phy %#010x is %s\n",
 		    a, domain_state(a), b, domain_state(b));
 	}
+	const struct mhi_pcie_board *board = mhi_pcie_board();
+	const struct { uint32_t offset; const char *name; } pcie0_clocks[] = PCIE0_CLOCKS(board);
 	unsigned clocks = report ? sizeof(pcie0_clocks) / sizeof(pcie0_clocks[0]) : PCIE0_CLOCKS_NEEDED;
 	for (unsigned i = 0; i < clocks; i++) {
 		uint32_t cbcr = rd(gcc + pcie0_clocks[i].offset);
@@ -975,14 +976,14 @@ read_mhi(bool boot_status)
 static uint32_t pause_s;
 
 /* the wlan_kiwi node's pins (device tree line 1005: wlan-en 16, sw-ctrl 18/19) and pcie0's (line 34490) */
-static const struct { const char *what; unsigned pin; const char *alt1; } card_pins[] = {
-	{ "the card's power enable", 16, "qup2_se4" },
-	{ "a control pin", 18, "wcn_sw_ctrl" },
-	{ "a control pin", 19, "wcn_sw" },
-	{ "PERST, the card's reset", 102, "phase_flag" },
-	{ "CLKREQ -- mux 1 means the phy owns it", 103, "pcie0_clk_req_n" },
-	{ "WAKE", 104, "pll_bist_sync" },
-};
+/* (waffle: perst 94, clkreq 95, wake 96 -- mhi_pcie_board(); the function-1 names are the K90's) */
+#define CARD_PINS(b) { \
+	{ "the card's power enable", 16, "qup2_se4" }, \
+	{ "a control pin", 18, "wcn_sw_ctrl" }, \
+	{ "a control pin", 19, "wcn_sw" }, \
+	{ "PERST, the card's reset", (b)->pin_perst, "phase_flag" }, \
+	{ "CLKREQ -- mux 1 means the phy owns it", (b)->pin_clkreq, "pcie0_clk_req_n" }, \
+	{ "WAKE", (b)->pin_wake, "pll_bist_sync" } }
 
 void
 mhi_pcie_pause(const char *what)
@@ -1068,6 +1069,9 @@ pcie_thread(void *parameter, __unused wait_result_t result)
 	}
 	mhi_pcie_pause("read the clock controller");
 	readable = pcie_regs_readable(true);
+	const struct mhi_pcie_board *board = mhi_pcie_board();
+	const struct { const char *what; unsigned pin; const char *alt1; } card_pins[] = CARD_PINS(board);
+
 	for (unsigned i = 0; i < sizeof(card_pins) / sizeof(card_pins[0]); i++) {
 		char what[48];
 
