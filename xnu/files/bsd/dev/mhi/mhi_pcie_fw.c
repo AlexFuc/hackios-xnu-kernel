@@ -728,9 +728,11 @@ mhi_pcie_firmware(const struct mhi_pcie_card *card)
 	/*
 	 * pcie_fw_retry=N: when the load fails (R14 on the OnePlus 12: its boot loader went to SYS_ERR 5 ms
 	 * into the image's transfer, where R12, the same code, got through), the card is reset and the load
-	 * run again, up to N more times. 0 (the default): once, as before.
+	 * run again, up to N more times, while that is within 2 s of the first power-up (Bluetooth, below). 0 (the
+	 * default): once, as before.
 	 */
 	uint32_t retries = 0;
+	uint64_t first_power = 0;
 	(void)PE_parse_boot_argn("pcie_fw_retry", &retries, sizeof(retries));
 	retries = MIN(retries, 5u);
 	for (uint32_t attempt = 0;; attempt++) {
@@ -741,6 +743,7 @@ mhi_pcie_firmware(const struct mhi_pcie_card *card)
 		}
 		mhi_pcie_pause("step 7: the card's power-up");
 		card_power_up();
+		first_power = attempt == 0 ? uptime_ms() : first_power;
 		card_link_setup(sink_pa);
 		if (mhi_boot_open(&boot, &io) != 0) {
 			printf("pcie: step 7: MHI registers out of shape (BHI %#x, BHIe %#x)\n", rd(bar + 0x28), rd(bar + 0x2c));
@@ -788,6 +791,16 @@ mhi_pcie_firmware(const struct mhi_pcie_card *card)
 		    rd(bar + boot.bhi + 0x34), rd(bar + boot.bhi + 0x38), rd(bar + boot.bhi + 0x3c),
 		    boot.bhie != 0 ? rd(bar + boot.bhie + MHI_BHIE_TXVECSTATUS) : 0, boot.seq);
 		if (attempt >= retries) {
+			return false;
+		}
+		/*
+		 * card_power_up() started the Bluetooth half (annibale_bt_start(), once), whose thread waits bt_delay_ms
+		 * (3 s) before it talks to the chip; another global reset after that would take the chip's Bluetooth
+		 * back to its ROM with nothing to bring it up again. So the load runs again only within 2 s of the first.
+		 */
+		if (uptime_ms() - first_power > 2000) {
+			printf("pcie: step 7: pcie_fw_retry=%u: not run again, %llu ms after the first power-up (Bluetooth "
+			    "may be talking to the chip by now)\n", retries, uptime_ms() - first_power);
 			return false;
 		}
 		ms(50);
