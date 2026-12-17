@@ -372,12 +372,13 @@ flip_start(uint64_t fb, uint8_t * fbBase, uint32_t bytes, uint32_t rows)
 	/*
 	 * waffle (OnePlus 12): flipping only, and only when fb_flip asks (1 looks, 2 flips). Its panel is a
 	 * command-mode one whose boot loader leaves INTF1's auto-refresh on at the TE rate (about 112 frames
-	 * a second measured, boot-arg waffle_display=1), as the K90's does. DCS stays off: it drives DSI
-	 * v2.9's registers and the OnePlus 12's DSI0 is v2.8 (0x20080000); so does dimming, untried there.
+	 * a second measured, boot-arg waffle_display=1), as the K90's does. DCS (the panel's brightness) only
+	 * when fb_dcs asks, with the OnePlus 12's DSI v2.8 and panel range (MiniFramebufferDCS.inc); dimming
+	 * stays off, untried there.
 	 */
 	bool waffle = annibale_platform_is_waffle();
 
-	if (waffle && gFlip == 0) {
+	if (waffle && gFlip == 0 && gDcs == 0) {
 		IOLog("MiniIOMobileFramebuffer: waffle (OnePlus 12): no flip, dim or DCS; drawing on the boot framebuffer\n");
 		return;
 	}
@@ -386,7 +387,8 @@ flip_start(uint64_t fb, uint8_t * fbBase, uint32_t bytes, uint32_t rows)
 		return;
 	}
 	if (waffle) {
-		IOLog("MiniIOMobileFramebuffer: waffle (OnePlus 12): fb_flip=%u; no dim or DCS\n", gFlip);
+		IOLog("MiniIOMobileFramebuffer: waffle (OnePlus 12): fb_flip=%u fb_dcs=%u; no dim\n", gFlip, gDcs);
+		dcs_start();
 	} else {
 		if (gDim) {
 			dim_find();

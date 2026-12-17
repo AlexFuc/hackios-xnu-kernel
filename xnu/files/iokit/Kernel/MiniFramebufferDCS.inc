@@ -96,6 +96,30 @@ void annibale_tl(const char * format, ...) __printflike(1, 2);
 
 #define DCS_PANEL_MIN           5u              /* qcom,mdss-dsi-bl-min-level */
 #define DCS_PANEL_MAX           0x1a5eu         /* mi,mdss-fac-brightness-max-level: above it taken as high brightness */
+/*
+ * waffle (OnePlus 12): DSI0 is v2.8 (dsi-ctrl-hw-v2.8, 0x20080000 read at boot), at the same address, and its
+ * registers are those of the same dsi_ctrl_hw_cmn.c. Its panel, AA545 P 3 A0005 (the name ColorOS's log gives),
+ * takes 51 hi lo from 1 (qcom,mdss-dsi-bl-min-level) to 3332 (oplus,dsi-brightness-normal-max-level); 3333 to
+ * 4094 is its high brightness, never sent here. The Pixelworks iris7 between DSI0 and the panel is left by the
+ * boot loader in analog bypass (ColorOS: "abypass_mode 1"), where the lanes reach the panel as they are.
+ * iOS's values (5 to 0x1a5e, MiniAppleARMBacklight.cpp) are scaled to that range before they are sent.
+ */
+#define DCS_WAFFLE_MIN          1u
+#define DCS_WAFFLE_MAX          3332u
+#define DCS_MIN                 (annibale_platform_is_waffle() ? DCS_WAFFLE_MIN : DCS_PANEL_MIN)
+#define DCS_MAX                 (annibale_platform_is_waffle() ? DCS_WAFFLE_MAX : DCS_PANEL_MAX)
+
+/* iOS's value (5 to DCS_PANEL_MAX) as the panel's */
+static uint32_t
+dcs_panel_value(uint32_t value)
+{
+	if (!annibale_platform_is_waffle()) {
+		return value;
+	}
+	value = value > DCS_PANEL_MAX ? DCS_PANEL_MAX : value;
+	value = (uint32_t) (((uint64_t) value * DCS_WAFFLE_MAX + DCS_PANEL_MAX / 2) / DCS_PANEL_MAX);
+	return value < DCS_WAFFLE_MIN ? DCS_WAFFLE_MIN : value;
+}
 #define DCS_TEST_LEVEL          0x35au          /* qcom,mdss-brightness-init-level */
 #define DCS_TEST_OTHER          0x200u
 #define DCS_PERIOD_US           8333u           /* one refresh at 120 Hz (qcom,mdss-dsi-panel-framerate) */
@@ -316,7 +340,7 @@ dcs_write(uint32_t value, bool log)
 	uint64_t began, us;
 	const char * why;
 
-	value = value < DCS_PANEL_MIN ? DCS_PANEL_MIN : value > DCS_PANEL_MAX ? DCS_PANEL_MAX : value;
+	value = value < DCS_MIN ? DCS_MIN : value > DCS_MAX ? DCS_MAX : value;
 	words[0] = 0xc0390003u;                         /* last, long packet; 0x39; 3 bytes */
 	words[1] = 0xff000000u | (value & 0xff) << 16 | (value >> 8 & 0xff) << 8 | 0x51u;
 	dcs_snap(&b);
@@ -338,7 +362,7 @@ dcs_write(uint32_t value, bool log)
 		dcs_fail(why);
 		return false;
 	}
-	bool trace_power = gFBIdleProbe != 0 && (dcs.sent == DCS_PANEL_MIN || value == DCS_PANEL_MIN);
+	bool trace_power = gFBIdleProbe != 0 && (dcs.sent == DCS_MIN || value == DCS_MIN);
 	__atomic_store_n(&dcs.sent, value, __ATOMIC_RELAXED);
 	uint64_t sent_now = mach_absolute_time();
 	__atomic_store_n(&dcs.sentAt, sent_now, __ATOMIC_RELEASE);
@@ -391,8 +415,8 @@ dcs_look(void)
 	IOLog("MiniIOMobileFramebuffer: dcs: int %08x timeout %08x ack %08x rdbk ctrl %08x data0 %08x datatype0 %08x; intf1 "
 	    "frames +%u in 100 ms\n", dcs_rd(DSI_INT_CTRL), dcs_rd(DSI_TIMEOUT_STATUS), dcs_rd(DSI_ACK_ERR_STATUS),
 	    dcs_rd(DSI_RDBK_DATA_CTRL), dcs_rd(DSI_RDBK_DATA0), dcs_rd(DSI_RDBK_DATATYPE0), frames);
-	if (version >> 16 != 0x2009) {
-		return "DSI0 is not version 2.9";
+	if (version >> 16 != (annibale_platform_is_waffle() ? 0x2008u : 0x2009u)) {
+		return annibale_platform_is_waffle() ? "DSI0 is not version 2.8" : "DSI0 is not version 2.9";
 	}
 	if ((ctrl & DSI_CTRL_ON) != DSI_CTRL_ON) {
 		return "DSI0 is not on in command mode";
@@ -450,7 +474,7 @@ dcs_test(void)
 		if (!annibale_backlight_load(&saved_v, NULL) || saved_v < 5 || saved_v > DCS_PANEL_MAX) {
 			saved_v = DCS_PANEL_MAX;
 		}
-		dcs_write(saved_v, true);
+		dcs_write(dcs_panel_value(saved_v), true);
 	}
 	IOLog("MiniIOMobileFramebuffer: dcs: %s\n", gDcs >= 4 ? "brightness goes to the panel" : "tests done, nothing more sent");
 }
@@ -512,7 +536,7 @@ MiniIOMobileFramebufferDCS(uint32_t value)
 	if (gDcs < 4 || (dcs.state != DCS_START && dcs.state != DCS_READY)) {
 		return false;
 	}
-	__atomic_store_n(&dcs.want, value, __ATOMIC_RELEASE);
+	__atomic_store_n(&dcs.want, dcs_panel_value(value), __ATOMIC_RELEASE);
 	now = mach_absolute_time();
 	next = __atomic_load_n(&dcs.sentAt, __ATOMIC_ACQUIRE) + dcs.period;
 	thread_call_enter_delayed(dcs.call, next > now ? next : now);
