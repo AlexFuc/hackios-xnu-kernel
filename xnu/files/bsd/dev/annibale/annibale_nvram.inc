@@ -87,63 +87,101 @@ annibale_klog_write(const void *buf, uint64_t len)
 }
 
 /*
- * The end of a panic log that init has not kept yet, into this run's console log: the run that
- * panicked may never have reached the loader (a panic that kept panicking, a hang on the way out),
- * and darwin_nvram is then the only copy. Its last 12 KiB, a line at a time; read only.
+ * A panic log that init has not kept yet, into this run's console log: the run that panicked may
+ * never have reached the loader (a panic that kept panicking, a hang on the way out), and
+ * darwin_nvram is then the only copy. The log is loader_return.c's: a header line, the panic
+ * report, then the end of that run's console. Printed here: its first 6 KiB, the lines of the
+ * ADSP, its channels, the charger and the panic from the rest, and its last 6 KiB. One line says
+ * what darwin_nvram holds either way. Read only.
  */
-#define VAR_PANIC_TAIL       (12U * 1024U)
+#define VAR_PANIC_EDGE       (6U * 1024U)
+#define VAR_PANIC_MATCHES    300U
+
+static void
+var_panic_print(const char *p, const char *end, bool only_matching, unsigned *matches)
+{
+	static const char *const keys[] = { "aadsp", "glink", "fastrpc", "sensors", "qbg", "PANIC", "panic", "Reason:" };
+	char line[200];
+	unsigned n = 0;
+
+	while (p < end) {
+		const char *nl = p;
+		while (nl < end && *nl != '\n') {
+			nl++;
+		}
+		bool keep = !only_matching;
+		if (only_matching && *matches < VAR_PANIC_MATCHES) {
+			for (unsigned k = 0; k < sizeof(keys) / sizeof(keys[0]) && !keep; k++) {
+				size_t kl = strlen(keys[k]);
+				for (const char *q = p; q + kl <= nl && !keep; q++) {
+					keep = memcmp(q, keys[k], kl) == 0;
+				}
+			}
+			*matches += keep ? 1 : 0;
+		}
+		if (keep) {
+			for (const char *q = p; q < nl; q++) {
+				line[n++] = (*q >= 0x20 && *q < 0x7f) || *q == '\t' ? *q : '.';
+				if (n == sizeof(line) - 1 || q + 1 == nl) {
+					line[n] = 0;
+					printf("prev panic: %s\n", line);
+					n = 0;
+				}
+			}
+		}
+		p = nl + 1;
+	}
+}
 
 static void
 var_panic_report(void)
 {
 	struct var_klog_head kh;
 	uint32_t part;
-	uint64_t at, from, start, span;
+	uint64_t at, span;
 	uint8_t *buf;
+	unsigned matches = 0;
 
 	if (!klog_place(&part, &at) || (buf = kalloc_data(4096, Z_WAITOK)) == NULL) {
 		return;
 	}
 	if (ufs_read(part, at, buf, 4096) != 0) {
 		kfree_data(buf, 4096);
+		printf("ufs: darwin_nvram: the panic log's header could not be read\n");
 		return;
 	}
 	memcpy(&kh, buf, sizeof(kh));
 	kfree_data(buf, 4096);
-	if (kh.magic != VAR_KLOG_MAGIC || kh.version != VAR_KLOG_VERSION ||
+	if ((kh.magic != VAR_KLOG_MAGIC && kh.magic != VAR_KLOG_ARCHIVED) || kh.version != VAR_KLOG_VERSION ||
 	    kh.head_crc != crc32(0, &kh, offsetof(struct var_klog_head, head_crc)) ||
 	    kh.payload_bytes == 0 || kh.payload_bytes > NVRAM_KLOG_MAX - sizeof(kh)) {
+		printf("ufs: darwin_nvram holds no panic log (magic %#x)\n", kh.magic);
 		return;
 	}
-	from = sizeof(kh) + (kh.payload_bytes > VAR_PANIC_TAIL ? kh.payload_bytes - VAR_PANIC_TAIL : 0);
-	start = from & ~4095ULL;
-	span = ((sizeof(kh) + kh.payload_bytes + 4095) & ~4095ULL) - start;
+	if (kh.magic == VAR_KLOG_ARCHIVED) {
+		printf("ufs: darwin_nvram holds a panic log already kept by init: %llu B, time %llu, flags %#x\n",
+		    kh.payload_bytes, kh.timestamp, kh.flags);
+		return;
+	}
+	span = (sizeof(kh) + kh.payload_bytes + 4095) & ~4095ULL;
 	if ((buf = kalloc_data((vm_size_t)span, Z_WAITOK)) == NULL) {
 		return;
 	}
-	if (ufs_read(part, at + start, buf, span) == 0) {
-		const char *p = (const char *)buf + (from - start);
-		const char *end = (const char *)buf + (sizeof(kh) + kh.payload_bytes - start);
-		char line[200];
-		unsigned n = 0;
+	if (ufs_read(part, at, buf, span) == 0) {
+		const char *p = (const char *)buf + sizeof(kh);
+		const char *end = p + kh.payload_bytes;
+		const char *head_end = kh.payload_bytes > VAR_PANIC_EDGE ? p + VAR_PANIC_EDGE : end;
+		const char *tail = kh.payload_bytes > 2 * VAR_PANIC_EDGE ? end - VAR_PANIC_EDGE : head_end;
 
-		printf("ufs: darwin_nvram holds a panic log of %llu B from boot %u that init has not kept; its last %llu B:\n",
-		    kh.payload_bytes, kh.boot_counter, (unsigned long long)(end - p));
-		for (; p < end; p++) {
-			char c = *p;
-			if (c == '\n' || n == sizeof(line) - 1) {
-				line[n] = 0;
-				printf("prev panic: %s\n", line);
-				n = 0;
-				if (c == '\n') {
-					continue;
-				}
-			}
-			line[n++] = (c >= 0x20 && c < 0x7f) || c == '\t' ? c : '.';
-		}
-		if (n != 0) {
-			line[n] = 0;
-			printf("prev panic: %s\n", line);
+		printf("ufs: darwin_nvram holds a panic log not kept yet: %llu B, time %llu, flags %#x, crc %s\n",
+		    kh.payload_bytes, kh.timestamp, kh.flags,
+		    crc32(0, p, (size_t)kh.payload_bytes) == kh.payload_crc ? "good" : "BAD");
+		var_panic_print(p, head_end, false, &matches);
+		if (tail > head_end) {
+			printf("prev panic: ... (the ADSP, charger and panic lines of the middle)\n");
+			var_panic_print(head_end, tail, true, &matches);
+			printf("prev panic: ... (the last %u B)\n", VAR_PANIC_EDGE);
+			var_panic_print(tail, end, false, &matches);
 		}
 		printf("ufs: end of the panic log in darwin_nvram\n");
 	}
