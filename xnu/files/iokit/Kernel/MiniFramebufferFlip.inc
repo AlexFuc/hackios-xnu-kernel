@@ -53,8 +53,15 @@ static uint32_t gFBIdleProbeIntf;
 #define FLIP_INTF_AUTOREFRESH   0x2b4
 #define FLIP_AUTOREFRESH_ENABLE (1u << 31)
 #define FLIP_EXTERNAL_TE        (1u << 20)
-#define FLIP_DISP_AHB_CBCR      0x80b0
-#define FLIP_DISP_MDP_CBCR      0x8010
+/*
+ * The display clock controller's branches: SM8750's (dispcc-sm8750.c), or on waffle (OnePlus 12) SM8650's
+ * (mainline dispcc-sm8550.c, which serves "qcom,sm8650-dispcc"). The MDSS blocks used here (CTL, SSPP, LM,
+ * INTF) sit at the same offsets on both (mainline dpu_10_0_sm8650.h and dpu_12_0_sm8750.h).
+ */
+#define FLIP_DISP_AHB_CBCR      (annibale_platform_is_waffle() ? 0x80a4u : 0x80b0u)
+#define FLIP_DISP_MDP_CBCR      (annibale_platform_is_waffle() ? 0x800cu : 0x8010u)
+#define FLIP_DISP_AHB1_CBCR     (annibale_platform_is_waffle() ? 0xa020u : 0xa028u)
+#define FLIP_DISP_VSYNC_CBCR    (annibale_platform_is_waffle() ? 0x8024u : 0x8030u)
 #define FLIP_DISP_GDSCR         0x9000
 #define FLIP_SSPP_SRC_SIZE      0x00
 #define FLIP_SSPP_SRC_XY        0x08
@@ -64,7 +71,8 @@ static uint32_t gFBIdleProbeIntf;
 #define FLIP_SSPP_YSTRIDE0      0x24
 #define FLIP_SSPP_SRC_FORMAT    0x30
 #define FLIP_SSPP_OP_MODE       0x38
-#define FLIP_SPLASH_PHYS        0xfc800000UL    /* DT splash_region, 43 MiB */
+/* DT splash_region, 43 MiB: 0xfc800000 on the K90, 0xd5100000 on the OnePlus 12 (its own device tree) */
+#define FLIP_SPLASH_PHYS        (annibale_platform_is_waffle() ? 0xd5100000UL : 0xfc800000UL)
 #define FLIP_SPLASH_SIZE        0x2b00000UL
 #define FLIP_PIPES              10u
 
@@ -142,14 +150,14 @@ flip_branch_on(vm_offset_t cbcr, const char * name)
 static bool
 flip_clocks(void)
 {
-	static const struct {
+	const struct {
 		uint32_t        off;
 		const char *    name;
 		bool            needed;
 	} branches[] = {
 		{ FLIP_DISP_AHB_CBCR, "disp_cc_mdss_ahb_clk", true }, { 0xc004, "disp_cc_mdss_non_gdsc_ahb_clk", false },
-		{ 0xa028, "disp_cc_mdss_ahb1_clk", false }, { FLIP_DISP_MDP_CBCR, "disp_cc_mdss_mdp_clk", true },
-		{ 0x8030, "disp_cc_mdss_vsync_clk", false },
+		{ FLIP_DISP_AHB1_CBCR, "disp_cc_mdss_ahb1_clk", false }, { FLIP_DISP_MDP_CBCR, "disp_cc_mdss_mdp_clk", true },
+		{ FLIP_DISP_VSYNC_CBCR, "disp_cc_mdss_vsync_clk", false },
 	};
 	vm_offset_t gcc = ml_io_map(0x127000UL, 0x1000), dispcc;
 	uint32_t gdsc;
@@ -362,10 +370,14 @@ flip_start(uint64_t fb, uint8_t * fbBase, uint32_t bytes, uint32_t rows)
 	uint64_t b;
 
 	/*
-	 * waffle (OnePlus 12): the clock branches, MDSS and DSI offsets here are SM8750's, and fb_dcs is on
-	 * (DCS_DEFAULT) without any boot-arg. The kernel only draws into the boot framebuffer there.
+	 * waffle (OnePlus 12): flipping only, and only when fb_flip asks (1 looks, 2 flips). Its panel is a
+	 * command-mode one whose boot loader leaves INTF1's auto-refresh on at the TE rate (about 112 frames
+	 * a second measured, boot-arg waffle_display=1), as the K90's does. DCS stays off: it drives DSI
+	 * v2.9's registers and the OnePlus 12's DSI0 is v2.8 (0x20080000); so does dimming, untried there.
 	 */
-	if (annibale_platform_is_waffle()) {
+	bool waffle = annibale_platform_is_waffle();
+
+	if (waffle && gFlip == 0) {
 		IOLog("MiniIOMobileFramebuffer: waffle (OnePlus 12): no flip, dim or DCS; drawing on the boot framebuffer\n");
 		return;
 	}
@@ -373,10 +385,14 @@ flip_start(uint64_t fb, uint8_t * fbBase, uint32_t bytes, uint32_t rows)
 	    (flip.mdss = ml_io_map(FLIP_MDSS_PHYS, FLIP_MDSS_SIZE)) == 0) {
 		return;
 	}
-	if (gDim) {
-		dim_find();
+	if (waffle) {
+		IOLog("MiniIOMobileFramebuffer: waffle (OnePlus 12): fb_flip=%u; no dim or DCS\n", gFlip);
+	} else {
+		if (gDim) {
+			dim_find();
+		}
+		dcs_start();
 	}
-	dcs_start();
 	if (gFlip == 0) {
 		return;
 	}
