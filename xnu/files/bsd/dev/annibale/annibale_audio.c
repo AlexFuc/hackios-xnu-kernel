@@ -412,6 +412,9 @@ annibale_audio_init(void)
 		/* waffle_display=1: what the boot firmware left the display doing, read only */
 		extern void annibale_waffle_display_probe(void);
 		annibale_waffle_display_probe();
+		/* trikey=N: the alert slider's two hall sensors (annibale_waffle_trikey.c) */
+		extern void annibale_waffle_trikey_init(void);
+		annibale_waffle_trikey_init();
 		return;
 	}
 	audio_recording_init();
