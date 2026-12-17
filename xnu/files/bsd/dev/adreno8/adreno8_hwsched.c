@@ -153,6 +153,15 @@ adreno8_hwsched_start(void)
 			return false;
 		}
 	}
+	/* gen7_9_1 has ADRENO_DMS: KGSL leaves CP_INIT's bit 11 clear (DMS on, as 0x14b does here) and tells
+	 * the GMU so (gen7_hfi_send_dms_feature_ctrl, HFI_FEATURE_DMS 27) before CORE_FW_START. */
+	if (adreno8_gen7) {
+		const uint32_t dms[] = { 27, 1, 0 };
+
+		if (!adreno8_hfi_send(11, dms, 3, "HWSCHED DMS feature")) {
+			return false;
+		}
+	}
 	if (!adreno8_hfi_send(14, &handle, 1, "HWSCHED core firmware")) {
 		return false;
 	}

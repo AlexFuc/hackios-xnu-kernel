@@ -28,7 +28,9 @@
  *   3  each sensor reset and set measuring, then a thread polls both every 100 ms; changes go to
  *      the log and to sysctl kern.annibale.tri_state (0 not known, 1..3)
  *
- * Nothing reaches iOS yet: the injected input library knows the power, home and volume buttons only.
+ * Each settled change also goes to the input queue (/dev/annibale-touch) as ANNIBALE_BUTTON_DOWN of
+ * ANNIBALE_BUTTON_ALERT_SLIDER with the position in x; the input service turns it into iOS's silent mode
+ * (top: silent, no haptics; middle: silent with haptics; bottom: ring). Older input services drop it.
  */
 
 #include <kern/clock.h>
@@ -430,6 +432,8 @@ trikey_thread(void *arg __unused, wait_result_t wr __unused)
 				printf("trikey: %s (up %d, down %d, difference %d); change %u\n", trikey_names[position], up, down,
 				    up - down, changes);
 				trikey_state = position;
+				/* to iOS (input26): the slider's place in x, 1 top .. 3 bottom; buttons with no record are ignored there */
+				annibale_touch_post(ANNIBALE_BUTTON_DOWN, ANNIBALE_BUTTON_ALERT_SLIDER, (uint32_t)position, 0);
 			}
 		}
 		if (reads % 3000 == 0) {

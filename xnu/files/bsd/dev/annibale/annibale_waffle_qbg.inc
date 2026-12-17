@@ -76,10 +76,20 @@ qbg_dump(struct peripheral *p)
 static struct peripheral qbg_main = { .name = "the PM8550B's QBG", .ppid = 0x74f, .function = QBG_FUNCTION };
 
 /*
- * open-circuit mV for 100, 90, ..., 0 %: a 4.48 V cell's shape, fitted to two readings of ColorOS's own
- * gauge (2026-12-17: 4072 mV here with ColorOS at 70 %, then 4175..4220 mV with it at 84 % while charging)
+ * open-circuit mV for 100, 90, ..., 0 %: a 4.48 V cell's shape, fitted to readings of ColorOS's own gauge
+ * (2026-12-17: 4072 mV here with ColorOS at 70 %, then 4175..4220 mV with it at 84 % while charging; run V1,
+ * 3783 mV open circuit with ColorOS at 33 % a minute before, where the first table said 21 %)
  */
-static const uint16_t qbg_ocv[11] = { 4420, 4290, 4160, 4060, 3980, 3910, 3860, 3815, 3770, 3700, 3400 };
+static const uint16_t qbg_ocv[11] = { 4420, 4290, 4160, 4060, 3970, 3890, 3830, 3775, 3725, 3660, 3400 };
+
+/*
+ * The figure iOS shows. The estimate follows the voltage, and the voltage sags under load while the current
+ * that QBG gives is its last burst's (run V1: -10 mA with the processors at 2.9 GHz), so the estimate falls
+ * when the screen is used and climbs back when it rests (the battery icon went 22, 19, 20). It is smoothed
+ * over about eight samples, and the figure shown only falls while discharging and only rises while charging,
+ * by at most QBG_STEP_HUNDREDTHS a sample (1.2 % a minute, more than heavy use takes).
+ */
+#define QBG_STEP_HUNDREDTHS     10
 
 static int32_t
 qbg_percent_hundredths(int32_t mv)
@@ -102,7 +112,7 @@ qbg_battery_thread(__unused void *parameter, __unused wait_result_t result)
 	struct annibale_battery_state state;
 	uint8_t block[0x50];
 	unsigned samples = 0, failed = 0;
-	int32_t smooth = -1;    /* hundredths of a percent */
+	int32_t smooth = -1, shown = -1;        /* hundredths of a percent */
 
 	for (;; delay_for_interval(QBG_PERIOD_S, NSEC_PER_SEC)) {
 		const char *problem = NULL;
@@ -134,16 +144,27 @@ qbg_battery_thread(__unused void *parameter, __unused wait_result_t result)
 			}
 			continue;
 		}
-		smooth = smooth < 0 ? qbg_percent_hundredths(ocv_mv) : (3 * smooth + qbg_percent_hundredths(ocv_mv)) / 4;
+		bool charging = discharge_ua < -20000;          /* taking more than 20 mA: something supplies it */
+
+		smooth = smooth < 0 ? qbg_percent_hundredths(ocv_mv) : (7 * smooth + qbg_percent_hundredths(ocv_mv)) / 8;
+		if (shown < 0) {
+			shown = smooth;
+		} else if (samples < 24 || (charging ? smooth > shown : smooth < shown)) {
+			/* (both ways for the first two minutes: the first sample may be taken while booting under load) */
+			int32_t step = smooth - shown;
+
+			shown += step > QBG_STEP_HUNDREDTHS ? QBG_STEP_HUNDREDTHS :
+			    step < -QBG_STEP_HUNDREDTHS ? -QBG_STEP_HUNDREDTHS : step;
+		}
 
 		memset(&state, 0, sizeof(state));
 		state.size = sizeof(state);
-		state.percent_hundredths = smooth;
+		state.percent_hundredths = shown;
 		state.voltage_uv = uv;
 		state.current_ua = -discharge_ua;
 		state.temperature_hundredths = 2500;
 		state.present = 1;
-		state.external = discharge_ua < -20000;         /* taking more than 20 mA: something supplies it */
+		state.external = charging;
 		state.status = state.external ? 1 : 2;
 		state.design_uah = QBG_DESIGN_UAH;
 		state.full_uah = QBG_DESIGN_UAH;

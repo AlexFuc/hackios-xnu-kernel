@@ -211,7 +211,26 @@ IOMobileFramebuffer::islandMask(struct fb_island_mask * m, uint32_t gw, uint32_t
 	bzero(m, sizeof(*m));
 	m->gw = gw;
 	m->gh = gh;
-	if (!fb_island_shape_for_display(fWidth, fHeight, &shape) || !fb_island_box(&shape, fWidth, fHeight, gw, gh, &x0, &y0, &w, &h)) {
+	if (!fb_island_shape_for_display(fWidth, fHeight, &shape)) {
+		return;
+	}
+	if (annibale_platform_is_waffle()) {
+		/*
+		 * The OnePlus 12's camera hole: a circle about panel pixel (720, 80), radius 41 on the 1440 x 3168
+		 * panel (config_mainBuiltInDisplayCutout of LineageOS's waffle overlay), here 677..763 x 37..123
+		 * with 2 pixels to spare. iOS's island sits lower (panel y 51..184 on this panel): it is drawn
+		 * from the hole's top instead, one capsule with the hole in its upper half and no bump above it.
+		 */
+		const int64_t q = FB_ISLAND_Q, pw = 1440, ph = 3168;
+		int64_t hl = 677 * (int64_t) fWidth * q / pw, hr = 763 * (int64_t) fWidth * q / pw;
+		int64_t ht = 37 * (int64_t) fHeight * q / ph, hb = 123 * (int64_t) fHeight * q / ph;
+
+		shape.hole = fb_island_capsule_of(hl, ht, hr, hb);
+		if (ht < shape.island.t) {
+			shape.island = fb_island_capsule_of(shape.island.l, ht, shape.island.r, shape.island.b);
+		}
+	}
+	if (!fb_island_box(&shape, fWidth, fHeight, gw, gh, &x0, &y0, &w, &h)) {
 		return;
 	}
 	uint64_t * store = IONew(uint64_t, (fb_island_bytes(w, h) + 7) / 8);

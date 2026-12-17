@@ -41,6 +41,7 @@ extern uint32_t annibale_frames_shown;
 #define ANNIBALE_BUTTON_VOLUME_UP 2
 #define ANNIBALE_BUTTON_VOLUME_DOWN 3
 #define ANNIBALE_BUTTON_HOME     4
+#define ANNIBALE_BUTTON_ALERT_SLIDER 5  /* waffle: the alert slider; DOWN only, x its place (1 top silent, 2 middle vibrate, 3 bottom ring) */
 
 struct annibale_touch {
 	uint64_t time;                  /* mach_absolute_time() when the sample was posted */
