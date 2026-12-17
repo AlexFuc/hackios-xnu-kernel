@@ -146,6 +146,8 @@ bool            MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t millisecond
 bool            MiniIOSurfaceGPUStopped(void);
 MiniIOSurface * MiniIOSurfaceCreateSimple(uint32_t width, uint32_t height, uint32_t pixelFormat);
 void            MiniIOSurfaceDrop(MiniIOSurface * surface);
+/* The framebuffer's use of a surface while it is queued for and copied to the panel: +1 / -1. */
+void            MiniIOSurfaceSetKernelUse(MiniIOSurface * surface, int delta);
 /* A Mach send right for the surface in the task (what IOSurfaceCreateMachPort gives); 0 on failure. */
 mach_port_name_t MiniIOSurfaceMakeSendRight(task_t task, MiniIOSurface * surface);
 IOReturn        MiniIOSurfaceWaitSharedEvent(task_t task, mach_port_name_t portName, uint64_t target, uint64_t timeoutMS);

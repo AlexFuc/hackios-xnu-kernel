@@ -973,6 +973,7 @@ class IOSurfaceRootUserClient : public IOUserClient
 	struct minisurf_client_ref * addRef(MiniIOSurface * surface, IOReturn * error);
 	IOReturn methodSurfaceNotify(IOExternalMethodArguments * args, bool add);
 	static void deliverZeroUses(void);
+	friend void MiniIOSurfaceSetKernelUse(MiniIOSurface * surface, int delta);
 	void closeSurfaceRefs(void);
 	void dropRef(struct minisurf_client_ref * ref);
 	IOReturn returnSurface(struct minisurf_client_ref * ref, bool known, IOExternalMethodArguments * args);
@@ -1064,6 +1065,28 @@ IOSurfaceRootUserClient::start(IOService * provider)
 }
 
 #include "MiniIOSurfaceNotifier.inc"
+
+/*
+ * The framebuffer's own use of a surface, from SwapEnd until its pixels are copied to the panel (and
+ * settled): IOSurfaceIsInUse() says so meanwhile, so the window server does not hand the buffer back to
+ * the GPU to draw the next frame into while the presenter's threads are still copying it -- what
+ * left tile-shaped holes and flicker on the OnePlus 12 (R2-R4), as it did with nx789j trial-120
+ * (docs/scanout_sync_t121.md there). Category 0, as IOSurfaceIncrementUseCount; a surface whose maker
+ * prohibited use counting is left alone (changeSurfaceUse).
+ */
+void
+MiniIOSurfaceSetKernelUse(MiniIOSurface * surface, int delta)
+{
+	if (surface == NULL || gSurfaceLock == NULL) {
+		return;
+	}
+	lockSurfaceRefs();
+	if (delta > 0 || surface->useCount[0] != 0) {
+		changeSurfaceUse(surface, 0, delta);
+		IOSurfaceRootUserClient::deliverZeroUses();
+	}
+	IOLockUnlock(gSurfaceLock);
+}
 
 IOReturn
 IOSurfaceRootUserClient::clientClose(void)

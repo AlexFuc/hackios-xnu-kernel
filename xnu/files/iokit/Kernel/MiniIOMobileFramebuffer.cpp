@@ -180,6 +180,7 @@ swapQueue(void)
 }
 /* tl: s/v give swap times in microseconds; tl: l gives the observed CTL_FLUSH and frame count. */
 static TUNABLE(uint32_t, gTouchLat, "touch_lat", 0);
+static TUNABLE(uint32_t, gKernelUse, "fb_inuse", 1);   /* 0: SwapEnd surfaces are not marked in use while queued/copied */
 static inline uint32_t
 refreshHz(void)
 {
@@ -681,6 +682,9 @@ IOMobileFramebuffer::present(const uint8_t * swap)
 		uint32_t sid = swapWord(swap, SWAP_SURFACE(layer));
 
 		fSwapSurfaces[slot][layer] = sid != 0 ? MiniIOSurfaceCopy(sid) : NULL;
+		if (gKernelUse) {
+			MiniIOSurfaceSetKernelUse(fSwapSurfaces[slot][layer], 1);
+		}
 	}
 	fSwapsWaiting++;
 	IOLockWakeup(fSwapLock, fSwap, true);

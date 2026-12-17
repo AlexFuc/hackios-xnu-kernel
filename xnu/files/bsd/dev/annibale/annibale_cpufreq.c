@@ -283,7 +283,35 @@ annibale_cpufreq_touched(void)
 bool
 annibale_gpu_temperature(int32_t *tenths)
 {
-	return tsens_base[TSENS_GPU] != 0 && tsens_hottest(TSENS_GPU, tenths, NULL, NULL);
+	static uint32_t told;
+	int32_t t;
+	bool any = false;
+
+	if (tsens_base[TSENS_GPU] != 0 && tsens_hottest(TSENS_GPU, tenths, NULL, NULL)) {
+		return true;
+	}
+	/*
+	 * The OnePlus 12 (R4): the GPU group's sensors never showed a valid reading here, though ColorOS reads
+	 * gpuss-0..7 from the same tsens2 sensors 1..8 -- so the GPU speed stayed at its lowest step. Say what
+	 * the registers hold, a few times, and stand in the hottest CPU sensor: the same die, and the CPU
+	 * clusters sit hotter than the GPU under the UI's load, so the cut comes no later than it should.
+	 */
+	if (told < 3 && tsens_base[TSENS_GPU] != 0) {
+		volatile uint32_t *tm = (volatile uint32_t *)tsens_base[TSENS_GPU];
+
+		told++;
+		printf("cpufreq: GPU tsens %#lx: no valid reading; status 0-9 %#x %#x %#x %#x %#x %#x %#x %#x %#x %#x, "
+		    "cntl %#x\n", (unsigned long)tsens_groups[TSENS_GPU].phys, tm[TSENS_STATUS(0) / 4], tm[TSENS_STATUS(1) / 4],
+		    tm[TSENS_STATUS(2) / 4], tm[TSENS_STATUS(3) / 4], tm[TSENS_STATUS(4) / 4], tm[TSENS_STATUS(5) / 4],
+		    tm[TSENS_STATUS(6) / 4], tm[TSENS_STATUS(7) / 4], tm[TSENS_STATUS(8) / 4], tm[TSENS_STATUS(9) / 4], tm[1]);
+	}
+	for (unsigned g = 0; g < TSENS_GPU; g++) {
+		if (tsens_hottest(g, &t, NULL, NULL) && (!any || t > *tenths)) {
+			*tenths = t;
+			any = true;
+		}
+	}
+	return any;
 }
 
 /*
