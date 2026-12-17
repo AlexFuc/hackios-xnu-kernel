@@ -72,8 +72,11 @@ qbg_dump(struct peripheral *p)
 
 static struct peripheral qbg_main = { .name = "the PM8550B's QBG", .ppid = 0x74f, .function = QBG_FUNCTION };
 
-/* open-circuit mV for 100, 90, ..., 0 % */
-static const uint16_t qbg_ocv[11] = { 4430, 4310, 4200, 4100, 4010, 3930, 3870, 3825, 3780, 3710, 3400 };
+/*
+ * open-circuit mV for 100, 90, ..., 0 %: a 4.48 V cell's shape, fitted to two readings of ColorOS's own
+ * gauge (2026-12-17: 4072 mV here with ColorOS at 70 %, then 4175..4220 mV with it at 84 % while charging)
+ */
+static const uint16_t qbg_ocv[11] = { 4420, 4290, 4160, 4060, 3980, 3910, 3860, 3815, 3770, 3700, 3400 };
 
 static int32_t
 qbg_percent_hundredths(int32_t mv)
