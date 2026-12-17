@@ -397,7 +397,7 @@ annibale_audio_init(void)
 		 * drivers below starts: the ADSP's would write its SMP2P entry into SMEM and ring LPASS
 		 * at once, before any boot-arg is read; the others drive SM8750 blocks and PMIC registers.
 		 */
-		printf("annibale-audio: waffle (OnePlus 12): audio, power, camera, GPU and PCIe drivers not started\n");
+		printf("annibale-audio: waffle (OnePlus 12): the K90's audio, power and camera drivers not started\n");
 		annibale_battery_loader_init();         /* battery=1: the loader's readings of UEFI's charger drivers */
 		/*
 		 * buttons=1: the same keys as the K90's -- power and volume down on the PMK8550's power-on
@@ -417,6 +417,12 @@ annibale_audio_init(void)
 		/* trikey=N: the alert slider's two hall sensors (annibale_waffle_trikey.c) */
 		extern void annibale_waffle_trikey_init(void);
 		annibale_waffle_trikey_init();
+		/*
+		 * pcie=N: the WCN7850 on root complex 0 and, with bt=N, its Bluetooth half, through the board
+		 * table of mhi_pcie_power.c (mhi_pcie_board(): this phone's windows, pins, supplies, PDC, PHY
+		 * sequence). Nothing happens without pcie= (R5 had pcie=10 and this call missing).
+		 */
+		mhi_pcie_init();
 		return;
 	}
 	audio_recording_init();
