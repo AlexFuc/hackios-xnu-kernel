@@ -1015,6 +1015,7 @@ annibale_ufs_init(void)
 	}
 	annibale_ufs_sync_rtc();
 	var_probe();
+	var_panic_report();
 	AnnibaleNVRAMStart();
 
 	if (PE_parse_boot_argn("ufs_bench", &check, sizeof(check)) && check != 0) {

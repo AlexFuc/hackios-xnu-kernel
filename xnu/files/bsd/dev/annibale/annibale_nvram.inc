@@ -86,6 +86,70 @@ annibale_klog_write(const void *buf, uint64_t len)
 	return ufs_part_io(part, true, at, (void *)(uintptr_t)buf, len);
 }
 
+/*
+ * The end of a panic log that init has not kept yet, into this run's console log: the run that
+ * panicked may never have reached the loader (a panic that kept panicking, a hang on the way out),
+ * and darwin_nvram is then the only copy. Its last 12 KiB, a line at a time; read only.
+ */
+#define VAR_PANIC_TAIL       (12U * 1024U)
+
+static void
+var_panic_report(void)
+{
+	struct var_klog_head kh;
+	uint32_t part;
+	uint64_t at, from, start, span;
+	uint8_t *buf;
+
+	if (!klog_place(&part, &at) || (buf = kalloc_data(4096, Z_WAITOK)) == NULL) {
+		return;
+	}
+	if (ufs_read(part, at, buf, 4096) != 0) {
+		kfree_data(buf, 4096);
+		return;
+	}
+	memcpy(&kh, buf, sizeof(kh));
+	kfree_data(buf, 4096);
+	if (kh.magic != VAR_KLOG_MAGIC || kh.version != VAR_KLOG_VERSION ||
+	    kh.head_crc != crc32(0, &kh, offsetof(struct var_klog_head, head_crc)) ||
+	    kh.payload_bytes == 0 || kh.payload_bytes > NVRAM_KLOG_MAX - sizeof(kh)) {
+		return;
+	}
+	from = sizeof(kh) + (kh.payload_bytes > VAR_PANIC_TAIL ? kh.payload_bytes - VAR_PANIC_TAIL : 0);
+	start = from & ~4095ULL;
+	span = ((sizeof(kh) + kh.payload_bytes + 4095) & ~4095ULL) - start;
+	if ((buf = kalloc_data((vm_size_t)span, Z_WAITOK)) == NULL) {
+		return;
+	}
+	if (ufs_read(part, at + start, buf, span) == 0) {
+		const char *p = (const char *)buf + (from - start);
+		const char *end = (const char *)buf + (sizeof(kh) + kh.payload_bytes - start);
+		char line[200];
+		unsigned n = 0;
+
+		printf("ufs: darwin_nvram holds a panic log of %llu B from boot %u that init has not kept; its last %llu B:\n",
+		    kh.payload_bytes, kh.boot_counter, (unsigned long long)(end - p));
+		for (; p < end; p++) {
+			char c = *p;
+			if (c == '\n' || n == sizeof(line) - 1) {
+				line[n] = 0;
+				printf("prev panic: %s\n", line);
+				n = 0;
+				if (c == '\n') {
+					continue;
+				}
+			}
+			line[n++] = (c >= 0x20 && c < 0x7f) || c == '\t' ? c : '.';
+		}
+		if (n != 0) {
+			line[n] = 0;
+			printf("prev panic: %s\n", line);
+		}
+		printf("ufs: end of the panic log in darwin_nvram\n");
+	}
+	kfree_data(buf, (vm_size_t)span);
+}
+
 /* ---- the NVRAM banks, for AnnibaleNVRAM ---- */
 
 /* The bytes darwin_nvram has for banks; 0 without the partition. */
