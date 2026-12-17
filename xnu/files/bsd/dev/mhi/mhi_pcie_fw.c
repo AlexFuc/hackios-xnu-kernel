@@ -166,6 +166,20 @@ dma_open(void)
 	}
 	dma.pa = low;
 	dma.size = mb << 20;
+	/*
+	 * Only the bottom of lowdma is the Wi-Fi's: annibale_adsp_fastrpc_rpc.inc carves adsp_mem_heap (12 MiB)
+	 * from just above (low + 96 MiB, rounded up to 1 MiB) and hands it to the ADSP through TrustZone, and the
+	 * modem, audio and IPA take the top. R15b (2026-12-18): with the ADSP up, the RDDM buffer -- 7.5 MiB at
+	 * an 8 MiB boundary -- landed in that heap, and zeroing it was an external abort (esr 0x96000010, panic
+	 * in bzero from rddm_prepare). Neither mapped nor handed out past the ceiling.
+	 */
+	{
+		uint64_t ceiling = ((low + 0x06000000ULL + 0xfffffULL) & ~0xfffffULL) - low;
+
+		if (dma.size > ceiling) {
+			dma.size = ceiling;
+		}
+	}
 	/* lowdma stays mapped for the whole boot; pinning it permanently avoids a 256 MiB guard-object chunk in kmem_io. */
 	dma.va = io_map((vm_map_offset_t)dma.pa, (vm_size_t)dma.size, VM_WIMG_DEFAULT, VM_PROT_DEFAULT, false);
 	return dma.va != 0;
@@ -182,6 +196,7 @@ dma_alloc_aligned(uint64_t bytes, uint64_t align, uint64_t *pa)
 	bytes = (bytes + 4095) & ~4095ull;
 	at = ((dma.pa + dma.used + align - 1) & ~(align - 1)) - dma.pa;
 	if (at + bytes > dma.size) {
+		printf("pcie: DMA window full: %llu KB asked at %llu KB of %llu KB\n", bytes >> 10, at >> 10, dma.size >> 10);
 		return NULL;
 	}
 	dma.used = at + bytes;
@@ -597,7 +612,7 @@ rddm_prepare(uint32_t bhie)
 	if (!PE_parse_boot_argn("pcie_rddm", &on, sizeof(on)) || on == 0) {
 		return;
 	}
-	rddm.va = dma_alloc(RDDM_SIZE, &rddm.pa);
+	rddm.va = dma_alloc_aligned(RDDM_SIZE, SEGMENT, &rddm.pa);     /* a vector of segments: no larger alignment */
 	table = dma_alloc(4096, &rddm.table_pa);
 	if (rddm.va == NULL || table == NULL) {
 		printf("pcie: rddm: no DMA memory for the card's RAM dump\n");
@@ -611,8 +626,8 @@ rddm_prepare(uint32_t bhie)
 	rddm.bhie = bhie;
 	__builtin_arm_dsb(0xf);
 	rddm_arm(0x2dd3);
-	printf("pcie: rddm: %u bytes at %#llx in %u segments, table %#llx, left with the card\n", RDDM_SIZE, rddm.pa,
-	    rddm.entries, rddm.table_pa);
+	printf("pcie: rddm: %u bytes at %#llx in %u segments, table %#llx, left with the card; %llu of %llu KB of the DMA window used\n",
+	    RDDM_SIZE, rddm.pa, rddm.entries, rddm.table_pa, dma.used >> 10, dma.size >> 10);
 }
 
 /* at SYS_ERR, from step 8's thread: the dump awaited (armed once more if the card ignores the first), then kept */
