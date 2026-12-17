@@ -75,13 +75,27 @@ syna_xfer_read(uint8_t *into, uint32_t length)
  * Reads one message into message[] (header included) and returns its code and payload length; false on a
  * bus error or a missing marker. A long message is completed by a continued read: [a5][03] then the rest.
  */
+/* A read that was not a message: counted, and the first ones shown (the chip's bytes say what went wrong). */
+static void
+syna_bad(const char *what, const uint8_t *b)
+{
+	static unsigned shown;
+
+	seen.bad++;
+	if (shown < 12) {
+		shown++;
+		printf(TOUCH_BUS_NAME ": bad %s (first read %u bytes): %02x %02x %02x %02x %02x %02x %02x %02x\n", what, first_read,
+		    b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
+	}
+}
+
 static bool
 syna_read_message(uint8_t *code, uint32_t *length)
 {
 	uint32_t have, remaining;
 
 	if (!syna_xfer_read(rx_buf, first_read) || !syna_header(rx_buf, code, length)) {
-		seen.bad++;
+		syna_bad("read", rx_buf);
 		return false;
 	}
 	if (*length + SYNA_HEADER + 1 > SYNA_FRAME_MAX) {
@@ -96,7 +110,7 @@ syna_read_message(uint8_t *code, uint32_t *length)
 		uint32_t chunk = remaining + 1 + 3;
 
 		if (!syna_xfer_read(rx_buf, chunk + 2) || rx_buf[0] != SYNA_MARKER || rx_buf[1] != SYNA_STATUS_CONTINUED_READ) {
-			seen.bad++;
+			syna_bad("continued read", rx_buf);
 			return false;
 		}
 		memcpy(message + first_read, rx_buf + 2, remaining);
@@ -341,6 +355,21 @@ syna_setup(void)
 	if (app.max_x > 0 && app.max_y > 0) {
 		max_x = app.max_x;
 		max_y = app.max_y;
+	}
+	/*
+	 * Read the longest answer and report the chip says it sends in one transfer, as the vendor driver
+	 * sizes its reads (syna_tcm_v1_set_max_rw_size): the touch report layout did not fit in 64 bytes and
+	 * its continued read never came back on the OnePlus 12 (runs 11-13, 2026-12-17).
+	 */
+	{
+		uint32_t longest = app.max_touch_config > app.max_touch_report ? app.max_touch_config : app.max_touch_report;
+		uint32_t want = (longest + SYNA_HEADER + 8 + 3) & ~3u;
+
+		if (want > first_read && want <= SYNA_FRAME_MAX) {
+			first_read = want;
+		}
+		printf(TOUCH_BUS_NAME ": layout up to %u bytes, reports up to %u: reading %u bytes at once\n",
+		    app.max_touch_config, app.max_touch_report, first_read);
 	}
 	PE_parse_boot_argn("touch_lbp", &lbp, sizeof(lbp));
 	if (lbp) {
