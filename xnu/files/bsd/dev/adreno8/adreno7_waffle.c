@@ -20,6 +20,10 @@
  *      gpu_cx_gdsc (VOTABLE | RETAIN_FF_ENABLE), then gds_hw_ctrl bit 31 polled for half a second at most.
  *      The boot loader leaves it off (run 17, 2026-12-17: gdscr 0x22f801, hw ctrl 0x2800010a). When the
  *      sequence ends the saved gdscr goes back, so CX is off again, unless adreno7_keep=1.  -- one write
+ *   4  with CX up: its clocks running (cxo, cx_gmu), then the CX side answering: cx_misc (GMU memory
+ *      retention, feature fuses) and the RSCC (the GPU's own RSC: asleep or awake, sequencer busy).
+ *      Offsets as kgsl's gen7_reg.h and K90's adreno8 step 4; bases from this phone's device tree
+ *      (kgsl-3d0 reg-names cx_misc@3d9e000, rscc@3d50000).                               -- reads only
  *
  *   adreno7_gcc=1 lets step 1 turn GCC's GPU configuration clock on when it finds it off: the one write
  *      so far, the one Linux's gcc-sm8650.c makes at probe for every boot (qcom_branch_set_clk_en(0x71004),
@@ -42,7 +46,7 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 
 void adreno7_init(void);
 
-#define ADRENO7_STEPS           3u
+#define ADRENO7_STEPS           4u
 
 struct adreno7_block {
 	const char *name;
@@ -53,6 +57,8 @@ struct adreno7_block {
 static struct adreno7_block qfprom = { "qfprom", 0x221c2000, 0x2000, 0 };
 static struct adreno7_block gcc = { "gcc", 0x00100000, 0x1f4200, 0 };
 static struct adreno7_block gpucc = { "gpucc", 0x03d90000, 0xa000, 0 };
+static struct adreno7_block cx_misc = { "cx_misc", 0x03d9e000, 0x2000, 0 };
+static struct adreno7_block rscc = { "rscc", 0x03d50000, 0x10000, 0 };
 static struct adreno7_block rsc = { "apps rsc drv-2", 0x17a20000, 0x10000, 0 };
 
 static uint32_t adreno7_step;
@@ -99,6 +105,12 @@ static uint32_t adreno7_cx_saved;
 #define GPUCC_FF_RCG            0x9474u
 #define GPUCC_SMMU_VOTE_CBCR    0x7000u
 #define GDSC_POWER_ON           (1u << 31)      /* GDSCR bit 31: PWR_ON */
+#define CX_MISC_TCM_RET         0x00e4u         /* 1: the GMU's memories were kept (a warm start) */
+#define CX_MISC_SW_FUSE         0x1000u         /* feature fuse bits */
+#define RSCC_RSC_STATUS         (4u * 0x4u)     /* bit 16: the RSC is asleep */
+#define RSCC_DRV_CTRL           (4u * 0xcu)
+#define RSCC_SEQ_BUSY           (4u * 0x101u)
+#define RSCC_ASLEEP             (1u << 16)
 #define GDSC_SW_COLLAPSE        (1u << 0)       /* GDSCR bit 0: collapse asked */
 #define GDSC_HW_CONTROL         (1u << 1)       /* GDSCR bit 1: under hardware control */
 
@@ -374,6 +386,42 @@ adreno7_step_cx_power(void)
 	return true;
 }
 
+/* ---- step 4 ------------------------------------------------------------------------------------- */
+
+static bool
+adreno7_step_cx_awake(void)
+{
+	uint32_t cxo, gmu, tcm, status;
+
+	if (!adreno7_map(&gpucc) || !adreno7_cx_on()) {
+		printf("adreno7: 4: CX is off: step 3 first\n");
+		return false;
+	}
+	cxo = adreno7_get(&gpucc, "cxo", GPUCC_CXO_CBCR);
+	gmu = adreno7_get(&gpucc, "cx_gmu", GPUCC_CX_GMU_CBCR);
+	if (!(cxo & 1u) || (cxo & CBCR_OFF) || !(gmu & 1u) || (gmu & CBCR_OFF)) {
+		/* the CX registers answer on these clocks: without them a read could stall the bus */
+		printf("adreno7: 4: CX's clocks are not both running (cxo %#x, cx_gmu %#x): stopping before CX's registers\n", cxo, gmu);
+		return false;
+	}
+	tcm = adreno7_get(&cx_misc, "tcm retention", CX_MISC_TCM_RET);
+	if (tcm == UINT32_MAX) {
+		printf("adreno7: 4: cx_misc does not answer (all ones)\n");
+		return false;
+	}
+	printf("adreno7: 4: the GMU's memories were %s: a %s start\n", tcm == 1 ? "kept" : "not kept", tcm == 1 ? "warm" : "cold");
+	adreno7_get(&cx_misc, "sw fuse", CX_MISC_SW_FUSE);
+	adreno7_get(&rscc, "drv ctrl", RSCC_DRV_CTRL);
+	status = adreno7_get(&rscc, "rsc status", RSCC_RSC_STATUS);
+	adreno7_get(&rscc, "seq busy drv0", RSCC_SEQ_BUSY);
+	if (status == UINT32_MAX) {
+		printf("adreno7: 4: the RSCC does not answer (all ones)\n");
+		return false;
+	}
+	printf("adreno7: 4: CX answers; the GPU's RSC is %s\n", (status & RSCC_ASLEEP) ? "asleep (the GMU wakes it first)" : "awake");
+	return true;
+}
+
 /* At the end of the sequence: CX back as it was found, unless adreno7_keep=1. */
 static void
 adreno7_cx_restore(void)
@@ -397,7 +445,7 @@ adreno7_cx_restore(void)
 void
 adreno7_init(void)
 {
-	static bool (*const each[ADRENO7_STEPS])(void) = { adreno7_step_outside, adreno7_step_gpucc, adreno7_step_cx_power };
+	static bool (*const each[ADRENO7_STEPS])(void) = { adreno7_step_outside, adreno7_step_gpucc, adreno7_step_cx_power, adreno7_step_cx_awake };
 	uint32_t asked = 0;
 
 	if (!annibale_platform_is_waffle() || !PE_parse_boot_argn("adreno7", &asked, sizeof(asked)) || asked == 0) {
