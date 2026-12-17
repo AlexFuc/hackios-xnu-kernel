@@ -284,10 +284,14 @@ static struct {
 	uint32_t strokes, moves, firsts, slow_moves, longest_move, first_sum, first_longest, lift_sum, lift_longest;
 	uint32_t finger;
 	bool down, moved;
+	uint64_t began;                 /* the finger's down, for the long-hold line */
+	uint32_t x0, y0, x1, y1;        /* where it came down and where it is (0..65535) */
 } touch_feel;
 
+#define TOUCH_HELD_MS           2000u   /* a finger down longer: its place is said when it lifts (a grip on the edge?) */
+
 static void
-touch_feel_add(uint32_t type, uint32_t finger, uint64_t now)
+touch_feel_add(uint32_t type, uint32_t finger, uint64_t now, uint32_t x, uint32_t y)
 {
 	uint64_t nanos;
 	uint32_t ms;
@@ -297,10 +301,17 @@ touch_feel_add(uint32_t type, uint32_t finger, uint64_t now)
 		touch_feel.moved = false;
 		touch_feel.finger = finger;
 		touch_feel.last = now;
+		touch_feel.began = now;
+		touch_feel.x0 = touch_feel.x1 = x;
+		touch_feel.y0 = touch_feel.y1 = y;
 		return;
 	}
 	if (!touch_feel.down || finger != touch_feel.finger) {
 		return;
+	}
+	if (type != ANNIBALE_TOUCH_UP) {
+		touch_feel.x1 = x;
+		touch_feel.y1 = y;
 	}
 	absolutetime_to_nanoseconds(now - touch_feel.last, &nanos);
 	ms = (uint32_t)(nanos / 1000000);
@@ -308,6 +319,11 @@ touch_feel_add(uint32_t type, uint32_t finger, uint64_t now)
 	if (type == ANNIBALE_TOUCH_UP) {
 		touch_feel.down = false;
 		touch_feel.strokes++;
+		absolutetime_to_nanoseconds(now - touch_feel.began, &nanos);
+		if (nanos / 1000000 >= TOUCH_HELD_MS) {
+			printf("touch: finger %u held %llu ms, down at %u,%u and up from %u,%u (of 65535 x 65535)\n", finger,
+			    nanos / 1000000, touch_feel.x0, touch_feel.y0, touch_feel.x1, touch_feel.y1);
+		}
 		touch_feel.lift_sum += ms;
 		touch_feel.lift_longest = ms > touch_feel.lift_longest ? ms : touch_feel.lift_longest;
 		if (touch_feel.strokes % 8 == 0) {
@@ -340,7 +356,7 @@ touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool from_dri
 	t = &touch_queue[touch_tail++ % TOUCH_QUEUE];
 	t->time = mach_absolute_time();
 	if (from_driver) {
-		touch_feel_add(type, finger, t->time);
+		touch_feel_add(type, finger, t->time, x, y);
 	}
 	if (type <= ANNIBALE_TOUCH_UP) {
 		__atomic_store_n(&screen_touched, t->time, __ATOMIC_RELAXED);
