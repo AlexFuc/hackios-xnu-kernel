@@ -24,6 +24,12 @@
  *      retention, feature fuses) and the RSCC (the GPU's own RSC: asleep or awake, sequencer busy).
  *      Offsets as kgsl's gen7_reg.h and K90's adreno8 step 4; bases from this phone's device tree
  *      (kgsl-3d0 reg-names cx_misc@3d9e000, rscc@3d50000).                               -- reads only
+ *   5  with CX up and its clocks running: the GMU itself, where its firmware will go -- the Cortex-M3's
+ *      reset and boot configuration, the firmware's busy and result words, the HFI status, the RPMh
+ *      power state, the always-on counter (read twice: it counts when the GMU's clocks run), the AO
+ *      block's CX busy status and AHB fence, and the first words of its instruction memory (ITCM).
+ *      kgsl's gen7_reg.h gives them in words from kgsl-3d0's base (0x3d00000); all lie in this phone's
+ *      qcom,gmu@3d69000 "gmu" range 0x3d68000..0x3d9f000.                               -- reads only
  *
  *   adreno7_gcc=1 lets step 1 turn GCC's GPU configuration clock on when it finds it off: the one write
  *      so far, the one Linux's gcc-sm8650.c makes at probe for every boot (qcom_branch_set_clk_en(0x71004),
@@ -46,7 +52,7 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 
 void adreno7_init(void);
 
-#define ADRENO7_STEPS           4u
+#define ADRENO7_STEPS           5u
 
 struct adreno7_block {
 	const char *name;
@@ -59,6 +65,7 @@ static struct adreno7_block gcc = { "gcc", 0x00100000, 0x1f4200, 0 };
 static struct adreno7_block gpucc = { "gpucc", 0x03d90000, 0xa000, 0 };
 static struct adreno7_block cx_misc = { "cx_misc", 0x03d9e000, 0x2000, 0 };
 static struct adreno7_block rscc = { "rscc", 0x03d50000, 0x10000, 0 };
+static struct adreno7_block gmu = { "gmu", 0x03d68000, 0x37000, 0 };
 static struct adreno7_block rsc = { "apps rsc drv-2", 0x17a20000, 0x10000, 0 };
 
 static uint32_t adreno7_step;
@@ -111,6 +118,20 @@ static uint32_t adreno7_cx_saved;
 #define RSCC_DRV_CTRL           (4u * 0xcu)
 #define RSCC_SEQ_BUSY           (4u * 0x101u)
 #define RSCC_ASLEEP             (1u << 16)
+/* the GMU (gen7_reg.h, words from 0x3d00000), as byte offsets into the gmu block at 0x3d68000 */
+#define GMU_REG(w)              (4u * (w) - 0x68000u)
+#define GMU_CM3_ITCM            GMU_REG(0x1b400u)
+#define GMU_CM3_SYSRESET        GMU_REG(0x1f800u)       /* 1: the Cortex-M3 held in reset */
+#define GMU_CM3_BOOT_CONFIG     GMU_REG(0x1f801u)
+#define GMU_CM3_FW_BUSY         GMU_REG(0x1f81au)
+#define GMU_CM3_FW_INIT_RESULT  GMU_REG(0x1f81cu)
+#define GMU_AO_COUNTER_L        GMU_REG(0x1f888u)
+#define GMU_AO_COUNTER_H        GMU_REG(0x1f889u)
+#define GMU_RPMH_POWER_STATE    GMU_REG(0x1f8ecu)
+#define GMU_HFI_CTRL_STATUS     GMU_REG(0x1f980u)
+#define GMU_GENERAL_0           GMU_REG(0x1f9c5u)
+#define GMU_AO_CX_BUSY_STATUS   GMU_REG(0x23b0cu)
+#define GMU_AO_AHB_FENCE_CTRL   GMU_REG(0x23b10u)
 #define GDSC_SW_COLLAPSE        (1u << 0)       /* GDSCR bit 0: collapse asked */
 #define GDSC_HW_CONTROL         (1u << 1)       /* GDSCR bit 1: under hardware control */
 
@@ -422,6 +443,47 @@ adreno7_step_cx_awake(void)
 	return true;
 }
 
+/* ---- step 5 ------------------------------------------------------------------------------------- */
+
+static bool
+adreno7_step_gmu(void)
+{
+	uint32_t cxo, cx_gmu, reset, lo1, lo2;
+
+	if (!adreno7_map(&gpucc) || !adreno7_cx_on() || !adreno7_map(&gmu)) {
+		printf("adreno7: 5: CX is off or the GMU cannot be mapped: steps 3 and 4 first\n");
+		return false;
+	}
+	cxo = *(volatile uint32_t *)(gpucc.base + GPUCC_CXO_CBCR);
+	cx_gmu = *(volatile uint32_t *)(gpucc.base + GPUCC_CX_GMU_CBCR);
+	if ((cxo & CBCR_OFF) || (cx_gmu & CBCR_OFF)) {
+		printf("adreno7: 5: CX's clocks are not both running (cxo %#x, cx_gmu %#x): stopping before the GMU\n", cxo, cx_gmu);
+		return false;
+	}
+	reset = adreno7_get(&gmu, "cm3 sysreset", GMU_CM3_SYSRESET);
+	if (reset == UINT32_MAX) {
+		printf("adreno7: 5: the GMU does not answer (all ones)\n");
+		return false;
+	}
+	adreno7_get(&gmu, "cm3 boot config", GMU_CM3_BOOT_CONFIG);
+	adreno7_get(&gmu, "cm3 fw busy", GMU_CM3_FW_BUSY);
+	adreno7_get(&gmu, "cm3 fw init result", GMU_CM3_FW_INIT_RESULT);
+	adreno7_get(&gmu, "hfi ctrl status", GMU_HFI_CTRL_STATUS);
+	adreno7_get(&gmu, "rpmh power state", GMU_RPMH_POWER_STATE);
+	adreno7_get(&gmu, "general 0", GMU_GENERAL_0);
+	adreno7_get(&gmu, "ao cx busy status", GMU_AO_CX_BUSY_STATUS);
+	adreno7_get(&gmu, "ao ahb fence ctrl", GMU_AO_AHB_FENCE_CTRL);
+	lo1 = adreno7_get(&gmu, "always-on counter low", GMU_AO_COUNTER_L);
+	adreno7_sleep_ms(1);
+	lo2 = adreno7_get(&gmu, "always-on counter low, 1 ms later", GMU_AO_COUNTER_L);
+	adreno7_get(&gmu, "always-on counter high", GMU_AO_COUNTER_H);
+	adreno7_get(&gmu, "itcm word 0", GMU_CM3_ITCM);
+	adreno7_get(&gmu, "itcm word 1", GMU_CM3_ITCM + 4u);
+	printf("adreno7: 5: the GMU answers; its processor is %s; the always-on counter %s (+%u in 1 ms, 19.2 MHz: about 19200)\n",
+	    (reset & 1u) ? "held in reset (no firmware yet)" : "out of reset", lo2 != lo1 ? "counts" : "stands still", lo2 - lo1);
+	return true;
+}
+
 /* At the end of the sequence: CX back as it was found, unless adreno7_keep=1. */
 static void
 adreno7_cx_restore(void)
@@ -445,7 +507,8 @@ adreno7_cx_restore(void)
 void
 adreno7_init(void)
 {
-	static bool (*const each[ADRENO7_STEPS])(void) = { adreno7_step_outside, adreno7_step_gpucc, adreno7_step_cx_power, adreno7_step_cx_awake };
+	static bool (*const each[ADRENO7_STEPS])(void) = { adreno7_step_outside, adreno7_step_gpucc, adreno7_step_cx_power, adreno7_step_cx_awake,
+	    adreno7_step_gmu };
 	uint32_t asked = 0;
 
 	if (!annibale_platform_is_waffle() || !PE_parse_boot_argn("adreno7", &asked, sizeof(asked)) || asked == 0) {
