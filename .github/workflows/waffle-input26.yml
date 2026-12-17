@@ -1,0 +1,59 @@
+name: waffle-input26
+
+# input26-service of the K90 userland (hackios-xnu-userland, pinned below), with the waffle changes in
+# tools/waffle/userland/*.patch applied: the alert slider sets iOS's silent mode. Built and signed the
+# way the userland's compile_targets.py does it (arm64e, Apple clang, the runner's iPhoneOS SDK). Only
+# the userland's own source goes in; nothing from iOS.
+
+on:
+  push:
+    branches: [waffle-gate]
+    paths: ['tools/waffle/userland/**', '.github/workflows/waffle-input26.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  USERLAND_REPO: https://github.com/iola1999/hackios-xnu-userland.git
+  USERLAND_COMMIT: 3b33f37545ece83102a58a774d26643a8dde10ba   # k90-port, as in the K90 v0.3.3 release
+
+jobs:
+  input26:
+    runs-on: macos-26-intel
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: K90 userland and the waffle patches
+        run: |
+          git init -q userland
+          git -C userland fetch -q --depth 1 "$USERLAND_REPO" "$USERLAND_COMMIT"
+          git -C userland checkout -q FETCH_HEAD
+          for p in tools/waffle/userland/*.patch; do
+            echo "applying $p"
+            git -C userland apply --verbose "$PWD/$p"
+          done
+          git -C userland diff --stat
+
+      - name: input26-service
+        working-directory: userland/userland
+        run: |
+          set -x
+          xcrun -sdk iphoneos clang --version
+          xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 \
+            -Isrc/boot -Isrc/inject -Isrc/gfx -Isrc/services -Isrc/apps -Isrc/tests \
+            -Os -Wall -Wextra -Werror -framework CoreFoundation -framework IOKit \
+            src/services/input26_service.c -o input26-service
+          codesign --force --sign - --entitlements src/services/input26_service.entitlements input26-service
+          codesign --verify --strict input26-service
+          codesign -d --entitlements :- input26-service
+          otool -hv input26-service
+          otool -L input26-service
+          mkdir -p ../../out && cp input26-service ../../out/
+          shasum -a 256 ../../out/input26-service | tee ../../out/input26-service.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: waffle-input26-${{ github.sha }}
+          path: out/

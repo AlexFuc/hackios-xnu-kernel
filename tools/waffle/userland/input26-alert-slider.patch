@@ -1,0 +1,242 @@
+diff --git a/userland/src/services/annibale_input.h b/userland/src/services/annibale_input.h
+index 84dbafe..c03d85b 100644
+--- a/userland/src/services/annibale_input.h
++++ b/userland/src/services/annibale_input.h
+@@ -27,6 +27,7 @@
+ #define ANNIBALE_BUTTON_VOLUME_UP 2
+ #define ANNIBALE_BUTTON_VOLUME_DOWN 3
+ #define ANNIBALE_BUTTON_HOME     4
++#define ANNIBALE_BUTTON_ALERT_SLIDER 5  /* waffle: the alert slider; DOWN only, x its place (1 top silent, 2 middle vibrate, 3 bottom ring) */
+ 
+ struct annibale_touch {
+ 	uint64_t time;                  /* mach_absolute_time() when the sample was posted */
+diff --git a/userland/src/services/input26_service.c b/userland/src/services/input26_service.c
+index b92dec8..c788926 100644
+--- a/userland/src/services/input26_service.c
++++ b/userland/src/services/input26_service.c
+@@ -1,6 +1,8 @@
+ /* iOS 26 input service. launchd owns restart after HID reset or transport failure.
+  * Run one instance per system: /dev/annibale-touch has one shared input queue. */
+ #include <CoreFoundation/CoreFoundation.h>
++#include <dlfcn.h>
++#include <notify.h>
+ #include <dispatch/dispatch.h>
+ #include <errno.h>
+ #include <fcntl.h>
+@@ -567,6 +569,187 @@ send_touch(IOHIDServiceClientRef screen, const struct annibale_touch *t, uint64_
+     if (!dispatched) _exit(1);
+ }
+ 
++/*
++ * waffle alert slider. The kernel posts ANNIBALE_BUTTON_ALERT_SLIDER with x = the slider's place
++ * (1 top: silent, no haptics; 2 middle: silent with haptics; 3 bottom: ring) and keeps the same in
++ * kern.annibale.tri_state. iPhone18,3 has no ringer switch, so iOS's silent mode is set the way the
++ * Action button sets it: -[AVSystemController setSilentMode:untilTime:reason:clientType:]
++ * (entitlement com.apple.private.mediaexperience.setsilentmode.allow). Only a change of the slider is
++ * given to iOS, so a choice made in Control Center stands until the slider moves. Everything here runs
++ * on its own queue: a slow or missing media server never holds up touches, and every message is first
++ * checked with respondsToSelector:, since an exception here would end the touch service.
++ */
++static dispatch_queue_t ringer_queue;
++static int ringer_applied;              /* the slider place last given to iOS; 0 none yet */
++static int ringer_pending;              /* the place being tried, and how many times */
++static unsigned ringer_tries;
++static unsigned ringer_client_type;
++static void *(*rg_get_class)(const char *);
++static void *(*rg_sel)(const char *);
++static void *rg_send;                   /* objc_msgSend */
++static void *(*rg_pool_push)(void);
++static void (*rg_pool_pop)(void *);
++static void *rg_controller;
++
++static bool
++rg_responds(void *object, const char *name)
++{
++	return ((bool (*)(void *, void *, void *))rg_send)(object, rg_sel("respondsToSelector:"), rg_sel(name));
++}
++
++static bool
++ringer_load(void)
++{
++	static unsigned said;
++	void *cls;
++
++	if (rg_controller) {
++		return true;
++	}
++	if (!rg_send) {
++		dlopen("/usr/lib/libobjc.A.dylib", RTLD_NOW);
++		rg_get_class = (void *(*)(const char *))dlsym(RTLD_DEFAULT, "objc_getClass");
++		rg_sel = (void *(*)(const char *))dlsym(RTLD_DEFAULT, "sel_registerName");
++		rg_pool_push = (void *(*)(void))dlsym(RTLD_DEFAULT, "objc_autoreleasePoolPush");
++		rg_pool_pop = (void (*)(void *))dlsym(RTLD_DEFAULT, "objc_autoreleasePoolPop");
++		rg_send = dlsym(RTLD_DEFAULT, "objc_msgSend");
++		if (!rg_get_class || !rg_sel || !rg_pool_push || !rg_pool_pop || !rg_send) {
++			rg_send = NULL;
++			if (said++ < 2) say("input26: alert slider: no Objective-C runtime\n");
++			return false;
++		}
++	}
++	dlopen("/System/Library/PrivateFrameworks/MediaExperience.framework/MediaExperience", RTLD_NOW);
++	cls = rg_get_class("AVSystemController");
++	if (!cls) {
++		dlopen("/System/Library/PrivateFrameworks/Celestial.framework/Celestial", RTLD_NOW);
++		cls = rg_get_class("AVSystemController");
++	}
++	if (!cls || !rg_responds(cls, "sharedAVSystemController")) {
++		if (said++ < 2) say("input26: alert slider: no AVSystemController\n");
++		return false;
++	}
++	rg_controller = ((void *(*)(void *, void *))rg_send)(cls, rg_sel("sharedAVSystemController"));
++	if (!rg_controller || !rg_responds(rg_controller, "setSilentMode:untilTime:reason:clientType:") ||
++	    !rg_responds(rg_controller, "getSilentMode")) {
++		if (said++ < 2) say("input26: alert slider: AVSystemController %p lacks the silent mode calls\n", rg_controller);
++		rg_controller = NULL;
++		return false;
++	}
++	return true;
++}
++
++static bool
++ringer_get(void)
++{
++	return ((bool (*)(void *, void *))rg_send)(rg_controller, rg_sel("getSilentMode"));
++}
++
++static bool
++ringer_set(bool silent, unsigned client_type)
++{
++	return ((bool (*)(void *, void *, bool, void *, CFStringRef, unsigned))rg_send)(rg_controller,
++	    rg_sel("setSilentMode:untilTime:reason:clientType:"), silent, NULL, CFSTR("Alert slider"), client_type);
++}
++
++/* haptics while silent: SpringBoard's own setting, mobile's preferences */
++static void
++ringer_haptics(bool on)
++{
++	CFPreferencesSetValue(CFSTR("silent-vibrate"), on ? kCFBooleanTrue : kCFBooleanFalse, CFSTR("com.apple.springboard"),
++	    CFSTR("mobile"), kCFPreferencesAnyHost);
++	CFPreferencesSynchronize(CFSTR("com.apple.springboard"), CFSTR("mobile"), kCFPreferencesAnyHost);
++	notify_post("com.apple.springboard.silent-vibrate.changed");
++}
++
++static void
++ringer_apply(int position)
++{
++	bool silent, ok = false, now = false;
++	unsigned type = ringer_client_type;
++	void *pool;
++
++	if (position < 1 || position > 3 || position == ringer_applied) {
++		return;
++	}
++	if (position != ringer_pending) {
++		ringer_pending = position;
++		ringer_tries = 0;
++	}
++	if (ringer_tries++ >= 10) {
++		return;                 /* given up on this place; the next move of the slider tries again */
++	}
++	if (!ringer_load()) {
++		return;
++	}
++	pool = rg_pool_push();
++	silent = position != 3;
++	if (silent) {
++		ringer_haptics(position == 2);
++	}
++	/* the client type's names are not known here: keep the first that iOS takes */
++	for (unsigned i = 0; i < 9; i++) {
++		type = i == 0 ? ringer_client_type : i - 1;
++		if (i > 0 && type == ringer_client_type) {
++			continue;
++		}
++		ok = ringer_set(silent, type);
++		now = ringer_get();
++		if (ok && now == silent) {
++			ringer_client_type = type;
++			break;
++		}
++	}
++	rg_pool_pop(pool);
++	say("input26: alert slider %d: silent mode %s; set %d, now %d, client type %u, try %u\n", position,
++	    silent ? (position == 2 ? "on, haptics on" : "on, haptics off") : "off", ok, now, type, ringer_tries);
++	if (ok && now == silent) {
++		ringer_applied = position;
++	}
++}
++
++static int
++ringer_position(void)
++{
++	int value = 0;
++	size_t size = sizeof(value);
++
++	return sysctlbyname("kern.annibale.tri_state", &value, &size, NULL, 0) == 0 ? value : 0;
++}
++
++static void
++ringer_post(int position)
++{
++	if (ringer_queue) {
++		dispatch_async(ringer_queue, ^{ ringer_apply(position); });
++	}
++}
++
++/* the kernel's first report comes before this service listens, and the media server starts late:
++ * look at the slider every 2 s from 20 s on, which also retries a place iOS did not yet take */
++static void
++start_ringer(void)
++{
++	dispatch_source_t timer;
++
++	if (ringer_position() == 0) {
++		return;                 /* no slider here, or not read yet: the button events still come */
++	}
++	ringer_queue = dispatch_queue_create("annibale.input.ringer", DISPATCH_QUEUE_SERIAL);
++	if (!ringer_queue) {
++		return;
++	}
++	timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, ringer_queue);
++	if (!timer) {
++		return;
++	}
++	dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC), 2 * NSEC_PER_SEC,
++	    NSEC_PER_SEC / 2);
++	dispatch_source_set_event_handler(timer, ^{ ringer_apply(ringer_position()); });
++	dispatch_resume(timer);
++	say("input26: alert slider at %d; iOS silent mode follows it\n", ringer_position());
++}
++
+ static void
+ send_button(IOHIDServiceClientRef buttons, const struct annibale_touch *t)
+ {
+@@ -575,6 +758,10 @@ send_button(IOHIDServiceClientRef buttons, const struct annibale_touch *t)
+ 	    HID_USAGE_VOLUME_DOWN : 0;
+ 	IOHIDEventRef event;
+ 
++	if (t->finger == ANNIBALE_BUTTON_ALERT_SLIDER && t->type == ANNIBALE_BUTTON_DOWN) {
++		ringer_post((int)t->x);
++		return;
++	}
+ 	if (usage == 0) {
+ 		return;
+ 	}
+@@ -788,6 +975,7 @@ input_run(void)
+     prox_service = make_service_ext(client, "Annibale proximity sensor", HID_PAGE_APPLE_VENDOR, HID_USAGE_APPLE_PROXIMITY, false, false);
+     start_sensors_poller(sensor_queue, client, prox_service);
+     say("input26: services registered (prox=%p, ALS pending a real source); reading %s\n", (void *)prox_service, ANNIBALE_TOUCH_DEVICE);
++    start_ringer();
+     device = open(ANNIBALE_TOUCH_DEVICE, O_RDONLY);
+     if (device < 0) {
+         say("input26: %s: %s\n", ANNIBALE_TOUCH_DEVICE, strerror(errno));
+diff --git a/userland/src/services/input26_service.entitlements b/userland/src/services/input26_service.entitlements
+index 663d22e..12b03b5 100644
+--- a/userland/src/services/input26_service.entitlements
++++ b/userland/src/services/input26_service.entitlements
+@@ -2,4 +2,5 @@
+ <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+ <plist version="1.0"><dict>
+ <key>com.apple.private.hid.client.event-dispatch</key><true/>
++<key>com.apple.private.mediaexperience.setsilentmode.allow</key><true/>
+ </dict></plist>
