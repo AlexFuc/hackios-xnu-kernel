@@ -46,6 +46,7 @@ struct mhi_pcie_board {
 	uint32_t cbcr_cfg_ahb, cbcr_slv_axi, cbcr_mstr_axi, cbcr_aux, cbcr_slv_q2a, cbcr_pipe, cbcr_rchng, cbcr_cnoc;
 	uint32_t rcg_aux, rcg_rchng, pipe_mux;
 	uint64_t tcsr_clkref;                   /* the TCSR word whose bit 0 is PCIE_0_CLKREF_EN */
+	uint32_t gdsc_phy_vote;                 /* pcie_0_phy_gdsc's collapse bit at GCC 0x5214c: SM8750 2, SM8650 3 */
 	bool rscc_vote;                         /* gcc_pcie_rscc_{cfg_ahb,xo} at 0x52010 bits 20, 21 (SM8750 only) */
 	bool cesta_clkreq;                      /* PARF 0x2c48, the vendor's CESTA_CLKREQ_SEL (SM8750 only) */
 	const struct mhi_pcie_supply *supplies;

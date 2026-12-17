@@ -317,7 +317,7 @@ static const struct mhi_pcie_board board_k90 = {
 	.cbcr_cfg_ahb = 0x6b040, .cbcr_slv_axi = 0x6b020, .cbcr_mstr_axi = 0x6b030, .cbcr_aux = 0x6b044,
 	.cbcr_slv_q2a = 0x6b01c, .cbcr_pipe = 0x6b054, .cbcr_rchng = 0x6b064, .cbcr_cnoc = 0x10058,
 	.rcg_aux = 0x6b084, .rcg_rchng = 0x6b068, .pipe_mux = 0x6b080,
-	.tcsr_clkref = 0x0f204008, .rscc_vote = true, .cesta_clkreq = true,
+	.tcsr_clkref = 0x0f204008, .gdsc_phy_vote = 2, .rscc_vote = true, .cesta_clkreq = true,
 	.supplies = supplies_k90, .nsupplies = COUNT(supplies_k90),
 	.pdc = pdc_k90, .npdc = COUNT(pdc_k90),
 	.phy_seq = pcie0_phy_sequence, .nphy_seq = COUNT(pcie0_phy_sequence),
@@ -337,7 +337,7 @@ static const struct mhi_pcie_board board_waffle = {
 	.cbcr_cfg_ahb = 0x6b038, .cbcr_slv_axi = 0x6b020, .cbcr_mstr_axi = 0x6b02c, .cbcr_aux = 0x6b03c,
 	.cbcr_slv_q2a = 0x6b01c, .cbcr_pipe = 0x6b048, .cbcr_rchng = 0x6b054, .cbcr_cnoc = 0x10058,
 	.rcg_aux = 0x6b074, .rcg_rchng = 0x6b058, .pipe_mux = 0x6b070,
-	.tcsr_clkref = 0x01ff1100, .rscc_vote = false, .cesta_clkreq = false,
+	.tcsr_clkref = 0x01ff1100, .gdsc_phy_vote = 3, .rscc_vote = false, .cesta_clkreq = false,
 	.supplies = supplies_waffle, .nsupplies = COUNT(supplies_waffle),
 	.pdc = pdc_waffle, .npdc = COUNT(pdc_waffle),
 	.phy_seq = pcie0_phy_sequence_waffle, .nphy_seq = COUNT(pcie0_phy_sequence_waffle),
@@ -424,8 +424,13 @@ aop_pdc(void)
 		(void)rd(aoss + box);
 		aop_ring();
 		if (!poll(aoss + box, ~0u, 0, 100, 1000000, "AOP's taking of a message")) {
-			wr(aoss + box, 0);
-			break;
+			/* (R7, OnePlus 12: the sixth of ten stayed untaken) once more with the doorbell, then the next one */
+			aop_ring();
+			if (!poll(aoss + box, ~0u, 0, 100, 1000000, "AOP's taking of a message, rung again")) {
+				printf("pcie: power: AOP left \"%s\" untaken; going on with the next\n", B->pdc[m]);
+				wr(aoss + box, 0);
+				continue;
+			}
 		}
 		taken++;
 	}
@@ -566,7 +571,7 @@ pmic_gpio(const struct pmic_gpio *pin, bool set)
 #define GCC_RSCC_VOTE           0x52010             /* bits 20, 21: pcie_rscc cfg_ahb and xo */
 #define GCC_BRANCH_VOTE         0x52008             /* bits 0-6: pcie_0 slv_axi, mstr_axi, cfg_ahb, aux, pipe, slv_q2a, cnoc_pcie_sf */
 #define GCC_BRANCH_VOTE2        0x52000             /* bits 12, 19, 22: aggre_noc_pcie, ddrss_pcie_sf_qtb, pcie_0_phy_rchng */
-#define GCC_COLLAPSE_VOTE       0x5214c             /* bit 0 pcie_0_gdsc, bit 2 pcie_0_phy_gdsc: 1 collapses */
+#define GCC_COLLAPSE_VOTE       0x5214c             /* bit 0 pcie_0_gdsc, B->gdsc_phy_vote pcie_0_phy_gdsc: 1 collapses */
 #define GCC_GDSC_CORE           0x6b004
 #define GCC_GDSC_PHY            0x6c000
 #define GDSC_SW_COLLAPSE        (1u << 0)
@@ -580,6 +585,7 @@ pmic_gpio(const struct pmic_gpio *pin, bool set)
 #define RCG_ROOT_EN             (1u << 1)
 #define RCG_ROOT_OFF            (1u << 31)
 #define CBCR_CLK_OFF            (1u << 31)
+#define CBCR_HW_CTL             (1u << 1)
 #define TCSR_CLKREF_PHYS        (B->tcsr_clkref & ~0xfffULL)   /* TCSR_PCIE_0_CLKREF_EN, bit 0 */
 #define TCSR_CLKREF_EN          (B->tcsr_clkref & 0xfffULL)
 
@@ -625,7 +631,7 @@ clocks_on(void)
 		wr(g + GCC_RSCC_VOTE, rd(g + GCC_RSCC_VOTE) | (1u << 20) | (1u << 21));
 	}
 	if (!gdsc_on(GCC_GDSC_CORE, 1u << 0, "root complex 0's power domain") ||
-	    !gdsc_on(GCC_GDSC_PHY, 1u << 2, "the PHY's power domain")) {
+	    !gdsc_on(GCC_GDSC_PHY, 1u << B->gdsc_phy_vote, "the PHY's power domain")) {
 		return false;
 	}
 	if (!rcg_set(GCC_AUX_RCG, 0x001, "aux at 19.2 MHz (crystal, /1)") ||
@@ -637,6 +643,16 @@ clocks_on(void)
 	wr(g + GCC_BRANCH_VOTE, rd(g + GCC_BRANCH_VOTE) | 0x6f);
 	wr(g + GCC_BRANCH_VOTE2, rd(g + GCC_BRANCH_VOTE2) | (1u << 12) | (1u << 19) | (1u << 22));
 	for (unsigned i = 0; i < sizeof(branches) / sizeof(branches[0]); i++) {
+		/*
+		 * A branch under hardware clock gating (CBCR bit 1, HW_CTL) reads off whenever its bus is idle:
+		 * Linux's clk_branch_check_halt() does not wait on one (clk_branch_in_hwcg_mode). The OnePlus 12's
+		 * cnoc_pcie_sf_axi (0x10058) is one (R7: 0x80000002); the K90's was not.
+		 */
+		if (rd(g + branches[i]) & CBCR_HW_CTL) {
+			printf("pcie: power: the branch at GCC %#x is under hardware gating (%#x): not waited for\n",
+			    branches[i], rd(g + branches[i]));
+			continue;
+		}
 		if (!poll(g + branches[i], CBCR_CLK_OFF, 0, 10, 1000, "a PCIe clock branch starting")) {
 			printf("pcie: power: the branch at GCC %#x stays off\n", branches[i]);
 			return false;
