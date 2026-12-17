@@ -32,7 +32,8 @@
 #define ADSP_SMMU_CBAR_S1_BYPASS     0x10000u
 #define ADSP_SMMU_CBA2R_VA64         1u
 
-#define ADSP_HANDOFF_SMR_SID         0x0800u
+/* the boot firmware's handed-off stream: K90 <0x800 0x2>; OnePlus 12 (msm-arm-smmu-pineapple.dtsi) <0x1c00 0x2> */
+#define ADSP_HANDOFF_SMR_SID         (annibale_platform_is_waffle() ? 0x1c00u : 0x0800u)
 #define ADSP_HANDOFF_SMR_MASK        0x0002u
 
 #define ADSP_FASTRPC_COMPUTE_SID     4u

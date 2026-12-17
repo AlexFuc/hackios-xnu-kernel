@@ -109,9 +109,21 @@
  * vmax-mv 0x960, wf-vmax-mv 0xe10, fifo-vmax-mv 0x1edc as the streamed ceiling, brake-mode 0 (open loop).
  */
 #define HAP_WAFFLE              annibale_platform_is_waffle()
-#define VIB_CAL_F0_DECIDHZ      (HAP_WAFFLE ? 1300u : 1737u)    /* K90 persist calibration vib_cal_f0 = 173.7 Hz */
+/*
+ * haptic_period_us=N: the motor's own calibrated period, in place of the device tree's (0, the default:
+ * the device tree's). On the OnePlus 12 the factory measures it and ColorOS hands it back to its driver at
+ * every boot through /sys/class/qcom-haptics/lra_cal_cl_t_lra_us (qcom,cal-data-restore), which the vendor
+ * then drives open loop at (haptics_config_openloop_lra_period); nothing here can read where ColorOS keeps
+ * it, so it is given by hand. Taken only within CAL_PERIOD_PCT of the device tree's (the vendor's
+ * CL_TLRA_ERROR_RANGE_PCT), and f0 is then 1 / that period.
+ */
+static uint32_t hap_period_cal_us;
+#define CAL_PERIOD_PCT          20
+#define LRA_PERIOD_DT_US        (HAP_WAFFLE ? 7692u : 5714u)    /* the device tree's lra-period-us (K90 0x1652) */
+#define VIB_CAL_F0_DECIDHZ      (hap_period_cal_us != 0 ? 10000000u / hap_period_cal_us : \
+	                         HAP_WAFFLE ? 1300u : 1737u)    /* K90 persist calibration vib_cal_f0 = 173.7 Hz */
 #define VIB_CAL_Z_MOHM          8000                    /* K90 persist calibration vib_cal_z = 8000 mOhm */
-#define LRA_PERIOD_US           (HAP_WAFFLE ? 7692u : 5714u)    /* the device tree's lra-period-us (K90 0x1652) */
+#define LRA_PERIOD_US           (hap_period_cal_us != 0 ? hap_period_cal_us : LRA_PERIOD_DT_US)
 #define LRA_F0_MIN_HZ           (HAP_WAFFLE ? 120u : 160u)      /* K90 lra-f0-min 0xa0: the lowest f0 the vendor takes from calibration */
 #define DRIVE_MAX_US            (LRA_PERIOD_US * 3 / 2) /* the vendor's farthest drive off resonance (haptics_measure_realtime_lra_impedance) */
 #define VMAX_MV                 (HAP_WAFFLE ? 2400u : 1300u)    /* its vmax-mv: DIRECT_PLAY's (Android's constant effect) */
