@@ -429,12 +429,20 @@ find_peripherals(void)
 		    pbuf[0].found, pbuf[1].found, pbuf[2].found);
 		return false;
 	}
-	if (!pbuf[0].ours || !pbuf[1].ours || !pbuf[2].ours) {
+	/*
+	 * The OnePlus 12 (R9): the driver and pattern engine are the application processor's (system 0), the
+	 * boost converter another system's (3); there that system or the hardware (HW_CTRL: follow the play)
+	 * keeps the boost, and its writes here are skipped. The K90 needs all three.
+	 */
+	if (!pbuf[0].ours || !pbuf[1].ours || (!pbuf[2].ours && !HAP_WAFFLE)) {
 		say("haptic: peripherals not owned by APPS: driver=%d pattern=%d boost=%d\n",
 		    pbuf[0].ours, pbuf[1].ours, pbuf[2].ours);
 		return false;
 	}
-	if (pbuf[0].channel == 0 || pbuf[1].channel == 0 || pbuf[2].channel == 0) {
+	if (!pbuf[2].ours) {
+		say("haptic: the boost converter is another system's: left to it (and to the hardware)\n");
+	}
+	if (pbuf[0].channel == 0 || pbuf[1].channel == 0 || (pbuf[2].ours && pbuf[2].channel == 0)) {
 		say("haptic: failed to map write channels for haptics peripherals\n");
 		return false;
 	}
@@ -480,9 +488,12 @@ boost_enable(bool enable)
 {
 	uint8_t value = enable ? HAP_BOOST_EN : 0;
 
-	if (!pbuf[2].found || !pbuf[2].ours) {
+	if (!pbuf[2].found) {
 		say("haptic: boost converter peripheral not accessible\n");
 		return false;
+	}
+	if (!pbuf[2].ours) {
+		return true;                    /* another system's (find_peripherals()): nothing to write */
 	}
 	if (!hap_put(HAP_BOOST, HAP_BOOST_EN_CTL, value, false)) {
 		say("haptic: failed to %s boost converter\n", enable ? "enable" : "disable");
