@@ -544,6 +544,16 @@ discard_startup_rx(void)
 		used = have;
 	}
 	if (have != 0) {
+		annibale_bt_hex("before ROM command", rx, have < 32 ? have : 32);
+		/*
+		 * R10 (OnePlus 12): 185 bytes there, starting with an event header whose length was more than
+		 * what followed, all kept -- and the thread said nothing again. A startup event split by the
+		 * FIFO is a few bytes; anything longer left over is what an earlier session left in the
+		 * controller, and goes.
+		 */
+		if (have - used > 32) {
+			used = have;
+		}
 		bt_say("bt: before ROM command: %u bytes buffered, %u retained for event reassembly\n", have, have - used);
 		annibale_bt_uart_take(used);
 	}
@@ -681,8 +691,18 @@ bring_up(uint32_t steps)
 static void
 bt_thread(void *parameter, __unused wait_result_t result)
 {
-	uint32_t steps = (uint32_t)(uintptr_t)parameter;
+	uint32_t steps = (uint32_t)(uintptr_t)parameter, delay_ms = 3000;
 
+	/*
+	 * bt_delay_ms=N (3000 by default): the Bluetooth half waits while the Wi-Fi half of the same chip has its
+	 * firmware loaded and booted (about a second from the survey's end). R10 had both at it at once, and
+	 * both threads stopped in the middle; R9, the same order, did not.
+	 */
+	(void)PE_parse_boot_argn("bt_delay_ms", &delay_ms, sizeof(delay_ms));
+	if (delay_ms != 0) {
+		bt_say("bt: waiting %u ms for the Wi-Fi half to come up first\n", delay_ms);
+		ms(delay_ms);
+	}
 	bring_up(steps);
 	if (steps >= 4) {
 		annibale_bt_ios_ended();
