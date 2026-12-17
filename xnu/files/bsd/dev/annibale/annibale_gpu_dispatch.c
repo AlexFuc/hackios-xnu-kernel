@@ -77,7 +77,7 @@ annibale_gpu_parameter(uint32_t which, uint64_t *value)
 	/* waffle: gen7_9_1 (adreno-gpulist.h): chip id 0x43051401 from the live DT, 3 MiB GMEM at
 	 * ALIGN(3 MiB, 16 MiB) as adreno8_gpu.c's gen7 start programs it, highest bank bit 16. */
 	case 0x01: *value = A8G7(830, 750); break;      /* GPU_ID */
-	case 0x02: *value = A8G7(0xc00000, 0x300000); break; /* GMEM_SIZE: vendor gen8_0_1 / gen7_9_1 */
+	case 0x02: *value = A8G7(0xc00000, annibale_platform_is_waffle() ? adreno8_gpu7_gmem : 0x300000); break; /* GMEM_SIZE: vendor gen8_0_1 / gen7_9_1; gpu_gmem= on the A750 */
 	case 0x03: *value = A8G7(0x44050001, 0x43051401); break; /* CHIP_ID: running Android DT */
 	case 0x04: *value = adreno8_gx_hz[adreno8_gx_count - 1]; break; /* MAX_FREQ: the fastest speed of the table */
 	case 0x06: *value = A8G7(0x04000000, 0x01000000); break; /* GMEM_BASE: GPU setup */

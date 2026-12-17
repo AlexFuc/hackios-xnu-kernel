@@ -93,7 +93,29 @@ enum {
 #define MINISURF_TABLE_SIZE     16384
 #define MINISURF_MAX_DIMENSION  16384
 #define MINISURF_MAX_ALLOC      (512u << 20)
-#define MINISURF_ROW_ALIGN      64
+/*
+ * Rows of a surface begin on 64 bytes, and userland is told so (IOSurfaceAlignProperty). Boot-arg
+ * surf_rowalign=128..4096 (a power of two) pads rows further: for the A750, whose 1206-pixel display
+ * rows (4824 bytes, 4864 padded) are not a whole number of its 96-pixel GMEM bins or 64-pixel tiles.
+ */
+static TUNABLE(uint32_t, gSurfaceRowAlign, "surf_rowalign", 64);
+
+static uint32_t
+minisurfRowAlign(void)
+{
+	static bool said;
+	uint32_t a = gSurfaceRowAlign;
+
+	if (a < 64 || a > 4096 || (a & (a - 1)) != 0) {
+		a = 64;
+	}
+	if (!said && a != 64) {
+		said = true;
+		IOLog("MiniIOSurface: surf_rowalign=%u: surface rows begin on %u bytes\n", a, a);
+	}
+	return a;
+}
+#define MINISURF_ROW_ALIGN      (minisurfRowAlign())
 
 #define FOURCC(a, b, c, d) ((uint32_t)(a) << 24 | (uint32_t)(b) << 16 | (uint32_t)(c) << 8 | (uint32_t)(d))
 

@@ -116,6 +116,7 @@ bool adreno8_direct_ring;                      /* cold-boot ordinary HFI/CP_INIT
 bool adreno8_gpu_stall;                        /* adreno8_gpu_stall=1 */
 bool adreno8_gpu_coherent;                     /* gpu_coherent=1 */
 uint32_t adreno8_gpu7_hbb = 16;               /* gpu_hbb=13..19: the A750's highest bank bit */
+uint32_t adreno8_gpu7_gmem = 0x300000;        /* gpu_gmem=: the GMEM size Mesa is told on the A750 (bins only) */
 bool adreno8_gpu_recover_enabled;              /* gpu_recover=1 */
 bool adreno8_tlb_by_address = true;            /* adreno8_tlbiva=0 invalidates the whole context instead */
 
@@ -452,6 +453,23 @@ adreno8_init(void)
 			printf("adreno8: gpu_hbb=%u: the A750's UBWC registers and HIGHEST_BANK_BIT use it\n", one);
 		} else {
 			printf("adreno8: gpu_hbb=%u is outside 13..19; 16 stays\n", one);
+		}
+	}
+	one = 0;
+	/*
+	 * gpu_gmem=BYTES: a smaller GMEM than the A750's 3 MiB for Mesa's bins (MSM_PARAM_GMEM_SIZE only;
+	 * the GPU's own GMEM range registers stay). Mesa's A750 keeps its top for the VPC attribute
+	 * buffer (has_gmem_vpc_attr_buf: 0xc000 a CCU, 6 CCUs = 0x48000), which a userland that predates
+	 * the A750 does not leave out: gpu_gmem=0x2b8000 leaves it, gpu_gmem=0x200000 more. Rounded down to 16 KiB.
+	 */
+	if (PE_parse_boot_argn("gpu_gmem", &one, sizeof(one))) {
+		uint32_t gmem = one & ~0x3fffu;
+
+		if (gmem >= 0x40000 && gmem <= 0x300000) {
+			adreno8_gpu7_gmem = gmem;
+			printf("adreno8: gpu_gmem=%#x: Mesa is told a GMEM of %u KiB on the A750\n", gmem, gmem >> 10);
+		} else {
+			printf("adreno8: gpu_gmem=%#x is outside 0x40000..0x300000; 3 MiB stays\n", one);
 		}
 	}
 	one = 0;
