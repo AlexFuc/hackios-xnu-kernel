@@ -604,6 +604,18 @@ annibale_buttons_init(void)
 	if (!PE_parse_boot_argn("buttons", &enabled, sizeof(enabled)) || enabled == 0) {
 		return;
 	}
+	/*
+	 * The OnePlus 12 (waffle) wires the two volume keys the other way round: its device tree gives
+	 * pon_hlos resin linux,code 0x73 (KEY_VOLUMEUP) and gpio_keys/vol_up (PM8550 GPIO6, label
+	 * "volume_up" notwithstanding) linux,code 0x72 (KEY_VOLUMEDOWN). The structures keep their
+	 * hardware (volume_down reads RESIN, volume_up the GPIO); what they report is swapped.
+	 */
+	if (annibale_platform_is_waffle()) {
+		volume_down.name = "volume up (RESIN)";
+		volume_down.record = ANNIBALE_BUTTON_VOLUME_UP;
+		volume_up.name = "volume down (GPIO6)";
+		volume_up.record = ANNIBALE_BUTTON_VOLUME_DOWN;
+	}
 	PE_parse_boot_argn("buttons_hv_steps", &steps, sizeof(steps));
 	if (steps == 0) {
 		return;
