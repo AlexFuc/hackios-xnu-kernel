@@ -109,13 +109,17 @@ static bool fw_load_mdt(const char *stem, uint32_t region_base, uint32_t region_
 	bzero(fw, sizeof(*fw));
 	snprintf(mdt_name, sizeof(mdt_name), "%s.mdt", stem);
 	fw->header = fw_read_file(mdt_name, &sz, &from_root);
-	if (fw->header == NULL) return false;
+	if (fw->header == NULL) {
+		say("%s: not found on the modem volume or the root\n", mdt_name);
+		return false;
+	}
 	fw->header_size = sz;
 	fw->from_root = from_root;
 
 	uint32_t count = sz >= 52 + 2 * 32 ? (uint32_t)(fw->header[44] | (fw->header[45] << 8)) : 0;
 	if (memcmp(fw->header, "\177ELF\1", 5) != 0 || count < 3 || count > MAX_SEGMENTS ||
 	    52 + 32 * count > sz || sz > PAGE_SIZE * 4) {
+		say("%s: not an MDT header this loader takes (%llu B, %u program headers)\n", mdt_name, sz, count);
 		fw_release(fw);
 		return false;
 	}
@@ -136,6 +140,8 @@ static bool fw_load_mdt(const char *stem, uint32_t region_base, uint32_t region_
 		if (seg.type != 1 || MDT_HASH(seg.flags) || seg.memory_size == 0) continue;
 		if (seg.paddr < base_paddr || seg.file_size > seg.memory_size ||
 		    (uint64_t)(seg.paddr - base_paddr) + seg.memory_size > region_size) {
+			say("%s: segment %u (paddr %#x, %#x B) does not fit the region %#x + %#x\n",
+			    mdt_name, i, seg.paddr, seg.memory_size, base_paddr, region_size);
 			fw_release(fw);
 			return false;
 		}
@@ -153,10 +159,12 @@ static bool fw_load_mdt(const char *stem, uint32_t region_base, uint32_t region_
 			fw->segment[fw->segments].from_root = broot;
 			if (fw->segment[fw->segments].file == NULL) {
 				if (!annibale_ufs_fat16_fw_read(bname, &bsz, NULL, 0) || bsz != seg.file_size) {
+					say("%s: missing, or %llu B where the header says %#x\n", bname, bsz, seg.file_size);
 					fw_release(fw);
 					return false;
 				}
 			} else if (bsz != seg.file_size) {
+				say("%s: %llu B where the header says %#x\n", bname, bsz, seg.file_size);
 				fw_release(fw);
 				return false;
 			}
@@ -201,6 +209,7 @@ static bool pas_stage_and_setup(const char *stem, uint32_t pas_id, uint32_t regi
 		const uint8_t *src = fw->segment[s].file;
 		if (src != NULL) {
 			if (!annibale_carveout_copy((uint64_t)region_base + at, src, fsz)) {
+				say("%s: copying segment %u to %#x failed\n", stem, s, region_base + at);
 				return false;
 			}
 		} else if (fsz != 0) {
@@ -215,6 +224,7 @@ static bool pas_stage_and_setup(const char *stem, uint32_t pas_id, uint32_t regi
 			    annibale_carveout_stream_write, &stream);
 			annibale_carveout_stream_close(&stream);
 			if (!ok || bsz != fsz) {
+				say("%s: streaming %s to %#x failed (%llu of %#x B)\n", stem, bname, region_base + at, bsz, fsz);
 				return false;
 			}
 		}

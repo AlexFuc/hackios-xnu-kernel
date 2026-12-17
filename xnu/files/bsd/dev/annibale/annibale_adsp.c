@@ -1209,14 +1209,19 @@ static void annibale_adsp_boot_thread(void *arg __unused, wait_result_t w __unus
 		if (try_boot != 0) {
 			/* Let Adreno 830 GPU finish TrustZone SCM zap authentication first so PAS SMC calls do not contend. */
 			extern bool adreno8_init_done;
-			for (unsigned wait = 0; wait < 120 && !adreno8_init_done; wait++) {
+			unsigned gpu_wait = 0, vol_wait = 0;
+			for (; gpu_wait < 120 && !adreno8_init_done; gpu_wait++) {
 				sleep_ms(100);
 			}
 			uint64_t probe_sz = 0;
-			for (unsigned wait = 0; wait < 50 &&
-			    !annibale_ufs_fat16_fw_read("adsp_dtb.mdt", &probe_sz, NULL, 0); wait++) {
+			bool on_volume = false;
+			for (; vol_wait < 50 &&
+			    !(on_volume = annibale_ufs_fat16_fw_read("adsp_dtb.mdt", &probe_sz, NULL, 0)); vol_wait++) {
 				sleep_ms(100);
 			}
+			say("boot: waited %u ms for the GPU (%s); adsp_dtb.mdt %s on the modem volume (%llu B) after %u ms more\n",
+			    gpu_wait * 100, adreno8_init_done ? "done" : "not done", on_volume ? "found" : "not found",
+			    probe_sz, vol_wait * 100);
 			struct fw_image dtb_fw = {0}, main_fw = {0};
 			if (fw_load_mdt("adsp_dtb", ADSP_DTB_MEMORY, ADSP_DTB_MEMORY_SIZE, &dtb_fw) &&
 			    fw_load_mdt("adsp", ADSP_MEMORY, ADSP_MEMORY_SIZE, &main_fw)) {
@@ -1228,8 +1233,11 @@ static void annibale_adsp_boot_thread(void *arg __unused, wait_result_t w __unus
 				    pas_stage_and_setup("adsp", PAS_ADSP, ADSP_MEMORY, ADSP_MEMORY_SIZE, &main_fw)) {
 					uint64_t r1 = 0;
 					(void)glink_init_queues(true);
-					(void)scm_pas_call(SCM_PAS_AUTH_AND_RESET, 1u, PAS_ADSP_DTB, 0, 0, &r1);
-					if (scm_pas_call(SCM_PAS_AUTH_AND_RESET, 1u, PAS_ADSP, 0, 0, &r1) == 0 && r1 == 0) {
+					int rc = scm_pas_call(SCM_PAS_AUTH_AND_RESET, 1u, PAS_ADSP_DTB, 0, 0, &r1);
+					say("boot: AUTH_AND_RESET(adsp_dtb) returned %d/%#llx\n", rc, r1);
+					rc = scm_pas_call(SCM_PAS_AUTH_AND_RESET, 1u, PAS_ADSP, 0, 0, &r1);
+					say("boot: AUTH_AND_RESET(adsp) returned %d/%#llx\n", rc, r1);
+					if (rc == 0 && r1 == 0) {
 						for (unsigned ms = 0; ms < 3000; ms += 20) {
 							if (check_smp2p_ready()) {
 								adsp_hw_up = true;
@@ -1238,8 +1246,15 @@ static void annibale_adsp_boot_thread(void *arg __unused, wait_result_t w __unus
 							}
 							sleep_ms(20);
 						}
+						if (!adsp_hw_up) {
+							say("boot: no SMP2P READY from the ADSP 3 s after AUTH_AND_RESET\n");
+						}
 					}
+				} else {
+					say("boot: PAS staging failed; the ADSP was not reset\n");
 				}
+			} else {
+				say("boot: the ADSP firmware did not load (see the lines above)\n");
 			}
 			fw_release(&dtb_fw);
 			fw_release(&main_fw);
