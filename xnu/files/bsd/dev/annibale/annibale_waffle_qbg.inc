@@ -107,6 +107,13 @@ qbg_chgr_dump(int32_t state)
 }
 
 /*
+ * open-circuit mV for 100, 90, ..., 0 %: a 4.48 V cell's shape, fitted to readings of ColorOS's own gauge
+ * (2026-12-17: 4072 mV here with ColorOS at 70 %, then 4175..4220 mV with it at 84 % while charging; run V1,
+ * 3783 mV open circuit with ColorOS at 33 % a minute before, where the first table said 21 %)
+ */
+static const uint16_t qbg_ocv[11] = { 4420, 4290, 4160, 4060, 3970, 3890, 3830, 3775, 3725, 3660, 3400 };
+
+/*
  * The figure iOS shows. The estimate follows the voltage, and the voltage sags under load while the current
  * that QBG gives is its last burst's (run V1: -10 mA with the processors at 2.9 GHz), so the estimate falls
  * when the screen is used and climbs back when it rests (the battery icon went 22, 19, 20). It is smoothed
