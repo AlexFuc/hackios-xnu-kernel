@@ -1,6 +1,6 @@
 name: waffle-input26
 
-# input26-service and libannibale-sbmetal-experiment.dylib of the K90 userland (hackios-xnu-userland, pinned below), with the waffle changes in
+# input26-service, libannibale-sbmetal-experiment.dylib and libannibale-statusbar.dylib of the K90 userland (hackios-xnu-userland, pinned below), with the waffle changes in
 # tools/waffle/userland/*.patch applied: the alert slider sets iOS's silent mode. Built and signed the
 # way the userland's compile_targets.py does it (arm64e, Apple clang, the runner's iPhoneOS SDK). Only
 # the userland's own source goes in; nothing from iOS.
@@ -74,6 +74,26 @@ jobs:
           strings libannibale-sbmetal-experiment.dylib | grep -n "FD750\|waffle_island" | head
           mkdir -p ../../out && cp libannibale-sbmetal-experiment.dylib ../../out/
           shasum -a 256 ../../out/libannibale-sbmetal-experiment.dylib | tee ../../out/libannibale-sbmetal-experiment.dylib.sha256
+
+      - name: libannibale-statusbar.dylib
+        working-directory: userland/userland
+        run: |
+          set -x
+          # the K90 release's library (src/inject/statusbar26.m: UIKit, Foundation, CoreGraphics) plus
+          # src/waffle_statusbar.m: the time and the battery centred on the island of island_top/island_h
+          cp ../../tools/waffle/userland/src/waffle_statusbar.m src/inject/
+          xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 \
+            -Isrc/boot -Isrc/inject -Isrc/gfx -Isrc/services -Isrc/apps -Isrc/tests \
+            -dynamiclib -install_name /annibale/lib/libannibale-statusbar.dylib \
+            -Os -fobjc-arc -Wall -Wextra -Werror \
+            -framework Foundation -framework UIKit -framework CoreGraphics -lobjc \
+            src/inject/statusbar26.m src/inject/waffle_statusbar.m -o libannibale-statusbar.dylib
+          codesign --force --sign - libannibale-statusbar.dylib
+          codesign --verify --strict libannibale-statusbar.dylib
+          otool -L libannibale-statusbar.dylib
+          strings libannibale-statusbar.dylib | grep -n "statusbar26\|waffle_statusbar" | head
+          cp libannibale-statusbar.dylib ../../out/
+          shasum -a 256 ../../out/libannibale-statusbar.dylib | tee ../../out/libannibale-statusbar.dylib.sha256
 
       - uses: actions/upload-artifact@v4
         with:
