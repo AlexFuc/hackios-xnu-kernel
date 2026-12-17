@@ -76,11 +76,35 @@ qbg_dump(struct peripheral *p)
 static struct peripheral qbg_main = { .name = "the PM8550B's QBG", .ppid = 0x74f, .function = QBG_FUNCTION };
 
 /*
- * open-circuit mV for 100, 90, ..., 0 %: a 4.48 V cell's shape, fitted to readings of ColorOS's own gauge
- * (2026-12-17: 4072 mV here with ColorOS at 70 %, then 4175..4220 mV with it at 84 % while charging; run V1,
- * 3783 mV open circuit with ColorOS at 33 % a minute before, where the first table said 21 %)
+ * The charger's state, as annibale_battery.c reads the K90's: run 20's survey found the PM8550B's charger
+ * blocks at 0x725..0x72c (type 0x02, subtypes 0xa8..0xaf), 0x726 subtype 0xa9 as the K90's CHGR. Bits 2:0
+ * of its BATTERY_CHARGER_STATUS_1 (0x06), smb5-reg.h's names: 0 inhibit, 1 trickle, 2 precharge,
+ * 3 full-on, 4 taper, 5 terminate, 6 pause, 7 disable (the K90's DSP: 7 with no supply, 3/4/5 on a
+ * computer). With the phone on a computer's port ColorOS said "USB powered" while the QBG read 0 mA, so
+ * the current alone cannot tell (iOS showed no charger). The first reads and every change of the state
+ * are logged with the status registers of all eight blocks, to check the layout on the phone.
  */
-static const uint16_t qbg_ocv[11] = { 4420, 4290, 4160, 4060, 3970, 3890, 3830, 3775, 3725, 3660, 3400 };
+static struct peripheral qbg_chgr = { .name = "the PM8550B's charger", .ppid = 0x726, .function = 0x26 };
+#define QBG_CHGR_STATUS_1       0x06u
+#define QBG_CHGR_DISABLE        7
+
+static struct peripheral qbg_chgr_blocks[8];    /* 0x725..0x72c, found once when the thread starts */
+
+static void
+qbg_chgr_dump(int32_t state)
+{
+	for (unsigned b = 0; b < 8; b++) {
+		const struct peripheral *p = &qbg_chgr_blocks[b];
+		uint8_t r[16];
+
+		if (!p->found || spmi_read(p, 0x06, &r[0], 8) != NULL || spmi_read(p, 0x0e, &r[8], 8) != NULL) {
+			continue;
+		}
+		printf("qbg: charger %d: %#x+06: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x  +10: %02x %02x %02x %02x %02x %02x\n",
+		    state, p->ppid, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11], r[12], r[13],
+		    r[14], r[15]);
+	}
+}
 
 /*
  * The figure iOS shows. The estimate follows the voltage, and the voltage sags under load while the current
@@ -113,6 +137,8 @@ qbg_battery_thread(__unused void *parameter, __unused wait_result_t result)
 	uint8_t block[0x50];
 	unsigned samples = 0, failed = 0;
 	int32_t smooth = -1, shown = -1;        /* hundredths of a percent */
+	int32_t chgr_last = -2;
+	unsigned chgr_logged = 0;
 
 	for (;; delay_for_interval(QBG_PERIOD_S, NSEC_PER_SEC)) {
 		const char *problem = NULL;
@@ -145,6 +171,24 @@ qbg_battery_thread(__unused void *parameter, __unused wait_result_t result)
 			continue;
 		}
 		bool charging = discharge_ua < -20000;          /* taking more than 20 mA: something supplies it */
+		bool external = charging;
+		int32_t chgr = -1;
+		uint8_t chgr_status = 0;
+
+		if (qbg_chgr.found && spmi_read(&qbg_chgr, QBG_CHGR_STATUS_1, &chgr_status, 1) == NULL) {
+			chgr = chgr_status & 7;
+			external = chgr != QBG_CHGR_DISABLE || charging;
+			charging = (chgr >= 1 && chgr <= 4) || charging;
+			if (chgr != chgr_last || chgr_logged < 2) {
+				chgr_logged++;
+				printf("qbg: charger state %d (status %#04x), %s\n", chgr, chgr_status,
+				    external ? "a supply on the port" : "no supply");
+				if (chgr_logged <= 6) {
+					qbg_chgr_dump(chgr);
+				}
+				chgr_last = chgr;
+			}
+		}
 
 		smooth = smooth < 0 ? qbg_percent_hundredths(ocv_mv) : (7 * smooth + qbg_percent_hundredths(ocv_mv)) / 8;
 		if (shown < 0) {
@@ -164,8 +208,9 @@ qbg_battery_thread(__unused void *parameter, __unused wait_result_t result)
 		state.current_ua = -discharge_ua;
 		state.temperature_hundredths = 2500;
 		state.present = 1;
-		state.external = charging;
-		state.status = state.external ? 1 : 2;
+		state.external = external;
+		state.status = !external ? 2 : charging ? 1 : shown >= 10000 ? 4 : 3;
+		state.usb_type = external ? 1 : 0;
 		state.design_uah = QBG_DESIGN_UAH;
 		state.full_uah = QBG_DESIGN_UAH;
 		state.charge_uah = (int32_t)((int64_t)QBG_DESIGN_UAH * state.percent_hundredths / 10000);
@@ -199,7 +244,22 @@ qbg_battery_start(uint32_t channels)
 		printf("qbg: battery: %#x is type %#x subtype %#x, not the QBG: no battery\n", qbg_main.ppid, id[0], id[1]);
 		return;
 	}
-	printf("qbg: battery: reading the QBG every %u s\n", QBG_PERIOD_S);
+	for (unsigned b = 0; b < 8; b++) {
+		qbg_chgr_blocks[b] = qbg_chgr;
+		qbg_chgr_blocks[b].ppid = (uint16_t)(0x725 + b);
+		qbg_chgr_blocks[b].function = (uint8_t)(0x25 + b);
+		find_channel(&qbg_chgr_blocks[b], channels);
+		if (!qbg_chgr_blocks[b].exact) {
+			qbg_chgr_blocks[b].found = false;
+		}
+	}
+	qbg_chgr = qbg_chgr_blocks[1];
+	if (qbg_chgr.found && (spmi_read(&qbg_chgr, REG_TYPE, id, 2) != NULL || id[0] != 0x02 || id[1] != 0xa9)) {
+		printf("qbg: %#x is type %#x subtype %#x, not the charger: its state is not read\n", qbg_chgr.ppid, id[0], id[1]);
+		qbg_chgr.found = false;
+	}
+	printf("qbg: battery: reading the QBG every %u s%s\n", QBG_PERIOD_S,
+	    qbg_chgr.found ? ", and the charger's state" : "");
 	if (kernel_thread_start(qbg_battery_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	}
