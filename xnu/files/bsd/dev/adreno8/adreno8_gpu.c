@@ -7,11 +7,15 @@
  * gen8_patch_pwrup_reglist and gen8_hwsched_cp_init. Source revision and
  * register-table copyright notices are in adreno8_gpu_private.h.
  * Every allocation and the GPU OOB request remain owned until cold reset.
+ * On the OnePlus 12 (adreno8_gen7) the same steps drive the Adreno 750 (gen7_9_1): the
+ * register start follows gen7_start and gen7_patch_pwrup_reglist instead, with no pipe
+ * apertures, and the tables come from adreno8_gpu7_tables.h.
  */
 #include "adreno8_private.h"
 #include "adreno8_memory_private.h"
 #include "adreno8_hwsched_private.h"
 #include "adreno8_gpu_private.h"
+#include "adreno8_gpu7_tables.h"
 #include "adreno8_context_private.h"
 #include "adreno8_bo_private.h"
 
@@ -90,6 +94,9 @@ gpu_gmu_write(uint32_t offset, uint32_t value)
 static bool
 gpu_aperture(uint32_t pipe)
 {
+	/* gen7 registers are global: BR, BV and LPAC have registers of their own instead. */
+	if (adreno8_gen7)
+		return pipe == 0 ? gpu_state != GPU_FAILED : gpu_fail("pipe aperture on gen7");
 	gpu_write(GEN8_CP_APERTURE_CNTL_HOST, pipe << 12);
 	adreno8_settle();
 	if (gpu_read(GEN8_CP_APERTURE_CNTL_HOST) != pipe << 12)
@@ -122,11 +129,11 @@ gpu_status_ok(void)
 	uint32_t interrupt, cp;
 	if (!gpu_accessible())
 		return gpu_fail("power, HFI or translation check");
-	interrupt = gpu_read(GEN8_RBBM_INT_0_STATUS);
-	cp = gpu_read(GEN8_CP_INTERRUPT_STATUS_GLOBAL);
+	interrupt = gpu_read(A8G7(GEN8_RBBM_INT_0_STATUS, A7_RBBM_INT_0_STATUS));
+	cp = gpu_read(A8G7(GEN8_CP_INTERRUPT_STATUS_GLOBAL, A7_CP_INTERRUPT_STATUS));
 	if (gpu_state == GPU_FAILED)
 		return false;
-	if ((interrupt & A8_GPU_ERROR_MASK) || (cp & A8_CP_GLOBAL_MASK)) {
+	if ((interrupt & A8_GPU_ERROR_MASK) || (cp & A8G7(A8_CP_GLOBAL_MASK, A7_CP_ERROR_MASK))) {
 		printf("adreno8: GPU fault: RBBM_INT=%#x CP_GLOBAL=%#x\n", interrupt, cp);
 		return gpu_fail("CP status");
 	}
@@ -185,7 +192,11 @@ adreno8_gpu_prepare(void)
 {
 	if (gpu_state != GPU_COLD)
 		return gpu_fail("duplicate preparation");
-	if (!gpu_load_ucode("gen80000_sqe.fw", &sqe) || !gpu_load_ucode("gen80000_aqe.fw", &aqe))
+	/* The direct ring diagnostic is gen8's only. */
+	if (adreno8_gen7 && adreno8_direct_ring)
+		return gpu_fail("direct ring on gen7");
+	if (!gpu_load_ucode(A8G7("gen80000_sqe.fw", "gen70900_sqe.fw"), &sqe) ||
+	    !gpu_load_ucode(A8G7("gen80000_aqe.fw", "gen70900_aqe.fw"), &aqe))
 		return false;
 	powerup = adreno8_gpu_alloc("powerup list", 4096, 4096,
 	    ADRENO8_MEM_READ | ADRENO8_MEM_WRITE | ADRENO8_MEM_PRIV);
@@ -376,9 +387,141 @@ gpu_powerup_list(void)
 	return true;
 }
 
+/* gen7_protect_init with gen7_9_0_protected_regs: no pipe apertures, LPAC has its own control. */
+static bool
+gpu7_protect(void)
+{
+	gpu_write(A7_CP_PROTECT_CNTL, 0xb);
+	gpu_write(A7_CP_LPAC_PROTECT_CNTL, 0xb);
+	for (unsigned i = 0; i < A8_COUNT(a7_protected); i++) {
+		const struct a8_protect_span *p = &a7_protected[i];
+		gpu_write(p->reg, p->start | ((p->end - p->start) << 18) | (p->noaccess << 31));
+	}
+	return gpu_state != GPU_FAILED;
+}
+
+/* gen7_hwcg_set(on): gen7_9_1 has only always-on registers and the P2S trigger. */
+static bool
+gpu7_hwcg(void)
+{
+	for (unsigned i = 0; i < A8_COUNT(a7_ao_hwcg); i++)
+		gpu_gmu_write(GMU(a7_ao_hwcg[i].reg), a7_ao_hwcg[i].value);
+	gpu_write(A7_RBBM_CLOCK_CNTL_GLOBAL, 1);
+	gpu_write(A7_RBBM_CGC_GLOBAL_LOAD_CMD, 1);
+	gpu_write(A7_RBBM_CGC_P2S_TRIG_CMD, 1);
+	adreno8_settle();
+	for (unsigned i = 0; i < 3; i++) {
+		adreno8_sleep_us(1);
+		if (gpu_read(A7_RBBM_CGC_P2S_STATUS) & 1) {
+			gpu_write(A7_RBBM_CLOCK_CNTL_GLOBAL, 0);
+			return gpu_state != GPU_FAILED;
+		}
+	}
+	return gpu_fail("gen7 clock-gating TXDONE");
+}
+
+/* gen7_patch_pwrup_reglist: IFPC-only pairs (gen7 + gen7_9_x), then IFPC + preemption pairs,
+ * no dynamic triplets. The four-word cpu_gpu_lock header is zero but for the lengths. */
+static bool
+gpu7_powerup_list(void)
+{
+	uint32_t *words = (uint32_t *)powerup->memory;
+	uint32_t at = 4;
+	const uint32_t ifpc = A8_COUNT(a7_powerup_ifpc) + A8_COUNT(a7_powerup_ifpc_9x);
+	const uint32_t needed = 4 + 2 * (ifpc + A8_COUNT(a7_powerup));
+	if (needed > powerup->size / 4 || ifpc > 255 || A8_COUNT(a7_powerup) > 255)
+		return gpu_fail("gen7 powerup list capacity");
+	memset(words, 0, powerup->size);
+	for (unsigned i = 0; i < A8_COUNT(a7_powerup_ifpc); i++) {
+		words[at++] = a7_powerup_ifpc[i];
+		words[at++] = gpu_read(a7_powerup_ifpc[i]);
+	}
+	for (unsigned i = 0; i < A8_COUNT(a7_powerup_ifpc_9x); i++) {
+		words[at++] = a7_powerup_ifpc_9x[i];
+		words[at++] = gpu_read(a7_powerup_ifpc_9x[i]);
+	}
+	for (unsigned i = 0; i < A8_COUNT(a7_powerup); i++) {
+		words[at++] = a7_powerup[i];
+		words[at++] = gpu_read(a7_powerup[i]);
+	}
+	words[3] = ifpc | ((uint32_t)A8_COUNT(a7_powerup) << 8);
+	if (gpu_state == GPU_FAILED || at != needed || !adreno8_memory_publish(powerup, 0, at * 4))
+		return gpu_fail("gen7 powerup list publication");
+	printf("adreno8: GPU powerup list IOVA=%#x bytes=%u IFPC=%u preemption=%u dynamic=0\n",
+	    powerup->gpu_address, at * 4, ifpc, (unsigned)A8_COUNT(a7_powerup));
+	return true;
+}
+
+/* gen7_start for gen7_9_1 (adreno_gen7.c), in its order. As on gen8, interrupts stay masked
+ * (polling owns errors), no LLCC slice is activated, and the secure range is the one the
+ * gen8 path uses. Values: highest bank bit 16 gives hbb_lo 3, hbb_hi 0; UBWC 4 sets the
+ * RGB565 predicator; min-access-length 32 leaves the MAL bits clear. */
+static bool
+gpu7_register_config(void)
+{
+	for (unsigned i = 0; i < A8_COUNT(a7_gbif); i++)
+		gpu_write(a7_gbif[i].reg, a7_gbif[i].value);
+	gpu_write(A7_UCHE_GBIF_GX_CONFIG, 0x10240e0);
+	gpu_write(A7_RBBM_INT_0_MASK, 0);
+	gpu_write(A7_RBBM_PERFCTR_GPU_BUSY_MASKED, 0xffffffff);
+	gpu_write(A7_UCHE_TRAP_BASE_LO, 0xfffff000);
+	gpu_write(A7_UCHE_TRAP_BASE_HI, 0x1ffff);
+	gpu_write(A7_UCHE_WRITE_THRU_BASE_LO, 0xfffff000);
+	gpu_write(A7_UCHE_WRITE_THRU_BASE_HI, 0x1ffff);
+	gpu_write(A7_UCHE_GMEM_RANGE_MIN_LO, A7_UCHE_GMEM_BASE);
+	gpu_write(A7_UCHE_GMEM_RANGE_MIN_HI, 0);
+	gpu_write(A7_UCHE_GMEM_RANGE_MAX_LO, A7_UCHE_GMEM_BASE + A7_GMEM_SIZE - 1);
+	gpu_write(A7_UCHE_GMEM_RANGE_MAX_HI, 0);
+	gpu_write(A7_UCHE_CACHE_WAYS, 0x800000);
+	/* gen7_9_1 has LPAC: the vendor sets this whenever LPAC is enabled. */
+	gpu_write(A7_UCHE_DBG_CNTL_1, gpu_read(A7_UCHE_DBG_CNTL_1) | (1u << 30));
+	gpu_write(A7_UCHE_CMDQ_CONFIG, (6u << 16) | (6u << 12) | (9u << 8) | (1u << 3) | (1u << 2) | 2u);
+	gpu_gmu_write(GMU(A7_GMU_POWER_COUNTER_SELECT_1), 4);
+	gpu_write(A7_RB_NC_MODE_CNTL, (1u << 11) | (1u << 4) | (3u << 1));
+	gpu_write(A7_TPL1_NC_MODE_CNTL, 3u << 1);
+	gpu_write(A7_TPL1_BICUBIC_WEIGHTS_TABLE_1, 0x3fe05ff4);
+	gpu_write(A7_TPL1_BICUBIC_WEIGHTS_TABLE_1 + 1, 0x3fa0ebee);
+	gpu_write(A7_TPL1_BICUBIC_WEIGHTS_TABLE_1 + 2, 0x3f5193ed);
+	gpu_write(A7_TPL1_BICUBIC_WEIGHTS_TABLE_1 + 3, 0x3f0243f0);
+	gpu_write(A7_SP_NC_MODE_CNTL, (2u << 4) | (3u << 1));
+	gpu_write(A7_GRAS_NC_MODE_CNTL, 3u << 5);
+	gpu_write(A7_UCHE_MODE_CNTL, 3u << 21);
+	gpu_write(A7_RBBM_INTERFACE_HANG_INT_CNTL, (1u << 30) | 0xcfffff);
+	gpu_write(A7_UCHE_CLIENT_PF, (1u << 7) | 1u);
+	if (adreno8_gpu8_preempt)
+		gpu_write(A7_RB_CONTEXT_SWITCH_GMEM_SAVE_RESTORE, 1);
+	gpu_write(A7_RB_CMP_DBG_ECO_CNTL, gpu_read(A7_RB_CMP_DBG_ECO_CNTL) | (1u << 19));
+	gpu_write(A7_TPL1_DBG_ECO_CNTL1, 0xc0700);
+	gpu_gmu_write(GMU(A7_GMU_AO_GPU_CX_BUSY_MASK), 0xff000000);
+	uint32_t counter = gpu_gmu_read(GMU(A7_GMU_POWER_COUNTER_SELECT_0));
+	gpu_gmu_write(GMU(A7_GMU_POWER_COUNTER_SELECT_0), (counter & ~0xffu) | 0x20);
+	gpu_gmu_write(GMU(A7_GMU_POWER_COUNTER_ENABLE), 1);
+	if (!gpu7_protect())
+		return false;
+	gpu_write(A7_CP_APRIV_CNTL, 0x6f);
+	gpu_write(A7_CP_BV_APRIV_CNTL, 0xf);
+	gpu_write(A7_CP_LPAC_APRIV_CNTL, 0xf);
+	gpu_write(A7_CP_AQE_APRIV_CNTL, 1);
+	uint32_t cx = gpu_read(A7_GBIF_CX_CONFIG);
+	gpu_write(A7_GBIF_CX_CONFIG, (cx & ~(7u << 29)) | (1u << 29));
+	gpu_write(A7_RBBM_SECVID_TSB_CNTL, 0);
+	gpu_write(A7_RBBM_SECVID_TSB_TRUSTED_BASE_LO, ADRENO8_SECURE_IOVA_START);
+	gpu_write(A7_RBBM_SECVID_TSB_TRUSTED_BASE_HI, 0);
+	gpu_write(A7_RBBM_SECVID_TSB_TRUSTED_SIZE, 0xfffff000);
+	if (!gpu7_hwcg() || !gpu7_powerup_list())
+		return false;
+	adreno8_settle();
+	printf("adreno8: gen7 start registers written: GMEM %#x+%#x, %u protected spans, %u GBIF, %u always-on clock gates\n",
+	    A7_UCHE_GMEM_BASE, A7_GMEM_SIZE, (unsigned)A8_COUNT(a7_protected), (unsigned)A8_COUNT(a7_gbif),
+	    (unsigned)A8_COUNT(a7_ao_hwcg));
+	return gpu_status_ok();
+}
+
 static bool
 gpu_register_config(void)
 {
+	if (adreno8_gen7)
+		return gpu7_register_config();
 	if (!gpu_aperture(0))
 		return false;
 	/* a8xx hw_init releases CX and GX halts before configuring the core. */
@@ -573,6 +716,37 @@ adreno8_gpu_hang_dump(void)
 		(void)adreno8_gpu_oob_acquire();
 	if (gpu_state == GPU_FAILED || !GMU_PWR_GX_UP(gpu_gmu_read(GMU_PWR_CLK_STATUS))) {
 		printf("adreno8: hang dump: GX is off, no CP registers\n");
+		goto tail_summary;
+	}
+	if (adreno8_gen7) {
+		/* gen7 has no IB INIT_SIZE: print BR's IB levels from their base and the global state. */
+		static const uint32_t global7[] = { A7_RBBM_STATUS, A7_RBBM_STATUS3, A7_CP_CP2GMU_STATUS,
+			A7_CP_RL_ERROR_DETAILS_0, A7_CP_INTERRUPT_STATUS, A7_CP_HW_FAULT, A7_CP_PROTECT_STATUS,
+			A7_CP_BV_HW_FAULT, A7_CP_BV_PROTECT_STATUS, A7_UCHE_CLIENT_PF, A7_CP_RB_RPTR, A7_CP_RB_WPTR };
+		static const struct { const char *name; uint32_t base; } levels7[] = {
+			{ "IB1", A7_CP_IB1_BASE }, { "IB2", A7_CP_IB2_BASE } };
+		static const struct { const char *name; uint32_t addr, data; } stat7[] = {
+			{ "BR", A7_CP_SQE_STAT_ADDR, A7_CP_SQE_STAT_DATA },
+			{ "BV", A7_CP_BV_SQE_STAT_ADDR, A7_CP_BV_SQE_STAT_DATA } };
+		for (unsigned i = 0; i < A8_COUNT(global7); i++)
+			printf("adreno8: hang reg %#x = %#x\n", global7[i], gpu_read(global7[i]));
+		for (unsigned i = 0; i < A8_COUNT(levels7); i++) {
+			uint64_t base = gpu_read(levels7[i].base) | (uint64_t)gpu_read(levels7[i].base + 1) << 32;
+			uint32_t rem = gpu_read(levels7[i].base + 2);
+			char what[32];
+
+			printf("adreno8: hang BR %s base %#llx rem %u\n", levels7[i].name, base, rem);
+			if (base == 0)
+				continue;
+			adreno8_bo_describe_owner(levels7[i].name, base);
+			snprintf(what, sizeof(what), "BR %s start", levels7[i].name);
+			adreno8_bo_dump_words(what, base, 64);
+		}
+		for (unsigned p = 0; p < A8_COUNT(stat7); p++)
+			for (uint32_t index = 0; index < 33; index++) {
+				gpu_write(stat7[p].addr, index);
+				printf("adreno8: hang %s SQE_STAT[%u] = %#x\n", stat7[p].name, index, gpu_read(stat7[p].data));
+			}
 		goto tail_summary;
 	}
 	/* Dump BR's command tree first so the compact register/pipe summary sits at the ring tail. */
@@ -792,8 +966,8 @@ adreno8_gpu_cp_init(void)
 	        ADRENO8_MEM_READ | ADRENO8_MEM_EXEC)))
 		return gpu_fail("microcode object mapping");
 	if (!gpu_oob_get() || !gpu_register_config() ||
-	    !gpu_ucode_base(GEN8_CP_SQE_INSTR_BASE_LO, sqe) ||
-	    !gpu_ucode_base(GEN8_CP_AQE_INSTR_BASE_LO_0, aqe))
+	    !gpu_ucode_base(A8G7(GEN8_CP_SQE_INSTR_BASE_LO, A7_CP_SQE_INSTR_BASE_LO), sqe) ||
+	    !gpu_ucode_base(A8G7(GEN8_CP_AQE_INSTR_BASE_LO_0, A7_CP_AQE_INSTR_BASE_LO_0), aqe))
 		return false;
 	if (adreno8_direct_ring)
 		return gpu_direct_ring_init(raw_nop);
@@ -935,6 +1109,19 @@ adreno8_gpu_cp_progress(uint64_t *sig)
 		if (temp_oob)
 			adreno8_gpu_oob_release();
 		return false;
+	}
+	if (adreno8_gen7) {
+		/* gen7: one RPTR and BR's IB levels, all global registers. */
+		static const uint32_t regs[] = { A7_CP_RB_RPTR, A7_CP_IB1_REM_SIZE, A7_CP_IB2_REM_SIZE };
+		for (unsigned i = 0; i < A8_COUNT(regs); i++) {
+			adreno8_settle();
+			acc = (acc * 0xbf58476d1ce4e5b9ULL) ^ adreno8_rd(adreno8_gpu.base + 4u * regs[i]);
+		}
+		adreno8_settle();
+		if (temp_oob)
+			adreno8_gpu_oob_release();
+		*sig = acc;
+		return true;
 	}
 	uint32_t rptr_br = adreno8_rd(adreno8_gpu.base + 4u * GEN8_CP_RB_RPTR_BR);
 	adreno8_settle();

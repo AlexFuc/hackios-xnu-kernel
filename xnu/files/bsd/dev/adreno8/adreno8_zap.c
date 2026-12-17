@@ -138,9 +138,10 @@ adreno8_zap_authenticate(void)
 	if (zap_attempted || !adreno8_reset_required || PAGE_SIZE < ADRENO8_ZAP_METADATA_MAX) {
 		return false;
 	}
-	data = annibale_image_file("fw", "gen80000_zap.mbn", &size, &disk);
+	/* The OnePlus 12's gpu_microcode_region is the same 0x9b09a000/0x2000 as Sun's. */
+	data = annibale_image_file("fw", A8G7("gen80000_zap.mbn", "gen70900_zap.mbn"), &size, &disk);
 	if (size > 0x100000 || !adreno8_zap_parse(data, (size_t)size, &image)) {
-		printf("adreno8: zap: invalid or missing combined gen80000 MBN\n");
+		printf("adreno8: zap: invalid or missing combined %s MBN\n", A8G7("gen80000", "gen70900"));
 		return false;
 	}
 	/* Retain the page after any PAS call: TZ may still protect it after a failed call. */

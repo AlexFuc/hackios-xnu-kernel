@@ -557,6 +557,10 @@ adreno8_step_firmware(void)
  * gen7 only (adreno_gen7_gmu.c gen7_load_pdc_ucode / gen7_load_rsc_ucode, run once before the GMU's
  * first boot, after its firmware is in): the GPU's PDC is pointed at its sequence and enabled, and
  * the GPU RSC is given its handshake with the PDC and its five-word sleep/wake sequence.
+ * gen7_9_x is in adreno_is_gen7_2_x_family: its sequence memory starts at RSCC dword 0x154, not
+ * 0x180, and the third hidden TCS command carries 0x80000021 (round G1 wrote 0x180 and read 0).
+ * gen7_cx_timer_init also seeds gen7_9_x's CX always-on counter (cx_misc 0x80/0x81) from the
+ * CPU's virtual counter before the GMU boots.
  */
 static struct adreno8_block adreno8_gmu_pdc = { "gmu_pdc", 0x0b280000, 0x10000 };     /* waffle dt gmu reg[1] */
 
@@ -565,13 +569,19 @@ adreno8_gen7_pdc_rsc(void)
 {
 	static const uint32_t seq[5] = { 0xeaaae5a0, 0xe1a1ebab, 0xa2e0a581, 0xecac82e2, 0x0020edad };
 
+	const uint32_t at = 0x154;
+	uint64_t now;
+
 	adreno8_announce("gen7: point the GPU PDC at its sequence and enable it; give the GPU RSC its PDC handshake and sleep/wake sequence");
+	__asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(now));
+	adreno8_put(&adreno8_cx_misc, "ao counter lo (CX timer seed)", 4u * 0x80, (uint32_t)now);
+	adreno8_put(&adreno8_cx_misc, "ao counter hi (CX timer seed)", 4u * 0x81, (uint32_t)(now >> 32));
 	adreno8_put(&adreno8_gmu_pdc, "pdc seq start", 4u * 0x1148, 0);
 	adreno8_put(&adreno8_gmu_pdc, "pdc enable", 4u * 0x1140, 0x80000001);
 	adreno8_put(&adreno8_rscc, "rsc status0 drv0: no SDE clock gating", RSCC(0x4), 1u << 24);
 	adreno8_put(&adreno8_rscc, "pdc slave id drv0", RSCC(0xb), 1);
 	for (unsigned i = 0; i < 3; i++) {
-		adreno8_put(&adreno8_rscc, "hidden tcs cmd data", RSCC(0xe + 2 * i), i == 2 ? 0x80000000u : 0);
+		adreno8_put(&adreno8_rscc, "hidden tcs cmd data", RSCC(0xe + 2 * i), i == 2 ? 0x80000021u : 0);
 		adreno8_put(&adreno8_rscc, "hidden tcs cmd addr", RSCC(0xd + 2 * i), 0);
 	}
 	adreno8_put(&adreno8_rscc, "override start addr", RSCC(0x100), 0);
@@ -579,13 +589,13 @@ adreno8_gen7_pdc_rsc(void)
 	adreno8_put(&adreno8_rscc, "pdc match value lo", RSCC(0x9), 0x4510);
 	adreno8_put(&adreno8_rscc, "pdc match value hi", RSCC(0xa), 0x4514);
 	for (unsigned i = 0; i < 5; i++) {
-		adreno8_put(&adreno8_rscc, "rsc sequencer word", RSCC(0x180 + i), seq[i]);
+		adreno8_put(&adreno8_rscc, "rsc sequencer word", RSCC(at + i), seq[i]);
 	}
 	adreno8_settle();
 	for (unsigned i = 0; i < 5; i++) {
-		if (adreno8_rd(adreno8_rscc.base + RSCC(0x180 + i)) != seq[i]) {
+		if (adreno8_rd(adreno8_rscc.base + RSCC(at + i)) != seq[i]) {
 			printf("adreno8: %u: RSC sequencer word %u reads %#x, not %#x\n", adreno8_step, i,
-			    adreno8_rd(adreno8_rscc.base + RSCC(0x180 + i)), seq[i]);
+			    adreno8_rd(adreno8_rscc.base + RSCC(at + i)), seq[i]);
 			return false;
 		}
 	}
