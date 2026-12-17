@@ -502,6 +502,8 @@ say_summary(void)
 	    bus.reads ? bus.total_ns / bus.reads / 1000 : 0, bus.longest_ns / 1000, bus.failed);
 }
 
+#include "annibale_waffle_qbg.inc"
+
 static void
 buttons_thread(void *parameter, __unused wait_result_t result)
 {
@@ -544,6 +546,7 @@ buttons_thread(void *parameter, __unused wait_result_t result)
 	printf("buttons: step 3: the first transfers on the SPMI bus\n");
 	pon_known = identify(&pon, PON_TYPE, PON_SUBTYPE_HLOS, PON_SUBTYPE_HLOS);
 	pin_known = identify(&pin, GPIO_TYPE, GPIO_SUBTYPE_LV, GPIO_SUBTYPE_MV_VIN3);
+	qbg_survey(channels);           /* waffle, qbg=1: where the battery gauge is (annibale_waffle_qbg.inc) */
 	if (steps < 4) {
 		goto out;
 	}
