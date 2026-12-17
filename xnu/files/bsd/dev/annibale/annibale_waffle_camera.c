@@ -22,6 +22,9 @@
  *      then the sensor's model id (Sony: 16-bit register 0x0016, IMX615 = 0x0615) at each likely address;
  *      everything put back off afterwards
  *   3  as 2, but left powered (the next steps' start)
+ *
+ * The reset pin, like SDA and SCL, is an eGPIO: it must be claimed (CFG bit 12) or it does not move;
+ * waffle_cam_egpio=0 skips that for the reset pin, to compare with the runs before it was found.
  */
 
 #include <kern/clock.h>
@@ -371,11 +374,28 @@ mclk_off(void)
 	wr(camcc + CAMCC_MCLK4_CBCR, rd(camcc + CAMCC_MCLK4_CBCR) & ~1u);
 }
 
+/*
+ * GPIO0..7 are eGPIOs on SM8650 (pinctrl-sm8650.c: their tenth function is egpio): bit 11 of the pin's
+ * CFG says so, and bit 12 says who drives the pad. With bit 12 clear the pad is the island's, and what
+ * TLMM's IO register says goes nowhere: the reset was written high and read back low, and the sensor
+ * stayed in reset. The K90 driver claims the pin (tlmm_config_pin); this one now does too.
+ * waffle_cam_egpio=0 leaves bit 12 clear again (the old behaviour, to compare).
+ */
+static uint32_t cam_claim_egpio = 1;
+
 static void
 reset_line(bool high)
 {
+	uint32_t cfg = (1u << 9);               /* function 0, output, 2 mA, no pull */
+
+	if (cam_claim_egpio && (rd(GPIO_CFG(PIN_RESET)) & (1u << 11)) != 0) {
+		cfg |= (1u << 12);
+	}
 	wr(GPIO_IO(PIN_RESET), high ? 2u : 0u);
-	wr(GPIO_CFG(PIN_RESET), (1u << 9));     /* function 0, output, 2 mA, no pull */
+	wr(GPIO_CFG(PIN_RESET), cfg);
+	delay_for_interval(5, NSEC_PER_USEC);
+	say("reset GPIO%u %s: cfg %#x io %#x (pad %s)\n", PIN_RESET, high ? "high" : "low",
+	    rd(GPIO_CFG(PIN_RESET)), rd(GPIO_IO(PIN_RESET)), (rd(GPIO_IO(PIN_RESET)) & 1u) ? "high" : "low");
 }
 
 static void
@@ -443,7 +463,9 @@ annibale_waffle_camera_init(void)
 		say("cannot map TLMM, the camera clock controller or GCC\n");
 		return;
 	}
-	say("waffle_cam=%u: the front camera (IMX615 on QUPv3_2 SE9, GPIO4/5)\n", cam_level);
+	(void)PE_parse_boot_argn("waffle_cam_egpio", &cam_claim_egpio, sizeof(cam_claim_egpio));
+	say("waffle_cam=%u: the front camera (IMX615 on QUPv3_2 SE9, GPIO4/5); reset eGPIO claimed: %s\n",
+	    cam_level, cam_claim_egpio ? "yes" : "no (waffle_cam_egpio=0)");
 	if (kernel_thread_start(camera_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_set_thread_name(thread, "waffle-camera");
 		thread_deallocate(thread);
