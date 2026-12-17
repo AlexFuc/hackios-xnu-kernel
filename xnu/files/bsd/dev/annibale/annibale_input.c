@@ -379,10 +379,94 @@ touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool from_dri
 	annibale_cpufreq_touch();
 }
 
+/*
+ * waffle, boot-arg grip=1: the OnePlus 12's grip rejection for its curved long edges, from the values
+ * OnePlus tuned for this panel (device tree synaptics_tcm@0, in panel units of 23040 x 50688, a
+ * sixteenth of a pixel): prevention,long_eliminate_point_type 2 23040 16896 445 50688 300 1 -- a finger
+ * that lands within 445 of a long edge (28 px, 1.9 % of the width) below the top third, and stays, is
+ * eliminated after 300 ms; prevention,edge_swipe_config 340 1130 -- one that goes 1130 (70 px) inward
+ * is a swipe; prevention,normal_tap_condition 10 350 -- a quick tap there still counts. ColorOS does
+ * this in its closed touch daemon (the panel streams raw frames over HBP there); the chip's own
+ * positions are what this kernel has, so this is done on them. Such a finger is held back: delivered
+ * (down where it landed, then where it is) when it moves inward far enough or lifts within 300 ms,
+ * dropped otherwise. Fingers landing anywhere else go through untouched.
+ */
+#define GRIP_FINGERS            10u
+#define GRIP_BAND               1266u           /* 445 / 23040 of 65535 */
+#define GRIP_EXIT               3214u           /* 1130 / 23040 of 65535 */
+#define GRIP_TOP                21845u          /* 16896 / 50688 of 65535 */
+#define GRIP_HOLD_MS            300u
+
+static struct {
+	uint64_t landed;
+	uint32_t x, y;
+	uint8_t state;                  /* GRIP_* */
+} grip_finger[GRIP_FINGERS];
+enum { GRIP_PASS, GRIP_HELD, GRIP_DROPPED };
+static int grip_on = -1;
+static uint32_t grip_dropped, grip_released;
+
+static bool
+grip_in_band(uint32_t x, uint32_t y)
+{
+	return y >= GRIP_TOP && (x < GRIP_BAND || x > 65535u - GRIP_BAND);
+}
+
 void
 annibale_touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y)
 {
-	touch_post(type, finger, x, y, true);
+	uint64_t now = mach_absolute_time(), nanos;
+
+	if (grip_on < 0) {
+		uint32_t on = 0;
+		grip_on = annibale_platform_is_waffle() && PE_parse_boot_argn("grip", &on, sizeof(on)) && on != 0;
+		if (grip_on) {
+			printf("touch: grip rejection on the long edges (%u of 65535 wide below %u, %u ms)\n", GRIP_BAND, GRIP_TOP,
+			    GRIP_HOLD_MS);
+		}
+	}
+	if (!grip_on || finger >= GRIP_FINGERS || type > ANNIBALE_TOUCH_UP) {
+		touch_post(type, finger, x, y, true);
+		return;
+	}
+	if (type == ANNIBALE_TOUCH_DOWN) {
+		grip_finger[finger].state = grip_in_band(x, y) ? GRIP_HELD : GRIP_PASS;
+		grip_finger[finger].landed = now;
+		grip_finger[finger].x = x;
+		grip_finger[finger].y = y;
+		if (grip_finger[finger].state == GRIP_PASS) {
+			touch_post(type, finger, x, y, true);
+		}
+		return;
+	}
+	absolutetime_to_nanoseconds(now - grip_finger[finger].landed, &nanos);
+	switch (grip_finger[finger].state) {
+	case GRIP_PASS:
+		touch_post(type, finger, x, y, true);
+		break;
+	case GRIP_HELD: {
+		uint32_t x0 = grip_finger[finger].x;
+		uint32_t inward = x0 < 32768u ? (x > x0 ? x - x0 : 0) : (x < x0 ? x0 - x : 0);
+
+		if (nanos / 1000000 > GRIP_HOLD_MS && inward < GRIP_EXIT) {
+			grip_finger[finger].state = GRIP_DROPPED;
+			if (grip_dropped++ < 20) {
+				printf("touch: grip: finger %u at %u,%u held on the edge: dropped\n", finger, x0, grip_finger[finger].y);
+			}
+		} else if (type == ANNIBALE_TOUCH_UP || inward >= GRIP_EXIT) {
+			grip_finger[finger].state = GRIP_PASS;
+			grip_released++;
+			touch_post(ANNIBALE_TOUCH_DOWN, finger, x0, grip_finger[finger].y, true);
+			touch_post(type, finger, x, y, true);
+		}
+		break;
+	}
+	default:
+		break;
+	}
+	if (type == ANNIBALE_TOUCH_UP) {
+		grip_finger[finger].state = GRIP_PASS;
+	}
 }
 
 /* Samples posted that the input service has not read yet (for the freeze watchdog's line; unlocked). */
