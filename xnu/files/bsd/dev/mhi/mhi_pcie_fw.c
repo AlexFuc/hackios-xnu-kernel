@@ -52,6 +52,24 @@ static uint64_t rddm_fetch_pa;
 static uint32_t rddm_fetch_len;
 void mhi_pcie_run_end_report(void);
 
+/*
+ * The Wi-Fi bring-up's outcome, for the same report: the loader's copy of the log keeps the first 256 KB and the
+ * last 1 MB, and on the OnePlus 12 (R15a) step 7's ending and step 10's line fell in between.
+ */
+static struct {
+	uint32_t loads, attempts, phase, error, failed_phase, ee, state, bhi_status, regs[4], tx_status;
+	uint64_t began_ms, ended_ms;
+	bool ended;
+} load_seen;
+static struct {
+	bool said;
+	int error;
+	uint64_t ms;
+} driver_seen;
+static char board_seen[32];
+void mhi_pcie_note_driver(int error);
+void mhi_pcie_note_board(const char *name);
+
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern vm_offset_t io_map(vm_map_offset_t phys_addr, vm_size_t size, unsigned int flags, vm_prot_t prot, bool unmappable);
 extern uint64_t kvtophys(vm_offset_t va);
@@ -683,6 +701,20 @@ rddm_collect(void)
  * fell in between and were lost, and with them the dump.
  */
 void
+mhi_pcie_note_driver(int error)
+{
+	driver_seen.error = error;
+	driver_seen.ms = uptime_ms();
+	driver_seen.said = true;
+}
+
+void
+mhi_pcie_note_board(const char *name)
+{
+	strlcpy(board_seen, name, sizeof(board_seen));
+}
+
+void
 mhi_pcie_run_end_report(void)
 {
 	if (syserr_seen) {
@@ -693,6 +725,28 @@ mhi_pcie_run_end_report(void)
 	}
 	if (rddm_fetch_len != 0) {
 		printf("pcie: at the run's end: fetch: rddm %#llx %#x\n", rddm_fetch_pa, rddm_fetch_len);
+	}
+	if (load_seen.loads == 0) {
+		printf("pcie: at the run's end: the Wi-Fi firmware was never loaded (step 7 did not run)\n");
+	} else if (!load_seen.ended) {
+		printf("pcie: at the run's end: step 7's load %u (attempt %u) began at %llu ms and HAS NOT ENDED: stuck "
+		    "in it\n", load_seen.loads, load_seen.attempts, load_seen.began_ms);
+	} else {
+		printf("pcie: at the run's end: step 7's load %u (attempt %u), %llu..%llu ms: %s (error %u in %s; execution "
+		    "environment %u, state %u, BHI status %#x; ERRCODE %#x ERRDBG1 %#x ERRDBG2 %#x ERRDBG3 %#x; BHIe "
+		    "transmit status %#x)\n", load_seen.loads, load_seen.attempts, load_seen.began_ms, load_seen.ended_ms,
+		    phases[MIN(load_seen.phase, 9u)], load_seen.error, phases[MIN(load_seen.failed_phase, 9u)], load_seen.ee,
+		    load_seen.state, load_seen.bhi_status, load_seen.regs[0], load_seen.regs[1], load_seen.regs[2],
+		    load_seen.regs[3], load_seen.tx_status);
+	}
+	if (board_seen[0] != '\0') {
+		printf("pcie: at the run's end: the driver was given board data fw/%s\n", board_seen);
+	}
+	if (driver_seen.said) {
+		printf("pcie: at the run's end: step 10, the driver's start, ended at %llu ms with %d%s\n", driver_seen.ms,
+		    driver_seen.error, driver_seen.error == 0 ? " (up)" : "");
+	} else {
+		printf("pcie: at the run's end: step 10, the driver's start, has not returned (or did not run)\n");
 	}
 }
 
@@ -756,6 +810,10 @@ mhi_pcie_firmware(const struct mhi_pcie_card *card)
 			    retries, attempt + 1, retries + 1);
 			acks = 0;
 		}
+		load_seen.loads++;
+		load_seen.attempts = attempt + 1;
+		load_seen.began_ms = uptime_ms();
+		load_seen.ended = false;
 		mhi_pcie_pause("step 7: the card's power-up");
 		card_power_up();
 		first_power = attempt == 0 ? uptime_ms() : first_power;
@@ -796,6 +854,18 @@ mhi_pcie_firmware(const struct mhi_pcie_card *card)
 		    "%#x error %#x; %u event ring moves)\n", uptime_ms() - start, phases[MIN(phase, 9u)], boot.error,
 		    phases[MIN(boot.failed_phase, 9u)], mhi_boot_ee(&boot), mhi_boot_state(&boot),
 		    rd(bar + boot.bhi + 0x2c), rd(bar + boot.bhi + 0x30), acks);
+		load_seen.phase = phase;
+		load_seen.error = boot.error;
+		load_seen.failed_phase = boot.failed_phase;
+		load_seen.ee = mhi_boot_ee(&boot);
+		load_seen.state = mhi_boot_state(&boot);
+		load_seen.bhi_status = rd(bar + boot.bhi + 0x2c);
+		for (unsigned r = 0; r < 4; r++) {
+			load_seen.regs[r] = rd(bar + boot.bhi + 0x30 + 4 * r);
+		}
+		load_seen.tx_status = boot.bhie != 0 ? rd(bar + boot.bhie + MHI_BHIE_TXVECSTATUS) : 0;
+		load_seen.ended_ms = uptime_ms();
+		load_seen.ended = true;
 		if (phase == MhiDone) {
 			rddm_prepare(boot.bhie);
 			return true;
