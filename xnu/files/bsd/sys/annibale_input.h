@@ -107,6 +107,7 @@ void annibale_wifi_quiesce(void);        /* on the way back to the loader */
 int annibale_lx_start(void);             /* the driver brought up on the radio as far as it is built: 0 or an errno */
 void annibale_lx_stop(void);             /* ... and down again, if it stayed up (a network joined) */
 int annibale_lx_prepare(void);           /* before all that: the memory the radio will be shown, taken; 0 or an errno */
+unsigned annibale_lx_board_id(void);     /* the board id the firmware gave the driver (0xff: none); ~0u: not known */
 void annibale_lx_net_early(void);        /* ... and en0 made on the radio now, if the kernel was given its address */
 bool annibale_wifi_radio_address(uint8_t *address);      /* the radio's own address (boot-arg wifi_mac), if one was given */
 

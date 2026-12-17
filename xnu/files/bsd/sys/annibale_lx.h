@@ -114,5 +114,7 @@ int	 lx_transmit(const unsigned char *frame, unsigned long length);
 int	 lx_prepare(void);
 /* Cumulative ring scans and DP work units by wake source, formatted for the sysctl. */
 int	 lx_ring_report(char *text, unsigned size);
+/* The board id the firmware gave the driver in its target capability (0xff: none given); ~0u: not known yet. */
+unsigned lx_board_id(void);
 
 #endif

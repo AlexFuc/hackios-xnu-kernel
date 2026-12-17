@@ -733,6 +733,19 @@ lx_transmit(__unused const unsigned char *frame, __unused unsigned long length)
 	return ENXIO;
 }
 
+/* The object has its own: the board id the firmware gave the driver. ~0u: not known. */
+__attribute__((weak)) unsigned
+lx_board_id(void)
+{
+	return ~0u;
+}
+
+unsigned
+annibale_lx_board_id(void)
+{
+	return lx_board_id();
+}
+
 int
 annibale_lx_start(void)
 {
