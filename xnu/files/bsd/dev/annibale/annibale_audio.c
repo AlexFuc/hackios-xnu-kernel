@@ -434,6 +434,9 @@ annibale_audio_init(void)
 		/* trikey=N: the alert slider's two hall sensors (annibale_waffle_trikey.c) */
 		extern void annibale_waffle_trikey_init(void);
 		annibale_waffle_trikey_init();
+		/* waffle_cam=N: the front camera's first steps (annibale_waffle_camera.c) */
+		extern void annibale_waffle_camera_init(void);
+		annibale_waffle_camera_init();
 		/*
 		 * pcie=N: the WCN7850 on root complex 0 and, with bt=N, its Bluetooth half, through the board
 		 * table of mhi_pcie_power.c (mhi_pcie_board(): this phone's windows, pins, supplies, PDC, PHY
