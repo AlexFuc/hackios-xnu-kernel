@@ -30,6 +30,21 @@
  *      block's CX busy status and AHB fence, and the first words of its instruction memory (ITCM).
  *      kgsl's gen7_reg.h gives them in words from kgsl-3d0's base (0x3d00000); all lie in this phone's
  *      qcom,gmu@3d69000 "gmu" range 0x3d68000..0x3d9f000.                               -- reads only
+ *   6  with the Cortex-M3 confirmed in reset (step 5: sysreset bit 0, fw init result 0): two words written
+ *      into the GMU's data memory (DTCM, gen7_reg.h GEN7_GMU_CM3_DTCM_START 0x1c400: 0x3d71000) and read
+ *      back, then the two words found there put back -- the way its firmware will go in, as the K90's
+ *      adreno8 step 7 does.                                          -- two writes, undone
+ *   7  the branches the GMU and the GPU's SMMU need, as the K90's adreno8 step 5 turns them on: gpucc
+ *      hlos1_vote_gpu_smmu (0x7000), memnoc_gfx (0x9150), hub_aon (0x93e8), all BRANCH_HALT_VOTED in
+ *      gpucc-sm8650.c, bit 0 each; their halt bits are printed, not relied on. GCC's gpu_memnoc_gfx
+ *      (0x71010) is left as the boot loader has it (0x80000003: enabled, under hardware gating). What
+ *      the branches held is put back when CX is, unless adreno7_keep=1.          -- three writes, undone
+ *   8  the GPU's SMMU (kgsl-smmu@3da0000, size 0x40000, qsmmu-v500: the K90's layout and address): its ID
+ *      registers, the stream match table and what each entry routes to, the contexts' kinds, and contexts
+ *      0..3 (GPU, LPAC, secure, and 2 for the GMU as the K90 takes it; this phone's gmu@3d69000 is stream 5
+ *      as the K90's). The GMU's firmware runs from DDR at its address 0x4000 (gmu_gen70900.bin's second
+ *      data block, 0x12ff0 bytes), so this SMMU must map it before step 9 can load it. Offsets as
+ *      adreno8_private.h (SMMUv2).                                                  -- reads only
  *
  *   adreno7_gcc=1 lets step 1 turn GCC's GPU configuration clock on when it finds it off: the one write
  *      so far, the one Linux's gcc-sm8650.c makes at probe for every boot (qcom_branch_set_clk_en(0x71004),
@@ -52,7 +67,7 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 
 void adreno7_init(void);
 
-#define ADRENO7_STEPS           5u
+#define ADRENO7_STEPS           8u
 
 struct adreno7_block {
 	const char *name;
@@ -66,6 +81,7 @@ static struct adreno7_block gpucc = { "gpucc", 0x03d90000, 0xa000, 0 };
 static struct adreno7_block cx_misc = { "cx_misc", 0x03d9e000, 0x2000, 0 };
 static struct adreno7_block rscc = { "rscc", 0x03d50000, 0x10000, 0 };
 static struct adreno7_block gmu = { "gmu", 0x03d68000, 0x37000, 0 };
+static struct adreno7_block smmu = { "smmu", 0x03da0000, 0x40000, 0 };
 static struct adreno7_block rsc = { "apps rsc drv-2", 0x17a20000, 0x10000, 0 };
 
 static uint32_t adreno7_step;
@@ -121,6 +137,7 @@ static uint32_t adreno7_cx_saved;
 /* the GMU (gen7_reg.h, words from 0x3d00000), as byte offsets into the gmu block at 0x3d68000 */
 #define GMU_REG(w)              (4u * (w) - 0x68000u)
 #define GMU_CM3_ITCM            GMU_REG(0x1b400u)
+#define GMU_CM3_DTCM            GMU_REG(0x1c400u)
 #define GMU_CM3_SYSRESET        GMU_REG(0x1f800u)       /* 1: the Cortex-M3 held in reset */
 #define GMU_CM3_BOOT_CONFIG     GMU_REG(0x1f801u)
 #define GMU_CM3_FW_BUSY         GMU_REG(0x1f81au)
@@ -132,6 +149,20 @@ static uint32_t adreno7_cx_saved;
 #define GMU_GENERAL_0           GMU_REG(0x1f9c5u)
 #define GMU_AO_CX_BUSY_STATUS   GMU_REG(0x23b0cu)
 #define GMU_AO_AHB_FENCE_CTRL   GMU_REG(0x23b10u)
+/* the GPU's SMMU (SMMUv2; adreno8_private.h) */
+#define SMMU_SCR0               0x000u
+#define SMMU_IDR0               0x020u          /* [7:0] stream match registers */
+#define SMMU_IDR1               0x024u          /* bit 31 64K pages, [30:28] log2(pages)-1, [7:0] contexts */
+#define SMMU_IDR2               0x028u
+#define SMMU_IDR7               0x03cu
+#define SMMU_SGFSR              0x048u
+#define SMMU_SMR(n)             (0x800u + 4u * (n))
+#define SMMU_S2CR(n)            (0xc00u + 4u * (n))
+#define SMMU_CBAR(n)            (4u * (n))      /* in the second page */
+#define SMMU_CB_SCTLR           0x00u
+#define SMMU_CB_TTBR0           0x20u
+#define SMMU_CB_TCR             0x30u
+#define SMMU_CB_FSR             0x58u
 #define GDSC_SW_COLLAPSE        (1u << 0)       /* GDSCR bit 0: collapse asked */
 #define GDSC_HW_CONTROL         (1u << 1)       /* GDSCR bit 1: under hardware control */
 
@@ -484,6 +515,163 @@ adreno7_step_gmu(void)
 	return true;
 }
 
+/* ---- step 6 ------------------------------------------------------------------------------------- */
+
+static bool
+adreno7_step_dtcm(void)
+{
+	static const uint32_t first = 0xfeedfeee, second = 0xace5ba11;
+	uint32_t save[2], back[2];
+
+	if (!adreno7_map(&gpucc) || !adreno7_cx_on() || !adreno7_map(&gmu)) {
+		printf("adreno7: 6: CX is off or the GMU cannot be mapped: steps 3 to 5 first\n");
+		return false;
+	}
+	if (!(adreno7_get(&gmu, "cm3 sysreset", GMU_CM3_SYSRESET) & 1u) ||
+	    adreno7_get(&gmu, "cm3 fw init result", GMU_CM3_FW_INIT_RESULT) != 0) {
+		printf("adreno7: 6: the GMU's processor is not confirmed in reset without firmware: its memory is not ours\n");
+		return false;
+	}
+	save[0] = adreno7_get(&gmu, "dtcm word 0", GMU_CM3_DTCM);
+	save[1] = adreno7_get(&gmu, "dtcm word 1", GMU_CM3_DTCM + 4u);
+	adreno7_put(&gmu, "dtcm word 0: test pattern", GMU_CM3_DTCM, first);
+	adreno7_put(&gmu, "dtcm word 1: test pattern", GMU_CM3_DTCM + 4u, second);
+	back[0] = adreno7_get(&gmu, "dtcm word 0 back", GMU_CM3_DTCM);
+	back[1] = adreno7_get(&gmu, "dtcm word 1 back", GMU_CM3_DTCM + 4u);
+	adreno7_put(&gmu, "dtcm word 0: as found", GMU_CM3_DTCM, save[0]);
+	adreno7_put(&gmu, "dtcm word 1: as found", GMU_CM3_DTCM + 4u, save[1]);
+	if (back[0] != first || back[1] != second) {
+		printf("adreno7: 6: the GMU's data memory read back %#x %#x, not what was written; the words found are back\n",
+		    back[0], back[1]);
+		return false;
+	}
+	printf("adreno7: 6: the GMU's data memory takes writes (%#x %#x read back); the words found are back\n", back[0], back[1]);
+	return true;
+}
+
+/* ---- step 7 ------------------------------------------------------------------------------------- */
+
+static const struct {
+	const char *name;
+	uint32_t cbcr;
+} adreno7_branches[] = {
+	{ "hlos1_vote_gpu_smmu", GPUCC_SMMU_VOTE_CBCR },
+	{ "memnoc_gfx", GPUCC_MEMNOC_GFX_CBCR },
+	{ "hub_aon", GPUCC_HUB_AON_CBCR },
+};
+#define ADRENO7_BRANCHES (sizeof(adreno7_branches) / sizeof(adreno7_branches[0]))
+static uint32_t adreno7_branch_saved[ADRENO7_BRANCHES];
+static bool adreno7_branches_changed;
+
+static bool
+adreno7_step_branches(void)
+{
+	if (!adreno7_map(&gpucc) || !adreno7_cx_on()) {
+		printf("adreno7: 7: CX is off: step 3 first\n");
+		return false;
+	}
+	for (unsigned i = 0; i < ADRENO7_BRANCHES; i++) {
+		adreno7_branch_saved[i] = adreno7_get(&gpucc, adreno7_branches[i].name, adreno7_branches[i].cbcr);
+	}
+	adreno7_branches_changed = true;
+	for (unsigned i = 0; i < ADRENO7_BRANCHES; i++) {
+		uint32_t value = adreno7_branch_saved[i];
+		unsigned waited = 0;
+
+		if (value & 1u) {
+			continue;
+		}
+		adreno7_put(&gpucc, adreno7_branches[i].name, adreno7_branches[i].cbcr, value | 1u);
+		while (waited < 100 && (*(volatile uint32_t *)(gpucc.base + adreno7_branches[i].cbcr) & CBCR_OFF)) {
+			delay_for_interval(10, NSEC_PER_USEC);
+			waited++;
+		}
+		value = adreno7_get(&gpucc, adreno7_branches[i].name, adreno7_branches[i].cbcr);
+		printf("adreno7: 7: %s %s%s\n", adreno7_branches[i].name, (value & CBCR_OFF) ? "still reads off" : "runs",
+		    (value & CBCR_OFF) ? " (a voted branch: its halt bit is not one to rely on)" : "");
+	}
+	return true;
+}
+
+static void
+adreno7_branches_restore(void)
+{
+	if (!adreno7_branches_changed || adreno7_keep) {
+		return;
+	}
+	for (unsigned i = 0; i < ADRENO7_BRANCHES; i++) {
+		adreno7_put(&gpucc, adreno7_branches[i].name, adreno7_branches[i].cbcr, adreno7_branch_saved[i]);
+	}
+	adreno7_branches_changed = false;
+}
+
+/* ---- step 8 ------------------------------------------------------------------------------------- */
+
+static bool
+adreno7_step_smmu(void)
+{
+	uint32_t idr0, idr1, page, pages, contexts, matches;
+
+	if (!adreno7_map(&gpucc) || !adreno7_cx_on() || !adreno7_map(&smmu)) {
+		printf("adreno7: 8: CX is off or the SMMU cannot be mapped: step 3 first\n");
+		return false;
+	}
+	{
+		/* the SMMU answers on the GPU's bus clocks and its own vote (kgsl-smmu's clocks): a read without them can stall */
+		uint32_t memnoc = adreno7_map(&gcc) ? *(volatile uint32_t *)(gcc.base + GCC_GPU_MEMNOC_GFX_CBCR) : CBCR_OFF;
+		uint32_t dvm = adreno7_map(&gcc) ? *(volatile uint32_t *)(gcc.base + GCC_GPU_SNOC_DVM_GFX_CBCR) : CBCR_OFF;
+		uint32_t vote = *(volatile uint32_t *)(gpucc.base + GPUCC_SMMU_VOTE_CBCR);
+
+		printf("adreno7: 8: clocks: gcc gpu_memnoc_gfx %#x, gcc gpu_snoc_dvm_gfx %#x, gpucc smmu vote %#x\n", memnoc, dvm, vote);
+		/* gcc's branches are hardware-gated or voted (0x80000003, 0x80000001 at boot): enabled is what counts */
+		if (!(memnoc & 1u) || !(dvm & 1u) || !(vote & 1u)) {
+			printf("adreno7: 8: a clock the SMMU answers on is not enabled (step 7 turns the vote on): stopping before the SMMU\n");
+			return false;
+		}
+	}
+	idr0 = adreno7_get(&smmu, "idr0", SMMU_IDR0);
+	idr1 = adreno7_get(&smmu, "idr1", SMMU_IDR1);
+	if (idr0 == UINT32_MAX || idr1 == UINT32_MAX || idr1 == 0) {
+		printf("adreno8: 7: the SMMU does not answer\n");
+		return false;
+	}
+	page = (idr1 >> 31) ? 0x10000u : 0x1000u;
+	pages = 2u << ((idr1 >> 28) & 7u);
+	contexts = idr1 & 0xffu;
+	matches = idr0 & 0xffu;
+	printf("adreno8: 7: SMMU: %u stream match registers, %u contexts, %u pages of %#x before the contexts' own (%#x in all; "
+	    "the device tree says %#x)\n", matches, contexts, pages, page, 2u * pages * page, smmu.size);
+	adreno7_get(&smmu, "idr2", SMMU_IDR2);
+	adreno7_get(&smmu, "idr7", SMMU_IDR7);
+	adreno7_get(&smmu, "scr0", SMMU_SCR0);
+	adreno7_get(&smmu, "sgfsr", SMMU_SGFSR);
+	for (uint32_t i = 0; i < matches && i < 16u; i++) {
+		adreno7_get(&smmu, "smr", SMMU_SMR(i));
+		adreno7_get(&smmu, "s2cr", SMMU_S2CR(i));
+	}
+	if (page + 4u * 16u > smmu.size) {
+		return false;
+	}
+	for (uint32_t i = 0; i < contexts && i < 16u; i++) {
+		adreno7_get(&smmu, "cbar", page + SMMU_CBAR(i));
+	}
+	for (uint32_t cb = 0; cb < 4u && cb < contexts; cb++) {
+		uint32_t base = (pages + cb) * page;
+
+		if (base + page > smmu.size) {
+			printf("adreno8: 7: context %u lies past the mapped SMMU: not read\n", cb);
+			break;
+		}
+		adreno7_get(&smmu, "cb sctlr", base + SMMU_CB_SCTLR);
+		adreno7_get(&smmu, "cb ttbr0 low", base + SMMU_CB_TTBR0);
+		adreno7_get(&smmu, "cb ttbr0 high", base + SMMU_CB_TTBR0 + 4u);
+		adreno7_get(&smmu, "cb tcr", base + SMMU_CB_TCR);
+		adreno7_get(&smmu, "cb fsr", base + SMMU_CB_FSR);
+	}
+	printf("adreno8: 7: the SMMU's layout read\n");
+	return true;
+}
+
 /* At the end of the sequence: CX back as it was found, unless adreno7_keep=1. */
 static void
 adreno7_cx_restore(void)
@@ -496,6 +684,7 @@ adreno7_cx_restore(void)
 		}
 		return;
 	}
+	adreno7_branches_restore();
 	adreno7_put(&gpucc, "cx gdscr: saved value back", GPUCC_CX_GDSCR, adreno7_cx_saved);
 	adreno7_cx_changed = false;
 	us = adreno7_cx_wait(false);
@@ -508,7 +697,7 @@ void
 adreno7_init(void)
 {
 	static bool (*const each[ADRENO7_STEPS])(void) = { adreno7_step_outside, adreno7_step_gpucc, adreno7_step_cx_power, adreno7_step_cx_awake,
-	    adreno7_step_gmu };
+	    adreno7_step_gmu, adreno7_step_dtcm, adreno7_step_branches, adreno7_step_smmu };
 	uint32_t asked = 0;
 
 	if (!annibale_platform_is_waffle() || !PE_parse_boot_argn("adreno7", &asked, sizeof(asked)) || asked == 0) {
