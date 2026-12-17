@@ -59,6 +59,9 @@ static struct {
 	uint32_t messages, reports, fingers, bad, idle, last_x, last_y;
 } seen;
 
+/* how long setup commands may take to answer: the vendor driver's CMD_RESPONSE_TIMEOUT_MS */
+#define SYNA_ANSWER_MS 3000
+
 /* ---- messages ---------------------------------------------------------------------------------- */
 
 /* One read of `length` bytes, sending 0xff as the vendor's bus layer does. */
@@ -116,7 +119,8 @@ syna_command_wait(uint8_t command, const uint8_t *payload, uint32_t payload_leng
     uint32_t timeout_ms)
 {
 	static uint8_t out[3 + 16];
-	uint64_t deadline;
+	uint64_t deadline, start, took_long;
+	uint32_t quiet = 0;
 
 	if (payload_length > sizeof(out) - 3) {
 		return -1;
@@ -124,16 +128,27 @@ syna_command_wait(uint8_t command, const uint8_t *payload, uint32_t payload_leng
 	if (!spi_transfer(out, rx_buf, syna_command(out, command, payload, payload_length))) {
 		return -1;
 	}
+	nanoseconds_to_absolutetime(100 * NSEC_PER_MSEC, &took_long);
 	clock_interval_to_deadline(timeout_ms, NSEC_PER_MSEC, &deadline);
+	start = mach_absolute_time();
 	sleep_us(1000);
 	while (mach_absolute_time() < deadline) {
 		uint8_t code;
 		uint32_t length;
+		bool polled = false;
 
+		/*
+		 * The interrupt line says when a message waits; the vendor driver does not rely on it for
+		 * answers and reads every 20 ms anyway (CMD_RESPONSE_POLLING_DELAY_MS), so do the same.
+		 */
 		if (gpio_get(PIN_INT)) {
-			sleep_us(500);
-			continue;
+			if (++quiet < 40) {
+				sleep_us(500);
+				continue;
+			}
+			polled = true;
 		}
+		quiet = 0;
 		if (!syna_read_message(&code, &length)) {
 			sleep_us(1000);
 			continue;
@@ -150,6 +165,13 @@ syna_command_wait(uint8_t command, const uint8_t *payload, uint32_t payload_leng
 			continue;
 		}
 		*answer_length = length;
+		if (polled || mach_absolute_time() - start > took_long) {
+			uint64_t ns;
+
+			absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
+			printf(TOUCH_BUS_NAME ": command %#x answered %#x after %llu ms%s\n", command, code, ns / 1000000ull,
+			    polled ? ", found by polling with the interrupt line high" : "");
+		}
 		return code;
 	}
 	printf(TOUCH_BUS_NAME ": command %#x: no answer in %u ms (interrupt line %s)\n", command, timeout_ms,
@@ -305,7 +327,7 @@ syna_setup(void)
 		printf(TOUCH_BUS_NAME ": the chip is in mode %#x, not its application firmware; no touches\n", ident.mode);
 		return false;
 	}
-	status = syna_command_wait(SYNA_CMD_GET_APP_INFO, NULL, 0, &length, 200);
+	status = syna_command_wait(SYNA_CMD_GET_APP_INFO, NULL, 0, &length, SYNA_ANSWER_MS);
 	if (status != SYNA_STATUS_OK || !syna_parse_app_info(message + SYNA_HEADER, length, &app)) {
 		printf(TOUCH_BUS_NAME ": application info: status %d, %u bytes\n", status, length);
 		return false;
@@ -324,11 +346,11 @@ syna_setup(void)
 	if (lbp) {
 		uint8_t dc[3] = { SYNA_DC_LBP_HBP, SYNA_DC_LBP & 0xff, SYNA_DC_LBP >> 8 };
 
-		status = syna_command_wait(SYNA_CMD_SET_DYNAMIC_CONFIG, dc, sizeof(dc), &length, 200);
+		status = syna_command_wait(SYNA_CMD_SET_DYNAMIC_CONFIG, dc, sizeof(dc), &length, SYNA_ANSWER_MS);
 		printf(TOUCH_BUS_NAME ": positions computed by the chip (dynamic config %#x = %u): status %d\n",
 		    SYNA_DC_LBP_HBP, SYNA_DC_LBP, status);
 	}
-	status = syna_command_wait(SYNA_CMD_GET_TOUCH_CONFIG, NULL, 0, &length, 200);
+	status = syna_command_wait(SYNA_CMD_GET_TOUCH_CONFIG, NULL, 0, &length, SYNA_ANSWER_MS);
 	if (status != SYNA_STATUS_OK || length == 0 || length > sizeof(touch_config)) {
 		printf(TOUCH_BUS_NAME ": touch report layout: status %d, %u bytes\n", status, length);
 		return false;
@@ -343,7 +365,7 @@ syna_setup(void)
 	{
 		uint8_t report = SYNA_REPORT_TOUCH;
 
-		status = syna_command_wait(SYNA_CMD_ENABLE_REPORT, &report, 1, &length, 200);
+		status = syna_command_wait(SYNA_CMD_ENABLE_REPORT, &report, 1, &length, SYNA_ANSWER_MS);
 		printf(TOUCH_BUS_NAME ": touch reports enabled: status %d\n", status);
 	}
 	return true;
