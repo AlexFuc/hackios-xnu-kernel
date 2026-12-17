@@ -19,6 +19,7 @@
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
 #include <sys/annibale_audio.h>
+#include <sys/annibale_input.h>
 #include <sys/annibale_rpmh.h>
 #include <sys/systm.h>
 
@@ -29,13 +30,15 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 #define TLMM_PHYS               0x0f100000UL
 #define TLMM_SIZE               0x00150000UL
 
-#define PIN_SDA                 64u
-#define PIN_SCL                 65u
+/* K90 pins; on the OnePlus 12 (waffle) gpio_init_once() puts its own in the four variables (annibale_waffle_amp.inc) */
+static unsigned amp_pin_sda = 64u, amp_pin_scl = 65u, amp_pin_rst_bot = 107u, amp_pin_rst_top = 108u;
+#define PIN_SDA                 amp_pin_sda
+#define PIN_SCL                 amp_pin_scl
 #define PIN_IRQ_TOP             66u
 #define PIN_SPK_SW              67u
 #define PIN_IRQ_BOT             84u
-#define PIN_RST_BOT             107u
-#define PIN_RST_TOP             108u
+#define PIN_RST_BOT             amp_pin_rst_bot
+#define PIN_RST_TOP             amp_pin_rst_top
 
 #define GPIO_CFG(p)             (tlmm_base + 0x1000UL * (p))
 #define GPIO_IO(p)              (tlmm_base + 0x1000UL * (p) + 4UL)
@@ -123,6 +126,7 @@ static lck_grp_t *amp_lock_grp;
 static lck_mtx_t *amp_lock;
 
 bool annibale_i2c_xfer(uint8_t addr, const uint8_t *wbuf, size_t wlen, uint8_t *rbuf, size_t rlen);
+static void waffle_amp_pins(void);
 void annibale_audio_amp_set_volume(uint32_t below_eighths_db, bool muted);
 bool annibale_audio_amp_probe(void);
 bool annibale_audio_amp_power(bool enable);
@@ -269,6 +273,9 @@ static void
 gpio_init_once(void)
 {
 	if (tlmm_base == 0) {
+		if (annibale_platform_is_waffle()) {
+			waffle_amp_pins();
+		}
 		tlmm_base = ml_io_map(TLMM_PHYS, TLMM_SIZE);
 		if (amp_lock_grp == NULL) {
 			amp_lock_grp = lck_grp_alloc_init("annibale-amp", LCK_GRP_ATTR_NULL);
@@ -868,9 +875,15 @@ sia9197x_init_one(uint8_t addr, unsigned ch)
 	       amp_reg_write8(addr, 0x06, 0x02u);
 }
 
+#include "annibale_waffle_amp.inc"
+
 void
 annibale_audio_amp_set_volume(uint32_t below_eighths_db, bool muted)
 {
+	if (annibale_platform_is_waffle()) {
+		waffle_amp_set_volume(below_eighths_db, muted);
+		return;
+	}
 	gpio_init_once();
 	current_below_eighths = below_eighths_db;
 	current_muted = muted;
@@ -891,6 +904,9 @@ annibale_audio_amp_set_volume(uint32_t below_eighths_db, bool muted)
 bool
 annibale_audio_amp_probe(void)
 {
+	if (annibale_platform_is_waffle()) {
+		return waffle_amp_probe();
+	}
 	gpio_init_once();
 	amp_ensure_ldo();
 
@@ -971,6 +987,9 @@ annibale_audio_amp_probe(void)
 bool
 annibale_audio_amp_power(bool on)
 {
+	if (annibale_platform_is_waffle()) {
+		return waffle_amp_power(on);
+	}
 	gpio_init_once();
 	if (power_state == (on ? AMP_POWER_ON : AMP_POWER_OFF)) {
 		return true;
@@ -1036,6 +1055,10 @@ annibale_audio_amp_power(bool on)
 void
 annibale_audio_amp_status(const char *when)
 {
+	if (annibale_platform_is_waffle()) {
+		waffle_amp_status(when);
+		return;
+	}
 	gpio_init_once();
 	say("status (%s): type=%d power_state=%d bus_online=%d top=%#x(%u mOhm) bot=%#x(%u mOhm)\n",
 	    when, detected_amp, power_state, amp_bus_online,

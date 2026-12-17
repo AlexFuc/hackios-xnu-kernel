@@ -437,6 +437,17 @@ annibale_audio_init(void)
 		/* waffle_cam=N: the front camera's first steps (annibale_waffle_camera.c) */
 		extern void annibale_waffle_camera_init(void);
 		annibale_waffle_camera_init();
+		{
+			/* waffle_amp=1/2: the two TFA9874 speaker amplifiers, probed / configured, left powered down */
+			extern bool annibale_audio_amp_probe(void);
+			extern void annibale_audio_amp_status(const char *when);
+			uint32_t amp = 0;
+
+			if (PE_parse_boot_argn("waffle_amp", &amp, sizeof(amp)) && amp != 0) {
+				(void)annibale_audio_amp_probe();
+				annibale_audio_amp_status("waffle_amp");
+			}
+		}
 		/*
 		 * pcie=N: the WCN7850 on root complex 0 and, with bt=N, its Bluetooth half, through the board
 		 * table of mhi_pcie_power.c (mhi_pcie_board(): this phone's windows, pins, supplies, PDC, PHY

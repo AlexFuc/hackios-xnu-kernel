@@ -1,0 +1,359 @@
+/*
+ * OnePlus 12 (waffle): its two NXP TFA9874 speaker amplifiers, included by annibale_audio_amp.c (whose
+ * bit-banged I2C, LDO vote and bitfield helpers this uses) and reached through the same four
+ * annibale_audio_amp_* calls as the K90's.
+ *
+ * From the phone (live device tree, ColorOS dmesg, 2026-12-18): both on QUPv3 hub I2C SE7 (i2c-4,
+ * 0x99c000; SDA GPIO78, SCL GPIO79), 1.8 V from pm_humu_l15 (RPMh "ldob15", as on the K90); 0x34 is
+ * channel 0 (reset GPIO173), 0x35 channel 1 (reset GPIO178); "Revision register: reg 0xc74, TFA9874
+ * detected" for both. The reset line is active high (tfa98xx_v6.c: 1, then 0).
+ *
+ * The TFA9874 has no CoolFlux DSP ("9874_dummy.patch"; its speaker protection runs on the audio DSP from
+ * the container's .msg files, which are not sent here), so starting it is register writes only, as
+ * OnePlus's tfa98xx-v6 driver does for a probus device (tfaRunStartup_v6, tfa_dev_set_state):
+ *   I2CR, tfa9874_specific (keys, then rev 0x0c74's table), AUDFS/FRACTDEL restored, the container's
+ *   device list and its "speaker" profile (bitfields up to the Default marker), then INIT_CF
+ *   (MANSCONF=1, PWDN=0, wait for CLKS -- needs the I2S bit clock) and OPERATING (AMPE=1).
+ * The vendor's INIT_CF also sets MTPOTC through tfa98xx_set_mtp_v6 and toggles FAIM protection: an MTP
+ * write, which is not done here. The tables below are this phone's tfa98xx.cnt (OPPO 9874, PM3_01,
+ * 5909 bytes, sha256 871cb58e...), decoded item by item.
+ *
+ * Boot-arg waffle_amp=1: probe (supply, reset, bus scan, revision of both), left powered down.
+ *         waffle_amp=2: also the cold configuration of both in powerdown, read back, left powered down.
+ * annibale_audio_amp_power(true) runs the whole start (the AudioReach path calls it once I2S1 runs).
+ */
+
+#define WAFFLE_AMP_SDA          78u
+#define WAFFLE_AMP_SCL          79u
+#define WAFFLE_AMP_RST0         173u    /* 0x34, channel 0 */
+#define WAFFLE_AMP_RST1         178u    /* 0x35, channel 1 */
+#define WAFFLE_AMP_ADDR0        0x34u
+#define WAFFLE_AMP_ADDR1        0x35u
+#define WAFFLE_AMP_REV          0x0c74u
+
+/* TFA9874 bitfields (tfa9874_tfafieldnames.h), bf = reg << 8 | pos << 4 | (width - 1) */
+#define T74_BF_PWDN             0x0000u
+#define T74_BF_I2CR             0x0010u
+#define T74_BF_AMPE             0x0030u
+#define T74_BF_MANSCONF         0x0120u
+#define T74_BF_AUDFS            0x0203u
+#define T74_BF_FRACTDEL         0x0255u
+#define T74_BF_CLKS             0x1170u
+#define T74_BF_MANSTATE         0x1433u
+#define T74_BF_SWPROFIL         0xee0fu
+#define T74_BF_SWVSTEP          0xef0fu
+#define T74_REG_REV             0x03u
+#define T74_PROFILE_SPEAKER     1u      /* the container's second profile */
+
+/* tfa9874_specific(), revision 0x0c74 */
+static const struct tfa_reg_val t74_rev_c74[] = {
+	{ 0x02, 0x22c8 }, { 0x52, 0x57dc }, { 0x53, 0x003e }, { 0x56, 0x0400 }, { 0x61, 0x0110 },
+	{ 0x6f, 0x00a5 }, { 0x70, 0x07f8 }, { 0x73, 0x0047 }, { 0x74, 0x5098 }, { 0x75, 0x8d28 },
+	{ 0x80, 0x0000 }, { 0x83, 0x0799 }, { 0x84, 0x0081 },
+};
+
+/*
+ * The device lists "P" (0x34) and "Q" (0x35) after their three key registers (0x0f = 0x5a6b,
+ * 0xa1 = 0x005a, 0xa0 = 0x005a, written by t74_unlock_cnt()): the same but for TDMCSS, TDMVSS,
+ * TDMSPKS, TDMDCS and DCMCC, which come from t74_dev_channel[].
+ */
+static const struct tfa_bf_val t74_dev_common[] = {
+	{ 0x20c3, 0x2 },  /* TDMNBCK */        { 0x2144, 0x1f }, /* TDMSLLN */        { 0x2224, 0x1f }, /* TDMSSIZE */
+	{ 0x2330, 0x1 },  /* TDMCSE */         { 0x2340, 0x0 },  /* TDMVSE */
+	{ 0xffff, 0 },    /* the channel's TDMCSS and TDMVSS go here */
+	{ 0x6802, 0x3 },  /* TDMSRCMAP */      { 0x0401, 0x0 },  /* REFCKEXT */
+	{ 0xfffe, 0 },    /* the channel's TDMSPKS and TDMDCS go here */
+	{ 0x2310, 0x1 },  /* TDMDCE */         { 0x0240, 0x0 },  /* INPLEV */         { 0x6163, 0x5 },  /* TDMSPKG */
+	{ 0x6123, 0xf },  /* TDMDCG */         { 0x6831, 0x1 },  { 0x6851, 0x2 },     { 0x0255, 0x16 }, /* FRACTDEL */
+	{ 0x5257, 0xbe }, /* AMPGAIN */        { 0x8790, 0x0 },  { 0x6505, 0x1 },     { 0x5350, 0x1 },
+	{ 0x64e1, 0x0 },  /* LPM1MODE */       { 0x5690, 0x0 },  { 0x6f02, 0x5 },     { 0x6f72, 0x1 },
+	{ 0x7071, 0x3 },  { 0x7430, 0x1 },     { 0x7494, 0x8 },  { 0x75f0, 0x1 },     { 0x74f0, 0x0 },
+	{ 0x8001, 0x0 },  { 0x8305, 0x19 },    { 0x8364, 0x1e }, { 0x8453, 0x4 },     { 0x5150, 0x0 },
+	{ 0x5844, 0x1 },  { 0x6f50, 0x1 },     { 0x8510, 0x1 },  { 0x8530, 0x0 },     { 0x8540, 0x0 },
+	{ 0x8801, 0x2 },  { 0x8440, 0x0 },     { 0xc4d0, 0x0 },  { 0xb050, 0x0 },
+	{ 0xfffd, 0 },    /* the channel's DCMCC goes here */
+	{ 0x7444, 0xa },  { 0x7534, 0x5 },     { 0x7584, 0x10 }, { 0x7635, 0x1e },    { 0x7695, 0x37 },
+};
+
+/* per channel: TDMCSS 0x26c3, TDMVSS 0x2703, TDMSPKS 0x2603, TDMDCS 0x2643, DCMCC 0x7033 */
+static const uint16_t t74_dev_channel[2][5] = {
+	{ 0x0, 0x1, 0x0, 0x1, 0xa },    /* "P", 0x34 */
+	{ 0x1, 0x0, 0x1, 0x0, 0xb },    /* "Q", 0x35 */
+};
+
+/* the "speaker" profile, both devices, up to its Default marker */
+static const struct tfa_bf_val t74_prof_speaker[] = {
+	{ 0x64e1, 0x0 }, { 0x2310, 0x1 }, { 0x0040, 0x1 }, { 0x6163, 0x5 }, { 0x0240, 0x0 }, { 0x62e1, 0x0 },
+};
+
+static const uint8_t waffle_amp_addr[2] = { WAFFLE_AMP_ADDR0, WAFFLE_AMP_ADDR1 };
+static const unsigned waffle_amp_rst[2] = { WAFFLE_AMP_RST0, WAFFLE_AMP_RST1 };
+static bool waffle_amp_found[2], waffle_amp_configured[2];
+static uint16_t waffle_amp_rev[2];
+
+static void
+waffle_amp_pins(void)
+{
+	amp_pin_sda = WAFFLE_AMP_SDA;
+	amp_pin_scl = WAFFLE_AMP_SCL;
+	amp_pin_rst_top = WAFFLE_AMP_RST0;
+	amp_pin_rst_bot = WAFFLE_AMP_RST1;
+}
+
+static bool
+t74_unlock_cnt(uint8_t addr)
+{
+	return amp_reg_write16(addr, 0x0f, 0x5a6b) && amp_reg_write16(addr, 0xa1, 0x005a) &&
+	       amp_reg_write16(addr, 0xa0, 0x005a);
+}
+
+/* tfa98xx_init_v6(): I2CR, then tfa9874_specific() */
+static bool
+t74_init_hw(uint8_t addr, uint16_t rev)
+{
+	uint16_t fb = 0, control = 0;
+
+	if (!amp_reg_write16(addr, 0x00, 0x0002) || !amp_reg_read16(addr, 0x00, &control)) {
+		return false;
+	}
+	/* key 1 from the challenge in 0xfb, then key 2 (tfa98xx_key2_v6(tfa, 0)) */
+	if (!amp_reg_write16(addr, 0x0f, 0x5a6b) || !amp_reg_read16(addr, 0xfb, &fb) ||
+	    !amp_reg_write16(addr, 0xa0, (uint16_t)(fb ^ 0x005a)) ||
+	    !amp_reg_write16(addr, 0x0f, 0x5a6b) || !amp_reg_write16(addr, 0xa1, 0x005a)) {
+		return false;
+	}
+	if (rev != WAFFLE_AMP_REV) {
+		say("waffle: %#x is revision %#x, not %#x: no table for it, nothing more written\n", addr, rev,
+		    WAFFLE_AMP_REV);
+		return false;
+	}
+	return tfa_write_reg_table(addr, t74_rev_c74, sizeof(t74_rev_c74) / sizeof(t74_rev_c74[0]));
+}
+
+/* tfaRunStartup_v6() up to INIT_CF: every write made with the device powered down */
+static bool
+t74_configure(unsigned ch)
+{
+	uint8_t addr = waffle_amp_addr[ch];
+	uint16_t audfs = 0, fractdel = 0;
+
+	waffle_amp_configured[ch] = false;
+	if (!tfa_get_bf(addr, T74_BF_AUDFS, &audfs) || !tfa_get_bf(addr, T74_BF_FRACTDEL, &fractdel) ||
+	    !t74_init_hw(addr, waffle_amp_rev[ch]) ||
+	    !tfa_set_bf(addr, T74_BF_AUDFS, audfs) || !tfa_set_bf(addr, T74_BF_FRACTDEL, fractdel) ||
+	    !t74_unlock_cnt(addr)) {
+		return false;
+	}
+	for (size_t i = 0; i < sizeof(t74_dev_common) / sizeof(t74_dev_common[0]); i++) {
+		const struct tfa_bf_val *item = &t74_dev_common[i];
+		const uint16_t *own = t74_dev_channel[ch];
+		bool ok;
+
+		if (item->bf == 0xffff) {
+			ok = tfa_set_bf(addr, 0x26c3, own[0]) && tfa_set_bf(addr, 0x2703, own[1]);
+		} else if (item->bf == 0xfffe) {
+			ok = tfa_set_bf(addr, 0x2603, own[2]) && tfa_set_bf(addr, 0x2643, own[3]);
+		} else if (item->bf == 0xfffd) {
+			ok = tfa_set_bf(addr, 0x7033, own[4]);
+		} else {
+			ok = tfa_set_bf(addr, item->bf, item->val);
+		}
+		if (!ok) {
+			say("waffle: %#x: device item %u (%#06x) not written\n", addr, (unsigned)i, item->bf);
+			return false;
+		}
+	}
+	if (!tfa_write_bf_table(addr, t74_prof_speaker, sizeof(t74_prof_speaker) / sizeof(t74_prof_speaker[0])) ||
+	    !tfa_set_bf(addr, T74_BF_SWPROFIL, T74_PROFILE_SPEAKER + 1) || !tfa_set_bf(addr, T74_BF_SWVSTEP, 1)) {
+		return false;
+	}
+	waffle_amp_configured[ch] = true;
+	return true;
+}
+
+static void
+t74_readback(unsigned ch, const char *when)
+{
+	static const uint8_t regs[] = { 0x00, 0x01, 0x02, 0x10, 0x11, 0x13, 0x14, 0x20, 0x21, 0x23, 0x26, 0x27, 0x52, 0x61 };
+	uint16_t v[sizeof(regs)] = { 0 };
+	uint8_t addr = waffle_amp_addr[ch];
+
+	for (unsigned i = 0; i < sizeof(regs); i++) {
+		(void)amp_reg_read16(addr, regs[i], &v[i]);
+	}
+	say("waffle: %#x %s: 00=%04x 01=%04x 02=%04x 10=%04x 11=%04x 13=%04x 14=%04x 20=%04x 21=%04x 23=%04x 26=%04x 27=%04x 52=%04x 61=%04x\n",
+	    addr, when, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12], v[13]);
+}
+
+static bool
+t74_powerdown(unsigned ch)
+{
+	uint8_t addr = waffle_amp_addr[ch];
+	uint16_t state = 0xf;
+	bool ampe = tfa_set_bf(addr, T74_BF_AMPE, 0);
+
+	delay_for_interval(1, NSEC_PER_MSEC);
+	bool pwdn = tfa_set_bf(addr, T74_BF_PWDN, 1);
+	for (unsigned i = 0; i < 50 && pwdn; i++) {
+		if (!tfa_get_bf(addr, T74_BF_MANSTATE, &state) || state == 0) {
+			break;
+		}
+		delay_for_interval(1, NSEC_PER_MSEC);
+	}
+	return ampe && pwdn && state == 0;
+}
+
+/* INIT_CF then OPERATING: needs the I2S bit clock running (CLKS) */
+static bool
+t74_start(unsigned ch)
+{
+	uint8_t addr = waffle_amp_addr[ch];
+	uint16_t clks = 0, state = 0;
+
+	if (!waffle_amp_configured[ch] && !t74_configure(ch)) {
+		say("waffle: %#x: configuration failed\n", addr);
+		return false;
+	}
+	if (!tfa_set_bf(addr, T74_BF_MANSCONF, 1) || !tfa_set_bf(addr, T74_BF_PWDN, 0)) {
+		return false;
+	}
+	for (unsigned i = 0; i < 50; i++) {
+		if (!tfa_get_bf(addr, T74_BF_CLKS, &clks) || clks == 1) {
+			break;
+		}
+		delay_for_interval(1, NSEC_PER_MSEC);
+	}
+	if (clks != 1) {
+		say("waffle: %#x: no stable clock (CLKS 0): is the I2S bit clock running?\n", addr);
+		t74_readback(ch, "without a clock");
+		return false;
+	}
+	if (!tfa_set_bf(addr, T74_BF_AMPE, current_muted ? 0 : 1)) {
+		return false;
+	}
+	for (unsigned i = 0; i < 100; i++) {
+		if (!tfa_get_bf(addr, T74_BF_MANSTATE, &state) || state >= (current_muted ? 6u : 9u)) {
+			break;
+		}
+		delay_for_interval(1, NSEC_PER_MSEC);
+	}
+	t74_readback(ch, state >= (current_muted ? 6u : 9u) ? "operating" : "not operating");
+	return state >= (current_muted ? 6u : 9u);
+}
+
+static bool
+waffle_amp_probe(void)
+{
+	uint32_t asked = 0;
+	char responding[96];
+	int pos = 0;
+
+	PE_parse_boot_argn("waffle_amp", &asked, sizeof(asked));
+	gpio_init_once();
+	amp_ensure_ldo();
+	for (unsigned ch = 0; ch < 2; ch++) {
+		gpio_push_pull(waffle_amp_rst[ch], true);
+	}
+	delay_for_interval(2, NSEC_PER_MSEC);
+	for (unsigned ch = 0; ch < 2; ch++) {
+		gpio_push_pull(waffle_amp_rst[ch], false);
+	}
+	delay_for_interval(5, NSEC_PER_MSEC);
+	tfa_rst_deassert_high = false;
+
+	amp_bus_online = i2c_bus_recover_and_check();
+	say("waffle: hub I2C SE7 (SDA GPIO78=%u, SCL GPIO79=%u), ldob15 %s, bus %s\n", gpio_in(PIN_SDA),
+	    gpio_in(PIN_SCL), amp_ldo_voted ? "on" : "NOT on", amp_bus_online ? "free" : "held");
+	if (!amp_bus_online) {
+		return false;
+	}
+	for (uint8_t a = 0x08; a < 0x78 && pos < (int)sizeof(responding) - 8; a++) {
+		if (annibale_i2c_xfer(a, NULL, 0, NULL, 0)) {
+			pos += snprintf(responding + pos, sizeof(responding) - (size_t)pos, " %#x", a);
+		}
+	}
+	responding[pos] = '\0';
+	say("waffle: I2C scan:%s\n", pos > 0 ? responding : " nothing answers");
+
+	for (unsigned ch = 0; ch < 2; ch++) {
+		uint8_t addr = waffle_amp_addr[ch];
+
+		waffle_amp_found[ch] = amp_reg_read16(addr, T74_REG_REV, &waffle_amp_rev[ch]) &&
+		    (waffle_amp_rev[ch] & 0xff) == 0x74;
+		say("waffle: %#x (channel %u, reset GPIO%u): revision %#x%s\n", addr, ch, waffle_amp_rst[ch],
+		    waffle_amp_rev[ch], waffle_amp_found[ch] ? ", a TFA9874" : ", not a TFA9874");
+	}
+	if (!waffle_amp_found[0] || !waffle_amp_found[1]) {
+		return false;
+	}
+	detected_amp = AMP_TYPE_TFA986X;        /* (only so that the K90's checks see an amplifier) */
+	annibale_guard_pcm_volume();
+	addr_top = WAFFLE_AMP_ADDR0;
+	addr_bot = WAFFLE_AMP_ADDR1;
+	if (asked >= 2) {
+		for (unsigned ch = 0; ch < 2; ch++) {
+			bool ok = t74_configure(ch);
+
+			say("waffle: %#x: cold configuration %s\n", waffle_amp_addr[ch], ok ? "written" : "FAILED");
+			t74_readback(ch, "configured, powered down");
+		}
+	}
+	for (unsigned ch = 0; ch < 2; ch++) {
+		if (!t74_powerdown(ch)) {
+			say("waffle: %#x: did not reach powerdown\n", waffle_amp_addr[ch]);
+		}
+	}
+	power_state = AMP_POWER_OFF;
+	return true;
+}
+
+static bool
+waffle_amp_power(bool on)
+{
+	if (!waffle_amp_found[0] || !waffle_amp_found[1]) {
+		return false;
+	}
+	if (power_state == (on ? AMP_POWER_ON : AMP_POWER_OFF)) {
+		return true;
+	}
+	if (on) {
+		bool zero = t74_start(0), one = zero && t74_start(1);
+
+		if (!zero || !one) {
+			(void)t74_powerdown(0);
+			(void)t74_powerdown(1);
+			power_state = AMP_POWER_OFF;
+			say("waffle: amplifier start failed (0x34 %d, 0x35 %d)\n", zero, one);
+			return false;
+		}
+		power_state = AMP_POWER_ON;
+		say("waffle: both amplifiers operating (muted %d)\n", current_muted);
+	} else {
+		bool zero = t74_powerdown(0), one = t74_powerdown(1);
+
+		power_state = zero && one ? AMP_POWER_OFF : AMP_POWER_UNKNOWN;
+		say("waffle: amplifiers powered down (0x34 %d, 0x35 %d)\n", zero, one);
+		return zero && one;
+	}
+	return true;
+}
+
+static void
+waffle_amp_set_volume(uint32_t below_eighths_db, bool muted)
+{
+	current_below_eighths = below_eighths_db;
+	current_muted = muted;
+	if (power_state != AMP_POWER_ON) {
+		return;
+	}
+	(void)tfa_set_bf(WAFFLE_AMP_ADDR0, T74_BF_AMPE, muted ? 0 : 1);
+	(void)tfa_set_bf(WAFFLE_AMP_ADDR1, T74_BF_AMPE, muted ? 0 : 1);
+}
+
+static void
+waffle_amp_status(const char *when)
+{
+	say("waffle: status (%s): power %d, bus %d, 0x34 rev %#x%s, 0x35 rev %#x%s\n", when, power_state,
+	    amp_bus_online, waffle_amp_rev[0], waffle_amp_configured[0] ? " configured" : "",
+	    waffle_amp_rev[1], waffle_amp_configured[1] ? " configured" : "");
+}
