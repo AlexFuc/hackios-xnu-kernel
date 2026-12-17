@@ -16,12 +16,17 @@
  *      apps RSC's command slots hold                                               -- reads only
  *   2  the GPU clock controller as the boot loader left it: GDSCs, branches, PLLs,
  *      clock sources                                                                -- reads only
+ *   3  the GPU's CX power domain on: gpucc cx_gdscr bit 0 (collapse) cleared, as Linux's gdsc.c does for
+ *      gpu_cx_gdsc (VOTABLE | RETAIN_FF_ENABLE), then gds_hw_ctrl bit 31 polled for half a second at most.
+ *      The boot loader leaves it off (run 17, 2026-12-17: gdscr 0x22f801, hw ctrl 0x2800010a). When the
+ *      sequence ends the saved gdscr goes back, so CX is off again, unless adreno7_keep=1.  -- one write
  *
  *   adreno7_gcc=1 lets step 1 turn GCC's GPU configuration clock on when it finds it off: the one write
  *      so far, the one Linux's gcc-sm8650.c makes at probe for every boot (qcom_branch_set_clk_en(0x71004),
  *      bit 0 of the branch). The OnePlus 12's boot loader leaves it off (run of 2026-12-17, 0x80000003).
  *
  * adreno7=N        run steps 1..N (only on waffle; N above the steps written so far is capped)
+ * adreno7_keep=1   leave CX on at the end (for the steps after 3)
  * adreno7_pause=MS pause before each step's accesses (default 0), so a live log shows where a stop happened
  */
 
@@ -37,7 +42,7 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 
 void adreno7_init(void);
 
-#define ADRENO7_STEPS           2u
+#define ADRENO7_STEPS           3u
 
 struct adreno7_block {
 	const char *name;
@@ -53,6 +58,9 @@ static struct adreno7_block rsc = { "apps rsc drv-2", 0x17a20000, 0x10000, 0 };
 static uint32_t adreno7_step;
 static uint32_t adreno7_pause_ms;
 static uint32_t adreno7_gcc;
+static uint32_t adreno7_keep;
+static bool adreno7_cx_changed;
+static uint32_t adreno7_cx_saved;
 
 #define CBCR_HW_ENABLED         0x3u    /* bit 0 enable, bit 1 hardware control */
 
@@ -91,6 +99,8 @@ static uint32_t adreno7_gcc;
 #define GPUCC_FF_RCG            0x9474u
 #define GPUCC_SMMU_VOTE_CBCR    0x7000u
 #define GDSC_POWER_ON           (1u << 31)      /* GDSCR bit 31: PWR_ON */
+#define GDSC_SW_COLLAPSE        (1u << 0)       /* GDSCR bit 0: collapse asked */
+#define GDSC_HW_CONTROL         (1u << 1)       /* GDSCR bit 1: under hardware control */
 
 /* apps RSC: command slots ("TCS") from 0xd00, 0x2a0 apart; RSC version 3 register layout */
 #define RSC_TCS_BASE            0xd00u
@@ -128,6 +138,18 @@ adreno7_get(struct adreno7_block *b, const char *what, uint32_t offset)
 	value = *(volatile uint32_t *)(b->base + offset);
 	printf("adreno7: %u:   = %#x\n", adreno7_step, value);
 	return value;
+}
+
+/* Named writes, the same way: the line first, then the write, then a barrier. */
+static void
+adreno7_put(struct adreno7_block *b, const char *what, uint32_t offset, uint32_t value)
+{
+	if (!adreno7_map(b)) {
+		return;
+	}
+	printf("adreno7: %u: write %s %s (%#x) = %#x\n", adreno7_step, b->name, what, b->phys + offset, value);
+	*(volatile uint32_t *)(b->base + offset) = value;
+	__builtin_arm_dsb(0xf);
 }
 
 static void
@@ -288,10 +310,94 @@ adreno7_step_gpucc(void)
 	return true;
 }
 
+/* ---- step 3 ------------------------------------------------------------------------------------- */
+
+static bool
+adreno7_cx_on(void)
+{
+	return ((*(volatile uint32_t *)(gpucc.base + GPUCC_CX_GDSCR) |
+	       *(volatile uint32_t *)(gpucc.base + GPUCC_CX_HW_CTRL)) & GDSC_POWER_ON) != 0;
+}
+
+/* gdsc.c gdsc_check_status(): with gds_hw_ctrl set it is that register's bit 31 that says on or off. */
+static uint32_t
+adreno7_cx_wait(bool on)
+{
+	uint32_t us = 0;
+
+	while (adreno7_cx_on() != on && us < 500000) {
+		delay(100);
+		us += 100;
+	}
+	return us;
+}
+
+static bool
+adreno7_step_cx_power(void)
+{
+	uint32_t gdscr = adreno7_get(&gpucc, "cx gdscr", GPUCC_CX_GDSCR);
+	uint32_t hw = adreno7_get(&gpucc, "cx hw control", GPUCC_CX_HW_CTRL);
+	uint32_t us;
+
+	if (gdscr == UINT32_MAX || hw == UINT32_MAX) {
+		printf("adreno7: 3: the GPU clock controller does not answer (all ones)\n");
+		return false;
+	}
+	if ((gdscr | hw) & GDSC_POWER_ON) {
+		printf("adreno7: 3: CX is on already: leaving it as it is\n");
+		return true;
+	}
+	if (gdscr & GDSC_HW_CONTROL) {
+		printf("adreno7: 3: CX is off and under hardware control (%#x): not ours to switch\n", gdscr);
+		return false;
+	}
+	if (!(gdscr & GDSC_SW_COLLAPSE)) {
+		printf("adreno7: 3: CX is off with no collapse asked (%#x): something else holds it down; stopping\n", gdscr);
+		return false;
+	}
+	adreno7_cx_saved = gdscr;
+	adreno7_cx_changed = true;
+	adreno7_put(&gpucc, "cx gdscr: collapse off", GPUCC_CX_GDSCR, gdscr & ~GDSC_SW_COLLAPSE);
+	us = adreno7_cx_wait(true);
+	adreno7_get(&gpucc, "cx gdscr", GPUCC_CX_GDSCR);
+	adreno7_get(&gpucc, "cx hw control", GPUCC_CX_HW_CTRL);
+	if (!adreno7_cx_on()) {
+		printf("adreno7: 3: CX stayed off for %u us after the write\n", us);
+		return false;
+	}
+	printf("adreno7: 3: CX IS ON: %u us after the write\n", us);
+	/* what came up with it: the branches that live in CX */
+	adreno7_branch("ahb", GPUCC_AHB_CBCR);
+	adreno7_branch("cxo", GPUCC_CXO_CBCR);
+	adreno7_branch("cx_gmu", GPUCC_CX_GMU_CBCR);
+	adreno7_branch("hub_cx_int", GPUCC_HUB_CX_INT_CBCR);
+	return true;
+}
+
+/* At the end of the sequence: CX back as it was found, unless adreno7_keep=1. */
+static void
+adreno7_cx_restore(void)
+{
+	uint32_t us;
+
+	if (!adreno7_cx_changed || adreno7_keep) {
+		if (adreno7_cx_changed) {
+			printf("adreno7: adreno7_keep=1: CX stays on\n");
+		}
+		return;
+	}
+	adreno7_put(&gpucc, "cx gdscr: saved value back", GPUCC_CX_GDSCR, adreno7_cx_saved);
+	adreno7_cx_changed = false;
+	us = adreno7_cx_wait(false);
+	printf("adreno7: CX %s %u us after putting the saved value back (gdscr %#x, hw control %#x)\n",
+	    adreno7_cx_on() ? "still on" : "off again", us, *(volatile uint32_t *)(gpucc.base + GPUCC_CX_GDSCR),
+	    *(volatile uint32_t *)(gpucc.base + GPUCC_CX_HW_CTRL));
+}
+
 void
 adreno7_init(void)
 {
-	static bool (*const each[ADRENO7_STEPS])(void) = { adreno7_step_outside, adreno7_step_gpucc };
+	static bool (*const each[ADRENO7_STEPS])(void) = { adreno7_step_outside, adreno7_step_gpucc, adreno7_step_cx_power };
 	uint32_t asked = 0;
 
 	if (!annibale_platform_is_waffle() || !PE_parse_boot_argn("adreno7", &asked, sizeof(asked)) || asked == 0) {
@@ -299,20 +405,24 @@ adreno7_init(void)
 	}
 	PE_parse_boot_argn("adreno7_pause", &adreno7_pause_ms, sizeof(adreno7_pause_ms));
 	PE_parse_boot_argn("adreno7_gcc", &adreno7_gcc, sizeof(adreno7_gcc));
+	PE_parse_boot_argn("adreno7_keep", &adreno7_keep, sizeof(adreno7_keep));
 	if (asked > ADRENO7_STEPS) {
 		printf("adreno7: adreno7=%u: only steps 1..%u exist so far\n", asked, ADRENO7_STEPS);
 		asked = ADRENO7_STEPS;
 	}
-	printf("adreno7: Adreno 750 (OnePlus 12): steps 1..%u, %s\n", asked,
-	    adreno7_gcc ? "reads, and GCC's GPU configuration clock on if off" : "reads only");
+	printf("adreno7: Adreno 750 (OnePlus 12): steps 1..%u, %s%s\n", asked,
+	    adreno7_gcc ? "reads, and GCC's GPU configuration clock on if off" : "reads only",
+	    asked >= 3 ? "; step 3 switches CX on" : "");
 	for (adreno7_step = 1; adreno7_step <= asked; adreno7_step++) {
 		if (adreno7_pause_ms != 0) {
 			adreno7_sleep_ms(adreno7_pause_ms);
 		}
 		if (!each[adreno7_step - 1]()) {
 			printf("adreno7: step %u stopped the sequence\n", adreno7_step);
+			adreno7_cx_restore();
 			return;
 		}
 		printf("adreno7: step %u done\n", adreno7_step);
 	}
+	adreno7_cx_restore();
 }
