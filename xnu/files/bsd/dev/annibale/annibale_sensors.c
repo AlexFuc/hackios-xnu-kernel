@@ -100,6 +100,14 @@ static LCK_MTX_DECLARE(sensors_lck, &sensors_lck_grp);
 
 static vm_offset_t gcc_base, tlmm_base;
 static bool initialized;
+/*
+ * waffle_sensors=1 (OnePlus 12): every sensor of this phone -- light, proximity, accelerometer,
+ * gyroscope -- hangs on the ADSP's sensor island (its device tree has no sensor bus of the AP's: only
+ * oplus sensor-devinfo reading SMEM item 608 from the ADSP), so it gets the SNS_CLIENT client alone
+ * (annibale_sensors_ssc.inc), through the ADSP that waffle_adsp=1 or waffle_audio=1 boots, with
+ * FastRPC for its sensors PD (annibale_adsp.c). None of the K90's pins, buses or rails is touched.
+ */
+static bool waffle;
 static int hw_i2c_mode;
 static uint32_t accel_diag_enabled, gyro_diag_enabled;
 static int probe_mode;
@@ -705,6 +713,15 @@ parse_rails_boot_arg(void)
 static void
 sensors_thread(__unused void *parameter, __unused wait_result_t result)
 {
+	if (waffle) {
+		say("sensors: waffle (OnePlus 12): the ADSP's sensors through SNS_CLIENT only (als, proximity, accel, gyro)\n");
+		sensors_ssc_init();
+		for (;;) {
+			sensors_ssc_tick();
+			poll_hardware_sensors();
+			delay_for_interval(250, NSEC_PER_MSEC);
+		}
+	}
 	tlmm_base = ml_io_map(TLMM_BASE_PHYS, TLMM_MAP_SIZE);
 	if (hw_i2c_mode > 0 || probe_mode > 0 || scan_group_count != 0) {
 		gcc_base = ml_io_map(GCC_BASE_PHYS, GCC_MAP_SIZE);
@@ -746,7 +763,17 @@ annibale_sensors_init(void)
 	uint32_t boot_lux = 0, boot_prox = 0;
 	int major;
 
-	if (!annibale_platform_is_annibale() || initialized) {
+	if (initialized) {
+		return;
+	}
+	if (annibale_platform_is_waffle()) {
+		uint32_t on = 0;
+
+		if (!PE_parse_boot_argn("waffle_sensors", &on, sizeof(on)) || on != 1) {
+			return;
+		}
+		waffle = true;
+	} else if (!annibale_platform_is_annibale()) {
 		return;
 	}
 	initialized = true;
@@ -770,8 +797,20 @@ annibale_sensors_init(void)
 	PE_parse_boot_argn("sensors_accel_diag", &accel_diag_enabled, sizeof(accel_diag_enabled));
 	PE_parse_boot_argn("sensors_hw_i2c", &hw_i2c_mode, sizeof(hw_i2c_mode));
 	PE_parse_boot_argn("sensors_probe", &probe_mode, sizeof(probe_mode));
-	parse_scan_boot_arg();
-	parse_rails_boot_arg();
+	if (waffle) {
+		uint32_t adsp = 0, audio = 0;
+
+		/* the K90's pins and rails are not this phone's: their boot-args are not even read */
+		if (!(PE_parse_boot_argn("waffle_adsp", &adsp, sizeof(adsp)) && adsp == 1) &&
+		    !(PE_parse_boot_argn("waffle_audio", &audio, sizeof(audio)) && audio == 1)) {
+			say("sensors: waffle_sensors=1 without waffle_adsp=1 or waffle_audio=1: no ADSP, so SNS_CLIENT never comes\n");
+		}
+		hw_i2c_mode = 0;
+		probe_mode = 0;
+	} else {
+		parse_scan_boot_arg();
+		parse_rails_boot_arg();
+	}
 	/* The scan replaces the hardware paths for the boot: its pin-localization verdict decides
 	 * where the driver points next, and the gpio16/17 bitbang of the retired assignment must not
 	 * run in a scan round (it breaks the WCN7850 WLAN enable, see the scan's header comment). */

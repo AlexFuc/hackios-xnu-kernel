@@ -434,6 +434,12 @@ annibale_audio_init(void)
 		 * own block and base -- with this phone's motor numbers (annibale_haptic_data.h)
 		 */
 		annibale_haptic_init();
+		/*
+		 * waffle_sensors=1 (off by default): light, proximity, accelerometer and gyroscope from the ADSP's
+		 * sensor island over SNS_CLIENT (annibale_sensors.c), with the ADSP of waffle_adsp=1 or waffle_audio=1
+		 */
+		extern void annibale_sensors_init(void);
+		annibale_sensors_init();
 		/* the DDR details in SMEM (item 603), read only: the highest bank bit for gpu_hbb= */
 		extern void annibale_waffle_ddr_report(void);
 		annibale_waffle_ddr_report();

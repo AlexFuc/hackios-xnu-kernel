@@ -206,6 +206,12 @@ static vm_offset_t aoss_base, ipcc_base;
 static uint32_t aoss_our_box;
 
 static bool adsp_inited, smem_mapped_at_init, adsp_hw_up;
+/*
+ * FastRPC with the ADSP: always on the K90; on the OnePlus 12 (waffle) only with waffle_sensors=1, whose
+ * sensors PD (the SSC's registry and its files, annibale_adsp_apps_std.inc) needs it. Off, as before,
+ * the OnePlus 12's ADSP gets GLINK and IPCRTR only.
+ */
+static bool adsp_fastrpc_wanted = true;
 static uint16_t glink_gpr_our_cid, glink_gpr_their_cid;
 static uint16_t glink_pmic_our_cid, glink_pmic_their_cid;
 struct glink_remote_intent {
@@ -770,7 +776,7 @@ static void glink_poll_rx(void)
 			glink_send_cmd2(GLINK_VERSION_ACK, param, w1 & 1u);
 		} else if (cmd == GLINK_VERSION_ACK) {
 			adsp_ipcrtr_request_open();
-			if (!annibale_platform_is_waffle()) {
+			if (adsp_fastrpc_wanted) {
 				adsp_fastrpc_request_open();
 			}
 		} else if (cmd == GLINK_CLOSE_ACK || cmd == GLINK_RX_INTENT_REQ_ACK) {
@@ -809,7 +815,7 @@ static void glink_poll_rx(void)
 					adsp_ipcrtr_their_cid = param;
 					adsp_ipcrtr_request_open();
 					ipcrtr_attach = adsp_ipcrtr_note_ready() || ipcrtr_attach;
-				} else if (!annibale_platform_is_waffle()) {
+				} else if (adsp_fastrpc_wanted) {
 					adsp_fastrpc_on_open(name, param);
 				}
 			}
@@ -1268,13 +1274,17 @@ static void annibale_adsp_boot_thread(void *arg __unused, wait_result_t w __unus
 	}
 	if (annibale_platform_is_waffle()) {
 		/*
-		 * waffle_adsp=1 (OnePlus 12): the ADSP up and GLINK answered, nothing more yet -- its channels
-		 * go to the log as it opens them. The K90's FastRPC (its SMMU streams) and TFTP are not this phone's.
+		 * waffle_adsp=1 (OnePlus 12): the ADSP up and GLINK answered -- its channels go to the log as it
+		 * opens them. The K90's TFTP is not this phone's; its FastRPC (the SMMU streams of compute-cb@4,
+		 * 0x1004/0x80 and 0x1044/0x20 on SM8650 as on SM8750) only with waffle_sensors=1, for the sensors PD.
 		 */
-		say("waffle: the ADSP is up; GLINK only\n");
+		say("waffle: the ADSP is up; GLINK%s\n", adsp_fastrpc_wanted ? " and FastRPC (waffle_sensors=1)" : " only");
 		for (;;) {
 			glink_poll_rx();
-			sleep_ms(20);
+			if (adsp_fastrpc_wanted) {
+				adsp_fastrpc_thread_start();
+			}
+			sleep_ms(adsp_fastrpc_wanted ? 5 : 20);
 		}
 	}
 	annibale_tftp_start(TFTP_INST_ADSP);
@@ -1295,6 +1305,11 @@ void annibale_adsp_init(void)
 	}
 	smem_mapped_at_init = smem_ensure();
 	adsp_inited = true;
+	if (annibale_platform_is_waffle()) {
+		uint32_t sensors = 0;
+
+		adsp_fastrpc_wanted = PE_parse_boot_argn("waffle_sensors", &sensors, sizeof(sensors)) && sensors == 1;
+	}
 	lck_mtx_unlock(&aadsp_lock);
 
 	thread_t th;

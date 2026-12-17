@@ -48,6 +48,10 @@
  *   hv_haptic=4  ... and the motor for iOS until the run ends: /dev/annibale-haptic, iOS's waveform's
  *                strength at haptic_vmax_mv=N (1300..8300 mV, 3600 by default).
  *
+ *   haptic_period_us=N, at any level: the motor's calibrated period in place of the device tree's (on
+ *                the OnePlus 12, what ColorOS restores through lra_cal_cl_t_lra_us; annibale_haptic_data.h).
+ *                None or 0, as before: the device tree's.
+ *
  * Limits, whatever asks: a fault the driver reports that clearing does not clear (short circuit,
  * auto resonance error, the high-power rail not ready), a write that does not read back, a channel
  * nobody owns for us, and the driver module is disabled and nothing more is done for the rest of the
@@ -476,6 +480,10 @@ show_state(const char *why)
 	hap_read(HAP_DRIVER, HAP_CFG_HPWR_INTF, &hpwr, 1);
 	hap_read(HAP_DRIVER, HAP_CFG_RT_LRA_IMPED, imp, 2);
 	hap_read(HAP_PATTERN, HAP_PTN_FIFO_READY, &ready, 1);
+	if (hap_read(HAP_DRIVER, HAP_CFG_TLRA_HIGH, rev, 2)) {
+		say("haptic:   open-loop period %u us (the driver's TLRA_OL)\n",
+		    ((unsigned)(rev[0] & TLRA_MSB_MASK) << 8 | rev[1]) * TLRA_STEP_US);
+	}
 	say("haptic:   fault %#02x, real-time status %#02x, hpwr %#02x, impedance %u mohm, fifo ready %#02x\n", fault, rt, hpwr,
 	    (unsigned)imp[0] | (unsigned)imp[1] << 8, ready);
 	if (fault != 0) {
@@ -1075,6 +1083,19 @@ annibale_haptic_init(void)
 	PE_parse_boot_argn("haptic_vmax_mv", &vmax_ios_mv, sizeof(vmax_ios_mv));
 	vmax_ios_mv = vmax_ios_mv < VMAX_MV ? VMAX_MV : vmax_ios_mv > CUSTOM_VMAX_MV ? CUSTOM_VMAX_MV : vmax_ios_mv;
 	vmax_ios_mv -= vmax_ios_mv % VMAX_STEP_MV;
+	/* the factory's calibrated period (annibale_haptic_data.h), 0 or none: the device tree's */
+	uint32_t cal_us = 0;
+	if (PE_parse_boot_argn("haptic_period_us", &cal_us, sizeof(cal_us)) && cal_us != 0) {
+		uint32_t dt_us = LRA_PERIOD_DT_US, off_us = cal_us > dt_us ? cal_us - dt_us : dt_us - cal_us;
+
+		if (off_us * 100 <= dt_us * CAL_PERIOD_PCT) {
+			hap_period_cal_us = cal_us;
+			say("haptic: haptic_period_us=%u: the calibrated period, in place of the device tree's %u us\n", cal_us, dt_us);
+		} else {
+			say("haptic: haptic_period_us=%u is more than %u%% off the device tree's %u us: ignored\n", cal_us,
+			    CAL_PERIOD_PCT, dt_us);
+		}
+	}
 	if (kernel_thread_start(haptic_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	}
