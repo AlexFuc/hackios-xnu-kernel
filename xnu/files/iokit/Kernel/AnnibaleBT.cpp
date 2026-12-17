@@ -8,6 +8,7 @@
  */
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
+#include <pexpert/pexpert.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
 #include <libkern/c++/OSArray.h>
@@ -74,6 +75,35 @@ bt_set_address(AnnibaleBT * bt, const uint8_t * address)
 	mac->release();
 }
 
+/* "aa:bb:cc:dd:ee:ff" (either case) into six bytes; false for anything else */
+static bool
+bt_parse_address(const char *text, unsigned out[6])
+{
+	for (unsigned i = 0; i < 6; i++) {
+		unsigned v = 0;
+
+		for (unsigned k = 0; k < 2; k++) {
+			char c = *text++;
+
+			v <<= 4;
+			if (c >= '0' && c <= '9') {
+				v |= (unsigned)(c - '0');
+			} else if (c >= 'a' && c <= 'f') {
+				v |= (unsigned)(c - 'a' + 10);
+			} else if (c >= 'A' && c <= 'F') {
+				v |= (unsigned)(c - 'A' + 10);
+			} else {
+				return false;
+			}
+		}
+		out[i] = v;
+		if (i < 5 && *text++ != ':') {
+			return false;
+		}
+	}
+	return *text == '\0';
+}
+
 static void
 bt_default_address(uint8_t out[6])
 {
@@ -81,7 +111,15 @@ bt_default_address(uint8_t out[6])
 	IORegistryEntry * chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
 	OSData * data = chosen != NULL ? OSDynamicCast(OSData, chosen->getProperty("mac-address-bluetooth0")) : NULL;
 
-	if (data != NULL && data->getLength() >= 6) {
+	char arg[24] = "";
+	unsigned b[6];
+
+	/* bt_addr=aa:bb:cc:dd:ee:ff: the phone's own address (on the OnePlus 12, ColorOS's settings secure bluetooth_address) */
+	if (PE_parse_boot_argn("bt_addr", arg, sizeof(arg)) && bt_parse_address(arg, b)) {
+		for (unsigned i = 0; i < 6; i++) {
+			out[i] = (uint8_t)b[i];
+		}
+	} else if (data != NULL && data->getLength() >= 6) {
 		memcpy(out, data->getBytesNoCopy(), 6);
 	} else {
 		memcpy(out, fallback, 6);
