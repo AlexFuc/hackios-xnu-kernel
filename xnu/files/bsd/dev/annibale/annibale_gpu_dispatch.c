@@ -14,6 +14,14 @@
 #endif
 
 extern bool AnnibaleGPUStart(void);
+extern bool annibale_platform_is_waffle(void);
+
+/* The Adreno 830 of SM8750 (annibale) or the OnePlus 12's Adreno 750 (waffle, adreno8_gen7). */
+static inline bool
+gpu_platform(void)
+{
+	return annibale_platform_is_annibale() || annibale_platform_is_waffle();
+}
 
 uint32_t gpu_va;
 uint32_t gpu_log;
@@ -21,8 +29,8 @@ uint32_t gpu_log;
 bool
 adreno8_step_service(void)
 {
-	if (!annibale_platform_is_annibale() || !adreno8_gpu8_keep || adreno8_gpu8_return) {
-		adreno8_say("adreno8: AnnibaleGPU requires the annibale platform, keep=1 and return=0\n");
+	if (!gpu_platform() || !adreno8_gpu8_keep || adreno8_gpu8_return) {
+		adreno8_say("adreno8: AnnibaleGPU requires the annibale or waffle platform, keep=1 and return=0\n");
 		return false;
 	}
 	if (!adreno8_bo_enable()) {
@@ -41,35 +49,38 @@ adreno8_step_service(void)
 	if (adreno8_gpu8_ifpc) {
 		adreno8_gpu_oob_release();
 	}
-	adreno8_say("adreno8: AnnibaleGPU registered with A830 BOs and standard HWSCHED submission\n");
+	adreno8_say(adreno8_gen7 ? "adreno8: AnnibaleGPU registered with A750 BOs and standard HWSCHED submission\n" :
+	    "adreno8: AnnibaleGPU registered with A830 BOs and standard HWSCHED submission\n");
 	return true;
 }
 
 bool
 annibale_gpu_ready(void)
 {
-	return annibale_platform_is_annibale() && adreno8_bo_ready();
+	return gpu_platform() && adreno8_bo_ready();
 }
 
 /* Without the health check annibale_gpu_ready() runs: safe to ask with no lock held. */
 bool
 annibale_gpu_accepting(void)
 {
-	return annibale_platform_is_annibale() && adreno8_bo_enabled();
+	return gpu_platform() && adreno8_bo_enabled();
 }
 
 bool
 annibale_gpu_parameter(uint32_t which, uint64_t *value)
 {
-	if (!annibale_platform_is_annibale() || !value || !adreno8_bo_ready()) {
+	if (!gpu_platform() || !value || !adreno8_bo_ready()) {
 		return false;
 	}
 	switch (which) {
-	case 0x01: *value = 830; break;                 /* GPU_ID */
-	case 0x02: *value = 0xc00000; break;            /* GMEM_SIZE: vendor gen8_0_1 */
-	case 0x03: *value = 0x44050001; break;          /* CHIP_ID: running Android DT */
+	/* waffle: gen7_9_1 (adreno-gpulist.h): chip id 0x43051401 from the live DT, 3 MiB GMEM at
+	 * ALIGN(3 MiB, 16 MiB) as adreno8_gpu.c's gen7 start programs it, highest bank bit 16. */
+	case 0x01: *value = A8G7(830, 750); break;      /* GPU_ID */
+	case 0x02: *value = A8G7(0xc00000, 0x300000); break; /* GMEM_SIZE: vendor gen8_0_1 / gen7_9_1 */
+	case 0x03: *value = A8G7(0x44050001, 0x43051401); break; /* CHIP_ID: running Android DT */
 	case 0x04: *value = adreno8_gx_hz[adreno8_gx_count - 1]; break; /* MAX_FREQ: the fastest speed of the table */
-	case 0x06: *value = 0x04000000; break;          /* GMEM_BASE: GPU setup */
+	case 0x06: *value = A8G7(0x04000000, 0x01000000); break; /* GMEM_BASE: GPU setup */
 	case 0x07: *value = adreno8_gpu8_preempt ? 2 : 1; break; /* PRIORITIES: RB0 and RB1 */
 	case 0x08:                                      /* PP_PGTABLE */
 	case 0x09:                                      /* FAULTS: unhealthy state is rejected above */
@@ -85,7 +96,7 @@ annibale_gpu_parameter(uint32_t which, uint64_t *value)
 uint64_t
 annibale_gpu_address(uint64_t size, uint32_t *refusal)
 {
-	if (!annibale_platform_is_annibale()) {
+	if (!gpu_platform()) {
 		*refusal = ADRENO8_BO_REFUSE_NOT_READY;
 		return 0;
 	}
@@ -95,7 +106,7 @@ annibale_gpu_address(uint64_t size, uint32_t *refusal)
 void
 annibale_gpu_address_free(uint64_t address, uint64_t size)
 {
-	if (annibale_platform_is_annibale()) {
+	if (gpu_platform()) {
 		(void)adreno8_bo_release(address, size);
 	}
 }
@@ -111,25 +122,25 @@ annibale_gpu_space(uint64_t *used, uint32_t *live, uint64_t *largest, unsigned *
 bool
 annibale_gpu_map(uint64_t address, uint64_t phys, bool read_only)
 {
-	return annibale_platform_is_annibale() && adreno8_bo_map(address, phys, read_only);
+	return gpu_platform() && adreno8_bo_map(address, phys, read_only);
 }
 
 bool
 annibale_gpu_mapped(void)
 {
-	return annibale_platform_is_annibale() && adreno8_bo_commit();
+	return gpu_platform() && adreno8_bo_commit();
 }
 
 bool
 annibale_gpu_unmap(uint64_t address, uint64_t size)
 {
-	return annibale_platform_is_annibale() && adreno8_bo_unmap(address, size);
+	return gpu_platform() && adreno8_bo_unmap(address, size);
 }
 
 void
 annibale_gpu_to_memory(void *start, uint64_t size)
 {
-	if (annibale_platform_is_annibale()) {
+	if (gpu_platform()) {
 		adreno8_to_memory((vm_offset_t)start, size);
 	}
 }
@@ -156,7 +167,7 @@ annibale_gpu_caller_slot(void)
 int32_t
 annibale_gpu_context_acquire(uint32_t prio)
 {
-	if (!annibale_platform_is_annibale() || !adreno8_bo_ready()) {
+	if (!gpu_platform() || !adreno8_bo_ready()) {
 		return -1;
 	}
 	if (!adreno8_gpu8_preempt) {
@@ -168,7 +179,7 @@ annibale_gpu_context_acquire(uint32_t prio)
 void
 annibale_gpu_context_release(int32_t slot)
 {
-	if (slot < 0 || !annibale_platform_is_annibale()) {
+	if (slot < 0 || !gpu_platform()) {
 		return;
 	}
 	adreno8_context_release((uint32_t)slot);
@@ -177,7 +188,7 @@ annibale_gpu_context_release(int32_t slot)
 bool
 annibale_gpu_context_healthy(int32_t slot)
 {
-	if (!annibale_platform_is_annibale() || !adreno8_bo_ready()) {
+	if (!gpu_platform() || !adreno8_bo_ready()) {
 		return false;
 	}
 	if (slot < 0) {
@@ -189,7 +200,7 @@ annibale_gpu_context_healthy(int32_t slot)
 uint32_t
 annibale_gpu_context_faults(int32_t slot)
 {
-	if (slot < 0 || !annibale_platform_is_annibale()) {
+	if (slot < 0 || !gpu_platform()) {
 		return 0u;
 	}
 	return adreno8_context_faults((uint32_t)slot);
@@ -198,7 +209,7 @@ annibale_gpu_context_faults(int32_t slot)
 uint32_t
 annibale_gpu_submit_slot(int32_t slot, const uint64_t *addresses, const uint32_t *words, uint32_t count)
 {
-	if (!annibale_platform_is_annibale() || !adreno8_bo_ready()) {
+	if (!gpu_platform() || !adreno8_bo_ready()) {
 		return 0;
 	}
 	adreno8_speed_tick();
@@ -218,19 +229,19 @@ annibale_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t c
 bool
 annibale_gpu_done(uint32_t fence)
 {
-	return annibale_platform_is_annibale() && adreno8_bo_ready() && adreno8_context_done(fence);
+	return gpu_platform() && adreno8_bo_ready() && adreno8_context_done(fence);
 }
 
 uint32_t
 annibale_gpu_irqs(void)
 {
-	return annibale_platform_is_annibale() ? adreno8_hfi_irq_count() : 0;
+	return gpu_platform() ? adreno8_hfi_irq_count() : 0;
 }
 
 void
 annibale_gpu_pause(uint32_t seen, uint32_t poll_us, uint32_t longest_us)
 {
-	if (annibale_platform_is_annibale()) {
+	if (gpu_platform()) {
 		adreno8_hfi_irq_pause(seen, poll_us, longest_us);
 	} else {
 		delay_for_interval(poll_us, NSEC_PER_USEC);
@@ -240,25 +251,25 @@ annibale_gpu_pause(uint32_t seen, uint32_t poll_us, uint32_t longest_us)
 uint32_t
 annibale_gpu_retired(void)
 {
-	return annibale_platform_is_annibale() ? adreno8_context_retired() : 0;
+	return gpu_platform() ? adreno8_context_retired() : 0;
 }
 
 uint32_t
 annibale_gpu_retired_for(uint32_t fence)
 {
-	return annibale_platform_is_annibale() ? adreno8_context_retired_for(fence) : 0;
+	return gpu_platform() ? adreno8_context_retired_for(fence) : 0;
 }
 
 bool
 annibale_gpu_progress(uint64_t *sig)
 {
-	return annibale_platform_is_annibale() && sig != NULL && adreno8_gpu_cp_progress(sig);
+	return gpu_platform() && sig != NULL && adreno8_gpu_cp_progress(sig);
 }
 
 uint32_t
 annibale_gpu_last_for(int32_t slot)
 {
-	if (!annibale_platform_is_annibale()) {
+	if (!gpu_platform()) {
 		return 0;
 	}
 	if (!adreno8_gpu8_preempt) {
@@ -277,7 +288,7 @@ annibale_gpu_last(void)
 uint32_t
 annibale_gpu_depth_target(int32_t slot, uint32_t depth)
 {
-	if (!annibale_platform_is_annibale() || !depth) {
+	if (!gpu_platform() || !depth) {
 		return 0;
 	}
 	if (!adreno8_gpu8_preempt) {
@@ -292,7 +303,7 @@ void
 annibale_gpu_speed(uint32_t *mhz, uint32_t *changes)
 {
 	*mhz = *changes = 0;
-	if (annibale_platform_is_annibale()) {
+	if (gpu_platform()) {
 		adreno8_speed_state(mhz, changes);
 	}
 }
@@ -300,7 +311,7 @@ annibale_gpu_speed(uint32_t *mhz, uint32_t *changes)
 void
 annibale_gpu_speed_idle(void)
 {
-	if (annibale_platform_is_annibale() && adreno8_bo_ready()) {
+	if (gpu_platform() && adreno8_bo_ready()) {
 		adreno8_speed_idle_tick();
 	}
 }
@@ -308,7 +319,7 @@ annibale_gpu_speed_idle(void)
 void
 annibale_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7])
 {
-	if (!annibale_platform_is_annibale()) {
+	if (!gpu_platform()) {
 		*microseconds = 0;
 		*submissions = 0;
 		for (unsigned i = 0; i < 7; i++) {
@@ -322,7 +333,7 @@ annibale_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7
 void
 annibale_gpu_report(const char *why)
 {
-	if (!annibale_platform_is_annibale()) {
+	if (!gpu_platform()) {
 		return;
 	}
 	adreno8_say("adreno8: AnnibaleGPU %s; last timestamp %u, retired %u; SMMU fault %u\n",
@@ -347,7 +358,7 @@ annibale_gpu_recover(void)
 {
 	static bool recover_busy, recover_terminal;
 
-	if (!annibale_platform_is_annibale()) {
+	if (!gpu_platform()) {
 		return false;
 	}
 	if (!adreno8_gpu_recover_enabled || recover_busy || recover_terminal) {
@@ -385,7 +396,7 @@ annibale_gpu_recover(void)
 void
 annibale_gpu_stop(void)
 {
-	if (!annibale_platform_is_annibale()) {
+	if (!gpu_platform()) {
 		return;
 	}
 	if (adreno8_bo_ready()) {

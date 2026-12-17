@@ -97,11 +97,12 @@ extern bool annibale_platform_is_waffle(void);
 extern void adreno8_cx_gen7(void);
 
 /*
- * Steps the A750 port reaches so far: 1 to 14 (power, clocks, GMU memory and translation, firmware,
- * GMU start, HFI, tables, hardware scheduler). From 15 on the ladder writes the 3D core's own
- * registers, which are gen8's in adreno8_gpu_private.h; those wait for the gen7 map.
+ * Steps the A750 port reaches so far: 1 to 13 run on the phone (G2: power, clocks, GMU memory and
+ * translation, firmware, GMU start, HFI, tables); 14 stopped only at the secure buffer (kind 5), which
+ * needs adreno8_secure_preflight=4 as on the K90. From 15 on the 3D core's registers are the gen7 map
+ * of adreno8_gpu7_tables.h (2bdb148); the whole ladder is open, each step stopping the rest on failure.
  */
-#define ADRENO8_GEN7_STEPS      14u
+#define ADRENO8_GEN7_STEPS      23u
 
 uint32_t adreno8_skip_steps, adreno8_pause_ms = 2200, adreno8_fine, adreno8_watch_seconds = 20;
 

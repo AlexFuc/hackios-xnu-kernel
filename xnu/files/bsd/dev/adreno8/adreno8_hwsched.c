@@ -153,8 +153,26 @@ adreno8_hwsched_start(void)
 			return false;
 		}
 	}
-	if (!adreno8_hfi_send(14, &handle, 1, "HWSCHED core firmware") ||
-	    !adreno8_hfi_send(11, preemption, 3,
+	if (!adreno8_hfi_send(14, &handle, 1, "HWSCHED core firmware")) {
+		return false;
+	}
+	/* gen7 (_context_queue_enable): ask after CORE_FW_START whether the firmware takes
+	 * submissions from per-context queues, which adreno8_context.c uses; gen8 always does. */
+	if (adreno8_gen7) {
+		const uint32_t ask[] = { 121, 0 };      /* HFI_VALUE_CONTEXT_QUEUE */
+		extern uint32_t adreno8_hfi_value;
+
+		adreno8_hfi_value = 0xffffffffu;
+		if (!adreno8_hfi_send(12, ask, 2, "context queue support")) {
+			return false;
+		}
+		printf("adreno8: gen7 GMU context queues: %#x (1: supported)\n", adreno8_hfi_value);
+		if (adreno8_hfi_value != 1) {
+			printf("adreno8: gen7 GMU without context queues needs the dispatch-queue path\n");
+			return false;
+		}
+	}
+	if (!adreno8_hfi_send(11, preemption, 3,
 	        adreno8_gpu8_preempt ? "enable HWSCHED preemption" : "disable HWSCHED preemption") ||
 	    !adreno8_hfi_send(11, aqe, 3, "enable AQE") ||
 	    !adreno8_hfi_send(10, NULL, 0, "HWSCHED START")) {

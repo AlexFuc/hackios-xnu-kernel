@@ -32,6 +32,19 @@ static TUNABLE(uint32_t, gFlip, "fb_flip", 0);
 /* fb_idle_probe=1 exposes readback, 2 permits manual pauses, and 3 follows screen power requests. */
 static TUNABLE(uint32_t, gFBIdleProbe, "fb_idle_probe", 0);
 static uint32_t gFBIdleProbeIntf;
+/*
+ * fb_vrr (waffle, OnePlus 12; needs fb_flip=2 and fb_dcs=4): frames on demand. 1: once the brightness
+ * checks have passed, INTF1's auto-refresh is turned off and each flip is sent by itself (flush, then
+ * CTL_START at the panel's TE): the MDP and the DSI lanes move a frame only when the picture changed,
+ * at whatever rate the window server draws (120 while scrolling, a film's 24 or 30, none when still),
+ * and the panel, a command-mode one, shows its own memory in between. 2: that, and the panel's own
+ * frame skipping (OnePlus's ADFR, the timing wqhd_sdc_120's qcom,mdss-dsi-adfr-min-fps-N-command):
+ * with no new frame its scan drops to fb_vrr_min Hz (10 unless given), fb_vrr_dim Hz (30) below the
+ * brightness where the panel changes its PWM (oplus,pwm-switch-backlight-threshold 1100).
+ */
+static TUNABLE(uint32_t, gVrr, "fb_vrr", 0);
+static TUNABLE(uint32_t, gVrrMinHz, "fb_vrr_min", 10);
+static TUNABLE(uint32_t, gVrrDimHz, "fb_vrr_dim", 30);
 
 #define FLIP_MDSS_PHYS          0x0ae00000UL
 #define FLIP_MDSS_SIZE          0x94000UL
@@ -108,6 +121,9 @@ static struct {
 	uint64_t        watch_last;               /* when it was last pointed again */
 	bool            watch_dumped, watch_ceased;
 	uint32_t        probe_auto, probe_te;
+	bool            vrr;                      /* fb_vrr: auto-refresh off, a start with each flip */
+	uint32_t        vrr_auto, vrr_te;         /* INTF1's AUTOREFRESH and TEAR_VSYNC as they were */
+	uint64_t        vrr_waits;                /* starts that found the last frame still going out */
 	thread_call_t   probe_timer;
 	uint64_t        probe_deadline;
 } flip;
@@ -312,6 +328,8 @@ flip_latch(uint32_t *swap, uint64_t *at, uint32_t *frame)
 #define FLIP_WATCH_KICK_MS      1000        /* a stuck flip is pointed again this often */
 #define FLIP_WATCH_CEASE_MS     8000        /* after this much pointing again, stop writing the ctl */
 
+static void flip_vrr_start_wait(void);
+
 /* The pipes onto buffer WHICH, taken at the next refresh. */
 static void
 flip_program(int which)
@@ -323,7 +341,10 @@ flip_program(int which)
 		}
 	}
 	flip_wr(FLIP_CTL(flip.ctl) + FLIP_CTL_FLUSH, flip.flush);
-	if (flip.needStart) {
+	if (flip.vrr) {
+		flip_vrr_start_wait();
+	}
+	if (flip.needStart || flip.vrr) {
 		flip_wr(FLIP_CTL(flip.ctl) + FLIP_CTL_START, 1);
 	}
 }
@@ -531,8 +552,8 @@ flip_present(uint32_t swap)
 	flip.band1 = INT32_MIN;
 	flip.drew = false;
 	if (++flip.flips % 4096 == 1) {
-		IOLog("MiniIOMobileFramebuffer: flip: %llu frames flipped, %llu flips not taken within 40 ms\n", flip.flips,
-		    flip.late);
+		IOLog("MiniIOMobileFramebuffer: flip: %llu frames flipped, %llu flips not taken within 40 ms%s, %llu starts "
+		    "waited for the last frame\n", flip.flips, flip.late, flip.vrr ? "; frames on demand" : "", flip.vrr_waits);
 	}
 }
 
@@ -624,7 +645,7 @@ flip_probe_autorefresh(unsigned pause_seconds, bool until_wake = false)
 	if (__atomic_load_n(&flip.probe_auto, __ATOMIC_ACQUIRE) != 0) {
 		return EBUSY;
 	}
-	if (!flip.ready || flip.intf != 1 || flip.needStart || dim.ready || dpuScale.active ||
+	if (!flip.ready || flip.intf != 1 || flip.needStart || flip.vrr || dim.ready || dpuScale.active ||
 	    dcs.state != DCS_READY) {
 		return ENOTSUP;
 	}
@@ -693,6 +714,107 @@ flip_probe_autorefresh(unsigned pause_seconds, bool until_wake = false)
 	return 0;
 }
 
+/* A start while the last frame is still going out to the panel would be lost: wait for it, at most 10 ms. */
+static void
+flip_vrr_start_wait(void)
+{
+	unsigned i;
+
+	for (i = 0; i < 200 && (dcs_rd(DSI_STATUS) & DSI_STATUS_MDP_BUSY) != 0; i++) {
+		IODelay(50);
+	}
+	flip.vrr_waits += i != 0;
+}
+
+/* fb_vrr off again: INTF1's auto-refresh as the loader left it. Nothing here sleeps (loader_return). */
+static bool
+flip_vrr_restore(void)
+{
+	if (!flip.vrr) {
+		return true;
+	}
+	uint32_t base = FLIP_INTF(flip.intf);
+
+	flip_vrr_start_wait();
+	flip_wr(base + FLIP_INTF_TEAR_VSYNC, flip.vrr_te);
+	flip_wr(base + FLIP_INTF_AUTOREFRESH, flip.vrr_auto);
+	if (flip_rd(base + FLIP_INTF_TEAR_VSYNC) != flip.vrr_te || flip_rd(base + FLIP_INTF_AUTOREFRESH) != flip.vrr_auto) {
+		return false;
+	}
+	flip.vrr = false;
+	return true;
+}
+
+/*
+ * fb_vrr on, the presenter and DCS locks held: auto-refresh off as the screen-off pause turns it off
+ * (MiCode's command encoder: external TE out while the bit is cleared), then one frame sent with a start
+ * to see that a start alone sends it. Anything unexpected puts auto-refresh back.
+ */
+static int
+flip_vrr_engage_locked(void)
+{
+	if (flip.vrr) {
+		return 0;
+	}
+	if (!flip.ready || flip.intf != 1 || flip.needStart || dim.ready || dpuScale.active || dcs.dsi == 0) {
+		return ENOTSUP;
+	}
+	if (dcs.state != DCS_READY || __atomic_load_n(&flip.probe_auto, __ATOMIC_ACQUIRE) != 0) {
+		return EAGAIN;
+	}
+	uint32_t gdsc = *(volatile uint32_t *)(flip.dispcc + FLIP_DISP_GDSCR);
+	uint32_t ahb = *(volatile uint32_t *)(flip.dispcc + FLIP_DISP_AHB_CBCR);
+	uint32_t mdp = *(volatile uint32_t *)(flip.dispcc + FLIP_DISP_MDP_CBCR);
+	if ((gdsc >> 31) == 0 || ((ahb | mdp) >> 31) != 0) {
+		return EAGAIN;
+	}
+	if (flip.pending && !flip_taken(40000, true)) {
+		return EBUSY;
+	}
+	uint32_t base = FLIP_INTF(flip.intf);
+	uint32_t refresh = flip_rd(base + FLIP_INTF_AUTOREFRESH);
+	if (!(refresh & FLIP_AUTOREFRESH_ENABLE) || flip_rd(base) != 0) {
+		IOLog("MiniIOMobileFramebuffer: vrr: INTF1 auto-refresh %08x, timing engine %08x: not the command path "
+		    "this is for\n", refresh, flip_rd(base));
+		return ENOTSUP;
+	}
+	uint32_t f0 = flip_rd(base + FLIP_INTF_FRAME_COUNT);
+	flip.vrr_te = flip_rd(base + FLIP_INTF_TEAR_VSYNC);
+	flip.vrr_auto = refresh;
+	flip_wr(base + FLIP_INTF_TEAR_VSYNC, flip.vrr_te & ~FLIP_EXTERNAL_TE);
+	flip_wr(base + FLIP_INTF_AUTOREFRESH, refresh & ~FLIP_AUTOREFRESH_ENABLE);
+	flip_wr(base + FLIP_INTF_TEAR_VSYNC, flip.vrr_te);
+	flip.vrr = true;
+	if (flip_rd(base + FLIP_INTF_AUTOREFRESH) != (refresh & ~FLIP_AUTOREFRESH_ENABLE)) {
+		flip_vrr_restore();
+		flip.vrr = false;
+		return EIO;
+	}
+	IOSleep(30);                                    /* (the last auto-refreshed frame out) */
+	uint32_t f1 = flip_rd(base + FLIP_INTF_FRAME_COUNT);
+	IOSleep(100);
+	uint32_t f2 = flip_rd(base + FLIP_INTF_FRAME_COUNT);
+	flip_point(flip.shown);
+	bool taken = flip_taken(50000, true);
+	IOSleep(30);
+	uint32_t f3 = flip_rd(base + FLIP_INTF_FRAME_COUNT);
+	IOLog("MiniIOMobileFramebuffer: vrr: auto-refresh %08x -> %08x, te %08x; frames: %u in the 30 ms after, %u in 100 ms "
+	    "still, %u after one start (flush %s)\n", refresh, flip_rd(base + FLIP_INTF_AUTOREFRESH), flip.vrr_te, f1 - f0,
+	    f2 - f1, f3 - f2, taken ? "taken" : "NOT taken");
+	if (!taken || f3 == f2) {
+		flip_vrr_restore();
+		flip.vrr = false;
+		IOLog("MiniIOMobileFramebuffer: vrr: a start alone does not send a frame: auto-refresh back on\n");
+		return EIO;
+	}
+	IOLog("MiniIOMobileFramebuffer: vrr: frames on demand from now on%s\n",
+	    gVrr >= 2 ? "; the panel's frame skipping next" : "");
+	if (gVrr >= 2) {
+		dcs_adfr_update(true);
+	}
+	return 0;
+}
+
 /*
  * Before the kernel gives the machine back to the loader (loader_return): the picture on screen into
  * the boot framebuffer and the pipes onto it, and the mixers' blending as the loader had it (fb_dim),
@@ -711,7 +833,7 @@ MiniIOMobileFramebufferQuiesce(void)
 	uint32_t frame_reg = FLIP_INTF(flip.intf) + FLIP_INTF_FRAME_COUNT;
 	uint32_t frame = paused != 0 ? flip_rd(frame_reg) : 0;
 	flip_resume_probe_locked("loader", false);
-	if (!flip_restore_autorefresh() || !dim_quiesce()) {
+	if (!flip_vrr_restore() || !flip_restore_autorefresh() || !dim_quiesce()) {
 		annibale_tl("fb return: refresh or mixer restore unconfirmed\n");
 		return false;
 	}
@@ -761,6 +883,7 @@ extern "C" void
 MiniIOMobileFramebufferPowerOff(void)
 {
 	flip_resume_probe_locked("poweroff", false);
+	flip_vrr_restore();
 	flip_restore_autorefresh();
 	dim_poweroff();
 	if (flip.ready) {
@@ -802,5 +925,8 @@ MiniIOMobileFramebufferShow(const uint8_t * pixels, uint32_t width, uint32_t hei
 	}
 	for (uint32_t y = 0; y < rows; y++) {
 		memcpy(base + (size_t) y * vinfo.v_rowbytes, pixels + (size_t) y * rowBytes, (size_t) columns * 4);
+	}
+	if (flip.ready && flip.vrr && !flip.pending) {
+		flip_program(flip.shown);       /* (no auto-refresh to take it to the panel) */
 	}
 }

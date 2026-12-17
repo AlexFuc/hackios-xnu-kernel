@@ -217,7 +217,7 @@ adreno8_hfi_worked(uint64_t *microseconds, uint32_t *count, uint32_t by[7])
  * interrupt costs at most the pause's limit. Over HFI_IRQ_FLOOD of them in 100 ms the interrupt is
  * masked again for the run and the waits go back to looking.
  */
-#define ADRENO8_HFI_INTID       (32 + 0x130)
+#define ADRENO8_HFI_INTID       (32 + 0x130)  /* SPI 0x130 on both: waffle gmu@3d69000 "hfi" <0 0x130 4> */
 #define HFI_IRQ_FLOOD           20000
 extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge, void (*handler)(void *context, uint32_t intid), void *context);
 extern void gic_v3_spi_mask(uint32_t intid);
@@ -290,6 +290,8 @@ adreno8_hfi_irq_pause(uint32_t seen, uint32_t poll_us, uint32_t longest_us)
 
 /* The ACK waiter and EOP polling use the same message handling. A bounded drain
  * keeps a producer that fills a queue continuously from extending a timeout. */
+uint32_t adreno8_hfi_value;     /* the value the last GET_VALUE (HFI 12) answered */
+
 static bool
 adreno8_hfi_pump(uint32_t request, bool *ack, unsigned *notices)
 {
@@ -319,14 +321,22 @@ adreno8_hfi_pump(uint32_t request, bool *ack, unsigned *notices)
 						printf("adreno8: %u: unrelated HFI ACK %#x; waiting for %#x\n", adreno8_step, resp[1], request);
 					continue;
 				}
-				/* FEATURE_CTRL uses the v5 data/error ACK; startup requires both to be zero. */
-				if (id == 11) {
+				/* FEATURE_CTRL uses the v5 data/error ACK; startup requires both to be zero.
+				 * gen7 firmware with HFI minor <= 4 answers with the legacy three words
+				 * (gen7_hfi_send_generic_req_v5), checked as status below. */
+				if (id == 11 && !(adreno8_gen7 && words == 3)) {
 					if (words < 4) {
 						printf("adreno8: %u: short FEATURE_CTRL ACK (%d words)\n", adreno8_step, words);
 						return false;
 					}
 					printf("adreno8: %u: HFI 11 ACK: data %#x error %#x\n", adreno8_step, resp[2], resp[3]);
 					if (resp[3] != 0) return false;
+				}
+				/* GET_VALUE: the ACK's third word is the value (gen7_hfi_send_get_value). */
+				if (id == 12) {
+					adreno8_hfi_value = resp[2];
+					*ack = true;
+					continue;
 				}
 				/* These HWSCHED messages share gen8_hfi_send_cmd_async's status contract. */
 				bool hwsched = !adreno8_direct_ring &&
@@ -677,11 +687,14 @@ adreno8_step_tables(void)
 /* ---- step 15: minimum DCVS request --------------------------------------------------------------- */
 
 /* Minimum votes follow START and precede OOB_GPU.
- * All six live K90 DT bins map 160 MHz to DDR index 2. This probe does not access GX registers. */
+ * All six live K90 DT bins map 160 MHz to DDR index 2; the OnePlus 12's slowest point, 231 MHz,
+ * names bus-freq 1 (adreno8_a750_speeds). This probe does not access GX registers. */
 bool
 adreno8_step_gx_power(void)
 {
-	uint32_t msg[3] = {1, 1, 2}; /* Blocking ACK, 160 MHz, DDR index 2; AB=0. adreno8_speed_tick() raises it later. */
+	/* Blocking ACK, the slowest speed, its DDR index; AB=0. adreno8_speed_tick() raises it later. */
+	uint32_t msg[3] = {1, 1, A8G7(2u, 1u)};
+	const uint32_t slowest = A8G7(160000000u, 231000000u);
 	uint32_t power;
 
 	if (!adreno8_cx_ready() || !adreno8_gmu_talks ||
@@ -689,11 +702,13 @@ adreno8_step_gx_power(void)
 		return false;
 	}
 	if (!adreno8_gpu8_keep || adreno8_gpu8_return || adreno8_gx_count < 2 ||
-	    adreno8_gx_hz[1] != 160000000 || adreno8_speed_asked >= adreno8_gx_count) {
-		printf("adreno8: %u: DCVS probe requires keep=1, return=0 and the 160 MHz table; finish with host cold reset\n", adreno8_step);
+	    adreno8_gx_hz[1] != slowest || adreno8_speed_asked >= adreno8_gx_count) {
+		printf("adreno8: %u: DCVS probe requires keep=1, return=0 and the %u MHz table; finish with host cold reset\n",
+		    adreno8_step, slowest / 1000000);
 		return false;
 	}
-	adreno8_announce("request 160 MHz and bandwidth index 2; retain resources until host cold reset");
+	adreno8_announce(adreno8_gen7 ? "request 231 MHz and bandwidth index 1; retain resources until host cold reset" :
+	    "request 160 MHz and bandwidth index 2; retain resources until host cold reset");
 	/* A missing ACK cannot prove that the firmware left its power votes unchanged. */
 	adreno8_reset_required = true;
 	if (!adreno8_hfi_send(30, msg, 3, "minimum DCVS vote")) {

@@ -144,6 +144,8 @@ static struct {
 	uint32_t        want;           /* the last value asked for, 0 none (atomic) */
 	uint64_t        sentAt;         /* (atomic) */
 	uint32_t        writes, checks;
+	unsigned        adfr;           /* fb_vrr=2: the panel's minimum rate, an index into dcsAdfrHz (0: 120, as at boot) */
+	uint32_t        adfrSends;
 } dcs;
 
 struct dcs_regs {
@@ -375,6 +377,110 @@ dcs_write(uint32_t value, bool log)
 	return true;
 }
 
+/*
+ * fb_vrr=2 (waffle): the panel's frame skipping, OnePlus's ADFR. With no new frame from the MDP the
+ * AA545 repeats its memory at no less than the minimum rate set here; frames that come faster are
+ * shown as they come. The packets are those of qcom,mdss-dsi-adfr-min-fps-N-command in the timing
+ * wqhd_sdc_120 of live.dtb (the one whose 85 register the panel's on-command sets, the loader's),
+ * the PWM mode the loader leaves (85, not the high-frequency PWM's 89): on the panel's page 2d,
+ * 98 (0, 1 or 3), 85 (frames skipped: 120 / (1 + n) Hz), eb 15 (skipping by itself), page 0 again,
+ * and 2c 00 for the panel to take it. The brightness (51) is on page 0: the whole sequence is sent
+ * under dcs.lock, and any packet that fails ends the commands for the boot.
+ */
+static const uint8_t dcsAdfrHz[] = { 120, 60, 30, 24, 20, 10, 5 };
+static const uint8_t dcsAdfrSkip[] = { 0x00, 0x01, 0x03, 0x04, 0x05, 0x0b, 0x17 };
+#define DCS_ADFR_RATES          (sizeof(dcsAdfrHz) / sizeof(dcsAdfrHz[0]))
+#define DCS_WAFFLE_PWM_SWITCH   1100u           /* oplus,pwm-switch-backlight-threshold */
+#define DCS_ADFR_LOGGED         16u
+
+/* DCS short write (0x15) of REG with one parameter */
+static const char *
+dcs_short(uint8_t reg, uint8_t value)
+{
+	uint32_t word = 0x80150000u | (uint32_t) value << 8 | reg;     /* last packet; 0x15; REG, VALUE */
+
+	return dcs_send(&word, 1, 4);
+}
+
+/* ff 08 58 PAGE: the panel's register page (a long write, 0x39, of four bytes) */
+static const char *
+dcs_page(uint8_t page)
+{
+	uint32_t words[2] = { 0xc0390004u, (uint32_t) page << 24 | 0x005808ffu };
+
+	return dcs_send(words, 2, 8);
+}
+
+/* The lowest rate of the table not below HZ. */
+static unsigned
+dcs_adfr_index(uint32_t hz)
+{
+	unsigned i = 0;
+
+	while (i + 1 < DCS_ADFR_RATES && dcsAdfrHz[i + 1] >= hz) {
+		i++;
+	}
+	return i;
+}
+
+static bool
+dcs_adfr(unsigned index)
+{
+	struct dcs_regs b, a;
+	const char * why;
+
+	dcs_snap(&b);
+	why = dcs_page(0x2d);
+	if (why == NULL) {
+		why = dcs_short(0x98, index == 0 ? 0x00 : index == 1 ? 0x01 : 0x03);
+	}
+	if (why == NULL) {
+		why = dcs_short(0x85, dcsAdfrSkip[index]);
+	}
+	if (why == NULL) {
+		why = dcs_short(0xeb, 0x15);
+	}
+	if (why == NULL) {
+		why = dcs_page(0x00);
+	}
+	if (why == NULL) {
+		why = dcs_short(0x2c, 0x00);
+	}
+	dcs_snap(&a);
+	if (why == NULL) {
+		why = dcs_problem(&b, &a);
+	}
+	dcs.adfrSends++;
+	if (why != NULL || dcs.adfrSends <= DCS_ADFR_LOGGED) {
+		IOLog("MiniIOMobileFramebuffer: vrr: panel minimum %u Hz -> %u Hz (85 %02x) at dbv %u: %s; status %08x fifo %08x "
+		    "int %08x ack %08x\n", dcsAdfrHz[dcs.adfr], dcsAdfrHz[index], dcsAdfrSkip[index], dcs.sent,
+		    why != NULL ? why : "done", a.status, a.fifo, a.ints, a.ack);
+	}
+	if (why != NULL) {
+		dcs_fail(why);
+		return false;
+	}
+	dcs.adfr = index;
+	return true;
+}
+
+/* With dcs.lock held, frames on demand (flip.vrr): the minimum rate for the brightness last sent. */
+static void
+dcs_adfr_update(bool first)
+{
+	uint32_t hz;
+	unsigned want;
+
+	if (gVrr < 2 || !flip.vrr || dcs.state != DCS_READY) {
+		return;
+	}
+	hz = dcs.sent != 0 && dcs.sent < DCS_WAFFLE_PWM_SWITCH ? gVrrDimHz : gVrrMinHz;
+	want = dcs_adfr_index(hz < 5 ? 5 : hz);
+	if (want != dcs.adfr || first) {
+		dcs_adfr(want);
+	}
+}
+
 /* VALUE written, then after 100 ms of frames: did INTF1 count on, and does the panel read VALUE? */
 static bool
 dcs_write_checked(uint32_t value)
@@ -496,10 +602,14 @@ dcs_run(thread_call_param_t, thread_call_param_t)
 		if (now < next) {
 			thread_call_enter_delayed(dcs.call, next);
 		} else if (flip_resume_probe_locked("dcs-write", false)) {
-			if (dcs_write(want, dcs.writes < DCS_LOGGED_WRITES || dcs.writes % 256 == 0) && dcs.canRead &&
-			    dcs.checks < DCS_CHECKS) {
+			bool written = dcs_write(want, dcs.writes < DCS_LOGGED_WRITES || dcs.writes % 256 == 0);
+
+			if (written && dcs.canRead && dcs.checks < DCS_CHECKS) {
 				clock_interval_to_deadline(DCS_SETTLE_MS, kMillisecondScale, &settle);
 				thread_call_enter_delayed(dcs.check, settle);
+			}
+			if (written) {
+				dcs_adfr_update(false);
 			}
 		}
 	}

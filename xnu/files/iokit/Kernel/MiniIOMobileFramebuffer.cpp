@@ -49,6 +49,7 @@ micros(uint64_t absolute)
 }
 
 #include "MiniFramebufferFlip.inc"
+static void fb_vrr_schedule(void);
 
 extern "C" void annibale_tl(const char * format, ...) __printflike(1, 2);
 extern "C" int cpu_number(void);
@@ -557,6 +558,7 @@ IOMobileFramebuffer::start(IOService * provider)
 	    fPanelWidth, fPanelHeight, fRowBytes);
 
 	gFBInstance = this;
+	fb_vrr_schedule();
 	if (gRecSeconds != 0) {
 		if (ensureRecBuffer(gRecMegabytes)) {
 			struct rec_header * header = (struct rec_header *) fRecBase;
@@ -707,7 +709,8 @@ IOMobileFramebuffer::noteLatch(uint64_t frame_when)
 
 		if (fLastFrame != 0) {
 			uint32_t refreshes = has_latch ? latch_frame - fLastFrameRefresh : 0;
-			bool counted = fLastFrameRefresh != 0 && refreshes > 0 && refreshes <= 240;
+			/* (frames on demand, fb_vrr: one count a flip, whatever the time between) */
+			bool counted = !flip.vrr && fLastFrameRefresh != 0 && refreshes > 0 && refreshes <= 240;
 
 			if (counted) {
 				nanos = (uint64_t) refreshes * NSEC_PER_SEC / refreshHz();
@@ -1077,6 +1080,65 @@ IOMobileFramebuffer::screenOff(thread_call_param_t self, thread_call_param_t)
 		}
 	}
 	IOLockUnlock(owner->fLock);
+}
+
+/*
+ * fb_vrr: frames on demand once the brightness checks have passed (dcs READY), tried a few seconds
+ * after start and again every two seconds, for a minute at most.
+ */
+static thread_call_t gVrrCall;
+static unsigned gVrrTries;
+#define VRR_FIRST_S     5
+#define VRR_RETRY_S     2
+#define VRR_TRIES       30
+
+static void
+fb_vrr_engage(thread_call_param_t, thread_call_param_t)
+{
+	IOMobileFramebuffer * owner = gFBInstance;
+	int error = EAGAIN;
+
+	if (owner != NULL && dcs.lock != NULL) {
+		IOLockLock(owner->fLock);
+		IOLockLock(dcs.lock);
+		error = owner->fPowerOffRequested ? EAGAIN : flip_vrr_engage_locked();
+		IOLockUnlock(dcs.lock);
+		IOLockUnlock(owner->fLock);
+	}
+	if (error == 0) {
+		return;
+	}
+	gVrrTries++;
+	if (error == ENOTSUP || error == EIO || gVrrTries >= VRR_TRIES) {
+		IOLog("MiniIOMobileFramebuffer: vrr: not on (error %d after %u tries); auto-refresh as the loader left it\n",
+		    error, gVrrTries);
+		return;
+	}
+	uint64_t deadline;
+
+	clock_interval_to_deadline(VRR_RETRY_S, NSEC_PER_SEC, &deadline);
+	thread_call_enter_delayed(gVrrCall, deadline);
+}
+
+static void
+fb_vrr_schedule(void)
+{
+	uint64_t deadline;
+
+	if (gVrr == 0 || !annibale_platform_is_waffle() || !flip.ready) {
+		if (gVrr != 0) {
+			IOLog("MiniIOMobileFramebuffer: vrr: fb_vrr=%u needs the OnePlus 12 and fb_flip=2 flipping\n", gVrr);
+		}
+		return;
+	}
+	gVrrCall = thread_call_allocate(fb_vrr_engage, NULL);
+	if (gVrrCall == NULL) {
+		return;
+	}
+	clock_interval_to_deadline(VRR_FIRST_S, NSEC_PER_SEC, &deadline);
+	thread_call_enter_delayed(gVrrCall, deadline);
+	IOLog("MiniIOMobileFramebuffer: vrr: fb_vrr=%u, panel minimum %u Hz (%u Hz below dbv %u): in %u s\n", gVrr,
+	    gVrrMinHz, gVrrDimHz, DCS_WAFFLE_PWM_SWITCH, VRR_FIRST_S);
 }
 
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
