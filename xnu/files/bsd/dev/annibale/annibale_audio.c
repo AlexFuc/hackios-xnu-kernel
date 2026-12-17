@@ -413,7 +413,18 @@ annibale_audio_init(void)
 			 */
 			uint32_t adsp = 0;
 
-			if (PE_parse_boot_argn("waffle_adsp", &adsp, sizeof(adsp)) && adsp == 1) {
+			/*
+			 * waffle_audio=1 instead: the K90's whole speaker path (annibale_audio_reach.c), which starts the
+			 * ADSP itself, then the LPASS SMMU streams (0x1001/0x1061, as this phone's msm-audio-ion), the
+			 * shared buffer in lowdma, secondary MI2S on GPIO121-124 (this phone's sec_i2s1_pinctrl, the
+			 * same pins and function) and the amplifiers (annibale_waffle_amp.inc)
+			 */
+			uint32_t audio = 0;
+
+			if (PE_parse_boot_argn("waffle_audio", &audio, sizeof(audio)) && audio == 1) {
+				extern void annibale_audio_reach_init(void);
+				annibale_audio_reach_init();
+			} else if (PE_parse_boot_argn("waffle_adsp", &adsp, sizeof(adsp)) && adsp == 1) {
 				extern void annibale_adsp_init(void);
 				annibale_adsp_init();
 			}
