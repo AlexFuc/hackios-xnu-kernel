@@ -486,6 +486,15 @@ gpu7_register_config(void)
 	gpu_write(A7_SP_NC_MODE_CNTL, (2u << 4) | (3u << 1));
 	gpu_write(A7_GRAS_NC_MODE_CNTL, 3u << 5);
 	gpu_write(A7_UCHE_MODE_CNTL, 3u << 21);
+	/*
+	 * The macrotile mode: 1, eight channels, as Linux's a6xx_calc_ubwc_config sets for the A750 and as
+	 * Mesa's FD750 entry (A6xxGPUInfo's default macrotile_mode 1) lays out tiled images, the CPU's
+	 * uploads through fd6_tiled_memcpy included. Left at its reset value 0 (four channels) -- the
+	 * gen8 table sets GEN8_RBBM_NC_MODE_CNTL, this path had nothing -- the GPU read every image the CPU
+	 * had tiled with parts of each macrotile out of place: the OnePlus 12's icons missing their lower
+	 * right blocks and the wallpaper's edges in steps (R2-R6).
+	 */
+	gpu_write(A7_RBBM_NC_MODE_CNTL, 1);
 	gpu_write(A7_RBBM_INTERFACE_HANG_INT_CNTL, (1u << 30) | 0xcfffff);
 	gpu_write(A7_UCHE_CLIENT_PF, (1u << 7) | 1u);
 	if (adreno8_gpu8_preempt)

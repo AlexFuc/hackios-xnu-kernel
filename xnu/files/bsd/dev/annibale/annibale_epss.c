@@ -59,8 +59,13 @@ static const struct {
 };
 #define SENSOR_GROUPS           (sizeof(cpu_sensors) / sizeof(cpu_sensors[0]))
 
+/* tsens2: gpuss-0..7 (thermal-sensors <&tsens2 1..8> in this phone's device tree), for the GPU's speed steps */
+#define GPU_TSENS_PHYS          0x0c22a000UL
+#define GPU_TSENS_FIRST         1
+#define GPU_TSENS_LAST          8
+
 static uint32_t mode;
-static vm_offset_t tsens[SENSOR_GROUPS];
+static vm_offset_t tsens[SENSOR_GROUPS], gpu_tsens;
 static struct {
 	vm_offset_t base;
 	bool usable, ours, per_core;
@@ -112,6 +117,42 @@ hottest(int32_t *tenths)
 	}
 	*tenths = best;
 	return any;
+}
+
+/*
+ * The hottest GPU sensor for adreno8's speed steps (annibale_gpu_temperature): on this phone the K90's
+ * annibale_cpufreq.c, which kept them, never starts, so R4-R6 read nothing and held the GPU at 231 MHz.
+ * Without a valid GPU reading the hottest CPU sensor stands in: the same die, and no cooler under load.
+ */
+bool
+annibale_epss_gpu_temperature(int32_t *tenths)
+{
+	static int32_t last[16];
+	static uint64_t seen[16];
+	uint64_t now = mach_absolute_time(), stale;
+	int32_t best = -10000;
+	bool any = false;
+
+	if (gpu_tsens != 0) {
+		nanoseconds_to_absolutetime(TSENS_STALE_MS * NSEC_PER_MSEC, &stale);
+		for (uint32_t s = GPU_TSENS_FIRST; s <= GPU_TSENS_LAST; s++) {
+			int32_t t;
+
+			if (epss_tsens_reading(rd32(gpu_tsens + 0xa0 + 4 * s), &t) && t > -400 && t < 1500) {
+				last[s] = t;
+				seen[s] = now;
+			} else if (seen[s] == 0 || now - seen[s] > stale) {
+				continue;
+			}
+			any = true;
+			best = last[s] > best ? last[s] : best;
+		}
+	}
+	if (any) {
+		*tenths = best;
+		return true;
+	}
+	return hottest(tenths);
 }
 
 static void
@@ -243,6 +284,7 @@ annibale_epss_init(void)
 	for (uint32_t g = 0; g < SENSOR_GROUPS; g++) {
 		tsens[g] = ml_io_map(cpu_sensors[g].phys, 0x200);
 	}
+	gpu_tsens = ml_io_map(GPU_TSENS_PHYS, 0x200);
 	for (uint32_t c = 0; c < EPSS_CORES; c++) {
 		dom[epss_core_domain[c]].cores++;
 	}

@@ -283,10 +283,15 @@ annibale_cpufreq_touched(void)
 bool
 annibale_gpu_temperature(int32_t *tenths)
 {
+	extern bool annibale_platform_is_waffle(void);
+	extern bool annibale_epss_gpu_temperature(int32_t *tenths);
 	static uint32_t told;
 	int32_t t;
 	bool any = false;
 
+	if (annibale_platform_is_waffle()) {
+		return annibale_epss_gpu_temperature(tenths);      /* (this file's governor does not run there) */
+	}
 	if (tsens_base[TSENS_GPU] != 0 && tsens_hottest(TSENS_GPU, tenths, NULL, NULL)) {
 		return true;
 	}

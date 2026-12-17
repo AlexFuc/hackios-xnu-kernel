@@ -161,6 +161,7 @@ static const uint32_t a7_powerup[] = {
 #define A7_GBIF_HALT 0x3c45
 #define A7_GRAS_NC_MODE_CNTL 0x8602
 #define A7_RB_NC_MODE_CNTL 0x8e08
+#define A7_RBBM_NC_MODE_CNTL 0x534 /* a6xx.xml RBBM_NC_MODE_CNTL, A6XX-A7XX: the macrotile mode */
 #define A7_RB_CMP_DBG_ECO_CNTL 0x8e28
 #define A7_RB_CONTEXT_SWITCH_GMEM_SAVE_RESTORE 0x8e50
 #define A7_SP_NC_MODE_CNTL 0xae02
