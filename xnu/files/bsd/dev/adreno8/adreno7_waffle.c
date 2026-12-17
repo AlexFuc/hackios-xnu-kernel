@@ -54,6 +54,8 @@ static uint32_t adreno7_step;
 static uint32_t adreno7_pause_ms;
 static uint32_t adreno7_gcc;
 
+#define CBCR_HW_ENABLED         0x3u    /* bit 0 enable, bit 1 hardware control */
+
 /* QFPROM: gpu_speed_bin@9b, bits 4..6 of that byte; SM8450 and later want aligned 32-bit reads. */
 #define QFPROM_SPEED_BIN_WORD   0x98u
 #define QFPROM_SPEED_BIN_SHIFT  (8u * (0x9bu - 0x98u) + 4u)
@@ -157,7 +159,17 @@ adreno7_step_outside(void)
 	ahb = adreno7_get(&gcc, "gpu_cfg_ahb", GCC_GPU_CFG_AHB_CBCR);
 	adreno7_get(&gcc, "gpu_memnoc_gfx", GCC_GPU_MEMNOC_GFX_CBCR);
 	adreno7_get(&gcc, "gpu_snoc_dvm_gfx", GCC_GPU_SNOC_DVM_GFX_CBCR);
-	if (ahb != UINT32_MAX && (ahb & CBCR_OFF) != 0 && adreno7_gcc) {
+	/*
+	 * 0x80000003 is enabled (bit 0) under hardware control (bit 1): it reads off while nothing uses it and
+	 * runs when something does. gcc_disp_ahb_clk reads the same while the display engine answers (run 14,
+	 * 2026-12-17), and MiniFramebufferFlip.inc's flip_branch_on accepts it; so does this step.
+	 */
+	bool hw_gated = ahb != UINT32_MAX && (ahb & CBCR_HW_ENABLED) == CBCR_HW_ENABLED;
+
+	if (hw_gated) {
+		printf("adreno7: 1: gpu_cfg_ahb %#x: enabled under hardware control, as Linux leaves it\n", ahb);
+	}
+	if (!hw_gated && ahb != UINT32_MAX && (ahb & CBCR_OFF) != 0 && adreno7_gcc) {
 		printf("adreno7: 1: write gcc gpu_cfg_ahb (%#x) = %#x: enable, as Linux's gcc-sm8650 probe does\n",
 		    gcc.phys + GCC_GPU_CFG_AHB_CBCR, ahb | 1u);
 		*(volatile uint32_t *)(gcc.base + GCC_GPU_CFG_AHB_CBCR) = ahb | 1u;
@@ -167,7 +179,7 @@ adreno7_step_outside(void)
 		}
 		printf("adreno7: 1:   gpu_cfg_ahb now %#x (%s)\n", ahb, (ahb & CBCR_OFF) ? "still off" : "on");
 	}
-	if (ahb == UINT32_MAX || (ahb & CBCR_OFF) != 0) {
+	if (!hw_gated && (ahb == UINT32_MAX || (ahb & CBCR_OFF) != 0)) {
 		/* step 2 reads the GPU clock controller over this clock: without it a read could stall the bus */
 		printf("adreno7: 1: GCC's GPU configuration clock is off (%#x): stopping before the clock controller\n", ahb);
 		return false;
