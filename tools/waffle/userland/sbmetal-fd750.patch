@@ -1,0 +1,35 @@
+diff --git a/userland/src/inject/sb_metal_experiment.m b/userland/src/inject/sb_metal_experiment.m
+index 41683fa..919b267 100644
+--- a/userland/src/inject/sb_metal_experiment.m
++++ b/userland/src/inject/sb_metal_experiment.m
+@@ -15,6 +15,12 @@
+ static id<MTLDevice> held_device;
+ static void *baseline_handle;
+ static void stage(const char *s) { fprintf(stderr,"sbmetal26: stage=%s\n",s); }
++/* The hardware backends this library accepts: the K90's Adreno 830, and the OnePlus 12's Adreno 750,
++   which Mesa's freedreno names FD750 (waffle). */
++static BOOL hardware_backend(const char *name)
++{
++    return !strcmp(name, "Adreno (TM) 830") || !strcmp(name, "FD750");
++}
+ static BOOL fail(const char *s) { fprintf(stderr,"sbmetal26: registration failed: %s\n",s);return NO; }
+ static BOOL method_matches(Class cls, BOOL class_method, const char *name, const char *encoding)
+ {
+@@ -43,7 +49,7 @@ static id<MTLDevice> register_device(const char *path, BOOL software)
+             void *mesa = [before respondsToSelector:mesa_sel] ?
+                 ((void *(*)(id, SEL))objc_msgSend)(before, mesa_sel) : NULL;
+             const char *name = mesa && backend_name ? backend_name(mesa) : NULL;
+-            if (!name || (software ? strcmp(name, "softpipe") : strcmp(name, "Adreno (TM) 830"))) {
++            if (!name || (software ? strcmp(name, "softpipe") : !hardware_backend(name))) {
+                 fprintf(stderr, "sbmetal26: actual_backend=%s\n", name ?: "nil");
+                 [before release];
+                 fail("native default device backend mismatch");
+@@ -96,7 +102,7 @@ static id<MTLDevice> register_device(const char *path, BOOL software)
+     void *mesa = [device respondsToSelector:mesa_selector] ?
+         ((void *(*)(id, SEL))objc_msgSend)(device, mesa_selector) : NULL;
+     const char *name = mesa && backend_name ? backend_name(mesa) : NULL;
+-    if (!name || (software ? strcmp(name, "softpipe") : strcmp(name, "Adreno (TM) 830"))) {
++    if (!name || (software ? strcmp(name, "softpipe") : !hardware_backend(name))) {
+         fprintf(stderr, "sbmetal26: actual_backend=%s\n", name ?: "nil");
+         fail("requested backend mismatch"); return nil;
+     }

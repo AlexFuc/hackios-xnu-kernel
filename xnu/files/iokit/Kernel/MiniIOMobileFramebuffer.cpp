@@ -117,6 +117,10 @@ static TUNABLE(uint32_t, gFBPitch, "fbpitch", 0);
 #define kFBPointsHigh           812
 #define kFBDefaultScale         3
 static TUNABLE(uint32_t, gFBScale, "fbscale", 0);
+/* waffle: the island's size and top gap in tenths of a point (MiniFramebufferRows.inc islandMask) */
+static TUNABLE(uint32_t, gIslandW, "island_w", 0);
+static TUNABLE(uint32_t, gIslandH, "island_h", 0);
+static TUNABLE(uint32_t, gIslandTop, "island_top", 0);
 /* Boot-arg fbtrace=N: log the first N calls of every selector (default 3). */
 static TUNABLE(uint32_t, gFBTrace, "fbtrace", 3);
 

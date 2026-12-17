@@ -1,6 +1,6 @@
 name: waffle-input26
 
-# input26-service of the K90 userland (hackios-xnu-userland, pinned below), with the waffle changes in
+# input26-service and libannibale-sbmetal-experiment.dylib of the K90 userland (hackios-xnu-userland, pinned below), with the waffle changes in
 # tools/waffle/userland/*.patch applied: the alert slider sets iOS's silent mode. Built and signed the
 # way the userland's compile_targets.py does it (arm64e, Apple clang, the runner's iPhoneOS SDK). Only
 # the userland's own source goes in; nothing from iOS.
@@ -52,6 +52,28 @@ jobs:
           otool -L input26-service
           mkdir -p ../../out && cp input26-service ../../out/
           shasum -a 256 ../../out/input26-service | tee ../../out/input26-service.sha256
+
+      - name: libannibale-sbmetal-experiment.dylib
+        working-directory: userland/userland
+        run: |
+          set -x
+          # sbmetal-fd750.patch: the A750's FD750 is a hardware backend too; src/waffle_island.m: the island's
+          # size from island_w/island_h/island_top, in SpringBoard (the K90 target's flags, plus that file)
+          cp ../../tools/waffle/userland/src/waffle_island.m src/inject/
+          xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 \
+            -Isrc/boot -Isrc/inject -Isrc/gfx -Isrc/services -Isrc/apps -Isrc/tests \
+            -dynamiclib -install_name /annibale/lib/libannibale-sbmetal-experiment.dylib \
+            -Os -fno-objc-arc -Wall -Wextra -Werror \
+            -framework Foundation -framework Metal -framework UIKit -framework IOKit -lobjc \
+            src/inject/sb_metal_experiment.m src/inject/waffle_island.m -o libannibale-sbmetal-experiment.dylib
+          codesign --force --sign - libannibale-sbmetal-experiment.dylib
+          codesign --verify --strict libannibale-sbmetal-experiment.dylib
+          otool -hv libannibale-sbmetal-experiment.dylib
+          otool -L libannibale-sbmetal-experiment.dylib
+          nm -m libannibale-sbmetal-experiment.dylib | grep -i "wi_install\|hardware_backend" || true
+          strings libannibale-sbmetal-experiment.dylib | grep -n "FD750\|waffle_island" | head
+          mkdir -p ../../out && cp libannibale-sbmetal-experiment.dylib ../../out/
+          shasum -a 256 ../../out/libannibale-sbmetal-experiment.dylib | tee ../../out/libannibale-sbmetal-experiment.dylib.sha256
 
       - uses: actions/upload-artifact@v4
         with:

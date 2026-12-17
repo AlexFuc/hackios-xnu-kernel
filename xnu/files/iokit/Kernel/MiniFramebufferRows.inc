@@ -226,6 +226,20 @@ IOMobileFramebuffer::islandMask(struct fb_island_mask * m, uint32_t gw, uint32_t
 		int64_t ht = 37 * (int64_t) fHeight * q / ph, hb = 123 * (int64_t) fHeight * q / ph;
 
 		shape.hole = fb_island_capsule_of(hl, ht, hr, hb);
+		/*
+		 * island_w / island_h / island_top (tenths of a point, 3 display pixels a point): the island's
+		 * size and its gap to the top edge, the same three boot-args by which waffle_island.m (in
+		 * libannibale-sbmetal-experiment.dylib) gives SpringBoard its sensorRegionSize and
+		 * _minimumScreenEdgeInset, so the resting pill drawn here and the island iOS opens out of it
+		 * are one shape. Out of range or not given: iOS's own 125.3 x 36.7 at 14.
+		 */
+		if (gIslandW >= 600 && gIslandW <= 1400 && gIslandH >= 200 && gIslandH <= 400 && gIslandTop <= 200 &&
+		    fWidth >= gIslandW * 3 / 10) {
+			int64_t iw = (int64_t) gIslandW * 3 * q / 10, ih = (int64_t) gIslandH * 3 * q / 10;
+			int64_t it = (int64_t) gIslandTop * 3 * q / 10, il = ((int64_t) fWidth * q - iw) / 2;
+
+			shape.island = fb_island_capsule_of(il, it, il + iw, it + ih);
+		}
 		if (ht < shape.island.t) {
 			shape.island = fb_island_capsule_of(shape.island.l, ht, shape.island.r, shape.island.b);
 		}
