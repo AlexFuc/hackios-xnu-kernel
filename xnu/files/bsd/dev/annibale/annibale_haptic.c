@@ -668,6 +668,25 @@ now_us(void)
 	return ns / NSEC_PER_USEC;
 }
 
+/*
+ * One click from the kernel itself, of `ninths` of full strength: what a write of "1".."9" to
+ * /dev/annibale-haptic plays. The OnePlus 12's alert slider has no switch of iOS's behind it, so iOS
+ * plays nothing when it moves; its driver asks for this. Nothing when the motor is not iOS's (hv_haptic
+ * not 4): the stream is then never played.
+ */
+void
+annibale_haptic_click(uint32_t ninths)
+{
+	ninths = ninths == 0 ? 1 : ninths > 9 ? 9 : ninths;
+	lck_spin_lock(&stream_lock);
+	if (now_us() >= rest_until_us) {
+		wrote_us = now_us();
+		stream_push_click(&stream, ninths);
+	}
+	lck_spin_unlock(&stream_lock);
+	thread_wakeup((event_t)&stream);
+}
+
 /* a word from the shell rather than samples: printable, a newline at most */
 static bool
 shell_word(const char *word, user_ssize_t length)

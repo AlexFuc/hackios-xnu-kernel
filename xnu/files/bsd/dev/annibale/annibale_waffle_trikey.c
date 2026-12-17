@@ -39,6 +39,7 @@
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
+#include <sys/annibale_audio.h>
 #include <sys/annibale_input.h>
 #include <sys/annibale_rpmh.h>
 #include <sys/sysctl.h>
@@ -428,6 +429,10 @@ trikey_thread(void *arg __unused, wait_result_t wr __unused)
 				seen = 1;
 			}
 			if (seen == 2 && position != trikey_state) {
+				/* a move, not the first reading: a click, as an iPhone's switch gives (iOS plays none for it here) */
+				if (trikey_state != 0) {
+					annibale_haptic_click(6);
+				}
 				changes++;
 				printf("trikey: %s (up %d, down %d, difference %d); change %u\n", trikey_names[position], up, down,
 				    up - down, changes);

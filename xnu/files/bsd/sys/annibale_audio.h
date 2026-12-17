@@ -53,6 +53,7 @@ void annibale_audio_init(void);
 void annibale_virtio_sound_init(void);   /* boot-arg virtio_sound=1: QEMU's virtio sound device */
 void annibale_haptic_init(void);        /* boot-arg hv_haptic=N: annibale's vibration motor, the PMIC's haptics block (bsd/dev/annibale_haptic.c) */
 void annibale_haptic_quiesce(void);     /* its driver module disabled: at the run's end and on a panic's way out */
+void annibale_haptic_click(uint32_t ninths); /* one click of ninths/9 strength on the motor iOS plays (hv_haptic=4): the alert slider */
 void annibale_buttons_init(void);       /* boot-arg buttons=1: annibale's keys, the PMIC's (bsd/dev/annibale_buttons.c) */
 void annibale_reboot_probe(void);       /* Explicit LK target preparation; enabled path returns to the loader. */
 void annibale_pon_log(void);            /* the PMK8550's power-on log, printed once at boot; boot-arg pon_log=0 skips it (annibale_pon_log.inc) */
