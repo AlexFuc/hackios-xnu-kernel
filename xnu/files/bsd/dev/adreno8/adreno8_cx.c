@@ -107,6 +107,9 @@ adreno8_show_rpmh_resource(const char *name)
 }
 
 static struct adreno8_block adreno8_qfprom = { "qfprom", 0x221c8000, 0x1000 };
+/* Live K90 DT: Apps RSC reg[2], DRV2; waffle: the OnePlus 12's apps rsc drv-2 at 0x17a20000 (adreno7 step 1) */
+static struct adreno8_block adreno8_apps_rsc = { "apps-rsc-drv2", 0x16520000, 0x10000 };
+
 
 /*
  * KGSL selects qcom,sku-codes from socinfo feature_code/pcode, separately from speed_bin.
@@ -136,6 +139,27 @@ static const struct adreno8_gpu_level adreno8_boot_speeds[] = {
 	{ 1100000000, 0x1c0, 11 },
 };
 
+/*
+ * waffle: the Adreno 750's speeds, the OnePlus 12's own device tree (kgsl-3d0 qcom,gpu-pwrlevels-0 and -2,
+ * the same twelve points: speed bin 4 / SKU code 3, and the default): gpu-freq, level (gfx.lvl), bus-freq
+ * (a row of qcom,bus-table-ddr), slowest first. gpu-pwrlevels-1 (SKU codes 0x100f1 and others) adds 948
+ * and 1000 MHz on top; those are left out until the SKU is read.
+ */
+static const struct adreno8_gpu_level adreno8_a750_speeds[] = {
+	{ 231000000, 0x34, 1 },
+	{ 310000000, 0x38, 1 },
+	{ 366000000, 0x3c, 3 },
+	{ 422000000, 0x40, 5 },
+	{ 500000000, 0x50, 5 },
+	{ 578000000, 0x80, 5 },
+	{ 629000000, 0x90, 6 },
+	{ 680000000, 0xc0, 7 },
+	{ 720000000, 0xe0, 7 },
+	{ 770000000, 0x100, 7 },
+	{ 834000000, 0x140, 8 },
+	{ 903000000, 0x180, 9 },
+};
+
 uint32_t adreno8_speed_bin;
 
 const struct adreno8_gpu_level *adreno8_speeds;
@@ -153,15 +177,35 @@ unsigned adreno8_gx_count;
 
 /* The GMU's own three speeds (dt: qcom,gmu-freq-table at the gmu node: Hz and cx.lvl level). */
 
-const uint32_t adreno8_gmu_hz[3] = { 0, 500000000, 650000000 };
+static const uint32_t adreno8_k90_gmu_hz[3] = { 0, 500000000, 650000000 };
+/* waffle: qcom,gmu@3d69000 qcom,gmu-freq-table <260000000 0x40 625000000 0x80> */
+static const uint32_t adreno8_a750_gmu_hz[3] = { 0, 260000000, 625000000 };
+const uint32_t *adreno8_gmu_hz = adreno8_k90_gmu_hz;
 
-const uint32_t adreno8_gmu_level[3] = { 0, 0x40, 0x80 };
+static const uint32_t adreno8_k90_gmu_level[3] = { 0, 0x40, 0x80 };
+const uint32_t *adreno8_gmu_level = adreno8_k90_gmu_level;     /* the A750's levels are the same */
 
 /* K90 DT qcom,bus-table-ddr, in KB/s. */
-const uint32_t adreno8_bw_kb[BW_COUNT] = {
+static const uint32_t adreno8_k90_bw_kb[12] = {
 	0, 781250, 2136718, 5285156, 6074218, 6671875,
 	8171875, 10687500, 12449218, 14398437, 16500000, 18597656,
 };
+/* waffle: kgsl-3d0 qcom,bus-table-ddr, in KB/s (2026-12-17 live device tree) */
+static const uint32_t adreno8_a750_bw_kb[10] = {
+	0, 2136718, 3000000, 6074218, 6671875, 8171875, 10687500, 12449218, 14398437, 16500000,
+};
+const uint32_t *adreno8_bw_kb = adreno8_k90_bw_kb;
+
+/* waffle: QFPROM at 0x221c2000 (qfprom@221c2000, gpu_speed_bin@9b: bits 4..6 of that byte); the Apps RSC */
+void
+adreno8_cx_gen7(void)
+{
+	adreno8_qfprom.phys = 0x221c2000;
+	adreno8_qfprom.size = 0x2000;
+	adreno8_apps_rsc.phys = 0x17a20000;
+	adreno8_gmu_hz = adreno8_a750_gmu_hz;
+	adreno8_bw_kb = adreno8_a750_bw_kb;
+}
 
 /* SM8750 BCM resources; gen8.0.0 HFI performance mode starts at 2736 MHz DDR. */
 
@@ -283,7 +327,8 @@ adreno8_rsc_read(void)
 	/* Live K90 DT: Apps RSC reg[2], DRV2, eight TCS at d00 + n*2a0.
 	 * rpmh-rsc.c selects the register layout from ID, never from DRV number.
 	 * This observation does not claim ownership and performs no MMIO writes. */
-	static struct adreno8_block rsc = { "apps-rsc-drv2", 0x16520000, 0x10000 };
+	struct adreno8_block *const rscp = &adreno8_apps_rsc;
+#define rsc (*rscp)
 	uint32_t id = adreno8_get(&rsc, "id", 0);
 	uint32_t major = (id >> 16) & 0xff, minor = (id >> 8) & 0xff;
 	uint32_t solver = adreno8_get(&rsc, "solver config", 4);
@@ -322,12 +367,22 @@ adreno8_rsc_read(void)
 	}
 	return true;
 }
+#undef rsc
 
 bool
 adreno8_step_outside(void)
 {
 	uint32_t bin;
 
+	if (adreno8_gen7) {
+		/* waffle: gpu_speed_bin@9b, bits 4..6 of that byte: the aligned word at 0x98, bits 28..30 */
+		adreno8_announce("read the A750's speed bin at qfprom 0x221c2098, bits 30:28");
+		bin = adreno8_get(&adreno8_qfprom, "speed bin word", 0x98);
+		adreno8_speed_bin = bin = (bin >> 28) & 7;
+		adreno8_speeds = adreno8_a750_speeds;
+		adreno8_speeds_count = sizeof(adreno8_a750_speeds) / sizeof(adreno8_a750_speeds[0]);
+		printf("adreno8: %u: A750 speed bin %u; the twelve points this phone's tables 0 and 2 share\n", adreno8_step, bin);
+	} else {
 	adreno8_announce("read the GPU speed bin at qfprom 0x221c8138, bits 8:0");
 	/* SM8450 and later require word-aligned 32-bit QFPROM reads; see Linux qfprom.c. */
 	bin = adreno8_get(&adreno8_qfprom, "speed bin", QFPROM_GPU_SPEED_BIN);
@@ -336,6 +391,7 @@ adreno8_step_outside(void)
 	adreno8_speeds_count = bin == 232 ? sizeof(adreno8_boot_speeds) / sizeof(adreno8_boot_speeds[0]) : ADRENO8_SPEEDS_SHARED;
 	printf("adreno8: %u: speed bin %u; SKU unavailable, limiting GX to the points %s\n", adreno8_step, bin,
 	    bin == 232 ? "of the bin's tables" : "all stock tables share");
+	}
 	adreno8_gx_count = 1;
 	adreno8_gx_hz[0] = 0;
 	adreno8_gx_level[0] = 0;                        /* the idling speed the message tables start with (Linux prepends the 0 Hz operating point) */
@@ -431,9 +487,16 @@ adreno8_step_gpucc(void)
 	static const struct { const char *name; uint32_t offset; } always_on[] = {
 		{ "cb", 0x93a4 }, { "cxo_aon", 0x9008 }, { "gx_ahb_ff", 0x9064 },
 		{ "rscc_hub_aon", 0x93a8 }, { "rscc_xo_aon", 0x9004 }, { "sleep", 0x90cc }
+	}, always_on_a750[] = {
+		/* gpucc-sm8650.c */
+		{ "cxo_aon", 0x9004 }, { "crc_ahb", 0x9120 }, { "cx_ff", 0x914c },
+		{ "hub_aon", 0x93e8 }, { "freq_measure", 0x9008 }, { "sleep", 0x9134 }
 	};
-	for (unsigned i = 0; i < sizeof(always_on) / sizeof(always_on[0]); i++)
+	for (unsigned i = 0; !adreno8_gen7 && i < sizeof(always_on) / sizeof(always_on[0]); i++)
 		if (adreno8_get(&adreno8_gpucc, always_on[i].name, always_on[i].offset) == 0xffffffffu)
+			return false;
+	for (unsigned i = 0; adreno8_gen7 && i < sizeof(always_on_a750) / sizeof(always_on_a750[0]); i++)
+		if (adreno8_get(&adreno8_gpucc, always_on_a750[i].name, always_on_a750[i].offset) == 0xffffffffu)
 			return false;
 	adreno8_get(&adreno8_gpucc, "gpu_cc_gmu bcr", GPUCC_GMU_BCR);
 	adreno8_get(&adreno8_gpucc, "gmu_clk_src command", GPUCC_GMU_RCGR);

@@ -409,6 +409,8 @@ annibale_audio_init(void)
 		/* adreno7=N: the Adreno 750's own stepper (bsd/dev/adreno8/adreno7_waffle.c); reads only so far */
 		extern void adreno7_init(void);
 		adreno7_init();
+		/* adreno8=N: the K90's Adreno 830 ladder, ported to this phone's Adreno 750 (adreno8_gen7), steps 1..14 */
+		adreno8_init();
 		/* waffle_display=1: what the boot firmware left the display doing, read only */
 		extern void annibale_waffle_display_probe(void);
 		annibale_waffle_display_probe();

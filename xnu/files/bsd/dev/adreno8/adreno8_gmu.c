@@ -328,9 +328,9 @@ adreno8_read_firmware(void)
 	if (adreno8_gmu_firmware) {
 		return true;
 	}
-	data = adreno8_image_file("fw", "gen80000_gmu.bin", &bytes);
+	data = adreno8_image_file("fw", adreno8_gen7 ? "gmu_gen70900.bin" : "gen80000_gmu.bin", &bytes);
 	if (!data || bytes > UINT32_MAX || !adreno8_fw_validate(data, (uint32_t)bytes)) {
-		printf("adreno8: %u: missing or invalid gen80000 GMU firmware\n", adreno8_step);
+		printf("adreno8: %u: missing or invalid %s GMU firmware\n", adreno8_step, adreno8_gen7 ? "gen70900" : "gen80000");
 		return false;
 	}
 	adreno8_gmu_firmware = data;
@@ -553,6 +553,46 @@ adreno8_step_firmware(void)
 	return true;
 }
 
+/*
+ * gen7 only (adreno_gen7_gmu.c gen7_load_pdc_ucode / gen7_load_rsc_ucode, run once before the GMU's
+ * first boot, after its firmware is in): the GPU's PDC is pointed at its sequence and enabled, and
+ * the GPU RSC is given its handshake with the PDC and its five-word sleep/wake sequence.
+ */
+static struct adreno8_block adreno8_gmu_pdc = { "gmu_pdc", 0x0b280000, 0x10000 };     /* waffle dt gmu reg[1] */
+
+static bool
+adreno8_gen7_pdc_rsc(void)
+{
+	static const uint32_t seq[5] = { 0xeaaae5a0, 0xe1a1ebab, 0xa2e0a581, 0xecac82e2, 0x0020edad };
+
+	adreno8_announce("gen7: point the GPU PDC at its sequence and enable it; give the GPU RSC its PDC handshake and sleep/wake sequence");
+	adreno8_put(&adreno8_gmu_pdc, "pdc seq start", 4u * 0x1148, 0);
+	adreno8_put(&adreno8_gmu_pdc, "pdc enable", 4u * 0x1140, 0x80000001);
+	adreno8_put(&adreno8_rscc, "rsc status0 drv0: no SDE clock gating", RSCC(0x4), 1u << 24);
+	adreno8_put(&adreno8_rscc, "pdc slave id drv0", RSCC(0xb), 1);
+	for (unsigned i = 0; i < 3; i++) {
+		adreno8_put(&adreno8_rscc, "hidden tcs cmd data", RSCC(0xe + 2 * i), i == 2 ? 0x80000000u : 0);
+		adreno8_put(&adreno8_rscc, "hidden tcs cmd addr", RSCC(0xd + 2 * i), 0);
+	}
+	adreno8_put(&adreno8_rscc, "override start addr", RSCC(0x100), 0);
+	adreno8_put(&adreno8_rscc, "pdc seq start addr", RSCC(0x8), 0x4520);
+	adreno8_put(&adreno8_rscc, "pdc match value lo", RSCC(0x9), 0x4510);
+	adreno8_put(&adreno8_rscc, "pdc match value hi", RSCC(0xa), 0x4514);
+	for (unsigned i = 0; i < 5; i++) {
+		adreno8_put(&adreno8_rscc, "rsc sequencer word", RSCC(0x180 + i), seq[i]);
+	}
+	adreno8_settle();
+	for (unsigned i = 0; i < 5; i++) {
+		if (adreno8_rd(adreno8_rscc.base + RSCC(0x180 + i)) != seq[i]) {
+			printf("adreno8: %u: RSC sequencer word %u reads %#x, not %#x\n", adreno8_step, i,
+			    adreno8_rd(adreno8_rscc.base + RSCC(0x180 + i)), seq[i]);
+			return false;
+		}
+	}
+	printf("adreno8: %u: gen7 PDC and RSC sequences in\n", adreno8_step);
+	return true;
+}
+
 bool
 adreno8_step_gmu_start(void)
 {
@@ -568,6 +608,9 @@ adreno8_step_gmu_start(void)
 	/* Mainline ordinary HFI does not publish a virtual register bank. */
 	if (adreno8_direct_ring && adreno8_get(&adreno8_gmu, "ordinary HFI GENERAL11", GMU_GENERAL_11) != 0) {
 		printf("adreno8: ordinary HFI requires GENERAL11 zero; CM3 remains in reset\n");
+		return false;
+	}
+	if (adreno8_gen7 && !adreno8_gen7_pdc_rsc()) {
 		return false;
 	}
 	if (!adreno8_scm_gpu_init()) {
@@ -596,8 +639,10 @@ adreno8_step_gmu_start(void)
 		}
 	}
 
-	/* gen8_gmu_register_config; BCL remains disabled. */
-	adreno8_put(&adreno8_gmu, "initial RPMh power state", GMU_RPMH_POWER_STATE, 0xf);
+	/* gen8_gmu_register_config (gen7_gmu_register_config on the A750: no RPMh power state word); BCL remains disabled. */
+	if (!adreno8_gen7) {
+		adreno8_put(&adreno8_gmu, "initial RPMh power state", GMU_RPMH_POWER_STATE, 0xf);
+	}
 	adreno8_put(&adreno8_gmu, "falnext intf", GMU_CX_FALNEXT_INTF, 1);
 	adreno8_put(&adreno8_gmu, "fal intf", GMU_CX_FAL_INTF, 1);
 	adreno8_put(&adreno8_gmu, "clear firmware init result", GMU_FW_INIT_RESULT, 0);
@@ -606,6 +651,10 @@ adreno8_step_gmu_start(void)
 	adreno8_put(&adreno8_gmu, "HFI queue table info", GMU_HFI_QTBL_INFO, 1);
 	adreno8_put(&adreno8_gmu, "AHB fence range", GMU_AHB_FENCE_RANGE_0, 1u << 31 | 0x32u << 18 | (adreno8_direct_ring ? 0x8c0u : 0x8a0u));
 	adreno8_put(&adreno8_gmu, "cm3 config", GMU_CM3_CFG, 0x4052);
+	if (adreno8_gen7) {
+		/* gen7: GBIF is set up with the core later (gen7_0_0_gbif_regs); here only its halt is cleared */
+		adreno8_put(&adreno8_gpu, "clear GBIF halt", GPU_GBIF_HALT, 0);
+	} else {
 	adreno8_put(&adreno8_gpu, "gbif qsb side 0", GPU_GBIF_QSB_SIDE0, GPU_GBIF_QSB_VALUE);
 	adreno8_put(&adreno8_gpu, "gbif qsb side 1", GPU_GBIF_QSB_SIDE0 + 4, GPU_GBIF_QSB_VALUE);
 	adreno8_put(&adreno8_gpu, "gbif qsb side 2", GPU_GBIF_QSB_SIDE0 + 8, GPU_GBIF_QSB_VALUE);
@@ -613,6 +662,7 @@ adreno8_step_gmu_start(void)
 	adreno8_put(&adreno8_gpu, "gbif cx config", GPU_GBIF_CX_CONFIG, GPU_GBIF_CX_VALUE);
 	adreno8_put(&adreno8_gmu, "GMU GBIF QoS", GMU_MRC_GBIF_QOS, 0x33);
 	adreno8_put(&adreno8_gpu, "clear GBIF halt", GPU_GBIF_HALT, 1u << 3);
+	}
 	if (!adreno8_direct_ring) {
 		adreno8_put(&adreno8_gmu, "GMU virtual register bank", GMU_GENERAL_11, adreno8_gmu_vrb->gmu_address);
 		adreno8_settle();
@@ -624,7 +674,9 @@ adreno8_step_gmu_start(void)
 	adreno8_put(&adreno8_gmu, "clear log write index", GMU_GENERAL_9, 0);
 	/* annibale's live DT identifies gen8_0_1 (chip ID 0x44050001).
 	 * Vendor ADRENO_GMU_REV encodes major/minor/patch in bits 31:8. */
-	adreno8_put(&adreno8_gmu, "gen8.0.1 firmware revision", GMU_GENERAL_10, 0x08000100);
+	/* waffle: qcom,chipid 0x43051401, gen7_9_1: ADRENO_GMU_REV(7.9.1) = 0x07090100 */
+	adreno8_put(&adreno8_gmu, adreno8_gen7 ? "gen7.9.1 firmware revision" : "gen8.0.1 firmware revision", GMU_GENERAL_10,
+	    adreno8_gen7 ? 0x07090100 : 0x08000100);
 	adreno8_put(&adreno8_gmu, "log address and page count", GMU_GENERAL_8,
 	    (adreno8_gmu_log.address & ~0xfff) | ((adreno8_gmu_log.size / 4096 - 1) & 0xff));
 	adreno8_put(&adreno8_gmu, "sys bus config", GMU_SYS_BUS_CONFIG, 1);

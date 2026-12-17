@@ -23,6 +23,18 @@ extern bool disable_kprintf_output;
 extern boolean_t ml_get_interrupts_enabled(void);
 extern const uint8_t *annibale_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
 
+/*
+ * waffle (OnePlus 12, SM8650): the same ladder drives the Adreno 750 (gen7_9_1). adreno8_gen7 is set at
+ * the start on that phone; A8G7(k90, waffle) picks the constant of each. What differs: the GPU clock
+ * controller's offsets (gpucc-sm8650.c), GCC's DDRSS_GPU_AXI (gcc-sm8650.c 0x71154), the GMU's window
+ * (qcom,gmu@3d69000 "gmu" 0x3d68000, 0x37000 long) and a dozen of its registers (gen7_reg.h), QFPROM,
+ * the Apps RSC, the speed table and bus table (this phone's qcom,gpu-pwrlevels and bus-table-ddr), the
+ * GMU's speeds (qcom,gmu-freq-table) and its firmware's name. The rest -- SMMU, CX_MISC, RSCC, CMD DB,
+ * most GMU registers -- sits where the K90's does.
+ */
+extern bool adreno8_gen7;
+#define A8G7(k90, waffle)       (adreno8_gen7 ? (waffle) : (k90))
+
 struct adreno8_block {
 	const char *name;
 	uint32_t phys, size;
@@ -91,7 +103,7 @@ struct adreno8_gpu_space {
 	bool is_on;
 };
 
-#define GCC_DDRSS_GPU_AXI       0x71150         /* branch2_aon: memory clock (gcc-sm8750.c); its halt report is unreliable */
+#define GCC_DDRSS_GPU_AXI       A8G7(0x71150, 0x71154)         /* branch2_aon: memory clock (gcc-sm8750.c); its halt report is unreliable */
 #define GCC_GPU_GEMNOC_GFX      0x71010         /* gcc-sun.c: voted branch2_aon; GMU memnoc_clk */
 #define CBCR_ENABLE             (1u << 0)       /* a clock's control register: on */
 #define CBCR_HWCG               (1u << 1)
@@ -102,25 +114,26 @@ struct adreno8_gpu_space {
 #define CMD_DB_SIZE             0x20000UL
 #define RPMH_LEVELS             64              /* levels of one rail's list (annibale: 16; gfx.lvl is longer here) */
 #define QFPROM_GPU_SPEED_BIN    0x138
-#define BW_COUNT                12
-#define GPUCC_CX_GDSCR          0x9080          /* bit 0 collapse asked, bit 1 under hardware control, bit 31 up */
-#define GPUCC_CX_HW_CTRL        0x9094          /* what the hardware itself votes (the power domain driver ORs the two) */
+#define BW_MAX                  12              /* rows the tables have room for */
+#define BW_COUNT                A8G7(12u, 10u)  /* rows of qcom,bus-table-ddr: the K90's 12, this phone's 10 */
+#define GPUCC_CX_GDSCR          A8G7(0x9080, 0x9108)          /* bit 0 collapse asked, bit 1 under hardware control, bit 31 up */
+#define GPUCC_CX_HW_CTRL        A8G7(0x9094, 0x9168)          /* what the hardware itself votes (the power domain driver ORs the two) */
 #define GDSC_SW_COLLAPSE        (1u << 0)
 #define GDSC_HW_CONTROL         (1u << 1)
 #define GDSC_POWER_ON           (1u << 31)
-#define GPUCC_AHB_CBCR          0x90bc          /* the register bus: reports its halt untrustworthily */
-#define GPUCC_CX_CBCR           0x90e4          /* cxo: the crystal's clock into the GPU block */
-#define GPUCC_CX_GMU_CBCR       0x90d4          /* the GMU's */
-#define GPUCC_GX_GMU_CBCR       0x9060
-#define GPUCC_GX_ACCU_CBCR      0x9070
-#define GPUCC_CX_ACCU_CBCR      0x910c
-#define GPUCC_DEMET_CBCR        0x9010
-#define GPUCC_DPM_CBCR          0x9110
-#define GPUCC_FREQ_MEASURE      0x900c
+#define GPUCC_AHB_CBCR          A8G7(0x90bc, 0x911c)          /* the register bus: reports its halt untrustworthily */
+#define GPUCC_CX_CBCR           A8G7(0x90e4, 0x9144)          /* cxo: the crystal's clock into the GPU block */
+#define GPUCC_CX_GMU_CBCR       A8G7(0x90d4, 0x913c)          /* the GMU's */
+#define GPUCC_GX_GMU_CBCR       A8G7(0x9060, 0x90bc)
+#define GPUCC_GX_ACCU_CBCR      A8G7(0x9070, 0x90d0)
+#define GPUCC_CX_ACCU_CBCR      A8G7(0x910c, 0x9160)
+#define GPUCC_DEMET_CBCR        A8G7(0x9010, 0x900c)
+#define GPUCC_DPM_CBCR          A8G7(0x9110, 0x9164)
+#define GPUCC_FREQ_MEASURE      A8G7(0x900c, 0x9008)
 #define GPUCC_SMMU_VOTE_CBCR    0x7000          /* hlos1_vote_gpu_smmu */
-#define GPUCC_MEMNOC_GFX_CBCR   0x90f4
+#define GPUCC_MEMNOC_GFX_CBCR   A8G7(0x90f4, 0x9150)
 #define GPUCC_HUB_AON_CBCR      0x93e8
-#define GPUCC_HUB_CX_INT_CBCR   0x90e8
+#define GPUCC_HUB_CX_INT_CBCR   A8G7(0x90e8, 0x9148)
 #define GPUCC_GMU_BCR           0x9314          /* GMU block reset; bit 0 asserts reset */
 #define GPUCC_GMU_RCGR          0x9318          /* its clock source: parents 0 the crystal, 2 PLL0_OUT_EVEN */
 #define GPUCC_HUB_RCGR          0x93ec
@@ -136,7 +149,7 @@ struct adreno8_gpu_space {
 #define RSCC_ASLEEP             (1u << 16)      /* set means asleep, as in Linux's RSC_STATUS_PM_STATUS */
 #define GBIF_HALT               0x114           /* window bytes: a6xx gbif's halt/ack pair (word 0x45/0x46) */
 #define GBIF_HALT_ACK           0x118
-#define GMU(n)                  (4u * (n) - 0x37000u)   /* xml dword index -> byte in this window */
+#define GMU(n)                  (4u * (n) - A8G7(0x37000u, 0x68000u))   /* xml dword index -> byte in this window */
 #define GPU_GBIF_CX_CONFIG      0xf000          /* the four QSB sides are the words after it */
 #define GPU_GBIF_HALT           0xf114          /* GEN8_GBIF_HALT, dword 0x3c45 */
 #define GPU_GBIF_QSB_SIDE0      0xf00c          /* gen8_0_0_gbif_cx_regs: all four use 0x00071e20 */
@@ -150,11 +163,11 @@ struct adreno8_gpu_space {
 #define GMU_DCACHE_CONFIG       GMU(0x1f401)
 #define GMU_SYS_BUS_CONFIG      GMU(0x1f40f)
 #define GMU_MRC_GBIF_QOS        GMU(0x1f50b)
-#define GMU_PWR_CLK_STATUS      GMU(0x1f7e8)    /* bit 0: the 3D core's supply off; bit 1: its clock off */
+#define GMU_PWR_CLK_STATUS      GMU(A8G7(0x1f7e8, 0x1f8d0))    /* bit 0: the 3D core's supply off; bit 1: its clock off */
 #define GMU_PWR_GX_UP(mask)     (((mask) & 3) == 0)
-#define GMU_RPMH_POWER_STATE    GMU(0x1f7e9)
-#define GMU_CX_FAL_INTF         GMU(0x1f7ec)
-#define GMU_CX_FALNEXT_INTF     GMU(0x1f7ed)
+#define GMU_RPMH_POWER_STATE    GMU(A8G7(0x1f7e9, 0x1f8ec))
+#define GMU_CX_FAL_INTF         GMU(A8G7(0x1f7ec, 0x1f8f0))
+#define GMU_CX_FALNEXT_INTF     GMU(A8G7(0x1f7ed, 0x1f8f1))
 #define GMU_CM3_SYSRESET        GMU(0x1f800)
 #define GMU_CM3_BOOT_CONFIG     GMU(0x1f801)
 #define GMU_FW_INIT_RESULT      GMU(0x1f81c)    /* its firmware's own verdict, once it runs */
@@ -163,8 +176,8 @@ struct adreno8_gpu_space {
 #define GMU_FW_FAILED           0xe00
 #define GMU_FW_ALREADY          0xbabeface      /* ... and older firmware's "I am already running" */
 #define GMU_CM3_CFG             GMU(0x1f82d)
-#define GMU_ALWAYS_ON_HI        GMU(0x1f841)
-#define GMU_ALWAYS_ON_LO        GMU(0x1f840)    /* the GMU's counter: crystal ticks */
+#define GMU_ALWAYS_ON_HI        GMU(A8G7(0x1f841, 0x1f889))
+#define GMU_ALWAYS_ON_LO        GMU(A8G7(0x1f840, 0x1f888))    /* the GMU's counter: crystal ticks */
 #define GMU_HFI_CTRL_STATUS     GMU(0x1f980)    /* bit 0: the queues are up */
 #define GMU_HFI_QTBL_INFO       GMU(0x1f984)
 #define GMU_HFI_QTBL_ADDR       GMU(0x1f985)
@@ -174,10 +187,10 @@ struct adreno8_gpu_space {
 #define GMU_GMU2HOST_INFO       GMU(0x1f992)    /* bit 0: a message; bit 23: the firmware faults */
 #define GMU_GMU2HOST_MASK       GMU(0x1f993)    /* a set bit keeps the message quiet */
 #define GMU_HOST2GMU_SET        GMU(0x1f994)    /* bit 0: go and look at the queue */
-#define GMU_GENERAL_8           GMU(0x1f9c8)    /* where the GMU's log is, and its pages minus one */
-#define GMU_GENERAL_9           GMU(0x1f9c9)    /* ... and how far it has written */
-#define GMU_GENERAL_10          GMU(0x1f9ca)    /* which chip the firmware is told it runs on */
-#define GMU_GENERAL_11          GMU(0x1f9cb)    /* GMU VA of the virtual register bank */
+#define GMU_GENERAL_8           GMU(A8G7(0x1f9c8, 0x1f9cd))    /* where the GMU's log is, and its pages minus one */
+#define GMU_GENERAL_9           GMU(A8G7(0x1f9c9, 0x1f9ce))    /* ... and how far it has written */
+#define GMU_GENERAL_10          GMU(A8G7(0x1f9ca, 0x1f9cf))    /* which chip the firmware is told it runs on */
+#define GMU_GENERAL_11          GMU(A8G7(0x1f9cb, 0x1f9d0))    /* GMU VA of the virtual register bank */
 #define GMU_AO_INTERRUPT_CLR    GMU(0x23b04)
 #define GMU_AO_INTERRUPT_STATUS GMU(0x23b05)    /* bit 0 watchdog bit, bit 3 fence error, bit 5 bus error */
 #define GMU_AO_INTERRUPT_MASK   GMU(0x23b06)
@@ -266,9 +279,9 @@ extern unsigned adreno8_speeds_count;
 extern uint32_t adreno8_gx_hz[17];
 extern uint32_t adreno8_gx_level[17];
 extern unsigned adreno8_gx_count;
-extern const uint32_t adreno8_gmu_hz[3];
-extern const uint32_t adreno8_gmu_level[3];
-extern const uint32_t adreno8_bw_kb[BW_COUNT];
+extern const uint32_t *adreno8_gmu_hz;          /* [3]: the K90's or the A750's (adreno8_cx.c) */
+extern const uint32_t *adreno8_gmu_level;
+extern const uint32_t *adreno8_bw_kb;           /* [BW_COUNT] */
 extern const struct adreno8_bcm adreno8_bcms[];
 extern uint32_t adreno8_gx_votes[17];
 extern uint32_t adreno8_gx_dep_votes[17];

@@ -503,7 +503,7 @@ adreno8_step_queues(void)
  * older chips get.
  */
 
-static uint32_t adreno8_bw_votes[BW_COUNT][BCM_COUNT];
+static uint32_t adreno8_bw_votes[BW_MAX][BCM_COUNT];
 
 static bool
 adreno8_fill_votes(void)
@@ -903,7 +903,7 @@ adreno8_hfi_dump_queues(const char *prefix)
 void
 adreno8_hfi_hang_dump(void)
 {
-	static const struct { const char *name; uint32_t off; } gmu_regs[] = {
+	const struct { const char *name; uint32_t off; } gmu_regs[] = {   /* not static: the offsets depend on adreno8_gen7 */
 		{ "GMU_PWR_CLK_STATUS", GMU_PWR_CLK_STATUS },
 		{ "GMU_RPMH_POWER_STATE", GMU_RPMH_POWER_STATE },
 		{ "GMU_FW_INIT_RESULT", GMU_FW_INIT_RESULT },

@@ -91,6 +91,18 @@
 #include "adreno8_gpu_private.h"
 #include "adreno8_zap_private.h"
 
+bool adreno8_gen7;                             /* the OnePlus 12's Adreno 750 (adreno8_private.h: A8G7) */
+
+extern bool annibale_platform_is_waffle(void);
+extern void adreno8_cx_gen7(void);
+
+/*
+ * Steps the A750 port reaches so far: 1 to 14 (power, clocks, GMU memory and translation, firmware,
+ * GMU start, HFI, tables, hardware scheduler). From 15 on the ladder writes the 3D core's own
+ * registers, which are gen8's in adreno8_gpu_private.h; those wait for the gen7 map.
+ */
+#define ADRENO8_GEN7_STEPS      14u
+
 uint32_t adreno8_skip_steps, adreno8_pause_ms = 2200, adreno8_fine, adreno8_watch_seconds = 20;
 
 uint32_t adreno8_speed_asked;                  /* adreno8_speed: the speed once drawing, 1 the slowest (adreno8_speed_tick) */
@@ -385,6 +397,18 @@ adreno8_init(void)
 		adreno8_init_done = true;
 		return;
 	}
+	if (annibale_platform_is_waffle()) {
+		/* waffle dt: qcom,gmu@3d69000 reg "gmu" 0x3d68000 0x37000 */
+		adreno8_gen7 = true;
+		adreno8_gmu.phys = 0x03d68000;
+		adreno8_gmu.size = 0x37000;
+		adreno8_cx_gen7();
+		if (asked > ADRENO8_GEN7_STEPS) {
+			printf("adreno8: the A750 port reaches step %u so far: adreno8=%u taken as %u\n", ADRENO8_GEN7_STEPS, asked,
+			    ADRENO8_GEN7_STEPS);
+			asked = ADRENO8_GEN7_STEPS;
+		}
+	}
 	PE_parse_boot_argn("adreno8_only", &only, sizeof(only));
 	PE_parse_boot_argn("adreno8_pause", &adreno8_pause_ms, sizeof(adreno8_pause_ms));
 	PE_parse_boot_argn("adreno8_watch", &adreno8_watch_seconds, sizeof(adreno8_watch_seconds));
@@ -449,7 +473,7 @@ adreno8_init(void)
 	}
 	/* Announce and pause before accesses in the requested step, including its first read. */
 	adreno8_newest_step = only != 0 ? only : asked;
-	printf("adreno8: the Adreno 830 of SM8750, step by step: up to step %u of %u asked for%s%s (only, skip, pause, fine, watch, keep, speed, gmuclk, return all hang off the same name)\n",
+	printf("adreno8: %s, step by step: up to step %u of %u asked for%s%s\n", adreno8_gen7 ? "the Adreno 750 of SM8650 (OnePlus 12)" : "the Adreno 830 of SM8750",
 	    asked, count, only != 0 ? " -- but only one step will run" : "", adreno8_gpu8_keep ? " -- and everything stays up" : "");
 	for (unsigned i = 0; i < count; i++) {
 		unsigned number = i + 1;
