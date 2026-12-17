@@ -1,5 +1,5 @@
 /*
- * OnePlus 12 (waffle): where the battery gauge is, boot-arg qbg=1 (with buttons=1; included by
+ * OnePlus 12 (waffle): where the battery gauge is, boot-arg qbg=1 (with buttons=1; qbg=2 the battery for iOS, below; included by
  * annibale_buttons.c, whose read channels it uses). Reads only.
  *
  * The phone's battery is measured by the PM8550B's QBG, the PMIC's own gauge, which the audio DSP's
@@ -48,12 +48,137 @@ qbg_dump(struct peripheral *p)
 	printf("qbg: %#x: %u of 32 reads failed, %u voltage-like words\n", p->ppid, bad, hits);
 }
 
+/*
+ * qbg=2: the battery for iOS, from the QBG main peripheral (0x74f; type 0x0d subtype 0x05) that run 20's
+ * survey found (2026-12-17). Its layout is not the one Qualcomm's SM8550 qti-qbg.c reads (0xa0 there is the
+ * burst-average voltage; here 0xa0 read 0x1790, 1.17 V): the words from 0x80 to 0xc7 come in groups of
+ * four, two voltages then currents, 0x8000 for "none". 0xb0..0xb7 read voltage, the same voltage, current,
+ * the same current -- taken here as the last burst's averages. Units as qti-qbg.c: VBATT_1S_LSB 194.63 uV,
+ * IBATT_10A_LSB 61.03 uA, Qualcomm's sign (more than 0 discharging). The first QBG_LOGGED samples log the
+ * whole 0x80..0xcf block, so that a run can check which words move. The charge is estimated from the
+ * voltage (a 4.48 V cell's open-circuit curve, corrected by the current through 100 mOhm); the temperature
+ * is not read yet and is given as 25 C.
+ */
+#define QBG_FUNCTION            0x4fu
+#define QBG_VOLTAGE             0xb0u
+#define QBG_CURRENT             0xb4u
+#define QBG_NONE                0x8000u
+#define QBG_UV_PER_COUNT_X100   19463u          /* 10 nV units */
+#define QBG_UA_PER_COUNT_X100   6103            /* 10 nA units */
+#define QBG_ESR_MOHM            100
+#define QBG_PERIOD_S            5u
+#define QBG_LOGGED              12u
+#define QBG_DESIGN_UAH          5400000         /* the OnePlus 12's 5400 mAh */
+
+static struct peripheral qbg_main = { .name = "the PM8550B's QBG", .ppid = 0x74f, .function = QBG_FUNCTION };
+
+/* open-circuit mV for 100, 90, ..., 0 % */
+static const uint16_t qbg_ocv[11] = { 4430, 4310, 4200, 4100, 4010, 3930, 3870, 3825, 3780, 3710, 3400 };
+
+static int32_t
+qbg_percent_hundredths(int32_t mv)
+{
+	if (mv >= qbg_ocv[0]) {
+		return 10000;
+	}
+	for (unsigned i = 1; i < 11; i++) {
+		if (mv >= qbg_ocv[i]) {
+			int32_t hi = qbg_ocv[i - 1], lo = qbg_ocv[i];
+			return (int32_t)(10 - i) * 1000 + (mv - lo) * 1000 / (hi - lo);
+		}
+	}
+	return 0;
+}
+
+static void
+qbg_battery_thread(__unused void *parameter, __unused wait_result_t result)
+{
+	struct annibale_battery_state state;
+	uint8_t block[0x50];
+	unsigned samples = 0, failed = 0;
+
+	for (;; delay_for_interval(QBG_PERIOD_S, NSEC_PER_SEC)) {
+		const char *problem = NULL;
+
+		for (unsigned r = 0; r < sizeof(block) && problem == NULL; r += 8) {
+			problem = spmi_read(&qbg_main, (uint8_t)(0x80 + r), &block[r], 8);
+		}
+		if (problem != NULL) {
+			if (failed++ < 5) {
+				printf("qbg: battery: the read failed (%s)\n", problem);
+			}
+			continue;
+		}
+		uint32_t vraw = block[QBG_VOLTAGE - 0x80] | ((uint32_t)block[QBG_VOLTAGE - 0x80 + 1] << 8);
+		uint32_t iraw = block[QBG_CURRENT - 0x80] | ((uint32_t)block[QBG_CURRENT - 0x80 + 1] << 8);
+		if (vraw == QBG_NONE || vraw == 0) {
+			if (failed++ < 5) {
+				printf("qbg: battery: no voltage in %#x+%02x (%#x)\n", qbg_main.ppid, QBG_VOLTAGE, vraw);
+			}
+			continue;
+		}
+		int32_t uv = (int32_t)(((uint64_t)vraw * QBG_UV_PER_COUNT_X100) / 100u);
+		int32_t discharge_ua = iraw == QBG_NONE ? 0 : (int32_t)(int16_t)iraw * QBG_UA_PER_COUNT_X100 / 100;
+		int32_t ocv_mv = uv / 1000 + discharge_ua / 1000 * QBG_ESR_MOHM / 1000;
+
+		memset(&state, 0, sizeof(state));
+		state.size = sizeof(state);
+		state.percent_hundredths = qbg_percent_hundredths(ocv_mv);
+		state.voltage_uv = uv;
+		state.current_ua = -discharge_ua;
+		state.temperature_hundredths = 2500;
+		state.present = 1;
+		state.external = discharge_ua < -20000;         /* taking more than 20 mA: something supplies it */
+		state.status = state.external ? 1 : 2;
+		state.design_uah = QBG_DESIGN_UAH;
+		state.full_uah = QBG_DESIGN_UAH;
+		state.charge_uah = (int32_t)((int64_t)QBG_DESIGN_UAH * state.percent_hundredths / 10000);
+		annibale_battery_report(&state);
+
+		if (samples++ < QBG_LOGGED) {
+			printf("qbg: battery: %d mV, %d mA discharging, about %d.%02d %% (open circuit %d mV)\n", uv / 1000,
+			    discharge_ua / 1000, state.percent_hundredths / 100, state.percent_hundredths % 100, ocv_mv);
+			for (unsigned r = 0; r < sizeof(block); r += 16) {
+				printf("qbg: battery: +%02x: %04x %04x %04x %04x  %04x %04x %04x %04x\n", 0x80 + r,
+				    block[r] | block[r + 1] << 8, block[r + 2] | block[r + 3] << 8, block[r + 4] | block[r + 5] << 8,
+				    block[r + 6] | block[r + 7] << 8, block[r + 8] | block[r + 9] << 8, block[r + 10] | block[r + 11] << 8,
+				    block[r + 12] | block[r + 13] << 8, block[r + 14] | block[r + 15] << 8);
+			}
+		}
+	}
+}
+
+static void
+qbg_battery_start(uint32_t channels)
+{
+	uint8_t id[2] = { 0, 0 };
+	thread_t thread;
+
+	find_channel(&qbg_main, channels);
+	if (!qbg_main.found || !qbg_main.exact) {
+		printf("qbg: battery: no channel for %#x: no battery\n", qbg_main.ppid);
+		return;
+	}
+	if (spmi_read(&qbg_main, REG_TYPE, id, 2) != NULL || id[0] != 0x0d) {
+		printf("qbg: battery: %#x is type %#x subtype %#x, not the QBG: no battery\n", qbg_main.ppid, id[0], id[1]);
+		return;
+	}
+	printf("qbg: battery: reading the QBG every %u s\n", QBG_PERIOD_S);
+	if (kernel_thread_start(qbg_battery_thread, NULL, &thread) == KERN_SUCCESS) {
+		thread_deallocate(thread);
+	}
+}
+
 static void
 qbg_survey(uint32_t channels)
 {
 	uint32_t asked = 0, seen = 0;
 
 	if (!annibale_platform_is_waffle() || !PE_parse_boot_argn("qbg", &asked, sizeof(asked)) || asked == 0) {
+		return;
+	}
+	if (asked == 2) {
+		qbg_battery_start(channels);
 		return;
 	}
 	printf("qbg: the peripherals of slave %u (PM8550B), read only\n", QBG_SLAVE);

@@ -15,8 +15,10 @@
  * the low byte and the high byte, bit 7 the sign, bit 6 the ninth bit).
  *
  * Position: the difference up - down. This phone's factory calibration (/proc/tristatekey/
- * hall_data_calib under ColorOS, 2026-12-17) is up/down 49/158 at the top, 96/104 in the middle,
- * 143/56 at the bottom: differences -109, -8 and 87. The nearest of the three wins, with
+ * hall_data_calib under ColorOS, 2026-12-17) is down/up 49/158 at the top, 96/104 in the middle,
+ * 143/56 at the bottom: differences 109, 8 and -87 (oplus_tri_key.c: diff = dhall_data1 - dhall_data0,
+ * data1 the up sensor; ColorOS said tri_state 1 with hall_data "52, 152", and run 20 read up 152,
+ * down 51 with the slider untouched). The nearest of the three wins, with
  * trikey_c1/c2/c3 (the three differences plus 1000) to give another phone's.
  * OnePlus's numbering: 1 top (silent), 2 middle (vibrate), 3 bottom (ring).
  *
@@ -66,7 +68,7 @@ void annibale_waffle_trikey_init(void);
 
 static vm_offset_t tlmm;
 static uint32_t trikey_step;
-static int32_t trikey_center[3] = { -109, -8, 87 };
+static int32_t trikey_center[3] = { 109, 8, -87 };
 static int trikey_state;                        /* sysctl: 0 not known, 1 top, 2 middle, 3 bottom */
 static const char *const trikey_names[4] = { "not known", "top (silent)", "middle (vibrate)", "bottom (ring)" };
 
