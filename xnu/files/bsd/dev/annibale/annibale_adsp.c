@@ -99,6 +99,7 @@ LCK_MTX_DECLARE(annibale_smem_alloc_lock, &annibale_ipc_lock_group);
 #define SCM_PAS_INIT_IMAGE        0x42000201UL
 #define SCM_PAS_MEM_SETUP         0x42000202UL
 #define SCM_PAS_AUTH_AND_RESET    0x42000205UL
+#define SCM_PAS_SHUTDOWN          0x42000206UL
 #define MDT_HASH(flags)           ((((flags) >> 24) & 7u) == 2u)
 #define MDT_RELOCATABLE(flags)    (((flags) & (1u << 27)) != 0)
 #define MAX_SEGMENTS              64u
@@ -206,6 +207,7 @@ static vm_offset_t aoss_base, ipcc_base;
 static uint32_t aoss_our_box;
 
 static bool adsp_inited, smem_mapped_at_init, adsp_hw_up;
+static volatile bool adsp_stopped;       /* annibale_adsp_stop(): the OnePlus 12's ADSP shut down for the return */
 /*
  * FastRPC with the ADSP: always on the K90; on the OnePlus 12 (waffle) only with waffle_sensors=1, whose
  * sensors PD (the SSC's registry and its files, annibale_adsp_apps_std.inc) needs it. Off, as before,
@@ -1279,13 +1281,15 @@ static void annibale_adsp_boot_thread(void *arg __unused, wait_result_t w __unus
 		 * 0x1004/0x80 and 0x1044/0x20 on SM8650 as on SM8750) only with waffle_sensors=1, for the sensors PD.
 		 */
 		say("waffle: the ADSP is up; GLINK%s\n", adsp_fastrpc_wanted ? " and FastRPC (waffle_sensors=1)" : " only");
-		for (;;) {
+		while (!adsp_stopped) {
 			glink_poll_rx();
 			if (adsp_fastrpc_wanted) {
 				adsp_fastrpc_thread_start();
 			}
 			sleep_ms(adsp_fastrpc_wanted ? 5 : 20);
 		}
+		thread_terminate(current_thread());
+		return;
 	}
 	annibale_tftp_start(TFTP_INST_ADSP);
 	for (;;) {
@@ -1294,6 +1298,38 @@ static void annibale_adsp_boot_thread(void *arg __unused, wait_result_t w __unus
 		annibale_tftp_poll(glink_poll_rx);
 		sleep_ms(annibale_audio_reach_is_active() ? 1 : (glink_gpr_our_cid == 0 ? 5 : 20));
 	}
+}
+
+/*
+ * loader_return_timer (osfmk/arm64/loader_return.c), on the OnePlus 12 only: the ADSP that waffle_adsp=1
+ * started is shut down through TrustZone (PAS shutdown of the ADSP, then its DTB) before the kernel hands
+ * the phone back. R14b, with the ADSP running, never came back to the loader. waffle_adsp_stop=0 leaves it.
+ */
+void annibale_adsp_stop(void);
+
+void
+annibale_adsp_stop(void)
+{
+	uint32_t on = 1;
+	uint64_t r1 = 0;
+	int rc;
+
+	if (!annibale_platform_is_waffle() || !adsp_hw_up || adsp_stopped) {
+		return;
+	}
+	PE_parse_boot_argn("waffle_adsp_stop", &on, sizeof(on));
+	if (on == 0) {
+		say("waffle: the ADSP is left running for the return (waffle_adsp_stop=0)\n");
+		return;
+	}
+	adsp_stopped = true;
+	sleep_ms(50);   /* the boot thread's last GLINK poll */
+	rc = scm_pas_call(SCM_PAS_SHUTDOWN, 1u, PAS_ADSP, 0, 0, &r1);
+	say("waffle: return: PAS_SHUTDOWN(adsp) returned %d/%#llx\n", rc, r1);
+	rc = scm_pas_call(SCM_PAS_SHUTDOWN, 1u, PAS_ADSP_DTB, 0, 0, &r1);
+	say("waffle: return: PAS_SHUTDOWN(adsp_dtb) returned %d/%#llx\n", rc, r1);
+	(void)annibale_aoss_send_msg("{class: image, res: load_state, name: adsp, val: off}");
+	adsp_hw_up = false;
 }
 
 void annibale_adsp_init(void)

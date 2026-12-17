@@ -62,6 +62,7 @@ extern void annibale_torch_quiesce(void);
 extern bool annibale_iris_return_quiesce(void);
 extern bool annibale_camera_return_quiesce(void);
 extern void annibale_modem_stop(void);
+extern void annibale_adsp_stop(void);       /* bsd/dev/annibale/annibale_adsp.c: the OnePlus 12's ADSP */
 extern bool annibale_modem_return_quiesce(void);
 extern bool MiniIOMobileFramebufferQuiesce(void);   /* iokit/Kernel/MiniFramebufferFlip.inc */
 extern void MiniIOMobileFramebufferPowerOff(void);
@@ -921,6 +922,7 @@ loader_return_timer(__unused thread_call_param_t p0, __unused thread_call_param_
 		annibale_wifi_stop();            /* and the Wi-Fi DSP, if it runs, shut down */
 		annibale_modem_stop();
 	}
+	annibale_adsp_stop();                    /* the OnePlus 12's ADSP, if waffle_adsp=1 started it */
 	if (PE_parse_boot_argn("return_cpu", &cpu, sizeof(cpu)) && cpu <= (uint32_t)ml_get_max_cpu_number() &&
 	    cpu_xcall((int)cpu, loader_return_test, (void *)(uintptr_t)(as_panic ? 2 : 1)) == KERN_SUCCESS) {
 		for (;;) {
