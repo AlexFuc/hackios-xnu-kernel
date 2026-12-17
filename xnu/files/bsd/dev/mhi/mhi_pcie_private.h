@@ -63,6 +63,8 @@ int mhi_pcie_say(const char *format, ...) __printflike(1, 2);
 void mhi_pcie_pause(const char *what);
 bool mhi_pcie_power_up(const struct mhi_pcie_windows *windows);
 bool mhi_pcie_firmware(const struct mhi_pcie_card *card);
+void mhi_pcie_note_driver(int error);              /* step 10's outcome, for the run's-end report */
+void mhi_pcie_note_board(const char *name);        /* the board data the driver was given, likewise */
 bool mhi_pcie_ipcr(void);
 void *mhi_pcie_dma_alloc(uint64_t bytes, uint64_t *pa);
 void mhi_pcie_wlfw(void);
