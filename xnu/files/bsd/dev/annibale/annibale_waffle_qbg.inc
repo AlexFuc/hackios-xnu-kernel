@@ -56,7 +56,8 @@ qbg_dump(struct peripheral *p)
  * the same current -- taken here as the last burst's averages. Units as qti-qbg.c: VBATT_1S_LSB 194.63 uV,
  * IBATT_10A_LSB 61.03 uA, Qualcomm's sign (more than 0 discharging). The first QBG_LOGGED samples log the
  * whole 0x80..0xcf block, so that a run can check which words move. The charge is estimated from the
- * voltage (a 4.48 V cell's open-circuit curve, corrected by the current through 100 mOhm); the temperature
+ * voltage (a 4.48 V cell's open-circuit curve, corrected by the current through QBG_ESR_MOHM, then smoothed
+ * over about four samples); the temperature
  * is not read yet and is given as 25 C.
  */
 #define QBG_FUNCTION            0x4fu
@@ -65,7 +66,9 @@ qbg_dump(struct peripheral *p)
 #define QBG_NONE                0x8000u
 #define QBG_UV_PER_COUNT_X100   19463u          /* 10 nV units */
 #define QBG_UA_PER_COUNT_X100   6103            /* 10 nA units */
-#define QBG_ESR_MOHM            100
+#define QBG_ESR_MOHM            500             /* fitted: run B4's samples fall 0.5 mV a reported mA (4157 mV at 6 mA, 4016 at 286) */
+#define QBG_MV_MIN              2800            /* outside these a sample is not a battery's (B4's first read 1051 mV) */
+#define QBG_MV_MAX              4600
 #define QBG_PERIOD_S            5u
 #define QBG_LOGGED              12u
 #define QBG_DESIGN_UAH          5400000         /* the OnePlus 12's 5400 mAh */
@@ -99,6 +102,7 @@ qbg_battery_thread(__unused void *parameter, __unused wait_result_t result)
 	struct annibale_battery_state state;
 	uint8_t block[0x50];
 	unsigned samples = 0, failed = 0;
+	int32_t smooth = -1;    /* hundredths of a percent */
 
 	for (;; delay_for_interval(QBG_PERIOD_S, NSEC_PER_SEC)) {
 		const char *problem = NULL;
@@ -124,9 +128,17 @@ qbg_battery_thread(__unused void *parameter, __unused wait_result_t result)
 		int32_t discharge_ua = iraw == QBG_NONE ? 0 : (int32_t)(int16_t)iraw * QBG_UA_PER_COUNT_X100 / 100;
 		int32_t ocv_mv = uv / 1000 + discharge_ua / 1000 * QBG_ESR_MOHM / 1000;
 
+		if (uv / 1000 < QBG_MV_MIN || uv / 1000 > QBG_MV_MAX) {
+			if (failed++ < 5) {
+				printf("qbg: battery: %d mV is no battery's: sample skipped\n", uv / 1000);
+			}
+			continue;
+		}
+		smooth = smooth < 0 ? qbg_percent_hundredths(ocv_mv) : (3 * smooth + qbg_percent_hundredths(ocv_mv)) / 4;
+
 		memset(&state, 0, sizeof(state));
 		state.size = sizeof(state);
-		state.percent_hundredths = qbg_percent_hundredths(ocv_mv);
+		state.percent_hundredths = smooth;
 		state.voltage_uv = uv;
 		state.current_ua = -discharge_ua;
 		state.temperature_hundredths = 2500;
