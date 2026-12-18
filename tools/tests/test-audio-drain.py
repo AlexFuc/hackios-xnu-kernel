@@ -28,6 +28,8 @@ HARNESS = r'''
 #include <stdlib.h>
 #include <string.h>
 #include <setjmp.h>
+#define __DEVOLATILE(type, value) ((type)(value))
+#define bzero(ptr, size) memset((ptr), 0, (size))
 #ifndef __unused
 #define __unused __attribute__((unused))
 #endif
@@ -58,6 +60,8 @@ static bool reach_write_failed, reach_stream_active, locked;
 static unsigned reports, iterations, feeds, amp_on, amp_off;
 static bool loud, fail, second;
 static bool fail_start, fail_stop, fail_submission;
+static bool check_post_start_silence;
+static unsigned silent_after_start;
 static int16_t ring_data[2*RING_FRAMES];
 static int16_t *ring_storage=ring_data;
 static jmp_buf finished;
@@ -85,15 +89,21 @@ static bool annibale_audio_volume(uint32_t *a,bool *b,uint32_t *c) { (void)a;(vo
 static void annibale_guard_attenuation(uint32_t a) { (void)a; }
 static void annibale_audio_amp_set_volume(uint32_t a,bool b) { (void)a;(void)b; }
 static bool annibale_audio_amp_power(bool on) {
+    if(on && check_post_start_silence) assert(__builtin_popcount(in_flight_mask)==IN_FLIGHT);
     if(on) {amp_on++;return !fail_start;}
     amp_off++;return !fail_stop;
 }
 static bool fill_period_slot(uint32_t slot,bool muted) {
     (void)slot;(void)muted;
+    if(check_post_start_silence && !feeds) assert(amp_on==1 && silent_after_start==2);
     ring_tail=ring_head;feeds++;return loud && feeds==1;
 }
 static bool queue_audio_period_async(uint32_t slot) {
     if(fail_submission) return false;
+    if(check_post_start_silence && amp_on && !feeds) {
+        for(uint32_t i=0;i<PERIOD_BYTES;i++) assert(mock_dma[slot*PERIOD_BYTES+i]==0);
+        silent_after_start++;
+    }
     assert(!(in_flight_mask&(1u<<slot)));in_flight_mask|=1u<<slot;reach_sent_count++;return true;
 }
 static bool send_audio_period(uint32_t slot) { (void)slot;reach_sent_count++;reach_done_count++;return true; }
@@ -104,6 +114,11 @@ static void thread_wakeup(event_t e) { (void)e; }
 static void thread_block(int mode) {
     (void)mode;assert(++iterations<1000);
     if(fail) {reach_write_failed=true;return;}
+    if(check_post_start_silence && amp_on && !feeds && in_flight_mask) {
+        in_flight_mask &= in_flight_mask-1u;
+        reach_done_count++;
+        return;
+    }
     reach_done_count+=(unsigned)__builtin_popcount(in_flight_mask);in_flight_mask=0;
     if(reports==1 && !second) {ring_head+=960;second=true;}
     if(fail_start && iterations >= 10) longjmp(finished, 1);
@@ -115,7 +130,12 @@ int main(int argc,char **argv) {
     reach_sync_mode=!strcmp(argv[1],"sync");fail=!strcmp(argv[1],"error");
     fail_start=!strcmp(argv[1],"startup-failure");fail_stop=!strcmp(argv[1],"shutdown-failure");
     fail_submission=!strcmp(argv[1],"submission-failure");
-    loud=!strcmp(argv[1],"loud") || fail_start || fail_stop;
+    check_post_start_silence=!strcmp(argv[1],"post-start-silence");
+    loud=!strcmp(argv[1],"loud") || fail_start || fail_stop || check_post_start_silence;
+    if(check_post_start_silence) {
+        memset(mock_dma,0xff,sizeof(mock_dma));
+        ring_data[0]=100;
+    }
     if(!setjmp(finished)) reach_feeder_thread(NULL,0);
     bool failed=fail || fail_submission;
     assert(reports==(failed ? 0u : 2u));
@@ -141,8 +161,10 @@ with tempfile.TemporaryDirectory(prefix='audio-drain-') as temp:
     src = folder / 'test.c'
     binary = folder / 'test'
     src.write_text(HARNESS.replace('PRODUCTION_FUNCTION', function))
-    subprocess.run(['clang', '-std=gnu11', '-Wall', '-Wextra', '-Werror', str(src), '-o', str(binary)], check=True)
-    for case in ['async', 'sync', 'loud', 'error', 'submission-failure', 'startup-failure', 'shutdown-failure']:
+    subprocess.run([os.environ.get('CC', 'clang'), '-std=gnu11', '-Wall', '-Wextra', '-Werror',
+                    str(src), '-o', str(binary)], check=True)
+    for case in ['async', 'sync', 'loud', 'post-start-silence', 'error', 'submission-failure',
+                 'startup-failure', 'shutdown-failure']:
         result = subprocess.run([binary, case], capture_output=True, text=True, timeout=5)
         assert result.returncode == 0, (case, result.stdout, result.stderr)
         print(f'PASS {case}: {result.stdout.strip()}')

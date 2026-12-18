@@ -916,6 +916,7 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 {
 	uint32_t next = 0;
 	uint32_t quiet_count = QUIET_PERIODS;
+	uint32_t post_start_silence = 0;
 	bool amp_powered = false;
 	uint32_t amp_retry_cooldown = 0;
 	uint32_t last_vol_gen = 0;
@@ -984,7 +985,7 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 		}
 
 		while (inflight < IN_FLIGHT && !slot_busy) {
-			bool have_work = (backlog >= PERIOD_FRAMES) ||
+			bool have_work = post_start_silence != 0 || (backlog >= PERIOD_FRAMES) ||
 			    (backlog > 0 && inflight == 0) ||
 			    (backlog == 0 && amp_powered && quiet_count < QUIET_PERIODS && inflight < 2);
 			if (!have_work) {
@@ -1009,7 +1010,7 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 
 				if (non_silent) {
 					for (uint32_t warm_idx = 0;
-					    warm_idx < 4 && inflight < IN_FLIGHT && !(in_flight_mask & (1u << (next % SLOTS)));
+					    warm_idx < 4 && inflight < IN_FLIGHT && !slot_busy;
 					    warm_idx++) {
 						uint32_t warm_slot = next % SLOTS;
 						if (reach_buffer != NULL) {
@@ -1026,30 +1027,19 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 							return;
 						}
 						next++;
-						inflight++;
+						lck_spin_lock(audio_spin_lock);
+						inflight = (uint32_t)__builtin_popcount(in_flight_mask);
+						slot_busy = (in_flight_mask & (1u << (next % SLOTS))) != 0;
+						lck_spin_unlock(audio_spin_lock);
 					}
 					report_drain = true;
 
 					if (annibale_audio_amp_power(true)) {
 						amp_powered = true;
 						quiet_count = 0;
+						/* Allow the amplifier to settle before consuming the first audio frames. */
+						post_start_silence = 2;
 						say("damp: smart amplifier powered on\n");
-						/* Feed two extra silent periods after the ~90 ms bit-banged I2C start
-						 * so audio never collides with the initial amplifier unmute ramp. */
-						for (uint32_t post = 0; post < 2; post++) {
-							uint32_t cur_if = (uint32_t)__builtin_popcount(in_flight_mask);
-							if (cur_if >= IN_FLIGHT || (in_flight_mask & (1u << (next % SLOTS)))) {
-								break;
-							}
-							uint32_t pslot = next % SLOTS;
-							if (reach_buffer != NULL) {
-								bzero(__DEVOLATILE(void *, reach_buffer + pslot * PERIOD_BYTES), PERIOD_BYTES);
-							}
-							if (reach_sync_mode != 0 ? !send_audio_period(pslot) : !queue_audio_period_async(pslot)) {
-								break;
-							}
-							next++;
-						}
 					} else {
 						amp_retry_cooldown = 50;
 						static uint32_t amp_startup_errors = 0;
@@ -1058,16 +1048,24 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 					}
 					lck_spin_lock(audio_spin_lock);
 					backlog = ring_head - ring_tail;
-					lck_spin_unlock(audio_spin_lock);
 					inflight = (uint32_t)__builtin_popcount(in_flight_mask);
 					slot_busy = (in_flight_mask & (1u << (next % SLOTS))) != 0;
+					lck_spin_unlock(audio_spin_lock);
 					continue;
 				}
 			}
 
 			uint32_t slot = next % SLOTS;
-			bool loud = fill_period_slot(slot, vol_muted);
-			quiet_count = loud ? 0 : quiet_count + 1;
+			bool settling = post_start_silence != 0;
+			bool loud = false;
+			if (settling) {
+				if (reach_buffer != NULL) {
+					bzero(__DEVOLATILE(void *, reach_buffer + slot * PERIOD_BYTES), PERIOD_BYTES);
+				}
+			} else {
+				loud = fill_period_slot(slot, vol_muted);
+				quiet_count = loud ? 0 : quiet_count + 1;
+			}
 			if (amp_retry_cooldown > 0) {
 				amp_retry_cooldown--;
 			}
@@ -1094,6 +1092,9 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 				say("PCM submission failed; playback stopped\n");
 				thread_terminate(current_thread());
 				return;
+			}
+			if (settling) {
+				post_start_silence--;
 			}
 			report_drain = true;
 			next++;
@@ -1125,7 +1126,8 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 		uint32_t cur_inflight = (uint32_t)__builtin_popcount(in_flight_mask);
 		bool can_feed = cur_inflight < IN_FLIGHT &&
 		    (in_flight_mask & (1u << (next % SLOTS))) == 0 &&
-		    (cur_backlog >= PERIOD_FRAMES || (cur_backlog > 0 && cur_inflight == 0));
+		    (post_start_silence != 0 || cur_backlog >= PERIOD_FRAMES ||
+		    (cur_backlog > 0 && cur_inflight == 0));
 		lck_spin_unlock(audio_spin_lock);
 
 		if (can_feed || __atomic_load_n(&reach_write_failed, __ATOMIC_ACQUIRE)) {
