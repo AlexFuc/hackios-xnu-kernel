@@ -396,7 +396,22 @@
 {
 	(void)resources; (void)count; (void)usage;
 }
-- (void)memoryBarrierWithScope:(NSUInteger)scope { (void)scope; }
+- (void)annibaleRecordMemoryBarrier
+{
+	if (_commandBuffer == nil) {
+		return;
+	}
+	AnnibaleMetalWork *work = [[AnnibaleMetalWork alloc] init];
+	work->copyKind = RW_COPY_MEMORY_BARRIER;
+	work->copySize[0] = 0; /* 0 asks rwa_memory_barrier for the full default barrier mask */
+	[_commandBuffer recordWork:work];
+	[work release];
+}
+- (void)memoryBarrierWithScope:(NSUInteger)scope
+{
+	(void)scope;
+	[self annibaleRecordMemoryBarrier];
+}
 /* The compiler library takes one threadgroup buffer, at index 0 (air_to_nir.c refuses a
  * second), so a length for any other index has nothing to size. */
 - (void)setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index
@@ -460,9 +475,18 @@
 - (void)memoryBarrierWithResources:(const id *)resources count:(NSUInteger)count
 {
 	(void)resources; (void)count;
+	[self annibaleRecordMemoryBarrier];
 }
-- (void)updateFence:(id)fence  { (void)fence; }
-- (void)waitForFence:(id)fence { (void)fence; }
+- (void)updateFence:(id)fence
+{
+	(void)fence;
+	[self annibaleRecordMemoryBarrier];
+}
+- (void)waitForFence:(id)fence
+{
+	(void)fence;
+	[self annibaleRecordMemoryBarrier];
+}
 - (void)useHeap:(id)heap       { (void)heap; }
 - (void)useHeaps:(const id *)heaps count:(NSUInteger)count { (void)heaps; (void)count; }
 - (void)sampleCountersInBuffer:(id)buffer

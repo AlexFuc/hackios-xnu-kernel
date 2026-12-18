@@ -207,11 +207,23 @@ rw_resolve_view(id texture, NSUInteger slice, NSUInteger depthPlane, NSUInteger 
  * is. If that ever stops being true -- a second ring, or work submitted from -endEncoding
  * -- these stop being correct, which is why it is written down here and not assumed.
  */
+- (void)annibaleRecordBarrier:(enum RWCopyKind)kind
+{
+	if (_commandBuffer == nil) {
+		return;
+	}
+	AnnibaleMetalWork *work = [[AnnibaleMetalWork alloc] init];
+	work->copyKind = kind;
+	work->copySize[0] = 0; /* 0 asks rwa_memory_barrier for the full default barrier mask */
+	[_commandBuffer recordWork:work];
+	[work release];
+}
 - (void)memoryBarrierWithScope:(NSUInteger)scope
 		   afterStages:(NSUInteger)after
 		  beforeStages:(NSUInteger)before
 {
 	(void)scope; (void)after; (void)before;
+	[self annibaleRecordBarrier:RW_COPY_MEMORY_BARRIER];
 }
 - (void)memoryBarrierWithResources:(const id *)resources
 			     count:(NSUInteger)count
@@ -219,15 +231,21 @@ rw_resolve_view(id texture, NSUInteger slice, NSUInteger depthPlane, NSUInteger 
 		      beforeStages:(NSUInteger)before
 {
 	(void)resources; (void)count; (void)after; (void)before;
+	[self annibaleRecordBarrier:RW_COPY_MEMORY_BARRIER];
 }
-- (void)textureBarrier { }
+- (void)textureBarrier
+{
+	[self annibaleRecordBarrier:RW_COPY_TEXTURE_BARRIER];
+}
 - (void)updateFence:(id)fence afterStages:(NSUInteger)stages
 {
 	(void)fence; (void)stages;
+	[self annibaleRecordBarrier:RW_COPY_MEMORY_BARRIER];
 }
 - (void)waitForFence:(id)fence beforeStages:(NSUInteger)stages
 {
 	(void)fence; (void)stages;
+	[self annibaleRecordBarrier:RW_COPY_MEMORY_BARRIER];
 }
 
 /* Answers about this pass, and they are answers rather than placeholders: the attachments

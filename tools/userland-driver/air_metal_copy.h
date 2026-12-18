@@ -158,6 +158,10 @@ struct rwa_compute *rwa_compute_create_deferred(struct rwa_device *device, const
 __attribute__((visibility("default")))
 int rwa_compute_materialize(struct rwa_compute *compute, struct rwa_compute_info *info,
    char *why, size_t why_size);
+__attribute__((visibility("default")))
+void rwa_memory_barrier(struct rwa_device *device, uint32_t flags);
+__attribute__((visibility("default")))
+void rwa_texture_barrier(struct rwa_device *device);
 
 #ifdef __cplusplus
 }

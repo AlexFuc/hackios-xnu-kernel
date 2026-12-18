@@ -541,6 +541,18 @@ rw_yield_adopt(struct rwa_device *device)
 		    work->copyKind == RW_COPY_WAIT_EVENT) {
 			continue;
 		}
+		if (work->copyKind == RW_COPY_MEMORY_BARRIER) {
+			if (mesa.memory_barrier != NULL) {
+				mesa.memory_barrier(yield_device, (uint32_t)work->copySize[0]);
+			}
+			continue;
+		}
+		if (work->copyKind == RW_COPY_TEXTURE_BARRIER) {
+			if (mesa.texture_barrier != NULL) {
+				mesa.texture_barrier(yield_device);
+			}
+			continue;
+		}
 		if (work->copyKind != RW_COPY_NONE) {
 			if (rw_run_copy(work, why, sizeof(why)) != 0) {
 				[self failWith:why];

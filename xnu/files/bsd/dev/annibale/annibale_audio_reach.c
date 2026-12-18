@@ -1045,8 +1045,14 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 		bool active = (backlog > 0) || (inflight > 0) || (amp_powered && quiet_count < QUIET_PERIODS);
 		__atomic_store_n(&reach_stream_active, active, __ATOMIC_RELAXED);
 		if (!active && report_drain) {
-			say("PCM drained: sent %u done %u backlog %u inflight %u completion_error %u\n",
-			    sent, done, backlog, inflight, (unsigned)__atomic_load_n(&reach_write_failed, __ATOMIC_ACQUIRE));
+			struct annibale_guard_report gr;
+			annibale_guard_take_report(&gr);
+			say("PCM drained: sent %u done %u backlog %u inflight %u completion_error %u "
+			    "limited %u least_peak_gain %u least_gain %llu peak_in %u peak_out %u "
+			    "rms_blk %u fast_blk %u slow_blk %u gaps %u\n",
+			    sent, done, backlog, inflight, (unsigned)__atomic_load_n(&reach_write_failed, __ATOMIC_ACQUIRE),
+			    gr.limited_frames, gr.least_peak_gain, (unsigned long long)gr.least_gain,
+			    gr.peak_in, gr.peak_out, gr.rms_blocks, gr.fast_blocks, gr.slow_blocks, stream.gaps);
 			report_drain = false;
 		}
 

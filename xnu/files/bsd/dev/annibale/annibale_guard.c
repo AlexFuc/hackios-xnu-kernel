@@ -232,19 +232,22 @@ block(int16_t *frames, uint32_t count)
 		}
 		if (guard.envelope > ceiling << 16) {
 			uint64_t target_gain = (ceiling << 32) / guard.envelope;
-			/* smooth downward attack so sharp transients don't click */
+			/* smooth downward attack and upward release so sustained transients don't click */
 			if (target_gain < guard.peak_gain) {
 				guard.peak_gain -= (guard.peak_gain - target_gain + 3) >> 2;
-			} else {
-				guard.peak_gain = target_gain;
+			} else if (target_gain > guard.peak_gain) {
+				uint64_t step = (target_gain - guard.peak_gain + (1u << RELEASE_SHIFT) - 1) >> RELEASE_SHIFT;
+				guard.peak_gain = (guard.peak_gain + step > target_gain) ? target_gain : guard.peak_gain + step;
 			}
 			peak_gain = guard.peak_gain;
 			r->limited_frames++;
 			if (peak_gain < r->least_peak_gain) {
 				r->least_peak_gain = (uint32_t)peak_gain;
 			}
-		} else {
-			guard.peak_gain = 65536;
+		} else if (guard.peak_gain < 65536) {
+			uint64_t step = (65536 - guard.peak_gain + (1u << RELEASE_SHIFT) - 1) >> RELEASE_SHIFT;
+			guard.peak_gain = (guard.peak_gain + step > 65536) ? 65536 : guard.peak_gain + step;
+			peak_gain = guard.peak_gain;
 		}
 		for (unsigned c = 0; c < 2; c++) {
 			int64_t out = pcm_muted && input_start == 0 ? 0 : y[c] * (int64_t)peak_gain >> 16;

@@ -33,6 +33,8 @@ static struct {
 	struct rwa_fence *(*fence_take)(struct rwa_device *);
 	int (*fence_wait)(struct rwa_device *, struct rwa_fence *);
 	void (*fence_release)(struct rwa_device *, struct rwa_fence *);
+	__typeof__(&rwa_memory_barrier) memory_barrier;
+	__typeof__(&rwa_texture_barrier) texture_barrier;
 	struct rwa_device *(*device_open)(char *, size_t);
 	void (*device_close)(struct rwa_device *);
 	const char *(*device_name)(struct rwa_device *);
@@ -155,6 +157,8 @@ mesa_available(void)
 	*(void **)&mesa.fence_take = dlsym(mesa.handle, "rwa_fence_take");
 	*(void **)&mesa.fence_wait = dlsym(mesa.handle, "rwa_fence_wait");
 	*(void **)&mesa.fence_release = dlsym(mesa.handle, "rwa_fence_release");
+	*(void **)&mesa.memory_barrier = dlsym(mesa.handle, "rwa_memory_barrier");
+	*(void **)&mesa.texture_barrier = dlsym(mesa.handle, "rwa_texture_barrier");
 	*(void **)&mesa.device_open = dlsym(mesa.handle, "rwa_device_open");
 	/* Neither library is in the shared cache, so a profile names their addresses only with
 	 * where this process loaded them (tools/k90auto/prof.py reads this line). */
