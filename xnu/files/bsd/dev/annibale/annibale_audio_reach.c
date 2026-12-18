@@ -551,6 +551,47 @@ wait_for_spf_ready(struct gpr_pkt *p)
 	}
 }
 
+/*
+ * PRM votes for the speaker's interface, as Linux's q6prm (2026-12-18, GPT's ACDB read): the LPASS core, then
+ * secondary MI2S's internal bit clock (DSP clock 0x102, SEC_MI2S_IBIT) at 48 kHz x 2 x 32 bit = 3.072 MHz. The K90 got
+ * by without; here it is asked for unless reach_ibit=0, and a refusal is only logged.
+ */
+#define REACH_PRM_IID                   2u
+#define REACH_PRM_CMD_REQUEST_HW_RSC    0x0100100fu
+#define REACH_PRM_CMD_RSP_REQUEST_HW_RSC 0x02001002u
+static void
+reach_prm_vote(struct gpr_pkt *p, uint32_t param, const uint32_t *words, unsigned count, const char *descr)
+{
+	uint32_t rop = 0, rwords[2] = { 0, 0 };
+
+	gpr_begin(p, OUR_PORT, REACH_PRM_IID, REACH_PRM_CMD_REQUEST_HW_RSC);
+	uint32_t cmd = gpr_cmd_begin(p);
+	uint32_t at = gpr_param_begin(p, REACH_PRM_IID, param);
+	for (unsigned i = 0; i < count; i++) {
+		gpr_put32(p, words[i]);
+	}
+	gpr_set32(p, at + 8, p->len - at - 16u);        /* the payload's own size, no padding (q6prm) */
+	gpr_cmd_end(p, cmd);
+	gpr_finish(p);
+	bool ok = annibale_audio_reach_send_cmd(p->buf, p->len, descr, &rop, rwords, 2);
+	say("PRM %s -> ok %u rsp %#x (%#x %#x)%s\n", descr, ok, rop, rwords[0], rwords[1],
+	    ok && rop == REACH_PRM_CMD_RSP_REQUEST_HW_RSC ? "" : ": not granted");
+}
+
+static void
+reach_prm_votes(struct gpr_pkt *p)
+{
+	uint32_t want = 1;
+	(void)PE_parse_boot_argn("reach_ibit", &want, sizeof(want));
+	if (want == 0) {
+		return;
+	}
+	static const uint32_t core[] = { 1u };                                  /* Q6PRM_HW_CORE_ID_LPASS */
+	static const uint32_t ibit[] = { 1u, 0x102u, 3072000u, 1u, 0u };        /* one clock, COUPLE_NO, ROOT_DEFAULT */
+	reach_prm_vote(p, 0x08001032u, core, 1, "REQ LPASS CORE (speaker)");
+	reach_prm_vote(p, 0x0800102cu, ibit, 5, "REQ SEC_MI2S_IBIT 3.072 MHz");
+}
+
 /* Build AudioReach APM Playback Graphs */
 static bool send_audio_period(uint32_t slot);
 static bool queue_audio_period_async(uint32_t slot);
@@ -595,6 +636,8 @@ build_audioreach_graphs(void)
 	map_handle = rwords[0];
 	say("OP_MEM_MAP_DONE: dsp_address=%#llx size=%#x map_handle=%#x\n",
 	    dsp_address, BUFFER_BYTES, map_handle);
+
+	reach_prm_votes(&p);
 
 	/* 2. Open SG_SPEAKER */
 	gpr_graph_open(&p, SG_SPEAKER, 1, speaker_mods, 1, NULL, 0);
@@ -1107,10 +1150,11 @@ configure_i2s_pins(void)
 		unsigned pin;
 		uint32_t cfg;
 	} i2s_pins[] = {
-		{ 121, (1u << 2) | (3u << 6) | 0u }, /* SCK: func 1, 8 mA, no-pull */
-		{ 122, (1u << 2) | (3u << 6) | 0u }, /* DATA0: func 1, 8 mA, no-pull */
-		{ 123, (1u << 2) | (2u << 6) | 0u }, /* WS: func 1, 6 mA, no-pull */
-		{ 124, (1u << 2) | (3u << 6) | 1u }, /* DATA1: func 1, 8 mA, pull-down */
+		/* ColorOS's i2s1_*_active: 4 mA each, bias off but on DATA1 (pull-down) */
+		{ 121, (1u << 2) | (1u << 6) | 0u }, /* SCK: func 1, 4 mA, no-pull */
+		{ 122, (1u << 2) | (1u << 6) | 0u }, /* DATA0: func 1, 4 mA, no-pull */
+		{ 123, (1u << 2) | (1u << 6) | 0u }, /* WS: func 1, 4 mA, no-pull */
+		{ 124, (1u << 2) | (1u << 6) | 1u }, /* DATA1: func 1, 4 mA, pull-down */
 	};
 	for (unsigned i = 0; i < sizeof(i2s_pins) / sizeof(i2s_pins[0]); i++) {
 		vm_offset_t reg = tlmm + 0x1000UL * i2s_pins[i].pin;

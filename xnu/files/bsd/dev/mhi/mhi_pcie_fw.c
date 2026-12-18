@@ -441,7 +441,7 @@ card_link_setup(uint64_t sink)
 #define CHANNELS                128u
 #define EVENT_RINGS             2u
 #define ELEMENT                 16u
-#define CMD_ELEMENTS            8u
+#define CMD_ELEMENTS            128u            /* Linux CMD_EL_PER_RING */
 static const uint32_t ev_len[EVENT_RINGS] = { 32 * ELEMENT, 256 * ELEMENT };
 static uint8_t *ctx_va;
 static uint64_t ctx_pa, ev_pa[EVENT_RINGS], cmd_pa;
@@ -459,6 +459,8 @@ contexts(uint64_t pa)
 	for (uint32_t i = 0; i < EVENT_RINGS; i++) {
 		uint32_t at = ev_off + i * CTX;
 
+		/* each ring's base aligned to its length, as Linux's mhi_alloc_aligned_ring (R16 RDDM: ER1 sat at +0x200) */
+		cur = (cur + ev_len[i] - 1) & ~(ev_len[i] - 1);
 		ev_base[i] = ev_pa[i] = pa + cur;
 		W32(at, i == 0 ? 0 : 1u << 16);             /* interrupt moderation */
 		W32(at + 4, 1);                             /* a valid event ring */
@@ -469,7 +471,15 @@ contexts(uint64_t pa)
 		W64(at + 36, ev_base[i] + ev_len[i] - ELEMENT);
 		cur += ev_len[i];
 	}
+	cur = (cur + CMD_ELEMENTS * ELEMENT - 1) & ~(CMD_ELEMENTS * ELEMENT - 1);
 	cmd_base = cmd_pa = pa + cur;
+	/* the IPCR channels' contexts before M0, disabled, as Linux's mhi_init_dev_ctxt: burst mode 2, type, event ring 1 */
+	W32(20 * CTX, 2u << 8);
+	W32(20 * CTX + 4, 1);
+	W32(20 * CTX + 8, 1);
+	W32(21 * CTX, 2u << 8);
+	W32(21 * CTX + 4, 2);
+	W32(21 * CTX + 8, 1);
 	W64(cmd_off + 12, cmd_base);
 	W64(cmd_off + 20, CMD_ELEMENTS * ELEMENT);
 	W64(cmd_off + 28, cmd_base);
