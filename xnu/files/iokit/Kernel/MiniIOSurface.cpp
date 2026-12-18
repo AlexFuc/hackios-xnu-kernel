@@ -116,6 +116,7 @@ minisurfRowAlign(void)
 	return a;
 }
 #define MINISURF_ROW_ALIGN      (minisurfRowAlign())
+#define SURFACE_WIDEN_FROM      (256u << 10)    /* bytes: a GPU's framebuffer, not a glyph */
 
 #define FOURCC(a, b, c, d) ((uint32_t)(a) << 24 | (uint32_t)(b) << 16 | (uint32_t)(c) << 8 | (uint32_t)(d))
 
@@ -635,6 +636,25 @@ surfaceCreate(OSDictionary * props, IOReturn * error, MiniIOSurface * parent = N
 				return NULL;
 			}
 			bpr = (uint32_t) row;
+		}
+	} else if (planeCount == 0 && bpr % 64 != 0 && bpe != 0 && ew == 1 && eh == 1 && offset == 0 && parent == NULL &&
+	    wrapped == NULL && bpr == alignUp((uint64_t) width * bpe, 16) && props->getObject("IOSurfaceCacheMode") != NULL &&
+	    dictNumber(props, "IOSurfaceAllocSize", 0) == (uint64_t) bpr * height && (uint64_t) bpr * height >= SURFACE_WIDEN_FROM) {
+		/*
+		 * PencilKit's framebuffers (-[PKMetalFramebuffer init], 23G90): rows rounded up to 16 bytes
+		 * whatever the device asks for, which Apple's GPUs take and the Adreno does not. The
+		 * window server is to draw what is on the canvas already into one when a stroke begins, and
+		 * refused it ("Row bytes (4832) not 64 aligned"): the other strokes were gone until the
+		 * finger was lifted (Freeform, R21, 2026-12-18). Such a surface is a GPU's texture on both
+		 * sides, and its rows are read back from the surface; so they can be longer than asked for.
+		 * Smaller ones are left alone: glyphs are written by the processor at the row asked for.
+		 */
+		static uint32_t said;
+		uint32_t asked = bpr;
+
+		bpr = (uint32_t) alignUp(bpr, 64);
+		if (said++ < 8) {
+			IOLog("MiniIOSurface: %ux%u asked for with rows of %u bytes: made with %u\n", width, height, asked, bpr);
 		}
 	}
 	if (planeCount == 0) {
