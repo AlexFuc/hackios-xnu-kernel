@@ -36,7 +36,7 @@ HARNESS = r'''
 #define PERIOD_FRAMES 960
 #define QUIET_PERIODS 250
 #define SLOTS 8
-#define IN_FLIGHT 4
+#define IN_FLIGHT 3
 #define RING_FRAMES 32768u
 #define RING_MASK (RING_FRAMES-1u)
 #define NSEC_PER_MSEC 1000000
@@ -65,6 +65,12 @@ static unsigned silent_after_start;
 static int16_t ring_data[2*RING_FRAMES];
 static int16_t *ring_storage=ring_data;
 static jmp_buf finished;
+static struct { uint32_t gaps, joint_at, written; bool joint; uint64_t written_at; } stream;
+#define RATE 48000u
+#define RESTART_MS 25u
+#define NSEC_PER_SEC 1000000000u
+static uint64_t mach_absolute_time(void) { return 1; }
+static void absolutetime_to_nanoseconds(uint64_t t,uint64_t *ns) { *ns=t; }
 static void lck_spin_lock(void *p) { (void)p;assert(!locked);locked=true; }
 static void lck_spin_unlock(void *p) { (void)p;assert(locked);locked=false; }
 static void say(const char *format,...) {

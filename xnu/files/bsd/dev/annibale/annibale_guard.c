@@ -50,6 +50,7 @@ static struct {
 	bool pcm_volume;                       /* selected before the feeder starts for TFA986x */
 	uint64_t gain;                          /* the gain before everything, Q30 (1 to 4) */
 	volatile uint32_t attenuation;          /* requested volume, eighths of a dB; ANNIBALE_GUARD_SILENT: off */
+	uint64_t input_level;                   /* the gain with the volume at the end of the last block (pcm_volume) */
 	volatile uint32_t monitor;              /* the monitor's reduction, eighths of a dB */
 	int64_t x1[2], x2[2], y1[2], y2[2];     /* the filter's past, in 1/256 of a sample */
 	uint64_t rms[2], fast[2], slow[2];      /* average powers at each speaker, Q30 of a full-scale square wave at the configured amplifier gain */
@@ -138,6 +139,9 @@ block(int16_t *frames, uint32_t count)
 	if (guard.pcm_volume) {
 		input_gain = pcm_muted ? 0 : input_gain * amplitude(attenuation) >> 30;
 	}
+	/* a new volume is reached across the block, not in a step that would be heard */
+	uint64_t input_start = guard.pcm_volume ? guard.input_level : input_gain;
+	guard.input_level = input_gain;
 	struct annibale_guard_report *r = &guard.report;
 	uint64_t to_speaker = hardware_attenuation == ANNIBALE_GUARD_SILENT ? 0 : amplitude(2 * hardware_attenuation);
 	uint64_t sum[2] = { 0, 0 }, g2 = ONE, g, start = guard.level, ceiling;
@@ -146,7 +150,8 @@ block(int16_t *frames, uint32_t count)
 	/* the high-pass filter, and what comes out of it: its power, per channel */
 	for (uint32_t i = 0; i < 2 * count; i++) {
 		unsigned c = i & 1;
-		int64_t x = (int64_t)frames[i] * (int64_t)input_gain >> 22, y;    /* (the gain, and 1/256 of a sample) */
+		int64_t now = (int64_t)input_start + ((int64_t)input_gain - (int64_t)input_start) * (int64_t)(i / 2 + 1) / (int64_t)count;
+		int64_t x = (int64_t)frames[i] * now >> 22, y;    /* (the gain, and 1/256 of a sample) */
 		uint32_t level = frames[i] < 0 ? (uint32_t)-frames[i] : (uint32_t)frames[i];
 
 		if (level > r->peak_in) {
@@ -232,7 +237,7 @@ block(int16_t *frames, uint32_t count)
 			}
 		}
 		for (unsigned c = 0; c < 2; c++) {
-			int64_t out = pcm_muted ? 0 : y[c] * (int64_t)peak_gain >> 16;
+			int64_t out = pcm_muted && input_start == 0 ? 0 : y[c] * (int64_t)peak_gain >> 16;
 			uint32_t magnitude;
 
 			out = out > FULL_SCALE - 1 ? FULL_SCALE - 1 : out < -FULL_SCALE ? -FULL_SCALE : out;

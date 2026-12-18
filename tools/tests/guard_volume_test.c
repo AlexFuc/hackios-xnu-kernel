@@ -22,6 +22,9 @@ check_amplitude(bool pcm)
 	}
 	for (unsigned level = 0; level < sizeof(levels) / sizeof(levels[0]); level++) {
 		annibale_guard_attenuation(levels[level]);
+		/* the new level is reached across one block */
+		memset(frames, 0, sizeof(frames));
+		annibale_guard_process(frames, FRAMES);
 		for (unsigned i = 0; i < 2 * FRAMES; i++) {
 			frames[i] = values[i % (sizeof(values) / sizeof(values[0]))];
 		}
@@ -48,6 +51,13 @@ check_silence(void)
 	assert(frames[2 * (FRAMES - 1)] != 0);
 	annibale_guard_take_report(&report);
 	annibale_guard_attenuation(ANNIBALE_GUARD_SILENT);
+	/* the mute comes across one block, without a step, and then nothing passes */
+	for (unsigned i = 0; i < 2 * FRAMES; i++) {
+		frames[i] = i & 1 ? -1234 : 1234;
+	}
+	annibale_guard_process(frames, FRAMES);
+	assert(frames[0] != 0 && frames[2 * (FRAMES - 1)] > -40 && frames[2 * (FRAMES - 1)] < 40);
+	annibale_guard_take_report(&report);
 	for (unsigned block = 0; block < 2; block++) {
 		for (unsigned i = 0; i < 2 * FRAMES; i++) {
 			frames[i] = i & 1 ? -1234 : 1234;

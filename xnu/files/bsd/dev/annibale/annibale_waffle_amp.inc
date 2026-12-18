@@ -370,17 +370,11 @@ waffle_amp_set_volume(uint32_t below_eighths_db, bool muted)
 	if (power_state != AMP_POWER_ON) {
 		return;
 	}
-	uint16_t gain = t74_ana_gain_for_volume();
-	if (muted) {
-		(void)tfa_set_bf(WAFFLE_AMP_ADDR0, T74_BF_TDMSPKG, 0u);
-		(void)tfa_set_bf(WAFFLE_AMP_ADDR1, T74_BF_TDMSPKG, 0u);
-	}
-	(void)tfa_set_bf(WAFFLE_AMP_ADDR0, T74_BF_AMPE, muted ? 0 : 1);
-	(void)tfa_set_bf(WAFFLE_AMP_ADDR1, T74_BF_AMPE, muted ? 0 : 1);
-	if (!muted) {
-		(void)tfa_set_bf(WAFFLE_AMP_ADDR0, T74_BF_TDMSPKG, gain);
-		(void)tfa_set_bf(WAFFLE_AMP_ADDR1, T74_BF_TDMSPKG, gain);
-	}
+	/*
+	 * The level and the mute are the guard's, in the samples and without a step. AMPE and the analog gain
+	 * are not touched while the amplifiers run: iOS sets the volume twice at every change of ringtone, and
+	 * switching the output stage each time was heard (R21).
+	 */
 }
 
 static void

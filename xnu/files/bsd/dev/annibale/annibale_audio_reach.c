@@ -114,9 +114,13 @@ void annibale_audio_reach_init(void);
 #define MIC_OFFSET              0x8000u         /* 0x8000 .. 0xbfff (16 KiB for capture) */
 #define CMD_OFFSET              0xc000u         /* 0xc000 .. 0xffff (16 KiB for OOB GPR) */
 #define BUFFER_BYTES            0x10000u        /* 64 KiB total */
-#define IN_FLIGHT               4u
+#define IN_FLIGHT               3u              /* kept full while the amplifiers are on: the DSP never runs dry */
 #define RING_FRAMES             32768u          /* 32768 frames (~0.68 s) */
 #define RING_MASK               (RING_FRAMES - 1u)
+#define PRIME_FRAMES            1920u           /* 40 ms in the ring before a stream starts (or starts again) */
+#define FADE_IN_FRAMES          96u             /* 2 ms */
+#define RESTART_MS              25u
+#define FADE_OUT_FRAMES         240u            /* 5 ms */
 #define QUIET_PERIODS           (15u * RATE / PERIOD_FRAMES) /* 15 s silence threshold to avoid frequent amp power cycles */
 
 static vm_offset_t smmu_vbase;
@@ -868,33 +872,92 @@ queue_audio_period_async(uint32_t slot)
 	return true;
 }
 
-/* Consume audio from ring buffer, run speaker guard, and fill DMA slot */
+/*
+ * One period out of the ring. iOS stops and restarts its stream whenever the sound changes (a ringtone
+ * picked after another), in the middle of a wave and of a period: what is missing is never cut to zero but
+ * faded out from the last sample, and the next stream starts only with PRIME_FRAMES waiting -- or with what
+ * there is, if nothing more came for a period -- and is faded in. Called with audio_spin_lock held.
+ */
+static struct {
+	bool playing, fading;           /* fading: its end is being faded out; nothing new till that is done */
+	int16_t last[CHANNELS];
+	uint32_t faded_in;              /* frames of the stream so far, up to FADE_IN_FRAMES */
+	uint32_t waiting;               /* what waited in the ring at the last period, while not playing */
+	uint32_t gaps;                  /* how often a stream ended or ran dry */
+	bool joint;                     /* a new stream starts in the ring at joint_at, behind the rest of another */
+	uint32_t joint_at;
+	uint64_t written_at;            /* mach_absolute_time() of the last write, and its frames */
+	uint32_t written;
+} stream;
+
+static bool
+take_period(int16_t *out, uint32_t frames)
+{
+	uint32_t available = (stream.joint ? stream.joint_at : ring_head) - ring_tail, n = 0;
+	bool has_audio = false;
+
+	if (!stream.playing) {
+		if (available >= PRIME_FRAMES || (available != 0 && available == stream.waiting)) {
+			stream.playing = true;
+			stream.faded_in = 0;
+		}
+		stream.waiting = available;
+	}
+	if (stream.playing && !stream.fading) {
+		n = available < frames ? available : frames;
+	}
+	for (uint32_t i = 0; i < n; i++, ring_tail++) {
+		uint32_t at = ring_tail & RING_MASK;
+
+		for (unsigned c = 0; c < CHANNELS; c++) {
+			int32_t x = ring_storage[CHANNELS * at + c];
+
+			if (x > 8 || x < -8) {
+				has_audio = true;
+			}
+			if (stream.faded_in < FADE_IN_FRAMES) {
+				x = x * (int32_t)stream.faded_in / (int32_t)FADE_IN_FRAMES;
+			}
+			out[CHANNELS * i + c] = stream.last[c] = (int16_t)x;
+		}
+		if (stream.faded_in < FADE_IN_FRAMES) {
+			stream.faded_in++;
+		}
+	}
+	for (uint32_t i = n; i < frames; i++) {
+		uint32_t k = i - n + 1;
+
+		for (unsigned c = 0; c < CHANNELS; c++) {
+			out[CHANNELS * i + c] = !stream.playing || k >= FADE_OUT_FRAMES ? 0 :
+			    (int16_t)((int32_t)stream.last[c] * (int32_t)(FADE_OUT_FRAMES - k) / (int32_t)FADE_OUT_FRAMES);
+		}
+	}
+	if (stream.playing && n < frames) {
+		/* (a fade this period has no room for goes on in the next, from the last sample given) */
+		for (unsigned c = 0; c < CHANNELS; c++) {
+			stream.last[c] = out[CHANNELS * (frames - 1) + c];
+		}
+		stream.fading = stream.last[0] != 0 || stream.last[1] != 0;
+		if (!stream.fading) {
+			stream.playing = false;
+			stream.joint = false;
+			stream.waiting = 0;
+			stream.gaps++;
+		}
+	}
+	return has_audio;
+}
+
+/* Consume audio from ring buffer, run speaker guard, and fill DMA slot. The mute is the guard's. */
 static bool
 fill_period_slot(uint32_t slot, bool muted)
 {
 	int16_t local[PERIOD_FRAMES * CHANNELS];
 	volatile int16_t *out = (volatile int16_t *)(volatile void *)(reach_buffer + slot * PERIOD_BYTES);
-	bool has_audio = false;
+	bool has_audio;
 
 	lck_spin_lock(audio_spin_lock);
-	for (uint32_t i = 0; i < PERIOD_FRAMES; i++) {
-		int16_t l = 0, r = 0;
-		if (ring_tail != ring_head) {
-			uint32_t at = ring_tail & RING_MASK;
-			l = ring_storage[2 * at];
-			r = ring_storage[2 * at + 1];
-			ring_tail++;
-		}
-		if (muted) {
-			l = 0;
-			r = 0;
-		}
-		local[2 * i] = l;
-		local[2 * i + 1] = r;
-		if (l > 8 || l < -8 || r > 8 || r < -8) {
-			has_audio = true;
-		}
-	}
+	has_audio = take_period(local, PERIOD_FRAMES) && !muted;
 	lck_spin_unlock(audio_spin_lock);
 
 	/* Run speaker protection (200 Hz second-order HPF + thermal/excursion limiter) */
@@ -910,7 +973,7 @@ fill_period_slot(uint32_t slot, bool muted)
 	return has_audio;
 }
 
-/* Feeder background thread with 4-slot async GPR pipelining paced by ADSP I2S1 clock */
+/* Feeder background thread with async GPR pipelining (IN_FLIGHT periods), paced by ADSP I2S1 clock */
 static void
 reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 {
@@ -919,7 +982,7 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 	uint32_t post_start_silence = 0;
 	bool amp_powered = false;
 	uint32_t amp_retry_cooldown = 0;
-	uint32_t last_vol_gen = 0;
+	uint32_t last_vol_gen = 0, vol_gen_said = 0;
 	uint32_t vol_below = 18 * 8;
 	bool vol_muted = false;
 	bool graphs_built_on_hw = false;
@@ -964,6 +1027,9 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 			 * was still heard as a little loud */
 			annibale_guard_attenuation(vol_muted ? ANNIBALE_GUARD_SILENT : vol_below + 3 * 8);
 			annibale_audio_amp_set_volume(vol_below, vol_muted);
+			if (vol_gen_said++ < 8) {
+				say("volume %u/8 dB down, muted %u; stream gaps so far %u\n", vol_below, vol_muted, stream.gaps);
+			}
 		}
 
 		uint32_t backlog = 0, inflight = 0, sent = 0, done = 0;
@@ -985,9 +1051,9 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 		}
 
 		while (inflight < IN_FLIGHT && !slot_busy) {
-			bool have_work = post_start_silence != 0 || (backlog >= PERIOD_FRAMES) ||
-			    (backlog > 0 && inflight == 0) ||
-			    (backlog == 0 && amp_powered && quiet_count < QUIET_PERIODS && inflight < 2);
+			/* with the amplifiers on, silence goes out between streams: the DSP's stream never breaks off */
+			bool have_work = post_start_silence != 0 || backlog > 0 ||
+			    (amp_powered && quiet_count < QUIET_PERIODS);
 			if (!have_work) {
 				break;
 			}
@@ -1126,8 +1192,8 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 		uint32_t cur_inflight = (uint32_t)__builtin_popcount(in_flight_mask);
 		bool can_feed = cur_inflight < IN_FLIGHT &&
 		    (in_flight_mask & (1u << (next % SLOTS))) == 0 &&
-		    (post_start_silence != 0 || cur_backlog >= PERIOD_FRAMES ||
-		    (cur_backlog > 0 && cur_inflight == 0));
+		    (post_start_silence != 0 || cur_backlog > 0 ||
+		    (amp_powered && quiet_count < QUIET_PERIODS));
 		lck_spin_unlock(audio_spin_lock);
 
 		if (can_feed || __atomic_load_n(&reach_write_failed, __ATOMIC_ACQUIRE)) {
@@ -1149,7 +1215,18 @@ reach_audio_sink(const int16_t *frames, uint32_t count)
 	if (ring_storage == NULL) {
 		return count;
 	}
+	uint64_t now = mach_absolute_time(), since = 0;
+
 	lck_spin_lock(audio_spin_lock);
+	/* a write this late is a stream started anew: it does not go on where the last one broke off */
+	absolutetime_to_nanoseconds(now - stream.written_at, &since);
+	if (ring_head != ring_tail && !stream.joint &&
+	    since > (uint64_t)stream.written * NSEC_PER_SEC / RATE + RESTART_MS * NSEC_PER_MSEC) {
+		stream.joint = true;
+		stream.joint_at = ring_head;
+	}
+	stream.written_at = now;
+	stream.written = count;
 	while (taken < count && (ring_head - ring_tail) < RING_FRAMES) {
 		uint32_t at = ring_head & RING_MASK;
 		ring_storage[2 * at] = frames[2 * taken];
