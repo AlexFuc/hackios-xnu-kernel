@@ -1006,15 +1006,19 @@ mhi_pcie_radio(void)
 	return radio_card.bar0 != 0;
 }
 
-/* the driver's power-up: the firmware to mission mode (step 7), QRTR on the IPCR channels (step 8), the card kept awake */
+/*
+ * The driver's power-up: the firmware to mission mode (step 7), the card kept awake, then QRTR on the IPCR channels
+ * (step 8). The wake vote comes before the channels start (2026-12-18): three RDDMs (R12b, R12c, R16) end on the same
+ * assertion of the card's MHI core (mhi_core_patched.c:3173), R12c's after M0 and before channel 20 had started.
+ */
 int
 mhi_pcie_radio_boot(void)
 {
-	if (!mhi_pcie_radio() || !mhi_pcie_firmware(&radio_card) || !mhi_pcie_ipcr()) {
+	if (!mhi_pcie_radio() || !mhi_pcie_firmware(&radio_card)) {
 		return EIO;
 	}
 	mhi_pcie_wake();
-	return 0;
+	return mhi_pcie_ipcr() ? 0 : EIO;
 }
 
 bool

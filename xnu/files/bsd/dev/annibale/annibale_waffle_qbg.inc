@@ -103,6 +103,20 @@ qbg_chgr_dump(int32_t state)
 		printf("qbg: charger %d: %#x+06: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x  +10: %02x %02x %02x %02x %02x %02x\n",
 		    state, p->ppid, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], r[8], r[9], r[10], r[11], r[12], r[13],
 		    r[14], r[15]);
+		/*
+		 * +40..+5f (reads only, 2026-12-18): where an SMB5-style charger keeps its watchdog (bark/bite configuration,
+		 * the pet register) and its enables; charging stops 10-15 s after the loader hands over, before the ADSP is up.
+		 */
+		uint8_t w[32];
+		if (spmi_read(p, 0x40, &w[0], 8) == NULL && spmi_read(p, 0x48, &w[8], 8) == NULL &&
+		    spmi_read(p, 0x50, &w[16], 8) == NULL && spmi_read(p, 0x58, &w[24], 8) == NULL) {
+			char line[3 * 32 + 1];
+
+			for (unsigned i = 0; i < 32; i++) {
+				snprintf(line + 3 * i, sizeof(line) - 3 * i, " %02x", w[i]);
+			}
+			printf("qbg: charger %d: %#x+40:%s\n", state, p->ppid, line);
+		}
 	}
 }
 
