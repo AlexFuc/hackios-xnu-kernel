@@ -647,10 +647,10 @@ get(struct apple80211req *request)
 			post_lqm(state->bss.rssi);
 		}
 		break;
-	case 2: {                               /* how it was joined: open system, then WPA2 with a passphrase */
+	case 2: {                               /* how it was joined: open system, then WPA2 with a passphrase, or nothing more */
 		struct {
 			uint32_t version, lower, upper, extended;
-		} answer = { .version = 1, .lower = 1, .upper = 8 };
+		} answer = { .version = 1, .lower = 1, .upper = state->open ? 0 : 8 };
 
 		error = state->phase != ANNIBALE_STA_JOINED ? ENXIO : give(request, &answer, sizeof(answer));
 		break;

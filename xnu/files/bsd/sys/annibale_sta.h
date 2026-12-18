@@ -60,6 +60,7 @@ struct annibale_sta_state {
 	uint32_t tx_mbps;                       /* firmware peer transmit rate in Mbit/s, 0 if unknown */
 	enum annibale_sta_phase phase;
 	struct annibale_sta_bss bss;             /* the network joined or being joined */
+	bool open;                              /* ... and it is an open network */
 	int last_error;                         /* why the last join failed or the network was lost (an errno); 0: it was not */
 };
 

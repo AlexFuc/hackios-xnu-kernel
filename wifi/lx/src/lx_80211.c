@@ -784,7 +784,8 @@ lx_handshake_message(struct lx_radio *radio, const uint8_t *frame, unsigned leng
 	int said;
 
 	radio->eapol++;
-	if (radio->sta == NULL || memcmp(frame + 6, radio->target.address, ETH_ALEN) != 0) {
+	/* (an open network has no handshake: nothing that looks like one is answered there) */
+	if (radio->sta == NULL || radio->wpa.rsn_length == 0 || memcmp(frame + 6, radio->target.address, ETH_ALEN) != 0) {
 		return;
 	}
 	said = lx_wpa_message(&radio->wpa, frame + 14, length - 14, reply + 14, &reply_length, &why);

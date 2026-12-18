@@ -1,0 +1,16 @@
+--- a/reg.c
++++ b/reg.c
+@@ -310,7 +310,12 @@
+ 		ath12k_mac_update_freq_range(ar, freq_low, freq_high);
+ 	}
+ 
+-	if (supported_bands & WMI_HOST_WLAN_5GHZ_CAP && !ar->supports_6ghz) {
++	/* One pdev covers 5 and 6 GHz on a single-pdev chip: where the domain has no
++	 * 6 GHz rules the branch below adds nothing, and without this one the firmware
++	 * was given the 2.4 GHz channels alone.
++	 */
++	if (supported_bands & WMI_HOST_WLAN_5GHZ_CAP &&
++	    (!ar->supports_6ghz || ab->hw_params->single_pdev_only)) {
+ 		if (ab->hw_params->single_pdev_only) {
+ 			phy_id = ar->pdev->cap.band[WMI_HOST_WLAN_5GHZ_CAP].phy_id;
+ 			reg_cap = &ab->hal_reg_cap[phy_id];
