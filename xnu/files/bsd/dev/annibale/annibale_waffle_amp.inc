@@ -35,16 +35,22 @@
 #define T74_BF_PWDN             0x0000u
 #define T74_BF_I2CR             0x0010u
 #define T74_BF_AMPE             0x0030u
+#define T74_BF_DCA              0x0040u /* reg 0x00[4]: activate DCDC boost converter (0 = VBAT direct) */
 #define T74_BF_MANSCONF         0x0120u
 #define T74_BF_AUDFS            0x0203u
+#define T74_BF_INPLEV           0x0240u /* reg 0x02[4]: TDM input attenuation (1 = -6 dB) */
 #define T74_BF_FRACTDEL         0x0255u
 #define T74_BF_CLKS             0x1170u
 #define T74_BF_MANSTATE         0x1433u
-#define T74_BF_TDMSPKG          0x6163u /* reg 0x61[9:6]: analog speaker gain (0..15, vendor tfa98xx_set_ana_volume_v6) */
+#define T74_BF_TDMCLINV         0x2060u /* reg 0x20[6]: BCK clock polarity inversion (0 = ColorOS default) */
+#define T74_BF_TDMDCE           0x2310u /* reg 0x23[1]: enable TDM sink 1 (cross-channel DCDC boost tracking) */
+#define T74_BF_TDMSPKG          0x6163u /* reg 0x61[9:6] (ctrl_attr): speaker ATTENUATION 0..15; gain = (INPLEV ? 15 : 21) - val dB */
 #define T74_BF_SWPROFIL         0xee0fu
 #define T74_BF_SWVSTEP          0xef0fu
 #define T74_REG_REV             0x03u
 #define T74_PROFILE_SPEAKER     1u      /* the container's second profile */
+#define T74_TDMSPKG_DEFAULT     5u      /* vendor 'speaker' profile: +16 dB (INPLEV=0) */
+#define T74_TDMSPKG_MIN_GAIN    0xfu    /* maximum attenuation: +6 dB (INPLEV=0) / 0 dB (INPLEV=1) */
 
 /* tfa9874_specific(), revision 0x0c74 */
 static const struct tfa_reg_val t74_rev_c74[] = {
@@ -131,12 +137,51 @@ t74_init_hw(uint8_t addr, uint16_t rev)
 	return tfa_write_reg_table(addr, t74_rev_c74, sizeof(t74_rev_c74) / sizeof(t74_rev_c74[0]));
 }
 
+static bool
+t74_channel_enabled(unsigned ch)
+{
+	uint32_t solo = 0;
+
+	if (PE_parse_boot_argn("waffle_amp_solo", &solo, sizeof(solo))) {
+		if (solo == 1u) {
+			return ch == 0u;
+		}
+		if (solo == 2u) {
+			return ch == 1u;
+		}
+	}
+	return true;
+}
+
+static uint16_t
+t74_ana_gain_for_channel(unsigned ch)
+{
+	uint32_t forced = 0xffu;
+
+	/*
+	 * TFA9874 TDMSPKG (0x61[9:6], ctrl_attr) is ATTENUATION, not gain:
+	 *   0x0 -> +21 dB (maximum), 0x5 -> +16 dB (vendor 'speaker'), 0xf -> +6 dB (minimum).
+	 * With INPLEV=1 (-6 dB), subtract another 6 dB. Always drop to 0xf when muted.
+	 */
+	if (current_muted) {
+		return T74_TDMSPKG_MIN_GAIN;
+	}
+	if (ch == 0u && PE_parse_boot_argn("waffle_amp_anavol_top", &forced, sizeof(forced)) && forced <= 0xfu) {
+		return (uint16_t)forced;
+	}
+	if (PE_parse_boot_argn("waffle_amp_anavol", &forced, sizeof(forced)) && forced <= 0xfu) {
+		return (uint16_t)forced;
+	}
+	return T74_TDMSPKG_DEFAULT;
+}
+
 /* tfaRunStartup_v6() up to INIT_CF: every write made with the device powered down */
 static bool
 t74_configure(unsigned ch)
 {
 	uint8_t addr = waffle_amp_addr[ch];
 	uint16_t audfs = 0, fractdel = 0;
+	uint32_t nodca = 0, inplev = 0, clkinv = 0, solo = 0;
 
 	waffle_amp_configured[ch] = false;
 	if (!tfa_get_bf(addr, T74_BF_AUDFS, &audfs) || !tfa_get_bf(addr, T74_BF_FRACTDEL, &fractdel) ||
@@ -167,6 +212,42 @@ t74_configure(unsigned ch)
 	if (!tfa_write_bf_table(addr, t74_prof_speaker, sizeof(t74_prof_speaker) / sizeof(t74_prof_speaker[0])) ||
 	    !tfa_set_bf(addr, T74_BF_SWPROFIL, T74_PROFILE_SPEAKER + 1) || !tfa_set_bf(addr, T74_BF_SWVSTEP, 1)) {
 		return false;
+	}
+	/*
+	 * Boot-arg A/B acoustic overrides (applied once at cold configure, zero playback I2C cost):
+	 *   waffle_amp_nodca=1  : DCA=0 + TDMDCE=0 (VBAT direct, no adaptive boost or cross-channel tracking)
+	 *   waffle_amp_nodca=2  : TDMDCE=0 only (keeps DCA=1, disables cross-channel DCDC tracking)
+	 *   waffle_amp_inplev=1 : INPLEV=1 (-6 dB TDM input attenuation)
+	 *   waffle_amp_clkinv=1 : TDMCLINV=1 (invert BCK clock sampling edge)
+	 */
+	(void)PE_parse_boot_argn("waffle_amp_nodca", &nodca, sizeof(nodca));
+	(void)PE_parse_boot_argn("waffle_amp_inplev", &inplev, sizeof(inplev));
+	(void)PE_parse_boot_argn("waffle_amp_clkinv", &clkinv, sizeof(clkinv));
+	(void)PE_parse_boot_argn("waffle_amp_solo", &solo, sizeof(solo));
+	if (nodca == 1u) {
+		if (!tfa_set_bf(addr, T74_BF_DCA, 0u) || !tfa_set_bf(addr, T74_BF_TDMDCE, 0u)) {
+			return false;
+		}
+	} else if (nodca == 2u) {
+		if (!tfa_set_bf(addr, T74_BF_TDMDCE, 0u)) {
+			return false;
+		}
+	}
+	if (inplev != 0u) {
+		if (!tfa_set_bf(addr, T74_BF_INPLEV, 1u)) {
+			return false;
+		}
+	}
+	if (clkinv != 0u) {
+		if (!tfa_set_bf(addr, T74_BF_TDMCLINV, 1u)) {
+			return false;
+		}
+	}
+	{
+		uint16_t pkg = t74_ana_gain_for_channel(ch);
+		int gain_db = (inplev != 0u ? 15 : 21) - (int)pkg;
+		say("waffle: %#x cfg: nodca=%u inplev=%u clkinv=%u solo=%u tdmskg=%u (%+d dB)\n",
+		    addr, nodca, inplev != 0u ? 1u : 0u, clkinv != 0u ? 1u : 0u, solo, pkg, gain_db);
 	}
 	waffle_amp_configured[ch] = true;
 	return true;
@@ -205,8 +286,8 @@ t74_powerdown(unsigned ch)
 {
 	uint8_t addr = waffle_amp_addr[ch];
 	uint16_t state = 0xf;
-	/* Ramp analog gain down before clearing AMPE, then give the bridge 10 ms to settle before PWDN. */
-	(void)tfa_set_bf(addr, T74_BF_TDMSPKG, 0x0u);
+	/* Ramp analog gain down to minimum (TDMSPKG=0xf, +6 dB) before clearing AMPE, then let bridge settle. */
+	(void)tfa_set_bf(addr, T74_BF_TDMSPKG, T74_TDMSPKG_MIN_GAIN);
 	delay_for_interval(2, NSEC_PER_MSEC);
 	bool ampe = tfa_set_bf(addr, T74_BF_AMPE, 0);
 
@@ -221,32 +302,20 @@ t74_powerdown(unsigned ch)
 	return ampe && pwdn && state == 0;
 }
 
-static uint16_t
-t74_ana_gain_for_volume(void)
-{
-	uint32_t forced = 0xffu;
-
-	if (PE_parse_boot_argn("waffle_amp_anavol", &forced, sizeof(forced)) && forced <= 0xfu) {
-		return (uint16_t)forced;
-	}
-	/* Vendor tfa98xx.cnt 'speaker' profile sets TDMSPKG = 5. Keep it at 5 by default (with
-	 * annibale_guard handling fine attenuation), or 0 when muted. */
-	return current_muted ? 0u : 5u;
-}
-
 /* INIT_CF then OPERATING: needs the I2S bit clock running (CLKS) */
 static bool
 t74_start(unsigned ch)
 {
 	uint8_t addr = waffle_amp_addr[ch];
 	uint16_t clks = 0, state = 0;
+	bool want_amp = !current_muted && t74_channel_enabled(ch);
 
 	if (!waffle_amp_configured[ch] && !t74_configure(ch)) {
 		say("waffle: %#x: configuration failed\n", addr);
 		return false;
 	}
-	/* Bring up PLL/boost at minimum analog gain, wait for stable BCLK, then unmute cleanly. */
-	(void)tfa_set_bf(addr, T74_BF_TDMSPKG, 0u);
+	/* Bring up PLL/boost at minimum analog gain (TDMSPKG=0xf), wait for stable BCLK, then unmute cleanly. */
+	(void)tfa_set_bf(addr, T74_BF_TDMSPKG, T74_TDMSPKG_MIN_GAIN);
 	if (!tfa_set_bf(addr, T74_BF_MANSCONF, 1) || !tfa_set_bf(addr, T74_BF_PWDN, 0)) {
 		return false;
 	}
@@ -262,21 +331,21 @@ t74_start(unsigned ch)
 		return false;
 	}
 	delay_for_interval(5, NSEC_PER_MSEC);
-	if (!tfa_set_bf(addr, T74_BF_AMPE, current_muted ? 0 : 1)) {
+	if (!tfa_set_bf(addr, T74_BF_AMPE, want_amp ? 1 : 0)) {
 		return false;
 	}
 	for (unsigned i = 0; i < 100; i++) {
-		if (!tfa_get_bf(addr, T74_BF_MANSTATE, &state) || state >= (current_muted ? 6u : 9u)) {
+		if (!tfa_get_bf(addr, T74_BF_MANSTATE, &state) || state >= (want_amp ? 9u : 6u)) {
 			break;
 		}
 		delay_for_interval(1, NSEC_PER_MSEC);
 	}
-	if (state >= 9u && !current_muted) {
+	if (state >= 9u && want_amp) {
 		delay_for_interval(2, NSEC_PER_MSEC);
-		(void)tfa_set_bf(addr, T74_BF_TDMSPKG, t74_ana_gain_for_volume());
+		(void)tfa_set_bf(addr, T74_BF_TDMSPKG, t74_ana_gain_for_channel(ch));
 	}
-	t74_readback(ch, state >= (current_muted ? 6u : 9u) ? "operating" : "not operating");
-	return state >= (current_muted ? 6u : 9u);
+	t74_readback(ch, state >= (want_amp ? 9u : 6u) ? (want_amp ? "operating" : "standby") : "not operating");
+	return state >= (want_amp ? 9u : 6u);
 }
 
 static bool
@@ -381,25 +450,13 @@ waffle_amp_power(bool on)
 static void
 waffle_amp_set_volume(uint32_t below_eighths_db, bool muted)
 {
-	static uint64_t last_tdm_ns;
-	bool mute_changed = (muted != current_muted);
-
 	current_below_eighths = below_eighths_db;
 	current_muted = muted;
-	if (power_state != AMP_POWER_ON) {
-		return;
-	}
-	uint64_t now_ns = 0;
-	absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
-	if (mute_changed || now_ns - last_tdm_ns >= 500ull * NSEC_PER_MSEC) {
-		last_tdm_ns = now_ns;
-		t74_readback_tdm(0, "runtime");
-		t74_readback_tdm(1, "runtime");
-	}
 	/*
 	 * The level and the mute are the guard's, in the samples and without a step. AMPE and the analog gain
 	 * are not touched while the amplifiers run: iOS sets the volume twice at every change of ringtone, and
-	 * switching the output stage each time was heard (R21).
+	 * switching the output stage each time was heard (R21). Avoid bit-bang I2C readback here too: it stalls
+	 * reach_feeder_thread for ~25-30 ms per call during playback (R25c already proved 0x22=0x047c, 0x10=0x0016).
 	 */
 }
 

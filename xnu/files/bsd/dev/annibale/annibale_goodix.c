@@ -592,6 +592,12 @@ annibale_touch_display_power(bool on)
 	}
 }
 
+bool
+annibale_display_is_off(void)
+{
+	return __atomic_load_n(&goodix_panel_off, __ATOMIC_ACQUIRE);
+}
+
 static void
 goodix_thread(__unused void *parameter, __unused wait_result_t result)
 {

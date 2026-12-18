@@ -1,30 +1,7 @@
 /*
- * Step 7 of the PCIe survey (pcie=7 with pcie_power=1): the WCN7850's firmware, from the primary boot
- * loader the card waits in (step 5 read execution environment 0, PBL) to mission mode. The order and
- * the register work are those of hakios-arm64e-dada's bsd/dev/hakios_dada_wifi.c (HakiOS, APSL 2.0),
- * which booted the Xiaomi 15's card on PCIe 0 of the same SoC; the card's own registers are ath12k's
- * for WCN7850 (Linux drivers/net/wireless/ath/ath12k pci.c and hw.c: the hot reset at 0x1e40304).
- *
- *   - The controller's BDF-to-SID table on, the card (RID 0x100) at the slot its CRC-8 names, 0x15
- *     (step 5 computed the same), as stream 0x1401 (the device tree's iommu-map). Left in its bypass,
- *     the controller tags the card's DMA with a stream the SMMU does not let through; on dada the
- *     card's first write after its boot loader started stopped the SoC a second later.
- *   - The apps SMMU: streams 0x1400 and 0x1401 matched to the last context bank, which is set to not
- *     translate (stage 1 off). dada routes its sound and Wi-Fi streams the same way: the hypervisor
- *     gives no translating context. A stream already matched is left as found, and a last bank
- *     already in use stops the step.
- *   - DMA memory: the card takes 32-bit addresses and the kernel's RAM is above 4 GB, so all the card
- *     reads or writes lies in the 128 MB the loader keeps below 4 GB (lowdma=, lowdma_mb=; loader v14).
- *   - The card's own power-up (ath12k_pci_power_up's register work), MSI pointed at a page of that
- *     memory nobody reads, ASPM off; then mhi_boot.c (UniXNU's MhiBoot): the secondary boot loader
- *     (the image's first 512 KiB) through BHI, the MHI contexts at READY, M0, the whole image through
- *     BHIe, mission mode. Everything is polled.
- *
- * The image is fw/amss20.bin of the RAM disk (annibale_image.c; package.py WIFI_FW=1) when the SoC
- * version register says hardware 2.0, the only WCN7850 ath12k knows, else fw/amss.bin; pcie_fw=1 or 2
- * picks one. pcie_fw=3 takes fw/lfw-amss.bin, linux-firmware's ath12k/WCN7850/hw2.0/amss.bin (the build
- * made for ath12k; with its m3.bin as fw/lfw-m3.bin, mhi_pcie.c), copied there by hand. Nothing is undone: the card keeps running, the streams stay matched and the memory stays
- * the card's until the phone resets. Step 8, at the end of this file, starts QRTR's channels on top.
+ * Step 7 (pcie=7, pcie_power=1): WCN7850 firmware load from PBL to mission mode (BDF-to-SID + apps SMMU
+ * pass-through + <4 GB lowdma + ath12k reset/BHI/BHIe via mhi_boot.c), plus step 8 QRTR IPCR channels 20/21.
+ * Image selection: fw/amss20.bin (hw2.0) / fw/amss.bin / fw/lfw-amss.bin via pcie_fw=1..3.
  */
 #include <kern/clock.h>
 #include <kern/locks.h>
@@ -185,26 +162,14 @@ dma_open(void)
 	}
 	dma.pa = low;
 	dma.size = mb << 20;
-	/*
-	 * Only the bottom of lowdma is the Wi-Fi's: annibale_adsp_fastrpc_rpc.inc carves adsp_mem_heap (12 MiB)
-	 * from just above (low + 96 MiB, rounded up to 1 MiB) and hands it to the ADSP through TrustZone, and the
-	 * modem, audio and IPA take the top. R15b (2026-12-18): with the ADSP up, the RDDM buffer -- 7.5 MiB at
-	 * an 8 MiB boundary -- landed in that heap, and zeroing it was an external abort (esr 0x96000010, panic
-	 * in bzero from rddm_prepare). Neither mapped nor handed out past the ceiling.
-	 */
+	/* Cap Wi-Fi DMA below adsp_mem_heap (low + 96 MiB aligned up to 1 MiB) to avoid TZ external aborts. */
 	{
 		uint64_t ceiling = ((low + 0x06000000ULL + 0xfffffULL) & ~0xfffffULL) - low;
-
 		if (dma.size > ceiling) {
 			dma.size = ceiling;
 		}
 	}
-	/* lowdma stays mapped for the whole boot; pinning it permanently avoids a 256 MiB guard-object chunk in kmem_io. */
-	/*
-	 * The OnePlus 12 endpoint cannot snoop the CPU cache in this DMA window.
-	 * The device's read pointer and our write pointer share a cache line, so
-	 * cleaning a cached mapping could overwrite a newer device update.
-	 */
+	/* Non-cacheable WCOMB on waffle (endpoint cannot snoop CPU cache); permanent map avoids guard chunks. */
 	bool noncacheable = annibale_platform_is_waffle();
 	dma.va = io_map((vm_map_offset_t)dma.pa, (vm_size_t)dma.size,
 	    noncacheable ? VM_WIMG_WCOMB : VM_WIMG_DEFAULT, VM_PROT_DEFAULT, false);
@@ -370,12 +335,32 @@ smmu_pass(uint16_t stream)
 
 /* ---- the card ----------------------------------------------------------------------------------------------- */
 
-/* ath12k_pci_power_up's register work: LTSSM, hot reset, interrupts left over, BHIe doorbells cleared, the warm
- * boot marker cleared, the SoC's global reset pulsed, MHI reset */
+static bool
+bhi_offset_valid(uint32_t off)
+{
+	return off >= 0x100u && off <= BAR_MAP - 0x40u && (off & 3u) == 0;
+}
+
+static void
+bhie_clear_regs(const char *when)
+{
+	uint32_t bhie = rd(bar + MHI_BHIEOFF);
+
+	if (bhie >= 0x100u && bhie <= BAR_MAP - 0x7cu && (bhie & 3u) == 0) {
+		wr(bar + bhie + MHI_BHIE_TXVECDB, 0);
+		wr(bar + bhie + MHI_BHIE_TXVECSTATUS, 0);
+		wr(bar + bhie + 0x70u, 0);              /* BHIE_RXVECDB */
+		wr(bar + bhie + 0x78u, 0);              /* BHIE_RXVECSTATUS */
+	} else {
+		printf("pcie: step 7: BHIEOFF %#x out of range %s; BHIe clear skipped\n", bhie, when);
+	}
+}
+
+/* ath12k_pci_power_up register sequence: LTSSM, hot reset, clear IRQs/BHIe/warm entry, global reset, MHI reset. */
 static void
 card_power_up(void)
 {
-	uint32_t v = card_rd(PCIE_PARF_LTSSM);
+	uint32_t v = card_rd(PCIE_PARF_LTSSM), bhi, ctrl, st;
 
 	for (unsigned i = 0; v != PARM_LTSSM_VALUE && i < 5; i++) {
 		if (v == UINT32_MAX) {
@@ -388,20 +373,7 @@ card_power_up(void)
 	ms(5);
 	card_wr(PCIE_INT_ALL_CLEAR, UINT32_MAX);
 	card_wr(WLAON_QFPROM_PWR_CTRL, card_rd(WLAON_QFPROM_PWR_CTRL) & ~4u);
-	{
-		/* Clear BHIe TX/RX vector doorbells & status at the card's actual BHIEOFF (0x224 on WCN7850)
-		 * rather than hardcoded 0x360..0x39c from older BHIEOFF=0x324 parts. */
-		uint32_t bhie = rd(bar + MHI_BHIEOFF);
-
-		if (bhie >= 0x100u && bhie + 0x7cu <= BAR_MAP && (bhie & 3u) == 0) {
-			wr(bar + bhie + MHI_BHIE_TXVECDB, 0);
-			wr(bar + bhie + MHI_BHIE_TXVECSTATUS, 0);
-			wr(bar + bhie + 0x70u, 0);      /* BHIE_RXVECDB */
-			wr(bar + bhie + 0x78u, 0);      /* BHIE_RXVECSTATUS */
-		} else {
-			printf("pcie: step 7: BHIEOFF %#x out of range before reset; BHIe clear skipped\n", bhie);
-		}
-	}
+	bhie_clear_regs("before reset");
 	printf("pcie: step 7: card LTSSM %#x, Q6 cookie %#x, warm entry %#x, reset cause %#x\n", v,
 	    card_rd(PCIE_Q6_COOKIE), card_rd(WLAON_WARM_SW_ENTRY), card_rd(WLAON_SOC_RESET_CAUSE));
 	ms(10);
@@ -417,10 +389,19 @@ card_power_up(void)
 	window = UINT32_MAX;                            /* the reset took the window register with it */
 	printf("pcie: step 7: card global reset pulsed (%#x); MHI status %#x\n", v, rd(bar + 0x48));
 	wr(bar + 0x38, 2);                              /* MHI reset: clears the SYS_ERR the global reset leaves */
-	ms(10);
-	printf("pcie: step 7: after the MHI reset: status %#x, execution environment %u\n", rd(bar + 0x48),
-	    rd(bar + rd(bar + 0x28) + 0x28));
-	annibale_bt_start();
+	for (unsigned i = 0; i < 20; i++) {
+		ms(5);
+		ctrl = rd(bar + 0x38);
+		st = rd(bar + 0x48);
+		if (ctrl != UINT32_MAX && (ctrl & 2u) == 0 && st != UINT32_MAX) {
+			break;
+		}
+	}
+	/* Clear stale BHIe TX/RX status again after global+MHI reset (R14/R18b/R19 residual TXVECSTATUS). */
+	bhie_clear_regs("after reset");
+	bhi = rd(bar + 0x28);
+	printf("pcie: step 7: after the MHI reset: status %#x, execution environment %#x\n", rd(bar + 0x48),
+	    bhi_offset_valid(bhi) ? rd(bar + bhi + 0x28) : UINT32_MAX);
 }
 
 /* ASPM off while it loads; MSI on, its writes landing in SINK (UniXNU endpointLinkSetup) */
@@ -526,7 +507,7 @@ contexts(uint64_t pa)
 	wr(bar + 0x10, (rd(bar + 0x10) & ~0xffff0000u) | EVENT_RINGS << 16);
 	erdb = rd(bar + 0x20);
 	/* a 64-bit doorbell takes its high half first, as Linux's mhi_write_db: the low write rings it */
-	for (uint32_t i = 0; erdb + 8 * EVENT_RINGS <= BAR_MAP && i < EVENT_RINGS; i++) {
+	for (uint32_t i = 0; erdb <= BAR_MAP - 8 * EVENT_RINGS && i < EVENT_RINGS; i++) {
 		wr(bar + erdb + 8 * i + 4, (uint32_t)((ev_base[i] + ev_len[i] - ELEMENT) >> 32));
 		wr(bar + erdb + 8 * i, (uint32_t)(ev_base[i] + ev_len[i] - ELEMENT));
 	}
@@ -562,22 +543,14 @@ events_ack(void)
 	return moved;
 }
 
-static uint32_t
-mhi_read(void *c __unused, uint32_t reg)
-{
-	return rd(bar + reg);
-}
-
-static void
-mhi_write(void *c __unused, uint32_t reg, uint32_t value)
-{
-	wr(bar + reg, value);
-}
+static uint32_t mhi_read(void *c __unused, uint32_t reg) { return rd(bar + reg); }
+static void mhi_write(void *c __unused, uint32_t reg, uint32_t value) { wr(bar + reg, value); }
 
 /* ---- the run ------------------------------------------------------------------------------------------------ */
 
 #define SEGMENT                 (512u << 10)        /* ath12k WCN7850: sbl_size and seg_len, 512 KiB */
 #define MAX_SEGMENTS            32u
+#define SBL_RETRY_LIMIT_MS      3000u               /* fast-fail SBL stall when retries remain (normal SBL ~90 ms) */
 #define PHASE_LIMIT_MS          20000u
 #define RUN_LIMIT_MS            60000u
 
@@ -624,14 +597,7 @@ stage_image(uint64_t *seg_pa, uint32_t *size, uint32_t *segments)
 	return true;
 }
 
-/*
- * pcie_rddm=1: room for the card's RAM dump. A card that faults goes to execution environment 3 (RDDM)
- * and writes its memory into the buffers of the BHIe receive vector the host left it (Linux
- * drivers/bus/mhi/host/boot.c, mhi_rddm_prepare and mhi_download_rddm_image); 0x780000 bytes is the
- * vendor device tree's qcom,wlan-ramdump-dynamic. The loader stages only the kernel's own window, so the
- * dump is copied into a contiguous block of it, and run-auto.py saves the block a "fetch:" line names
- * before it resets the phone.
- */
+/* pcie_rddm=1: 0x780000-byte BHIe RX vector for EE=3 (RDDM) RAM dump, copied for loader fetch. */
 #define BHIE_RXVECADDR_LOW      0x60
 #define BHIE_RXVECADDR_HIGH     0x64
 #define BHIE_RXVECSIZE          0x68
@@ -690,21 +656,25 @@ rddm_collect(void)
 	uint32_t status = 0, used = RDDM_SIZE;
 	vm_offset_t copy = 0;
 
-	if (rddm.va == NULL) {
+	if (rddm.va == NULL || rddm.bhie < 0x100u || rddm.bhie > BAR_MAP - (BHIE_RXVECSTATUS + 4u) || (rddm.bhie & 3u) != 0) {
 		return;
 	}
-	for (unsigned attempt = 0; attempt < 2 && status >> 30 != MHI_XFER_SUCCESS; attempt++) {
+	for (unsigned attempt = 0; attempt < 2 && (status == UINT32_MAX || status >> 30 != MHI_XFER_SUCCESS); attempt++) {
 		if (attempt == 1) {
 			printf("pcie: rddm: nothing after 2 s (receive status %#x); the vector armed again\n", status);
 			rddm_arm(rddm.seq + 1);
 		}
 		for (unsigned i = 0; i < (attempt == 0 ? 400u : 600u); i++) {
 			status = rd(bar + rddm.bhie + BHIE_RXVECSTATUS);
-			if (status >> 30 != 0) {
+			if (status != UINT32_MAX && status >> 30 != 0) {
 				break;
 			}
 			ms(5);
 		}
+	}
+	if (status == UINT32_MAX) {
+		printf("pcie: rddm: PCIe link unresponsive (receive status 0xffffffff); dump skipped\n");
+		return;
 	}
 	__builtin_arm_dsb(0xf);
 	while (used > 0 && rddm.va[used - 1] == 0) {
@@ -736,19 +706,8 @@ rddm_collect(void)
  * log keeps it. That copy is the first 256 KB and the last 1 MB; R11's SYS_ERR and its "fetch: rddm" line
  * fell in between and were lost, and with them the dump.
  */
-void
-mhi_pcie_note_driver(int error)
-{
-	driver_seen.error = error;
-	driver_seen.ms = uptime_ms();
-	driver_seen.said = true;
-}
-
-void
-mhi_pcie_note_board(const char *name)
-{
-	strlcpy(board_seen, name, sizeof(board_seen));
-}
+void mhi_pcie_note_driver(int error) { driver_seen.error = error; driver_seen.ms = uptime_ms(); driver_seen.said = true; }
+void mhi_pcie_note_board(const char *name) { strlcpy(board_seen, name, sizeof(board_seen)); }
 
 void
 mhi_pcie_run_end_report(void)
@@ -830,14 +789,12 @@ mhi_pcie_firmware(const struct mhi_pcie_card *card)
 		printf("pcie: step 7: the card's streams cannot be passed through; stopped before its power-up\n");
 		return false;
 	}
-	/*
-	 * pcie_fw_retry=N: when the load fails (R14 on the OnePlus 12: its boot loader went to SYS_ERR 5 ms
-	 * into the image's transfer, where R12, the same code, got through), the card is reset and the load
-	 * run again, up to N more times, while that is within 2 s of the first power-up (Bluetooth, below). 0 (the
-	 * default): once, as before.
-	 */
-	uint32_t retries = 0;
+	mhi_pcie_pause("step 7: the card's power-up");
+	/* Default 2 cold-boot retries (override via pcie_fw_retry=0..5). BT starts after loop completes. */
+	static bool bt_launched;
+	uint32_t retries = 2;
 	uint64_t first_power = 0;
+	bool loaded = false;
 	(void)PE_parse_boot_argn("pcie_fw_retry", &retries, sizeof(retries));
 	retries = MIN(retries, 5u);
 	for (uint32_t attempt = 0;; attempt++) {
@@ -852,17 +809,24 @@ mhi_pcie_firmware(const struct mhi_pcie_card *card)
 		load_seen.attempts = attempt + 1;
 		load_seen.began_ms = uptime_ms();
 		load_seen.ended = false;
-		mhi_pcie_pause("step 7: the card's power-up");
 		card_power_up();
 		first_power = attempt == 0 ? uptime_ms() : first_power;
 		card_link_setup(sink_pa);
 		if (mhi_boot_open(&boot, &io) != 0) {
 			printf("pcie: step 7: MHI registers out of shape (BHI %#x, BHIe %#x)\n", rd(bar + 0x28), rd(bar + 0x2c));
-			return false;
+			load_seen.phase = MhiFailed;
+			load_seen.error = MhiErrLayout;
+			load_seen.ended_ms = uptime_ms();
+			load_seen.ended = true;
+			if (attempt >= retries || (bt_launched && uptime_ms() - first_power > 2000)) {
+				break;
+			}
+			ms(50);
+			continue;
 		}
 		contexts(ctx_pa);
+		__builtin_arm_dsb(0xf);
 		mhi_pcie_pause("step 7: the boot loader through BHI");
-		/* Distinct nonzero BHIe sequence per attempt (MHI_SEQ_MASK). */
 		uint32_t seq = (0x5eedu + attempt) & MHI_SEQ_MASK;
 		if (seq == 0) {
 			seq = 1u;
@@ -873,6 +837,7 @@ mhi_pcie_firmware(const struct mhi_pcie_card *card)
 		    phases[phase]);
 		last = phase;
 		start = since = uptime_ms();
+		unsigned dead_polls = 0, err_polls = 0;
 		while (phase != MhiDone && phase != MhiFailed && uptime_ms() - start < RUN_LIMIT_MS) {
 			if (phase == MhiNeedContexts) {
 				contexts(ctx_pa);               /* the boot loader clears the MHI registers when it starts */
@@ -883,13 +848,23 @@ mhi_pcie_firmware(const struct mhi_pcie_card *card)
 			if (phase != MhiNeedContexts && phase != MhiDone && phase != MhiFailed) {
 				acks += events_ack();
 			}
+			uint32_t limit = (attempt < retries && phase == MhiSblLoading) ? SBL_RETRY_LIMIT_MS : PHASE_LIMIT_MS;
 			if (phase != last) {
 				printf("pcie: step 7: %s after %llu ms (execution environment %u, state %u, status %#x)\n",
 				    phases[phase], uptime_ms() - start, boot.ee, boot.state, boot.last_status);
 				last = phase;
 				since = uptime_ms();
-			} else if (uptime_ms() - since > PHASE_LIMIT_MS) {
-				phase = mhi_boot_timeout(&boot);
+				dead_polls = err_polls = 0;
+			} else {
+				uint32_t mhi_st = rd(bar + 0x48);
+				uint32_t bhi_st = phase == MhiSblLoading ? rd(bar + boot.bhi + 0x2c) : 0;
+				uint32_t bhi_ec = phase == MhiSblLoading ? rd(bar + boot.bhi + 0x30) : 0;
+				dead_polls = (mhi_st == UINT32_MAX || bhi_st == UINT32_MAX) ? dead_polls + 1 : 0;
+				err_polls = (phase == MhiSblLoading && bhi_ec != 0 && bhi_ec != 0xcafecaceu &&
+				    bhi_ec != UINT32_MAX) ? err_polls + 1 : 0;
+				if (uptime_ms() - since > limit || (attempt < retries && (dead_polls >= 100 || err_polls >= 20))) {
+					phase = mhi_boot_timeout(&boot);
+				}
 			}
 			ms(5);
 		}
@@ -911,40 +886,29 @@ mhi_pcie_firmware(const struct mhi_pcie_card *card)
 		load_seen.ended = true;
 		if (phase == MhiDone) {
 			rddm_prepare(boot.bhie);
-			return true;
+			loaded = true;
+			break;
 		}
-		/* the card's own account of the failure (Linux drivers/bus/mhi/host/boot.c: BHI_ERRCODE, BHI_ERRDBG1..3) */
 		printf("pcie: step 7: the card's word on it: MHI status %#x; BHI ERRCODE %#x ERRDBG1 %#x ERRDBG2 %#x ERRDBG3 %#x; "
 		    "BHIe transmit status %#x (sequence %#x asked)\n", rd(bar + 0x48), rd(bar + boot.bhi + 0x30),
 		    rd(bar + boot.bhi + 0x34), rd(bar + boot.bhi + 0x38), rd(bar + boot.bhi + 0x3c),
 		    boot.bhie != 0 ? rd(bar + boot.bhie + MHI_BHIE_TXVECSTATUS) : 0, boot.seq);
 		if (attempt >= retries) {
-			return false;
+			break;
 		}
-		/*
-		 * card_power_up() started the Bluetooth half (annibale_bt_start(), once), whose thread waits bt_delay_ms
-		 * (3 s) before it talks to the chip; another global reset after that would take the chip's Bluetooth
-		 * back to its ROM with nothing to bring it up again. So the load runs again only within 2 s of the first.
-		 */
-		if (uptime_ms() - first_power > 2000) {
-			printf("pcie: step 7: pcie_fw_retry=%u: not run again, %llu ms after the first power-up (Bluetooth "
-			    "may be talking to the chip by now)\n", retries, uptime_ms() - first_power);
-			return false;
+		if (bt_launched && uptime_ms() - first_power > 2000) {
+			printf("pcie: step 7: pcie_fw_retry=%u: not run again, %llu ms after first power-up (BT active)\n",
+			    retries, uptime_ms() - first_power);
+			break;
 		}
 		ms(50);
 	}
+	bt_launched = true;
+	annibale_bt_start();
+	return loaded;
 }
 
-/*
- * ---- step 8 (pcie=8): channels 20 and 21, "IPCR", under QRTR ------------------------------------------------------
- *
- * QRTR runs over the MHI channel pair IPCR (ath12k mhi.c: channel 20 to the card, 21 from it, both reporting on event
- * ring 1). Their contexts are filled and each is started with a command (MHI_CMD_START_CHAN, completed on event ring
- * 0); receive buffers wait on 21. The router (annibale_qrtr.c) is attached to channel 20 and becomes the QMI helpers'
- * transport; a thread of ours then reads both event rings for as long as the phone runs, handing what arrives on 21
- * to the router: the card's HELLO is answered there, and its name service tells of the Wi-Fi firmware's service
- * (WLFW, 69). Ring elements and events after Linux drivers/bus/mhi/common.h and internal.h.
- */
+/* ---- step 8 (pcie=8): IPCR channels 20/21 under QRTR -------------------------------------------------------- */
 #define MHI_CRDB                0x70
 #define MHI_CHDB(n)             (rd(bar + 0x18) + 8 * (n))
 #define MHI_ERDB(n)             (rd(bar + 0x20) + 8 * (n))
@@ -975,20 +939,8 @@ static uint64_t dl_buffer_pa[IPCR_ELEMENTS], ul_buffer_pa[IPCR_ELEMENTS];
 static uint8_t dl_at[IPCR_ELEMENTS];            /* which buffer each element of channel 21's ring holds */
 static unsigned commands_done, ul_pending;
 
-static void
-put64(uint8_t *at, uint64_t v)
-{
-	memcpy(at, &v, 8);
-}
-
-static uint64_t
-get64(const uint8_t *at)
-{
-	uint64_t v;
-
-	memcpy(&v, at, 8);
-	return v;
-}
+static void put64(uint8_t *at, uint64_t v) { memcpy(at, &v, 8); }
+static uint64_t get64(const uint8_t *at) { uint64_t v; memcpy(&v, at, 8); return v; }
 
 static void
 doorbell(uint32_t reg, uint64_t value)
@@ -1076,21 +1028,20 @@ event(unsigned r, const uint8_t *el)
 	}
 	if (type == EV_STATE_CHANGE && code == MHI_SYS_ERR) {
 		uint32_t bhi = rd(bar + 0x28);
+		bool ok = bhi_offset_valid(bhi);
+		uint32_t ee = ok ? rd(bar + bhi + 0x28) : UINT32_MAX;
+		uint32_t d[4] = { ok ? rd(bar + bhi + 0x30) : UINT32_MAX, ok ? rd(bar + bhi + 0x34) : UINT32_MAX,
+			          ok ? rd(bar + bhi + 0x38) : UINT32_MAX, ok ? rd(bar + bhi + 0x3c) : UINT32_MAX };
 
-		/* the firmware's own account of its fault, as step 5 reads the BHI block (Linux drivers/bus/mhi: BHI_ERRCODE..) */
-		printf("pcie: step 8: SYS_ERR: MHI status %#x, execution environment %u; BHI ERRCODE %#x ERRDBG1 %#x ERRDBG2 %#x "
-		    "ERRDBG3 %#x\n", rd(bar + 0x48), rd(bar + bhi + 0x28), rd(bar + bhi + 0x30), rd(bar + bhi + 0x34),
-		    rd(bar + bhi + 0x38), rd(bar + bhi + 0x3c));
+		printf("pcie: step 8: SYS_ERR: MHI status %#x, execution environment %#x; BHI ERRCODE %#x ERRDBG1 %#x ERRDBG2 %#x "
+		    "ERRDBG3 %#x\n", rd(bar + 0x48), ee, d[0], d[1], d[2], d[3]);
 		if (!syserr_seen) {
 			uint64_t ns;
 
 			absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
 			syserr_seen = true;
 			syserr_ms = ns / NSEC_PER_MSEC;
-			syserr_dbg[0] = rd(bar + bhi + 0x30);
-			syserr_dbg[1] = rd(bar + bhi + 0x34);
-			syserr_dbg[2] = rd(bar + bhi + 0x38);
-			syserr_dbg[3] = rd(bar + bhi + 0x3c);
+			memcpy(syserr_dbg, d, sizeof(d));
 		}
 		rddm_collect();
 	}
@@ -1163,11 +1114,7 @@ channel(struct ring *r, uint32_t number, uint32_t type)
 	return commands_done != before;
 }
 
-/*
- * The host's vote that keeps the card awake (Linux drivers/bus/mhi: the doorbell of channel 127, MHI_DEV_WAKE_DB):
- * ath12k holds it around every access to the card's registers past the first 4 KiB, and here it is held from mission
- * mode on, for the driver (pcie=10), which touches those registers without asking.
- */
+/* MHI_DEV_WAKE_DB (channel 127): held from mission mode on so ath12k register accesses stay awake. */
 void
 mhi_pcie_wake(void)
 {
@@ -1205,8 +1152,9 @@ mhi_pcie_ipcr(void)
 		    device - ELEMENT);
 		doorbell(MHI_ERDB(r), get64(ctx_va + CHANNELS * CTX + r * CTX + 36));
 	}
-	printf("pcie: step 8: MHI state %u, execution environment %u; event rings at %#llx %#llx, command ring %#llx\n",
-	    (rd(bar + 0x48) >> 8) & 0xff, rd(bar + rd(bar + 0x28) + 0x28), ev_local[0], ev_local[1], cmd.wp);
+	uint32_t bhi = rd(bar + 0x28);
+	printf("pcie: step 8: MHI state %u, execution environment %#x; event rings at %#llx %#llx, command ring %#llx\n",
+	    (rd(bar + 0x48) >> 8) & 0xff, bhi_offset_valid(bhi) ? rd(bar + bhi + 0x28) : UINT32_MAX, ev_local[0], ev_local[1], cmd.wp);
 	for (unsigned i = 0; i < IPCR_ELEMENTS; i++) {
 		dl_buffer[i] = dma_alloc(IPCR_BUFFER, &dl_buffer_pa[i]);
 		ul_buffer[i] = dma_alloc(IPCR_BUFFER, &ul_buffer_pa[i]);
@@ -1221,13 +1169,9 @@ mhi_pcie_ipcr(void)
 	}
 	annibale_qrtr_attach(ipcr_send);
 	annibale_qmi_set_transport(&annibale_qrtr);
-	for (uint8_t i = 0; i < IPCR_ELEMENTS - 1; i++) {
-		dl_queue(i);
-	}
+	for (uint8_t i = 0; i < IPCR_ELEMENTS - 1; i++) dl_queue(i);
 	doorbell(MHI_CHDB(IPCR_DL), dl.wp);
-	if (kernel_thread_start(ipcr_thread, NULL, &thread) != KERN_SUCCESS) {
-		return false;
-	}
+	if (kernel_thread_start(ipcr_thread, NULL, &thread) != KERN_SUCCESS) return false;
 	thread_deallocate(thread);
 	return true;
 }

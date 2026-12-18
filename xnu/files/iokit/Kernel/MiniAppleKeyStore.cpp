@@ -43,11 +43,16 @@ enum {
 	kAKSLockDeviceNow       = 0x20,
 	kAKSGetExtendedState    = 0x23,         /* as kAKSGetDeviceState */
 	kAKSGeneration          = 0x28,
+	kAKSOperation           = 0x2b,         /* __aks_operation (SEP RefKey/SIK: honest unsupported) */
+	kAKSRemotePeerGetState  = 0x39,         /* _aks_remote_peer_get_state (sharingd Watch unlock -> NotReady) */
 	kAKSAssertPromote       = 0x64,
 	kAKSAssertConsume       = 0x65,
 	kAKSNotifyStateSet      = 0x66,         /* "the first-unlock notification has been posted" */
 	kAKSNotifyStateIsSet    = 0x67,
 	kAKSPrewarm             = 0x73,
+	kAKSBakGet              = 0x87,         /* _aks_bak_get_{beacon,swizzler} (SEP cmd 0x56: honest unsupported) */
+	kAKSMementoGetState     = 0x8b,         /* _aks_memento_get_state -> inactive memento DER */
+	kAKSGetInternalState    = 0x8e,         /* _aks_get_internal_state (dasd) -> deviceState DER */
 };
 
 /* state flags: bit 1 no passcode, bit 2 unlocked since boot */
@@ -91,6 +96,22 @@ deviceState(uint8_t * buf)
 	length = derPut(buf, length, "sls", kAKSLockStateDisabled);
 	length = derPut(buf, length, "sgpe", 0);        /* grace period enabled */
 	length = derPut(buf, length, "srcd", 0);        /* recovery countdown */
+	length = derPut(buf, length, "lt", 0);          /* lock time (23G90 dasd internal state) */
+	length = derPut(buf, length, "cxw", 0xff);      /* -1 in 1-byte signed DER INTEGER (no window) */
+	buf[0] = 0x31;
+	buf[1] = (uint8_t) (length - 2);
+	return length;
+}
+
+static size_t
+mementoState(uint8_t * buf)
+{
+	size_t length = 2;
+
+	length = derPut(buf, length, "ses", 0);
+	length = derPut(buf, length, "sfa", 0);
+	length = derPut(buf, length, "mua", 0);
+	length = derPut(buf, length, "ss", 0);
 	buf[0] = 0x31;
 	buf[1] = (uint8_t) (length - 2);
 	return length;
@@ -246,7 +267,31 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 
 	case kAKSGetDeviceState:
 	case kAKSGetExtendedState:
+	case kAKSGetInternalState:
 		return answer(args, der, deviceState(der));
+
+	case kAKSMementoGetState:
+		if (args->scalarInputCount != 1 || args->scalarOutputCount != 0) {
+			return kIOReturnBadArgument;
+		}
+		return answer(args, der, mementoState(der));
+
+	case kAKSRemotePeerGetState:
+		args->scalarOutputCount = 0;
+		return kIOReturnNotReady;
+
+	case kAKSOperation:
+		args->scalarOutputCount = 0;
+		return kIOReturnUnsupported;
+
+	case kAKSBakGet:
+		if (args->scalarInputCount != 2 || args->scalarOutputCount != 0 ||
+		    (args->scalarInput[0] != 1 && args->scalarInput[0] != 2)) {
+			return kIOReturnBadArgument;
+		}
+		args->scalarOutputCount = 0;
+		args->structureOutputSize = 0;
+		return kIOReturnUnsupported;
 
 	case kAKSGetConfiguration:
 		return answer(args, der, configuration(der));

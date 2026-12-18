@@ -85,10 +85,271 @@ static struct peripheral qbg_main = { .name = "the PM8550B's QBG", .ppid = 0x74f
  * are logged with the status registers of all eight blocks, to check the layout on the phone.
  */
 static struct peripheral qbg_chgr = { .name = "the PM8550B's charger", .ppid = 0x726, .function = 0x26 };
+#define QBG_CHGR_QBAT2_PPID     0x725u
+#define QBG_CHGR_QBAT2_SUBTYPE  0xa8u   /* PmicDxe 0x2db34 -> pm_scpq_driver_init (base 0x2500) */
+#define QBG_CHGR_PPID           0x726u
+#define QBG_CHGR_TYPE           0x02u
+#define QBG_CHGR_SUBTYPE        0xa9u   /* PmicDxe 0x3cf9a (+0x0100 = 0x2600, SCPQ CHGR) */
+#define QBG_CHGR_USB_PPID       0x729u
+#define QBG_CHGR_USB_SUBTYPE    0xacu   /* PmicDxe 0x3d014 (+0x0400 = 0x2900, SCPQ USB) */
 #define QBG_CHGR_STATUS_1       0x06u
+#define QBG_CHGR_VALID_INPUT    0x80u   /* bit 7 of 0x2606: valid_input_power_source (PmicDxe 0x2a700/0x2789c) */
+#define QBG_CHGR_ENABLE_CMD     0x46u   /* 0x2646: bit 0 = CHARGING_ENABLE_CMD (PmicDxe 0x2a624) */
+#define QBG_CHGR_FV_CFG         0x58u   /* 0x2658: float voltage 3600 + 10*reg mV (PmicDxe 0x2a834) */
+#define QBG_CHGR_FV_MIN         0x32u   /* 4100 mV signature bound */
+#define QBG_CHGR_FV_MAX         0x64u   /* 4600 mV signature bound (observed 0x57 = 4470 mV) */
+#define QBG_CHGR_WDOG_CFG       0x94u   /* 0x2694: mask 0xb3; bit0=en, bit1=en_on_plugin, bit7=bite_dis_chg */
+#define QBG_CHGR_WDOG_TIME      0x95u   /* 0x2695: mask 0x1f; 0x1f = 32000 ms (PmicDxe 0x2ac74) */
+#define QBG_CHGR_WDOG_PET       0x97u   /* 0x2697: bit 0 = BARK_BITE_WDOG_PET (PmicDxe 0x2ab0c) */
+#define QBG_CHGR_USB_RT_STS     0x10u   /* 0x2910: bit 0 = USBIN_PLUGIN_RT_STS (PmicDxe 0x2b5f0/0x278b8) */
 #define QBG_CHGR_DISABLE        7
+#define QBG_SPMI_CH_WDATA0      0x10u
+#define QBG_SPMI_OPC_EXT_WRITEL 0u
+#define QBG_WDT_RECOVERY_COOL_S 60u
 
 static struct peripheral qbg_chgr_blocks[8];    /* 0x725..0x72c, found once when the thread starts */
+
+extern bool annibale_waffle_battmgr_poll(bool force);
+extern bool annibale_waffle_battmgr_build_state(int32_t chgr_hw_state, int32_t curr_sign, uint32_t temp_cap_c,
+    struct annibale_battery_state *out, int32_t *raw_temp_hundredths_out);
+
+static struct {
+	uint32_t    mode;               /* boot-arg waffle_chgr_wdt: 0=RO, 1=pet-only, 2=pet+bite recovery */
+	bool        armed;              /* true only after all read-only PM8550B SCPQ signatures match */
+	vm_offset_t write_ch;           /* single 4 KiB SPMI v7 APPS write page for PPID 0x726 (APID 634) */
+	uint32_t    pets;
+	uint32_t    recoveries;
+	uint32_t    consec_errs;
+	uint64_t    last_recovery_at;
+} qbg_chgr_wdt;
+
+/* Inverse of PmicDxe 0x2ac74 (pm_scpq_chgr_set_wdog_timeout): 5-bit code -> milliseconds (250..32000). */
+static uint32_t
+qbg_wdog_timeout_ms(uint8_t code)
+{
+	code &= 0x1fu;
+	if (code <= 7u) {
+		return ((uint32_t)code + 1u) * 250u;
+	}
+	if (code <= 11u) {
+		return 2000u + ((uint32_t)code - 7u) * 500u;
+	}
+	if (code <= 23u) {
+		return 4000u + ((uint32_t)code - 11u) * 1000u;
+	}
+	return 16000u + ((uint32_t)code - 23u) * 2000u;
+}
+
+static const char *
+qbg_spmi_write_byte_once(vm_offset_t channel, uint8_t reg, uint8_t value)
+{
+	uint64_t start = mach_absolute_time(), interval;
+	uint32_t status = 0;
+
+	nanoseconds_to_absolutetime(READ_TIMEOUT_US * (uint64_t)NSEC_PER_USEC, &interval);
+	annibale_spmi_lock();
+	wr(channel + QBG_SPMI_CH_WDATA0, value);
+	wr(channel + CH_CMD, CMD_OPC(QBG_SPMI_OPC_EXT_WRITEL) | CMD_REG(reg));
+	do {
+		status = rd(channel + CH_STATUS);
+	} while (!(status & STATUS_DONE) && mach_absolute_time() - start < interval);
+	annibale_spmi_unlock();
+
+	if (!(status & STATUS_DONE)) {
+		return "write timeout";
+	}
+	if (status & STATUS_DENIED) {
+		return "write denied";
+	}
+	if (status & STATUS_FAILURE) {
+		return "write failed";
+	}
+	if (status & STATUS_DROPPED) {
+		return "write dropped";
+	}
+	return NULL;
+}
+
+static const char *
+qbg_spmi_write_byte(vm_offset_t channel, uint8_t reg, uint8_t value)
+{
+	const char *problem = NULL;
+
+	for (unsigned tries = 0; tries < 3; tries++) {
+		problem = qbg_spmi_write_byte_once(channel, reg, value);
+		if (problem == NULL || strcmp(problem, "write dropped") != 0) {
+			break;
+		}
+		delay_for_interval(100, NSEC_PER_USEC);
+	}
+	return problem;
+}
+
+/*
+ * Verify read-only PM8550B SCPQ CHGR signatures (0x725=02/a8, 0x726=02/a9, EE0-owned write APID,
+ * plausible FV_CFG at +0x58, valid WDOG_CFG/TIME/PET at +0x94..+0x97) before mapping the single
+ * 4 KiB write channel for PPID 0x726. With waffle_chgr_wdt=0 (default), strictly read-only.
+ */
+static void
+qbg_chgr_wdt_init(void)
+{
+	uint32_t mode = 0;
+	uint8_t id25[2] = { 0, 0 }, id26[2] = { 0, 0 }, fv = 0, wdog[4] = { 0, 0, 0, 0 };
+
+	memset(&qbg_chgr_wdt, 0, sizeof(qbg_chgr_wdt));
+	if (!annibale_platform_is_waffle() || !qbg_chgr.found) {
+		return;
+	}
+	(void)PE_parse_boot_argn("waffle_chgr_wdt", &mode, sizeof(mode));
+	if (mode > 2u) {
+		mode = 2u;
+	}
+	qbg_chgr_wdt.mode = mode;
+
+	if (spmi_read(&qbg_chgr, QBG_CHGR_WDOG_CFG, wdog, 4) != NULL) {
+		printf("qbg: wdt: failed to read %#x+94..97; leaving read-only\n", qbg_chgr.ppid);
+		return;
+	}
+	if (mode == 0u) {
+		printf("qbg: wdt: %#x+94=0x%02x +95=0x%02x (%u ms) +96=0x%02x +97=0x%02x; read-only (waffle_chgr_wdt=0)\n",
+		    qbg_chgr.ppid, wdog[0], wdog[1], qbg_wdog_timeout_ms(wdog[1]), wdog[2], wdog[3]);
+		return;
+	}
+	if (!qbg_chgr.exact || qbg_chgr.ppid != QBG_CHGR_PPID || qbg_chgr.owner != ARB_SYSTEM) {
+		printf("qbg: wdt: %#x channel %u not exact EE0-owned (exact=%u owner=%u); refusing writes\n",
+		    qbg_chgr.ppid, qbg_chgr.channel, qbg_chgr.exact, qbg_chgr.owner);
+		return;
+	}
+	if (!qbg_chgr_blocks[0].found || !qbg_chgr_blocks[0].exact ||
+	    qbg_chgr_blocks[0].ppid != QBG_CHGR_QBAT2_PPID ||
+	    spmi_read(&qbg_chgr_blocks[0], REG_TYPE, id25, 2) != NULL ||
+	    id25[0] != QBG_CHGR_TYPE || id25[1] != QBG_CHGR_QBAT2_SUBTYPE) {
+		printf("qbg: wdt: %#x signature mismatch (0x%02x/0x%02x); refusing writes\n",
+		    QBG_CHGR_QBAT2_PPID, id25[0], id25[1]);
+		return;
+	}
+	if (spmi_read(&qbg_chgr, REG_TYPE, id26, 2) != NULL ||
+	    id26[0] != QBG_CHGR_TYPE || id26[1] != QBG_CHGR_SUBTYPE) {
+		printf("qbg: wdt: %#x signature mismatch (0x%02x/0x%02x); refusing writes\n",
+		    QBG_CHGR_PPID, id26[0], id26[1]);
+		return;
+	}
+	if (spmi_read(&qbg_chgr, QBG_CHGR_FV_CFG, &fv, 1) != NULL ||
+	    fv < QBG_CHGR_FV_MIN || fv > QBG_CHGR_FV_MAX) {
+		printf("qbg: wdt: %#x+58 FV_CFG=0x%02x outside expected PM8550B range [0x%02x..0x%02x]; refusing writes\n",
+		    qbg_chgr.ppid, fv, QBG_CHGR_FV_MIN, QBG_CHGR_FV_MAX);
+		return;
+	}
+	if ((wdog[0] & 0x83u) == 0 || (wdog[1] & 0x1fu) == 0 || (wdog[3] & 0xfeu) != 0) {
+		printf("qbg: wdt: %#x+94..97 (%02x %02x %02x %02x) does not match armed PM8550B WDOG; refusing writes\n",
+		    qbg_chgr.ppid, wdog[0], wdog[1], wdog[2], wdog[3]);
+		return;
+	}
+	qbg_chgr_wdt.write_ch = ml_io_map(ARB_CHNLS_PHYS + 0x1000UL * qbg_chgr.channel, 0x1000);
+	if (qbg_chgr_wdt.write_ch == 0) {
+		printf("qbg: wdt: failed to map write channel %u for %#x\n", qbg_chgr.channel, qbg_chgr.ppid);
+		return;
+	}
+	qbg_chgr_wdt.armed = true;
+	printf("qbg: wdt: armed mode=%u on %#x (APID %u, FV=%u mV, +94=0x%02x, +95=0x%02x=%u ms); petting every %u s\n",
+	    mode, qbg_chgr.ppid, qbg_chgr.channel, 3600u + 10u * (uint32_t)fv,
+	    wdog[0], wdog[1], qbg_wdog_timeout_ms(wdog[1]), QBG_PERIOD_S);
+}
+
+static bool
+qbg_chgr_wdt_pet_twice(uint8_t pet_orig)
+{
+	uint8_t val = (uint8_t)(pet_orig | 0x01u);
+	const char *p1 = qbg_spmi_write_byte(qbg_chgr_wdt.write_ch, QBG_CHGR_WDOG_PET, val);
+	const char *p2 = p1 == NULL ? qbg_spmi_write_byte(qbg_chgr_wdt.write_ch, QBG_CHGR_WDOG_PET, val) : p1;
+
+	if (p2 != NULL) {
+		qbg_chgr_wdt.consec_errs++;
+		printf("qbg: wdt: pet %#x+%02x failed (%s, err #%u)\n",
+		    qbg_chgr.ppid, QBG_CHGR_WDOG_PET, p2, qbg_chgr_wdt.consec_errs);
+		if (qbg_chgr_wdt.consec_errs >= 3u) {
+			qbg_chgr_wdt.armed = false;
+			printf("qbg: wdt: disarmed after %u consecutive write errors\n", qbg_chgr_wdt.consec_errs);
+		}
+		return false;
+	}
+	qbg_chgr_wdt.consec_errs = 0;
+	qbg_chgr_wdt.pets++;
+	if (qbg_chgr_wdt.pets == 1u || (qbg_chgr_wdt.pets % 12u) == 0u) {
+		printf("qbg: wdt: pet #%u on %#x+%02x ok\n", qbg_chgr_wdt.pets, qbg_chgr.ppid, QBG_CHGR_WDOG_PET);
+	}
+	return true;
+}
+
+static void
+qbg_chgr_wdt_tick(int32_t chgr_state, bool supply_present)
+{
+	uint8_t wdog[4] = { 0, 0, 0, 0 };
+
+	if (!qbg_chgr_wdt.armed || qbg_chgr_wdt.write_ch == 0) {
+		return;
+	}
+	if (spmi_read(&qbg_chgr, QBG_CHGR_WDOG_CFG, wdog, 4) != NULL) {
+		return;
+	}
+	if ((wdog[3] & 0xfeu) != 0) {
+		qbg_chgr_wdt.armed = false;
+		printf("qbg: wdt: unexpected reserved bits in %#x+%02x (0x%02x); disarmed\n",
+		    qbg_chgr.ppid, QBG_CHGR_WDOG_PET, wdog[3]);
+		return;
+	}
+	if ((wdog[0] & 0x03u) != 0) {
+		(void)qbg_chgr_wdt_pet_twice(wdog[3]);
+	}
+	if (!qbg_chgr_wdt.armed || qbg_chgr_wdt.mode < 2u || chgr_state != QBG_CHGR_DISABLE || !supply_present) {
+		return;
+	}
+
+	uint64_t now = mach_absolute_time(), cool_ticks = 0;
+	nanoseconds_to_absolutetime((uint64_t)QBG_WDT_RECOVERY_COOL_S * NSEC_PER_SEC, &cool_ticks);
+	if (qbg_chgr_wdt.last_recovery_at != 0 && now >= qbg_chgr_wdt.last_recovery_at &&
+	    (now - qbg_chgr_wdt.last_recovery_at) < cool_ticks) {
+		return;
+	}
+	uint8_t en = 0, st_after = 0;
+	if (spmi_read(&qbg_chgr, QBG_CHGR_ENABLE_CMD, &en, 1) != NULL || (en & 0x01u) == 0) {
+		return;
+	}
+	/* QcomChargerDxeLA 0x13740..0x13770: WDOG bite recovery toggles CHARGING_ENABLE_CMD (0x2646) 0 -> 1. */
+	qbg_chgr_wdt.last_recovery_at = now;
+	const char *p0 = qbg_spmi_write_byte(qbg_chgr_wdt.write_ch, QBG_CHGR_ENABLE_CMD, (uint8_t)(en & ~0x01u));
+	if (p0 != NULL) {
+		printf("qbg: wdt: bite recovery disable %#x+%02x failed (%s)\n", qbg_chgr.ppid, QBG_CHGR_ENABLE_CMD, p0);
+		return;
+	}
+	delay_for_interval(20, NSEC_PER_MSEC);
+	const char *p1 = qbg_spmi_write_byte(qbg_chgr_wdt.write_ch, QBG_CHGR_ENABLE_CMD, (uint8_t)(en | 0x01u));
+	if (p1 != NULL) {
+		printf("qbg: wdt: bite recovery re-enable %#x+%02x failed (%s)\n", qbg_chgr.ppid, QBG_CHGR_ENABLE_CMD, p1);
+		return;
+	}
+	(void)qbg_chgr_wdt_pet_twice(0);
+	delay_for_interval(20, NSEC_PER_MSEC);
+	(void)spmi_read(&qbg_chgr, QBG_CHGR_STATUS_1, &st_after, 1);
+	qbg_chgr_wdt.recoveries++;
+	printf("qbg: wdt: bite recovery #%u toggled %#x+%02x (0->1); status_1 now 0x%02x (state %u)\n",
+	    qbg_chgr_wdt.recoveries, qbg_chgr.ppid, QBG_CHGR_ENABLE_CMD, st_after, st_after & 7u);
+}
+
+static bool
+qbg_chgr_usbin_present(uint8_t chgr_status)
+{
+	uint8_t usb_rt = 0;
+
+	if ((chgr_status & QBG_CHGR_VALID_INPUT) == 0) {
+		return false;
+	}
+	if (qbg_chgr_blocks[4].found && qbg_chgr_blocks[4].ppid == QBG_CHGR_USB_PPID &&
+	    spmi_read(&qbg_chgr_blocks[4], QBG_CHGR_USB_RT_STS, &usb_rt, 1) == NULL) {
+		return (usb_rt & 0x01u) != 0;
+	}
+	return false;
+}
 
 static void
 qbg_chgr_dump(int32_t state)
@@ -116,6 +377,45 @@ qbg_chgr_dump(int32_t state)
 				snprintf(line + 3 * i, sizeof(line) - 3 * i, " %02x", w[i]);
 			}
 			printf("qbg: charger %d: %#x+40:%s\n", state, p->ppid, line);
+		}
+		/*
+		 * +18..+1f and +60..+67 (reads only): cover PM8550B 0x728 watchdog enable/int (0x2819) and pet (0x2860).
+		 */
+		uint8_t x18[8], x60[8];
+		bool ok18 = spmi_read(p, 0x18, x18, 8) == NULL;
+		bool ok60 = spmi_read(p, 0x60, x60, 8) == NULL;
+		if (ok18 || ok60) {
+			printf("qbg: charger %d: %#x", state, p->ppid);
+			if (ok18) {
+				printf("+18: %02x %02x %02x %02x %02x %02x %02x %02x",
+				    x18[0], x18[1], x18[2], x18[3], x18[4], x18[5], x18[6], x18[7]);
+			}
+			if (ok60) {
+				printf("%s+60: %02x %02x %02x %02x %02x %02x %02x %02x", ok18 ? "  " : "",
+				    x60[0], x60[1], x60[2], x60[3], x60[4], x60[5], x60[6], x60[7]);
+			}
+			printf("\n");
+		}
+		/*
+		 * +90..+9f (reads only): PmicDxe SCPQ CHGR (0x726) WDOG_CFG (+94), WDOG_TIME (+95), WDOG_PET (+97)
+		 * and MISC (0x72c) extended registers (+99/+9a).
+		 */
+		if (p->ppid == QBG_CHGR_PPID || p->ppid == 0x72cu) {
+			uint8_t x90[8], x98[8];
+			bool ok90 = spmi_read(p, 0x90, x90, 8) == NULL;
+			bool ok98 = spmi_read(p, 0x98, x98, 8) == NULL;
+			if (ok90 || ok98) {
+				printf("qbg: charger %d: %#x", state, p->ppid);
+				if (ok90) {
+					printf("+90: %02x %02x %02x %02x %02x %02x %02x %02x",
+					    x90[0], x90[1], x90[2], x90[3], x90[4], x90[5], x90[6], x90[7]);
+				}
+				if (ok98) {
+					printf("%s+98: %02x %02x %02x %02x %02x %02x %02x %02x", ok90 ? "  " : "",
+					    x98[0], x98[1], x98[2], x98[3], x98[4], x98[5], x98[6], x98[7]);
+				}
+				printf("\n");
+			}
 		}
 	}
 }
@@ -156,14 +456,76 @@ qbg_battery_thread(__unused void *parameter, __unused wait_result_t result)
 {
 	struct annibale_battery_state state;
 	uint8_t block[0x50];
-	unsigned samples = 0, failed = 0;
+	unsigned samples = 0, failed = 0, bm_logs = 0;
 	int32_t smooth = -1, shown = -1;        /* hundredths of a percent */
 	int32_t chgr_last = -2;
 	unsigned chgr_logged = 0;
+	uint32_t battmgr_mode = 0, battmgr_tempcap = 0;
+	int32_t battmgr_curr_sign = -1;
+	bool using_battmgr = false;
+
+	(void)PE_parse_boot_argn("waffle_battmgr", &battmgr_mode, sizeof(battmgr_mode));
+	(void)PE_parse_boot_argn("waffle_battmgr_curr_sign", &battmgr_curr_sign, sizeof(battmgr_curr_sign));
+	(void)PE_parse_boot_argn("waffle_battmgr_tempcap", &battmgr_tempcap, sizeof(battmgr_tempcap));
+	if (battmgr_curr_sign != 1) {
+		battmgr_curr_sign = -1;
+	}
 
 	for (;; delay_for_interval(QBG_PERIOD_S, NSEC_PER_SEC)) {
-		const char *problem = NULL;
+		int32_t chgr = -1;
+		uint8_t chgr_status = 0;
+		bool usbin_hw = false;
 
+		if (qbg_chgr.found && spmi_read(&qbg_chgr, QBG_CHGR_STATUS_1, &chgr_status, 1) == NULL) {
+			chgr = chgr_status & 7;
+			usbin_hw = qbg_chgr_usbin_present(chgr_status);
+		}
+		qbg_chgr_wdt_tick(chgr, usbin_hw);
+		if (qbg_chgr.found && spmi_read(&qbg_chgr, QBG_CHGR_STATUS_1, &chgr_status, 1) == NULL) {
+			chgr = chgr_status & 7;
+			usbin_hw = qbg_chgr_usbin_present(chgr_status);
+			if (chgr != chgr_last || chgr_logged < 2) {
+				chgr_logged++;
+				printf("qbg: charger state %d (status 0x%02x, usbin %u), %s\n", chgr, chgr_status,
+				    usbin_hw ? 1u : 0u, (chgr != QBG_CHGR_DISABLE || usbin_hw) ? "a supply on the port" : "no supply");
+				if (chgr_logged <= 6) {
+					qbg_chgr_dump(chgr);
+				}
+				chgr_last = chgr;
+			}
+		}
+
+		if (battmgr_mode != 0u) {
+			struct annibale_battery_state bm_state;
+			int32_t raw_temp = 0;
+
+			(void)annibale_waffle_battmgr_poll(false);
+			if (annibale_waffle_battmgr_build_state(chgr, battmgr_curr_sign, battmgr_tempcap,
+			    &bm_state, &raw_temp)) {
+				smooth = bm_state.percent_hundredths;
+				shown = bm_state.percent_hundredths;
+				annibale_battery_report(&bm_state);
+				if (!using_battmgr || (bm_logs % 6u) == 0u) {
+					int32_t tmag = raw_temp < 0 ? -raw_temp : raw_temp;
+					printf("qbg: battmgr%s: %d.%02d%%, %d mV, %d mA, %s%d.%02d C, ext=%d st=%d usb=%d (%d mV, %d mA)\n",
+					    !using_battmgr ? " (active)" : "",
+					    bm_state.percent_hundredths / 100, bm_state.percent_hundredths % 100,
+					    bm_state.voltage_uv / 1000, bm_state.current_ua / 1000,
+					    raw_temp < 0 ? "-" : "", tmag / 100, tmag % 100,
+					    bm_state.external, bm_state.status, bm_state.usb_type,
+					    bm_state.usb_voltage_uv / 1000, bm_state.usb_current_ua / 1000);
+				}
+				using_battmgr = true;
+				bm_logs++;
+				continue;
+			}
+			if (using_battmgr) {
+				using_battmgr = false;
+				printf("qbg: battmgr: telemetry stale/invalid, falling back to QBG\n");
+			}
+		}
+
+		const char *problem = NULL;
 		for (unsigned r = 0; r < sizeof(block) && problem == NULL; r += 8) {
 			problem = spmi_read(&qbg_main, (uint8_t)(0x80 + r), &block[r], 8);
 		}
@@ -192,23 +554,10 @@ qbg_battery_thread(__unused void *parameter, __unused wait_result_t result)
 			continue;
 		}
 		bool charging = discharge_ua < -20000;          /* taking more than 20 mA: something supplies it */
-		bool external = charging;
-		int32_t chgr = -1;
-		uint8_t chgr_status = 0;
-
-		if (qbg_chgr.found && spmi_read(&qbg_chgr, QBG_CHGR_STATUS_1, &chgr_status, 1) == NULL) {
-			chgr = chgr_status & 7;
-			external = chgr != QBG_CHGR_DISABLE || charging;
+		bool external = charging || usbin_hw;
+		if (chgr >= 0) {
+			external = chgr != QBG_CHGR_DISABLE || external;
 			charging = (chgr >= 1 && chgr <= 4) || charging;
-			if (chgr != chgr_last || chgr_logged < 2) {
-				chgr_logged++;
-				printf("qbg: charger state %d (status %#04x), %s\n", chgr, chgr_status,
-				    external ? "a supply on the port" : "no supply");
-				if (chgr_logged <= 6) {
-					qbg_chgr_dump(chgr);
-				}
-				chgr_last = chgr;
-			}
 		}
 
 		smooth = smooth < 0 ? qbg_percent_hundredths(ocv_mv) : (7 * smooth + qbg_percent_hundredths(ocv_mv)) / 8;
@@ -279,6 +628,12 @@ qbg_battery_start(uint32_t channels)
 		printf("qbg: %#x is type %#x subtype %#x, not the charger: its state is not read\n", qbg_chgr.ppid, id[0], id[1]);
 		qbg_chgr.found = false;
 	}
+	if (qbg_chgr_blocks[4].found &&
+	    (spmi_read(&qbg_chgr_blocks[4], REG_TYPE, id, 2) != NULL ||
+	     id[0] != QBG_CHGR_TYPE || id[1] != QBG_CHGR_USB_SUBTYPE)) {
+		qbg_chgr_blocks[4].found = false;
+	}
+	qbg_chgr_wdt_init();
 	printf("qbg: battery: reading the QBG every %u s%s\n", QBG_PERIOD_S,
 	    qbg_chgr.found ? ", and the charger's state" : "");
 	if (kernel_thread_start(qbg_battery_thread, NULL, &thread) == KERN_SUCCESS) {

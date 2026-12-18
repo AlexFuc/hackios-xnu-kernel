@@ -587,7 +587,7 @@ buttons_thread(void *parameter, __unused wait_result_t result)
 			printf("buttons: more than half of %llu reads have failed: giving up\n", bus.reads);
 			break;
 		}
-		delay_for_interval(POLL_MS, NSEC_PER_MSEC);
+		delay_for_interval(annibale_display_is_off() ? 50u : POLL_MS, NSEC_PER_MSEC);
 	}
 out:
 	if (steps < 5) {

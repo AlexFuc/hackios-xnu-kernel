@@ -79,6 +79,8 @@ extern void annibale_audio_amp_status(const char *when);
 #define OP_GRAPH_OPEN           0x01001000u
 #define OP_GRAPH_PREPARE        0x01001001u
 #define OP_GRAPH_START          0x01001002u
+#define OP_GRAPH_STOP           0x01001003u
+#define OP_GRAPH_FLUSH          0x01001005u
 #define OP_SET_CFG              0x01001006u
 #define OP_MEM_MAP              0x0100100cu
 #define OP_MEM_MAP_DONE         0x02001001u
@@ -117,11 +119,13 @@ void annibale_audio_reach_init(void);
 #define IN_FLIGHT               3u              /* kept full while the amplifiers are on: the DSP never runs dry */
 #define RING_FRAMES             32768u          /* 32768 frames (~0.68 s) */
 #define RING_MASK               (RING_FRAMES - 1u)
-#define PRIME_FRAMES            1920u           /* 40 ms in the ring before a stream starts (or starts again) */
+#define PRIME_FRAMES            2880u           /* 60 ms (IN_FLIGHT periods) in the ring before a stream starts */
 #define FADE_IN_FRAMES          96u             /* 2 ms */
-#define RESTART_MS              25u
+#define RESTART_MS              80u
 #define FADE_OUT_FRAMES         240u            /* 5 ms */
 #define QUIET_PERIODS           (15u * RATE / PERIOD_FRAMES) /* 15 s silence threshold to avoid frequent amp power cycles */
+#define STALL_TIMEOUT_MS        500u            /* recover SG_PLAY/SG_SPEAKER if OP_WRITE_DONE stalls */
+#define MAX_STALL_RECOVERIES    4u
 
 static vm_offset_t smmu_vbase;
 static uint64_t buffer_pa;
@@ -135,6 +139,11 @@ static volatile uint32_t reach_done_count;
 static volatile uint32_t in_flight_mask;
 static volatile bool reach_write_failed;
 static volatile bool reach_stream_active;
+static volatile bool reach_recovering;
+#if defined(KERNEL)
+static volatile uint32_t reach_recovery_count;
+static uint32_t reach_extra_db = 3u;            /* extra digital attenuation under iOS volume (boot-arg reach_extra_db=) */
+#endif
 static uint32_t reach_sync_mode;
 
 static int16_t *ring_storage;
@@ -324,8 +333,9 @@ gpr_param_begin(struct gpr_pkt *p, uint32_t iid, uint32_t id)
 static void
 gpr_param_end(struct gpr_pkt *p, uint32_t at)
 {
+	uint32_t payload_size = p->len >= at + 16u ? p->len - at - 16u : 0u;
+	gpr_set32(p, at + 8, payload_size);
 	gpr_pad_to(p, at + ((p->len - at + 7u) & ~7u));
-	gpr_set32(p, at + 8, p->len - at - 16);
 }
 
 struct reach_module {
@@ -407,43 +417,51 @@ bool
 annibale_audio_reach_send_cmd(const void *raw_pkt, uint32_t raw_len, const char *descr,
     uint32_t *rsp_opcode, uint32_t *rsp_words, uint32_t max_words)
 {
-	if (reach_buffer == NULL || raw_pkt == NULL || raw_len < 24 || raw_len > sizeof(struct gpr_pkt)) {
+	const uint32_t max_oob_len = 40u + (BUFFER_BYTES - CMD_OFFSET);
+	if (reach_buffer == NULL || raw_pkt == NULL || raw_len < 24u || raw_len > max_oob_len) {
 		return false;
 	}
+	const uint8_t *raw = (const uint8_t *)raw_pkt;
 	struct gpr_pkt p;
-	memcpy(p.buf, raw_pkt, raw_len);
-	p.len = raw_len;
 
 	lck_mtx_lock(cmd_oob_lock);
-	if (p.len > 512) {
-		uint32_t payload_len = p.len - 40;
-		if (map_handle != 0 && payload_len <= BUFFER_BYTES - CMD_OFFSET) {
-			for (uint32_t i = 0; i < payload_len; i++) {
-				reach_buffer[CMD_OFFSET + i] = p.buf[40 + i];
-			}
-			__builtin_arm_dsb(0xf);
-			uint64_t at_addr = dsp_address + CMD_OFFSET;
-			uint32_t hdr[4] = {
-				(uint32_t)at_addr,
-				(uint32_t)(at_addr >> 32),
-				map_handle,
-				payload_len
-			};
-			memcpy(p.buf + 24, hdr, sizeof(hdr));
-			p.len = 40;
-			gpr_finish(&p);
+	if (raw_len > 512u) {
+		uint32_t payload_len = raw_len >= 40u ? raw_len - 40u : 0u;
+		if (raw_len < 40u || map_handle == 0 || payload_len > BUFFER_BYTES - CMD_OFFSET) {
+			lck_mtx_unlock(cmd_oob_lock);
+			return false;
 		}
-	} else if (p.len <= BUFFER_BYTES - CMD_OFFSET) {
-		for (uint32_t i = 0; i < p.len; i++) {
-			reach_buffer[CMD_OFFSET + i] = p.buf[i];
+		for (uint32_t i = 0; i < payload_len; i++) {
+			reach_buffer[CMD_OFFSET + i] = raw[40u + i];
 		}
 		__builtin_arm_dsb(0xf);
+		uint64_t at_addr = dsp_address + CMD_OFFSET;
+		uint32_t hdr[4] = {
+			(uint32_t)at_addr,
+			(uint32_t)(at_addr >> 32),
+			map_handle,
+			payload_len
+		};
+		memcpy(p.buf, raw, 24u);
+		memcpy(p.buf + 24u, hdr, sizeof(hdr));
+		p.len = 40u;
+		gpr_finish(&p);
+	} else {
+		memcpy(p.buf, raw, raw_len);
+		p.len = raw_len;
+		if (p.len <= BUFFER_BYTES - CMD_OFFSET) {
+			for (uint32_t i = 0; i < p.len; i++) {
+				reach_buffer[CMD_OFFSET + i] = p.buf[i];
+			}
+			__builtin_arm_dsb(0xf);
+		}
 	}
 
 	uint32_t request_opcode = 0;
 	memcpy(&request_opcode, p.buf + 20, sizeof(request_opcode));
-	/* AudioReach control requests use a five-second deadline in upstream Linux. */
-	uint32_t wait_ms = request_opcode == APM_CMD_GET_SPF_STATE ? 5000u : 250u;
+	/* AudioReach control requests use a five-second deadline in upstream Linux; give STOP/FLUSH 1 s. */
+	uint32_t wait_ms = (request_opcode == APM_CMD_GET_SPF_STATE || raw_len > 512u) ? 5000u :
+	    (request_opcode == OP_GRAPH_STOP || request_opcode == OP_GRAPH_FLUSH) ? 1000u : 250u;
 	uint32_t rop = 0;
 	uint32_t rwords[16] = { 0 };
 	bool ok = annibale_adsp_gpr_send(p.buf, p.len, wait_ms, &rop, rwords, 16);
@@ -809,17 +827,32 @@ reach_gpr_event(uint32_t src_port, uint32_t dst_port, uint32_t opcode,
 	if (src_port != IID_PLAY_SHMEM || dst_port != OUR_PORT || opcode != OP_WRITE_DONE) {
 		return false;
 	}
+	bool recovering = __atomic_load_n(&reach_recovering, __ATOMIC_ACQUIRE);
 	if (payload == NULL || len < 32) {
-		__atomic_store_n(&reach_write_failed, true, __ATOMIC_RELEASE);
+		if (!recovering) {
+			__atomic_store_n(&reach_write_failed, true, __ATOMIC_RELEASE);
+		}
 		thread_wakeup((event_t)__DEVOLATILE(void *, &in_flight_mask));
 		return true;
 	}
 	uint32_t words[8];
 	memcpy(words, payload, sizeof(words));
 	uint64_t done_addr = ((uint64_t)words[1] << 32) | words[0];
-	if (words[2] != map_handle || words[3] != 0 || words[7] != 0 ||
-	    done_addr < dsp_address || done_addr >= dsp_address + (uint64_t)SLOTS * PERIOD_BYTES ||
-	    ((done_addr - dsp_address) % PERIOD_BYTES) != 0) {
+	bool addr_ok = (words[2] == map_handle &&
+	    done_addr >= dsp_address && done_addr < dsp_address + (uint64_t)SLOTS * PERIOD_BYTES &&
+	    ((done_addr - dsp_address) % PERIOD_BYTES) == 0);
+	if (!addr_ok || words[3] != 0 || words[7] != 0) {
+		if (recovering) {
+			/* STOP/FLUSH returns queued buffers with non-zero flush status; clear slots cleanly. */
+			if (addr_ok) {
+				uint32_t slot = (uint32_t)((done_addr - dsp_address) / PERIOD_BYTES);
+				lck_spin_lock(audio_spin_lock);
+				in_flight_mask &= ~(1u << slot);
+				lck_spin_unlock(audio_spin_lock);
+			}
+			thread_wakeup((event_t)__DEVOLATILE(void *, &in_flight_mask));
+			return true;
+		}
 		__atomic_store_n(&reach_write_failed, true, __ATOMIC_RELEASE);
 		thread_wakeup((event_t)__DEVOLATILE(void *, &in_flight_mask));
 		return true;
@@ -973,6 +1006,49 @@ fill_period_slot(uint32_t slot, bool muted)
 	return has_audio;
 }
 
+#if defined(KERNEL)
+/*
+ * Recover a stalled AudioReach playback pipeline (e.g. missed OP_WRITE_DONE after GLINK/ADSP hiccup):
+ * power down the amplifiers, STOP/FLUSH SG_PLAY and STOP SG_SPEAKER so the DSP releases queued slots,
+ * reset in-flight and stream-fade state cleanly, then PREPARE/START both subgraphs.
+ */
+static bool
+recover_audioreach_playback(void)
+{
+	__atomic_store_n(&reach_recovering, true, __ATOMIC_RELEASE);
+	(void)annibale_audio_amp_power(false);
+
+	if (!gpr_graph_cmd(OP_GRAPH_STOP, SG_PLAY, "STOP SG_PLAY (recover)")) {
+		__atomic_store_n(&reach_recovering, false, __ATOMIC_RELEASE);
+		return false;
+	}
+	(void)gpr_graph_cmd(OP_GRAPH_FLUSH, SG_PLAY, "FLUSH SG_PLAY (recover)");
+	(void)gpr_graph_cmd(OP_GRAPH_STOP, SG_SPEAKER, "STOP SG_SPEAKER (recover)");
+
+	/* DSP has stopped SG_PLAY and released queued buffers; reclaim slots and reset stream fade state. */
+	lck_spin_lock(audio_spin_lock);
+	in_flight_mask = 0;
+	stream.playing = false;
+	stream.fading = false;
+	stream.faded_in = 0;
+	stream.waiting = 0;
+	stream.joint = false;
+	for (unsigned c = 0; c < CHANNELS; c++) {
+		stream.last[c] = 0;
+	}
+	lck_spin_unlock(audio_spin_lock);
+
+	bool restarted =
+	    gpr_graph_cmd(OP_GRAPH_PREPARE, SG_SPEAKER, "PREPARE SG_SPEAKER (recover)") &&
+	    gpr_graph_cmd(OP_GRAPH_START, SG_SPEAKER, "START SG_SPEAKER (recover)") &&
+	    gpr_graph_cmd(OP_GRAPH_PREPARE, SG_PLAY, "PREPARE SG_PLAY (recover)") &&
+	    gpr_graph_cmd(OP_GRAPH_START, SG_PLAY, "START SG_PLAY (recover)");
+
+	__atomic_store_n(&reach_recovering, false, __ATOMIC_RELEASE);
+	return restarted;
+}
+#endif
+
 /* Feeder background thread with async GPR pipelining (IN_FLIGHT periods), paced by ADSP I2S1 clock */
 static void
 reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
@@ -987,6 +1063,12 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 	bool vol_muted = false;
 	bool graphs_built_on_hw = false;
 	bool report_drain = false;
+#if defined(KERNEL)
+	uint32_t last_done = 0;
+	bool stall_armed = false;
+	uint64_t stall_since_ns = 0;
+	uint32_t consecutive_recoveries = 0;
+#endif
 
 	say("feeder thread running, waiting for LPASS ADSP GPR channel...\n");
 	/*
@@ -1023,9 +1105,12 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 			last_vol_gen = cur_gen;
 			vol_below = cur_below;
 			vol_muted = cur_muted;
-			/* 3 dB under what iOS sets: on 12-08, after the boost was gone, iOS's 50% (23 dB down)
-			 * was still heard as a little loud */
+			/* Default 3 dB under what iOS sets (override with reach_extra_db=N for A/B headroom tests). */
+#if defined(KERNEL)
+			annibale_guard_attenuation(vol_muted ? ANNIBALE_GUARD_SILENT : vol_below + reach_extra_db * 8u);
+#else
 			annibale_guard_attenuation(vol_muted ? ANNIBALE_GUARD_SILENT : vol_below + 3 * 8);
+#endif
 			annibale_audio_amp_set_volume(vol_below, vol_muted);
 			if (vol_gen_said++ < 8) {
 				say("volume %u/8 dB down, muted %u; stream gaps so far %u\n", vol_below, vol_muted, stream.gaps);
@@ -1034,13 +1119,71 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 
 		uint32_t backlog = 0, inflight = 0, sent = 0, done = 0;
 		bool slot_busy = false;
+#if defined(KERNEL)
+		uint32_t mask = 0;
+#endif
 		lck_spin_lock(audio_spin_lock);
 		backlog = ring_head - ring_tail;
+#if defined(KERNEL)
+		mask = in_flight_mask;
+		inflight = (uint32_t)__builtin_popcount(mask);
+		slot_busy = (mask & (1u << (next % SLOTS))) != 0;
+#else
 		inflight = (uint32_t)__builtin_popcount(in_flight_mask);
 		slot_busy = (in_flight_mask & (1u << (next % SLOTS))) != 0;
+#endif
 		sent = reach_sent_count;
 		done = reach_done_count;
 		lck_spin_unlock(audio_spin_lock);
+
+#if defined(KERNEL)
+		if (done != last_done) {
+			last_done = done;
+			stall_armed = false;
+			consecutive_recoveries = 0;
+		} else if (inflight == 0) {
+			stall_armed = false;
+		} else {
+			uint64_t now_ticks = 0, now_ns = 0;
+			clock_get_uptime(&now_ticks);
+			absolutetime_to_nanoseconds(now_ticks, &now_ns);
+			if (!stall_armed) {
+				stall_armed = true;
+				stall_since_ns = now_ns;
+			} else if (now_ns - stall_since_ns >= (uint64_t)STALL_TIMEOUT_MS * NSEC_PER_MSEC) {
+				if (consecutive_recoveries >= MAX_STALL_RECOVERIES) {
+					__atomic_store_n(&reach_write_failed, true, __ATOMIC_RELEASE);
+					__atomic_store_n(&reach_stream_active, false, __ATOMIC_RELAXED);
+					(void)annibale_audio_amp_power(false);
+					say("PCM stall persisted after %u recoveries (mask %#x sent %u done %u); playback stopped\n",
+					    MAX_STALL_RECOVERIES, mask, sent, done);
+					thread_terminate(current_thread());
+					return;
+				}
+				say("audioreach: OP_WRITE_DONE stalled >= %u ms (inflight %u mask %#x sent %u done %u); recovering (%u/%u)\n",
+				    STALL_TIMEOUT_MS, inflight, mask, sent, done,
+				    consecutive_recoveries + 1u, MAX_STALL_RECOVERIES);
+				if (!recover_audioreach_playback()) {
+					__atomic_store_n(&reach_write_failed, true, __ATOMIC_RELEASE);
+					__atomic_store_n(&reach_stream_active, false, __ATOMIC_RELAXED);
+					(void)annibale_audio_amp_power(false);
+					say("PCM stall recovery failed; playback stopped\n");
+					thread_terminate(current_thread());
+					return;
+				}
+				consecutive_recoveries++;
+				uint32_t total = __atomic_add_fetch(&reach_recovery_count, 1u, __ATOMIC_RELAXED);
+				say("audioreach: playback graph recovered (total recoveries %u)\n", total);
+				amp_powered = false;
+				quiet_count = QUIET_PERIODS;
+				post_start_silence = 0;
+				amp_retry_cooldown = 0;
+				next = 0;
+				stall_armed = false;
+				continue;
+			}
+		}
+#endif
 
 		bool active = (backlog > 0) || (inflight > 0) || (amp_powered && quiet_count < QUIET_PERIODS);
 		__atomic_store_n(&reach_stream_active, active, __ATOMIC_RELAXED);
@@ -1352,6 +1495,15 @@ annibale_audio_reach_init(void)
 
 	/* 7. Register GPR completion handler and Annibale Audio sink */
 	(void)PE_parse_boot_argn("reach_sync", &reach_sync_mode, sizeof(reach_sync_mode));
+#if defined(KERNEL)
+	{
+		uint32_t extra_db = 3u;
+		if (PE_parse_boot_argn("reach_extra_db", &extra_db, sizeof(extra_db))) {
+			reach_extra_db = extra_db <= 36u ? extra_db : 36u;
+			say("audioreach: reach_extra_db=%u dB extra headroom\n", reach_extra_db);
+		}
+	}
+#endif
 	annibale_adsp_set_gpr_event(reach_gpr_event);
 	annibale_audio_set_sink("annibale-reach", reach_audio_sink);
 

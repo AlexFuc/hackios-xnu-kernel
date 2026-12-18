@@ -526,7 +526,9 @@ IOSurfaceRootUserClient::lockCommon(uint32_t sid, uint32_t options, user_addr_t 
 		IOLockUnlock(gSurfaceLock);
 		if (waitSurface != NULL) {
 			uint64_t t0 = mach_absolute_time();
-			bool drawnOk = MiniIOSurfaceDrawn(waitSurface, 250);
+			/* Match adreno8 CONTEXT_WAIT_NS (2 s) so a transient GPU burst cannot let a CPU
+			 * IOSurfaceLock caller read stale or half-rendered pixels after 250 ms. */
+			bool drawnOk = MiniIOSurfaceDrawn(waitSurface, 2000);
 			uint64_t waitNs = 0, ageNs = 0;
 			absolutetime_to_nanoseconds(mach_absolute_time() - t0, &waitNs);
 			if (waitDrawnAt != 0 && t0 >= waitDrawnAt) {

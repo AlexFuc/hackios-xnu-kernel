@@ -106,6 +106,47 @@ static vm_offset_t arb_core, arb_cnfg, arb_obsrvr;
 #define BATTMGR_TYPE_NOTIFY     2u
 #define BATTMGR_OP_BAT_INFO     0x0001u         /* also MCA_READ when size == 276 */
 #define BATTMGR_OP_CHG_CTRL     0x0002u         /* also MCA_WRITE when size == 276 */
+/* Standard Qualcomm PMIC GLink battmgr protocol (OnePlus 12 waffle SM8650). */
+#define BATTMGR_OP_SUBSCRIBE    0x0004u         /* 28B type=2 notify subscribe request */
+#define BATTMGR_OP_NOTIFY       0x0007u         /* 16B type=2 unsolicited notification */
+#define BATTMGR_OP_BATT_GET     0x0030u         /* 24B type=1 battery property GET */
+#define BATTMGR_OP_USB_GET      0x0032u         /* 24B type=1 USB property GET */
+#define BATTMGR_BATT_STATUS     0u              /* POWER_SUPPLY_STATUS_* (1..4) */
+#define BATTMGR_BATT_PRESENT    2u
+#define BATTMGR_BATT_CAPACITY   4u              /* hundredths of % (0..10000) */
+#define BATTMGR_BATT_VOLT_NOW   7u              /* uV */
+#define BATTMGR_BATT_CURR_NOW   9u              /* uA (>0 discharging on waffle) */
+#define BATTMGR_BATT_TEMP       12u             /* hundredths of deg C */
+#define BATTMGR_BATT_CHG_CNTR   14u             /* uAh */
+#define BATTMGR_BATT_CYCLES     15u
+#define BATTMGR_BATT_DESIGN     16u             /* uAh */
+#define BATTMGR_BATT_FULL       17u             /* uAh */
+#define BATTMGR_USB_ONLINE      0u
+#define BATTMGR_USB_VOLT_NOW    1u              /* uV */
+#define BATTMGR_USB_CURR_NOW    3u              /* uA */
+#define BATTMGR_USB_TYPE        6u
+#define BATTMGR_USB_REAL_TYPE   11u
+#define BATTMGR_W_STATUS        0u
+#define BATTMGR_W_PRESENT       1u
+#define BATTMGR_W_CAPACITY      2u
+#define BATTMGR_W_VOLT          3u
+#define BATTMGR_W_CURR          4u
+#define BATTMGR_W_TEMP          5u
+#define BATTMGR_W_CHG_CNTR      6u
+#define BATTMGR_W_CYCLES        7u
+#define BATTMGR_W_DESIGN        8u
+#define BATTMGR_W_FULL          9u
+#define BATTMGR_W_BATT_COUNT    10u
+#define BATTMGR_W_USB_ONLINE    0u
+#define BATTMGR_W_USB_VOLT      1u
+#define BATTMGR_W_USB_CURR      2u
+#define BATTMGR_W_USB_TYPE      3u
+#define BATTMGR_W_USB_REAL_TYPE 4u
+#define BATTMGR_W_USB_COUNT     5u
+#define BATTMGR_W_STALE_NS      (45ULL * NSEC_PER_SEC)
+#define BATTMGR_W_POLL_NS       (4ULL * NSEC_PER_SEC)
+#define BATTMGR_W_RX_QUIET_NS   (2ULL * NSEC_PER_SEC)
+#define BATTMGR_W_DESIGN_UAH    5400000         /* OnePlus 12 5400 mAh nominal */
 
 #define MCA_PROP_CHG_STATUS     0x2001u         /* 4B: the charger's state, enum chgr_state */
 #define MCA_PROP_CHG_TYPE       0x2002u
@@ -195,6 +236,15 @@ static struct {
 	uint32_t notices;       /* notifications since boot, and the last one's opcode, notification and value */
 	uint32_t notice_op, notice_id;
 	int32_t  notice_value;
+	bool     waffle_subscribed;
+	uint32_t waffle_poll_round;
+	uint64_t waffle_last_rx_at;
+	uint64_t waffle_last_poll_at;
+	uint64_t waffle_notify_at;
+	int32_t  waffle_batt_val[BATTMGR_W_BATT_COUNT];
+	uint64_t waffle_batt_at[BATTMGR_W_BATT_COUNT];
+	int32_t  waffle_usb_val[BATTMGR_W_USB_COUNT];
+	uint64_t waffle_usb_at[BATTMGR_W_USB_COUNT];
 } pmic_glink_state;
 
 static LCK_GRP_DECLARE(pmic_glink_lck_grp, "pmic-glink");
@@ -416,6 +466,15 @@ annibale_pmic_glink_set_tx(int (*tx_fn)(const void *data, uint32_t len))
 	pmic_glink_state.tx_fn = tx_fn;
 	pmic_glink_state.applied_set = false;
 	bzero(pmic_glink_state.mca, sizeof(pmic_glink_state.mca));
+	pmic_glink_state.waffle_subscribed = false;
+	pmic_glink_state.waffle_poll_round = 0;
+	pmic_glink_state.waffle_last_rx_at = 0;
+	pmic_glink_state.waffle_last_poll_at = 0;
+	pmic_glink_state.waffle_notify_at = 0;
+	bzero(pmic_glink_state.waffle_batt_val, sizeof(pmic_glink_state.waffle_batt_val));
+	bzero(pmic_glink_state.waffle_batt_at, sizeof(pmic_glink_state.waffle_batt_at));
+	bzero(pmic_glink_state.waffle_usb_val, sizeof(pmic_glink_state.waffle_usb_val));
+	bzero(pmic_glink_state.waffle_usb_at, sizeof(pmic_glink_state.waffle_usb_at));
 	lck_mtx_unlock(&pmic_glink_lock);
 }
 
@@ -445,7 +504,57 @@ annibale_pmic_glink_rx(const void *data, uint32_t len)
 		pmic_glink_state.notice_id = header[3];
 		pmic_glink_state.notice_value = len >= 20 ? (int32_t)header[4] : 0;
 		pmic_glink_state.notified = true;
+		pmic_glink_state.waffle_notify_at = now;
 		thread_wakeup((event_t)&pmic_glink_state.notified);
+	}
+	/*
+	 * Standard Qualcomm PMIC GLink battmgr replies (OnePlus 12 waffle):
+	 *   - subscribe ack: 16B { owner=0x800a, type=1, op=0x04, result }
+	 *   - property get:  24B { owner=0x800a, type=1, op=0x30|0x32, prop, value, result }
+	 */
+	if (header[1] == BATTMGR_TYPE_REQ && header[2] == BATTMGR_OP_SUBSCRIBE && header[3] == 0) {
+		pmic_glink_state.waffle_subscribed = true;
+		pmic_glink_state.waffle_last_rx_at = now;
+	}
+	if (len >= 24 && header[1] == BATTMGR_TYPE_REQ && header[5] == 0 &&
+	    (header[2] == BATTMGR_OP_BATT_GET || header[2] == BATTMGR_OP_USB_GET)) {
+		uint32_t prop = header[3];
+		int32_t val = (int32_t)header[4];
+		pmic_glink_state.waffle_last_rx_at = now;
+		if (header[2] == BATTMGR_OP_BATT_GET) {
+			unsigned idx = BATTMGR_W_BATT_COUNT;
+			switch (prop) {
+			case BATTMGR_BATT_STATUS:   idx = BATTMGR_W_STATUS; break;
+			case BATTMGR_BATT_PRESENT:  idx = BATTMGR_W_PRESENT; break;
+			case BATTMGR_BATT_CAPACITY: idx = BATTMGR_W_CAPACITY; break;
+			case BATTMGR_BATT_VOLT_NOW: idx = BATTMGR_W_VOLT; break;
+			case BATTMGR_BATT_CURR_NOW: idx = BATTMGR_W_CURR; break;
+			case BATTMGR_BATT_TEMP:     idx = BATTMGR_W_TEMP; break;
+			case BATTMGR_BATT_CHG_CNTR: idx = BATTMGR_W_CHG_CNTR; break;
+			case BATTMGR_BATT_CYCLES:   idx = BATTMGR_W_CYCLES; break;
+			case BATTMGR_BATT_DESIGN:   idx = BATTMGR_W_DESIGN; break;
+			case BATTMGR_BATT_FULL:     idx = BATTMGR_W_FULL; break;
+			default: break;
+			}
+			if (idx < BATTMGR_W_BATT_COUNT) {
+				pmic_glink_state.waffle_batt_val[idx] = val;
+				pmic_glink_state.waffle_batt_at[idx] = now;
+			}
+		} else {
+			unsigned idx = BATTMGR_W_USB_COUNT;
+			switch (prop) {
+			case BATTMGR_USB_ONLINE:    idx = BATTMGR_W_USB_ONLINE; break;
+			case BATTMGR_USB_VOLT_NOW:  idx = BATTMGR_W_USB_VOLT; break;
+			case BATTMGR_USB_CURR_NOW:  idx = BATTMGR_W_USB_CURR; break;
+			case BATTMGR_USB_TYPE:      idx = BATTMGR_W_USB_TYPE; break;
+			case BATTMGR_USB_REAL_TYPE: idx = BATTMGR_W_USB_REAL_TYPE; break;
+			default: break;
+			}
+			if (idx < BATTMGR_W_USB_COUNT) {
+				pmic_glink_state.waffle_usb_val[idx] = val;
+				pmic_glink_state.waffle_usb_at[idx] = now;
+			}
+		}
 	}
 	/*
 	 * Xiaomi MCA 280-byte response: owner, type, opcode(1=read,2=write), property, result, seq, value
@@ -774,6 +883,277 @@ pmic_glink_poll_and_control(const struct charge_limits *limits)
 	for (unsigned i = battery_trace ? MCA_KEPT : queries; i-- > 0;) {
 		pmic_glink_mca_send(BATTMGR_OP_BAT_INFO, mca_kept[i], 0);
 	}
+}
+
+/* ---- OnePlus 12 (waffle) standard Qualcomm PMIC GLink battmgr poller & telemetry builder ---------- */
+
+static LCK_MTX_DECLARE(waffle_battmgr_tx_lock, &pmic_glink_lck_grp);
+
+static inline bool
+waffle_battmgr_fresh(uint64_t at, uint64_t now, uint64_t window)
+{
+	return at != 0 && now >= at && (now - at) <= window;
+}
+
+static int32_t
+waffle_battmgr_map_usb_type(int32_t raw_type, bool external, int32_t usb_voltage_uv)
+{
+	if (!external) {
+		return 0;
+	}
+	switch (raw_type) {
+	case 1: return 1;               /* SDP */
+	case 2: case 4:                 /* DCP, ACA */
+	case 0x80: case 0x81: case 0x82: /* HVDCP / QC2 / QC3 / QC3.5 */
+		return 2;
+	case 3: return 3;               /* CDP */
+	case 5: return 5;               /* USB Type-C */
+	case 6: case 7: case 8:         /* PD, PD_DRP, PD_PPS */
+		return 6;
+	default:
+		return usb_voltage_uv >= 8000000 ? 6 : 1;
+	}
+}
+
+bool annibale_waffle_battmgr_poll(bool force);
+bool annibale_waffle_battmgr_build_state(int32_t chgr_hw_state, int32_t curr_sign, uint32_t temp_cap_c,
+    struct annibale_battery_state *out, int32_t *raw_temp_hundredths_out);
+
+/*
+ * Issue read-only standard Qualcomm battmgr GET queries (0x30 battery, 0x32 USB) through the active
+ * PMIC_RTR_ADSP_APPS GLINK transport. Safe to call even while annibale_adsp.c's 30 s probe is enabled:
+ * skips a burst whenever fresh RX arrived within BATTMGR_W_RX_QUIET_NS (unless forced or notified).
+ */
+bool
+annibale_waffle_battmgr_poll(bool force)
+{
+	static const uint32_t core_queries[][2] = {
+		{ BATTMGR_OP_BATT_GET, BATTMGR_BATT_STATUS },
+		{ BATTMGR_OP_BATT_GET, BATTMGR_BATT_CAPACITY },
+		{ BATTMGR_OP_BATT_GET, BATTMGR_BATT_VOLT_NOW },
+		{ BATTMGR_OP_BATT_GET, BATTMGR_BATT_CURR_NOW },
+		{ BATTMGR_OP_BATT_GET, BATTMGR_BATT_TEMP },
+		{ BATTMGR_OP_USB_GET,  BATTMGR_USB_ONLINE },
+		{ BATTMGR_OP_USB_GET,  BATTMGR_USB_VOLT_NOW },
+		{ BATTMGR_OP_USB_GET,  BATTMGR_USB_CURR_NOW },
+		{ BATTMGR_OP_USB_GET,  BATTMGR_USB_REAL_TYPE },
+	};
+	static const uint32_t slow_queries[][2] = {
+		{ BATTMGR_OP_BATT_GET, BATTMGR_BATT_PRESENT },
+		{ BATTMGR_OP_BATT_GET, BATTMGR_BATT_CHG_CNTR },
+		{ BATTMGR_OP_BATT_GET, BATTMGR_BATT_CYCLES },
+		{ BATTMGR_OP_BATT_GET, BATTMGR_BATT_DESIGN },
+		{ BATTMGR_OP_BATT_GET, BATTMGR_BATT_FULL },
+		{ BATTMGR_OP_USB_GET,  BATTMGR_USB_TYPE },
+	};
+	int (*tx_fn)(const void *data, uint32_t len) = NULL;
+	bool subscribed = false;
+	uint32_t round = 0;
+	uint64_t last_rx = 0, last_poll = 0, notify_at = 0;
+	uint64_t now = mach_absolute_time(), quiet_ticks = 0, poll_ticks = 0;
+
+	nanoseconds_to_absolutetime(BATTMGR_W_RX_QUIET_NS, &quiet_ticks);
+	nanoseconds_to_absolutetime(BATTMGR_W_POLL_NS, &poll_ticks);
+
+	lck_mtx_lock(&waffle_battmgr_tx_lock);
+	lck_mtx_lock(&pmic_glink_lock);
+	tx_fn = pmic_glink_state.tx_fn;
+	subscribed = pmic_glink_state.waffle_subscribed;
+	round = pmic_glink_state.waffle_poll_round;
+	last_rx = pmic_glink_state.waffle_last_rx_at;
+	last_poll = pmic_glink_state.waffle_last_poll_at;
+	notify_at = pmic_glink_state.waffle_notify_at;
+	lck_mtx_unlock(&pmic_glink_lock);
+
+	if (tx_fn == NULL) {
+		lck_mtx_unlock(&waffle_battmgr_tx_lock);
+		return false;
+	}
+	bool notified_since = notify_at != 0 && notify_at > last_poll;
+	if (!force && !notified_since) {
+		if (waffle_battmgr_fresh(last_rx, now, quiet_ticks) ||
+		    waffle_battmgr_fresh(last_poll, now, poll_ticks)) {
+			lck_mtx_unlock(&waffle_battmgr_tx_lock);
+			return true;
+		}
+	}
+
+	if (!subscribed) {
+		const uint32_t sub[7] = { BATTMGR_OWNER, BATTMGR_TYPE_NOTIFY, BATTMGR_OP_SUBSCRIBE, 0, 0, 0, 0 };
+		if (tx_fn(sub, sizeof(sub)) == 0) {
+			lck_mtx_lock(&pmic_glink_lock);
+			pmic_glink_state.waffle_subscribed = true;
+			lck_mtx_unlock(&pmic_glink_lock);
+		}
+	}
+
+	bool ok = true;
+	for (unsigned i = 0; i < sizeof(core_queries) / sizeof(core_queries[0]); i++) {
+		const uint32_t msg[6] = {
+			BATTMGR_OWNER, BATTMGR_TYPE_REQ, core_queries[i][0], 0, core_queries[i][1], 0
+		};
+		if (tx_fn(msg, sizeof(msg)) != 0) {
+			ok = false;
+			break;
+		}
+	}
+	if (ok && (round == 0 || (round % 12u) == 0)) {
+		for (unsigned i = 0; i < sizeof(slow_queries) / sizeof(slow_queries[0]); i++) {
+			const uint32_t msg[6] = {
+				BATTMGR_OWNER, BATTMGR_TYPE_REQ, slow_queries[i][0], 0, slow_queries[i][1], 0
+			};
+			if (tx_fn(msg, sizeof(msg)) != 0) {
+				break;
+			}
+		}
+	}
+
+	lck_mtx_lock(&pmic_glink_lock);
+	pmic_glink_state.waffle_last_poll_at = mach_absolute_time();
+	if (ok) {
+		pmic_glink_state.waffle_poll_round++;
+	}
+	lck_mtx_unlock(&pmic_glink_lock);
+	lck_mtx_unlock(&waffle_battmgr_tx_lock);
+	return ok;
+}
+
+/*
+ * Build a validated annibale_battery_state from recent waffle battmgr ADSP telemetry.
+ * Returns false when mandatory battery fields are missing, expired (>45 s), or out of bounds,
+ * signalling the caller to fall back cleanly to PM8550B QBG readings.
+ */
+bool
+annibale_waffle_battmgr_build_state(int32_t chgr_hw_state, int32_t curr_sign, uint32_t temp_cap_c,
+    struct annibale_battery_state *out, int32_t *raw_temp_hundredths_out)
+{
+	int32_t bval[BATTMGR_W_BATT_COUNT], uval[BATTMGR_W_USB_COUNT];
+	uint64_t bat[BATTMGR_W_BATT_COUNT], uat[BATTMGR_W_USB_COUNT];
+	uint64_t now = mach_absolute_time(), stale_ticks = 0;
+
+	if (out == NULL) {
+		return false;
+	}
+	nanoseconds_to_absolutetime(BATTMGR_W_STALE_NS, &stale_ticks);
+
+	lck_mtx_lock(&pmic_glink_lock);
+	memcpy(bval, pmic_glink_state.waffle_batt_val, sizeof(bval));
+	memcpy(bat, pmic_glink_state.waffle_batt_at, sizeof(bat));
+	memcpy(uval, pmic_glink_state.waffle_usb_val, sizeof(uval));
+	memcpy(uat, pmic_glink_state.waffle_usb_at, sizeof(uat));
+	lck_mtx_unlock(&pmic_glink_lock);
+
+	/* Mandatory core fields must all be fresh and physically plausible. */
+	if (!waffle_battmgr_fresh(bat[BATTMGR_W_CAPACITY], now, stale_ticks) ||
+	    !waffle_battmgr_fresh(bat[BATTMGR_W_VOLT], now, stale_ticks) ||
+	    !waffle_battmgr_fresh(bat[BATTMGR_W_CURR], now, stale_ticks) ||
+	    !waffle_battmgr_fresh(bat[BATTMGR_W_TEMP], now, stale_ticks)) {
+		return false;
+	}
+	int32_t cap = bval[BATTMGR_W_CAPACITY];
+	int32_t volt_uv = bval[BATTMGR_W_VOLT];
+	int32_t raw_curr_ua = bval[BATTMGR_W_CURR];
+	int32_t temp_c100 = bval[BATTMGR_W_TEMP];
+	if (cap < 0 || cap > 10000 ||
+	    volt_uv < 2500000 || volt_uv > 4700000 ||
+	    raw_curr_ua < -20000000 || raw_curr_ua > 20000000 ||
+	    temp_c100 < -4000 || temp_c100 > 12500) {
+		return false;
+	}
+
+	int32_t current_ua = (curr_sign < 0) ? -raw_curr_ua : raw_curr_ua;
+	int32_t pub_temp = temp_c100;
+	if (raw_temp_hundredths_out != NULL) {
+		*raw_temp_hundredths_out = temp_c100;
+	}
+	if (temp_cap_c != 0 && temp_cap_c <= 125u && pub_temp > (int32_t)temp_cap_c * 100) {
+		pub_temp = (int32_t)temp_cap_c * 100;
+	}
+
+	bool present = true;
+	if (waffle_battmgr_fresh(bat[BATTMGR_W_PRESENT], now, stale_ticks)) {
+		present = bval[BATTMGR_W_PRESENT] != 0;
+	}
+
+	bool usb_online_ok = waffle_battmgr_fresh(uat[BATTMGR_W_USB_ONLINE], now, stale_ticks);
+	bool usb_volt_ok = waffle_battmgr_fresh(uat[BATTMGR_W_USB_VOLT], now, stale_ticks);
+	bool usb_curr_ok = waffle_battmgr_fresh(uat[BATTMGR_W_USB_CURR], now, stale_ticks);
+	bool usb_type_ok = waffle_battmgr_fresh(uat[BATTMGR_W_USB_TYPE], now, stale_ticks);
+	bool usb_real_ok = waffle_battmgr_fresh(uat[BATTMGR_W_USB_REAL_TYPE], now, stale_ticks);
+
+	int32_t usb_volt_uv = (usb_volt_ok && uval[BATTMGR_W_USB_VOLT] >= 0 && uval[BATTMGR_W_USB_VOLT] <= 25000000) ?
+	    uval[BATTMGR_W_USB_VOLT] : 0;
+	int32_t usb_curr_ua = (usb_curr_ok && uval[BATTMGR_W_USB_CURR] >= 0 && uval[BATTMGR_W_USB_CURR] <= 15000000) ?
+	    uval[BATTMGR_W_USB_CURR] : 0;
+	int32_t raw_usb_type = (usb_real_ok && uval[BATTMGR_W_USB_REAL_TYPE] != 0) ? uval[BATTMGR_W_USB_REAL_TYPE] :
+	    (usb_type_ok ? uval[BATTMGR_W_USB_TYPE] : 0);
+
+	bool hw_charging = chgr_hw_state >= CHGR_TRICKLE && chgr_hw_state <= CHGR_TAPER;
+	bool external;
+	if (usb_online_ok) {
+		/* Immediate unplug guard: VBUS < 3.8 V with no active protocol overrides latched online=1. */
+		external = (uval[BATTMGR_W_USB_ONLINE] != 0) &&
+		    !(usb_volt_ok && usb_volt_uv < 3800000 && raw_usb_type == 0);
+	} else if (usb_volt_ok && usb_volt_uv > VBUS_PRESENT_UV) {
+		external = true;
+	} else {
+		external = (chgr_hw_state >= CHGR_INHIBIT && chgr_hw_state < CHGR_DISABLE) || current_ua >= 20000;
+	}
+
+	int32_t status = 2; /* POWER_SUPPLY_STATUS_DISCHARGING */
+	int32_t dsp_status = waffle_battmgr_fresh(bat[BATTMGR_W_STATUS], now, stale_ticks) ? bval[BATTMGR_W_STATUS] : 0;
+	if (!external) {
+		status = 2;
+		usb_volt_uv = 0;
+		usb_curr_ua = 0;
+	} else if (dsp_status == 1 || dsp_status == 4) {
+		status = dsp_status;
+	} else if (hw_charging || current_ua >= 20000) {
+		status = 1;
+	} else if (cap >= 10000) {
+		status = 4;
+	} else {
+		status = 3; /* POWER_SUPPLY_STATUS_NOT_CHARGING */
+	}
+
+	int32_t design_uah = BATTMGR_W_DESIGN_UAH;
+	if (waffle_battmgr_fresh(bat[BATTMGR_W_DESIGN], now, stale_ticks) &&
+	    bval[BATTMGR_W_DESIGN] >= 1000000 && bval[BATTMGR_W_DESIGN] <= 15000000) {
+		design_uah = bval[BATTMGR_W_DESIGN];
+	}
+	int32_t full_uah = design_uah;
+	if (waffle_battmgr_fresh(bat[BATTMGR_W_FULL], now, stale_ticks) &&
+	    bval[BATTMGR_W_FULL] >= 1000000 && bval[BATTMGR_W_FULL] <= 15000000) {
+		full_uah = bval[BATTMGR_W_FULL];
+	}
+	int32_t charge_uah = (int32_t)(((int64_t)full_uah * (int64_t)cap) / 10000LL);
+	if (waffle_battmgr_fresh(bat[BATTMGR_W_CHG_CNTR], now, stale_ticks) &&
+	    bval[BATTMGR_W_CHG_CNTR] >= 0 && bval[BATTMGR_W_CHG_CNTR] <= 15000000) {
+		charge_uah = bval[BATTMGR_W_CHG_CNTR];
+	}
+	int32_t cycles = 0;
+	if (waffle_battmgr_fresh(bat[BATTMGR_W_CYCLES], now, stale_ticks) &&
+	    bval[BATTMGR_W_CYCLES] > 0 && bval[BATTMGR_W_CYCLES] <= 10000) {
+		cycles = bval[BATTMGR_W_CYCLES];
+	}
+
+	memset(out, 0, sizeof(*out));
+	out->size = sizeof(*out);
+	out->percent_hundredths = cap;
+	out->voltage_uv = volt_uv;
+	out->current_ua = current_ua;
+	out->temperature_hundredths = pub_temp;
+	out->present = present ? 1 : 0;
+	out->external = external ? 1 : 0;
+	out->status = status;
+	out->charge_uah = charge_uah;
+	out->full_uah = full_uah;
+	out->design_uah = design_uah;
+	out->cycles = cycles;
+	out->usb_type = waffle_battmgr_map_usb_type(raw_usb_type, external, usb_volt_uv);
+	out->usb_voltage_uv = usb_volt_uv;
+	out->usb_current_ua = usb_curr_ua;
+	return true;
 }
 
 /* Fallback SPMI slave 2 qbg@4c00 read if BQ27Z561 I2C sample fails. */

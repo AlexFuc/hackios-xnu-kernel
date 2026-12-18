@@ -1,35 +1,7 @@
 /*
- * Darwin-on-annibale: Apple80211, answered in the kernel.
- *
- * iOS's Wi-Fi side -- wifid, and through it Settings and the status bar -- talks to a Wi-Fi
- * driver in requests that were once ioctls and are, where the driver offers no user client,
- * ioctls still: SIOCGA80211 and SIOCSA80211 on any socket, with a struct apple80211req that
- * names the interface, a request type, a value, and a buffer in the caller's memory
- * (IO80211.framework: Apple80211Get/Set and their kin all end there). XNU hands an interface
- * ioctl it does not know to the interface, so they arrive in bsd/dev/annibale_net.c, which
- * passes them here when its link is a radio.
- *
- * What is asked is answered from the station boundary (sys/annibale_sta.h): the radio's power,
- * its channels, a scan and what it heard, the network joined. What happens there by itself is
- * told to iOS the way a driver tells it: kernel events of class 6 (IEEE 802.11), subclass 1,
- * whose code is Apple80211's own event number and whose data begins with the interface's name
- * in 16 bytes (IO80211.framework reads them from a PF_SYSTEM socket and compares the name).
- *
- * Every request is still written to the log -- who asks, get or set, the type, the value, the
- * length -- because which of them wifid needs is found that way. Never what a request carries:
- * a network's name or its key may be in there.
- *
- * The request types and the layouts are Apple's. The old ones are as the headers of its open
- * IO80211 sources once described them (apple80211_ioctl.h, apple80211_var.h); where iOS 16.5
- * differs the layout was read out of IO80211.framework of 16.5, which fills and reads the same
- * structures on the other side (Apple80211GetWithIOCTL, _getScanData, _addScanResultToList,
- * _performAssociation, _dispatchAsyncAssocEvent, _dispatchLinkChangedEvent).
- *
- * A join: ASSOCIATE (20) carries the network's name, perhaps its access point, and the
- * passphrase as typed (the framework does not make the key of it), and is answered at once;
- * when the station has joined or failed, event 9 says so, and ASSOCIATE_RESULT (21) gives the
- * outcome as one of Apple80211's result numbers, which the framework turns into its errors:
- * 1 success, 21 "invalid PMK" (a wrong passphrase), 9 a timeout, 2 anything else.
+ * Darwin-on-annibale: Apple80211 (SIOCGA80211/SIOCSA80211) answered in the kernel via sys/annibale_sta.h.
+ * Events are posted on PF_SYSTEM (class 6 IEEE 802.11, subclass 1) with the 16-byte interface name prefix.
+ * Request layouts follow Apple IO80211 (iOS 16.5/26). Never log SSIDs or keys.
  */
 #include <kern/clock.h>
 #include <kern/kalloc.h>
@@ -73,15 +45,18 @@ type_name(int32_t type)
 		{ 30, "COUNTERMEASURES" }, { 32, "RATE_SET" }, { 42, "STATION_LIST" }, { 43, "DRIVER_VERSION" },
 		{ 44, "HARDWARE_VERSION" }, { 46, "RSN_IE" }, { 47, "BACKGROUND_SCAN" }, { 48, "AP_IE_LIST" }, { 49, "STATS" },
 		{ 50, "ASSOCIATION_STATUS" }, { 51, "COUNTRY_CODE" }, { 54, "RADIO_INFO" }, { 57, "MCS" }, { 66, "MCS_INDEX_SET" },
-		{ 79, "STA_STATS" }, { 80, "ROAM_THRESH" }, { 85, "IE" }, { 86, "SCAN_REQ_MULTIPLE" }, { 87, "BTCOEX_MODE" },
-		{ 90, "SCANCACHE_CLEAR" }, { 94, "VIRTUAL_IF_CREATE" }, { 95, "VIRTUAL_IF_DELETE" },
-		{ 96, "VIRTUAL_IF_ROLE" }, { 97, "VIRTUAL_IF_PARENT" }, { 103, "CURRENT_NETWORK" },
-		{ 106, "RSSI_BOUNDS" }, { 107, "ROAM" }, { 115, "POWER_DEBUG_INFO" },
-		{ 117, "AWDL_SYNC_ENABLED" }, { 120, "AWDL_PEER_SERVICE_REQUEST" },
-		{ 207, "CHANNELS_INFO" }, { 254, "HW_SUPPORTED_CHANNELS" },
-		{ 389, "USERSPACE_P2P_OPTIONS" }, { 415, "POST_PRESENCE_DONE" }, { 423, "COUNTRY_BAND_SUPPORT" },
-		{ 450, "GATEWAY_ADDRESS" }, { 482, "INTERFACE_SETTING" },
-		{ 564, "EVENT_FILTER" }, { 566, "HAS_BATTERY" },
+		{ 70, "WOW_ENABLED" }, { 79, "STA_STATS" }, { 80, "ROAM_THRESH" }, { 85, "IE" }, { 86, "SCAN_REQ_MULTIPLE" },
+		{ 87, "BTCOEX_MODE" }, { 90, "SCANCACHE_CLEAR" }, { 94, "VIRTUAL_IF_CREATE" }, { 95, "VIRTUAL_IF_DELETE" },
+		{ 96, "VIRTUAL_IF_ROLE" }, { 97, "VIRTUAL_IF_PARENT" }, { 103, "CURRENT_NETWORK" }, { 106, "RSSI_BOUNDS" },
+		{ 107, "ROAM" }, { 115, "POWER_DEBUG_INFO" }, { 117, "AWDL_SYNC_ENABLED" }, { 120, "AWDL_PEER_SERVICE_REQUEST" },
+		{ 207, "CHANNELS_INFO" }, { 254, "HW_SUPPORTED_CHANNELS" }, { 353, "NSS" }, { 365, "DISPLAY_STATE" },
+		{ 383, "SET_PROPERTY" }, { 387, "COLOCATED_NETWORK_SCOPE_ID" }, { 389, "USERSPACE_P2P_OPTIONS" },
+		{ 415, "POST_PRESENCE_DONE" }, { 423, "COUNTRY_BAND_SUPPORT" }, { 450, "GATEWAY_ADDRESS" },
+		{ 470, "DHCP_RENEWAL_DATA" }, { 471, "MOVING_NETWORK" }, { 473, "MIMO_CONFIG" }, { 481, "HEARTBEAT" },
+		{ 482, "INTERFACE_SETTING" }, { 483, "EXTERNAL_POWER_STATE" }, { 485, "APP_STATE" }, { 511, "TRIGGER_DISCONNECT" },
+		{ 512, "INFRA_ENUMERATED" }, { 531, "ROAM_PARAMS" }, { 552, "DEVICE_TYPE_IN_DHCP_ALLOW" },
+		{ 560, "PROTOCOL_CLEANUP_COMPLETE" }, { 563, "CONNECTION_ID" }, { 564, "EVENT_FILTER" }, { 566, "HAS_BATTERY" },
+		{ 571, "DEVICE_ORIENTATION" }, { 572, "ACCESSORY_STATE" }, { 582, "REAL_TIME_3PARTY_APP" },
 	};
 
 	for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
@@ -273,11 +248,15 @@ static struct {
 	user_addr_t data;
 	unsigned next;
 } result_readers[16];
+#define NOISE_FLOOR             (-95)
 static uint32_t join_result = 0xffff;           /* of the last join asked for: 0xffff while it runs, then Apple80211's number */
 static uint64_t join_requested_usec;
 static bool join_requested;
 static uint8_t event_filter[32];
 static bool event_filter_set;
+static uint32_t conn_id;                        /* monotonic non-zero L2 connection epoch for GET 563 (CONNECTION_ID) */
+static bool conn_active;
+static uint8_t conn_bssid[6], conn_ssid[32], conn_ssid_len;
 
 /* ---- channels ---------------------------------------------------------------------------------------- */
 
@@ -317,6 +296,69 @@ give(const struct apple80211req *request, const void *data, size_t length)
 	       request->req_len);
 }
 
+/* Scalar getter: sets req_val; 4B buffer gets uint32_t, >=8B buffer gets {version=1, value} (iOS 26 STATE). */
+static int
+answer_value(struct apple80211req *request, uint32_t value)
+{
+	const uint32_t words[2] = { 1, value };
+
+	request->req_val = (int32_t)value;
+	if (request->req_len == 0 || request->req_data == USER_ADDR_NULL) {
+		return 0;
+	}
+	return request->req_len < sizeof(words) ? give(request, &value, sizeof(value)) : give(request, words, sizeof(words));
+}
+
+static uint32_t
+connection_id_sync(const struct annibale_sta_state *state)
+{
+	uint32_t cid = 0;
+
+	lck_mtx_lock(&apple80211_lock);
+	if (state->phase != ANNIBALE_STA_JOINED) {
+		conn_active = false;
+	} else {
+		uint8_t slen = MIN(state->bss.ssid_length, (uint8_t)sizeof(conn_ssid));
+		if (!conn_active || memcmp(conn_bssid, state->bss.bssid, 6) != 0 ||
+		    conn_ssid_len != slen || memcmp(conn_ssid, state->bss.ssid, slen) != 0) {
+			conn_id = conn_id + 1u != 0u ? conn_id + 1u : 1u;
+			memcpy(conn_bssid, state->bss.bssid, 6);
+			memcpy(conn_ssid, state->bss.ssid, slen);
+			conn_ssid_len = slen;
+			conn_active = true;
+		}
+		cid = conn_id;
+	}
+	lck_mtx_unlock(&apple80211_lock);
+	return cid;
+}
+
+static void
+connection_id_reset(void)
+{
+	lck_mtx_lock(&apple80211_lock);
+	conn_active = false;
+	lck_mtx_unlock(&apple80211_lock);
+}
+
+static bool
+decode_hex_pmk(const uint8_t *hex, uint8_t out[32])
+{
+	for (unsigned i = 0; i < 32; i++) {
+		uint8_t b = 0;
+		for (unsigned n = 0; n < 2; n++) {
+			uint8_t c = hex[2 * i + n], v;
+			if (c >= '0' && c <= '9') v = (uint8_t)(c - '0');
+			else if (c >= 'a' && c <= 'f') v = (uint8_t)(c - 'a' + 10);
+			else if (c >= 'A' && c <= 'F') v = (uint8_t)(c - 'A' + 10);
+			else return false;
+			b = (uint8_t)((b << 4) | v);
+		}
+		out[i] = b;
+	}
+	return true;
+}
+
 static int16_t
 signal_to_noise(int16_t rssi, int16_t noise)
 {
@@ -344,10 +386,11 @@ give_network(const struct apple80211req *request, const struct annibale_sta_bss 
 	bzero(result, sizeof(*result));
 	result->version = 1;
 	channel_fill(&result->channel, bss->frequency, 0);
-	result->noise_known = bss->noise != 0;
-	result->noise = bss->noise;
+	int16_t noise = bss->noise != 0 ? bss->noise : NOISE_FLOOR;
+	result->noise_known = 1;
+	result->noise = noise;
 	result->rssi = bss->rssi != 0 ? bss->rssi : -55;
-	result->snr = signal_to_noise(bss->rssi, bss->noise);
+	result->snr = signal_to_noise(result->rssi, noise);
 	result->beacon_interval = bss->beacon_interval;
 	result->capability = bss->capability;
 	memcpy(result->bssid, bss->bssid, sizeof(result->bssid));
@@ -392,33 +435,20 @@ get(struct apple80211req *request)
 
 	switch (request->req_type) {
 	case 5:                                 /* POWERSAVE */
-		request->req_val = annibale_sta_is_powersave() ? 1 : 0;
-		return 0;
+		return answer_value(request, annibale_sta_is_powersave() ? 1u : 0u);
 	case 106: {                             /* RSSI_BOUNDS */
-		struct {
-			uint32_t version;
-			int32_t rssi_min, rssi_max, rssi_threshold;
-		} answer = { .version = 1, .rssi_min = -100, .rssi_max = 0, .rssi_threshold = -80 };
-
+		struct { uint32_t version; int32_t rssi_min, rssi_max, rssi_threshold; }
+		    answer = { .version = 1, .rssi_min = -100, .rssi_max = 0, .rssi_threshold = -80 };
 		return give(request, &answer, sizeof(answer));
 	}
 	case 43:
-	case 44: {                              /* the driver's and the hardware's name: the text alone, in 256 bytes */
+	case 44: {                              /* driver and hardware name (256 bytes) */
 		static const char name[256] = "annibale: ath12k for the WCN7850";
-
 		return give(request, name, sizeof(name));
 	}
-	case 12: {
-		/*
-		 * What the card can do, a bit each (apple80211_var.h: APPLE80211_CAP_*): the 21 bytes are the
-		 * bits alone, from the first (the framework hands in a buffer that begins after the old
-		 * header's version word). AES, AES-CCM, power management, short slot and preamble, WPA2, WME,
-		 * short guard interval at 20 MHz. Read wrong, the framework sees no WPA2 and builds no join
-		 * for a WPA2 network ("Unable to join").
-		 */
-		uint8_t bits[21] = { 0 };         /* 23G90 accepts indices 0..167, including AWDL at 32 */
+	case 12: {                              /* CARD_CAPABILITIES: 21 bytes (indices 0..167, AWDL at 32) */
+		uint8_t bits[21] = { 0 };
 		static const uint8_t has[] = { 2, 3, 6, 9, 10, 14, 17, 19 };
-
 		for (unsigned i = 0; i < sizeof(has); i++) {
 			bits[has[i] / 8] |= (uint8_t)(1u << (has[i] % 8));
 		}
@@ -427,53 +457,36 @@ get(struct apple80211req *request)
 		}
 		return give(request, bits, sizeof(bits));
 	}
-	case 19: {                              /* the radio's power: one radio. Until the driver is up it counts as on: it */
-		struct {                        /* is being brought up, and iOS asks this once, early */
-			uint32_t version, radios, state[4];
-		} answer = { .version = 1, .radios = 1, .state = { !annibale_sta_present() || annibale_sta_powered() } };
-
+	case 19: {                              /* POWER: one radio, counted on while bringing up */
+		struct { uint32_t version, radios, state[4]; }
+		    answer = { .version = 1, .radios = 1, .state = { !annibale_sta_present() || annibale_sta_powered() } };
 		return give(request, &answer, sizeof(answer));
 	}
 	case 14: {                              /* PHY_MODE: 802.11a/b/g/n/ac/ax */
-		struct {
-			uint32_t version, supported, active;
-		} answer = { .version = 1, .supported = 0x1fcu, .active = 0x80u };
-
+		struct { uint32_t version, supported, active; }
+		    answer = { .version = 1, .supported = 0x1fcu, .active = 0x80u };
 		request->req_val = 0x80;
 		return give(request, &answer, sizeof(answer));
 	}
-	case 15:                                /* the mode: a station (APPLE80211_M_STA) */
-		request->req_val = 1;
-		return 0;
+	case 15:                                /* OP_MODE: APPLE80211_M_STA */
+	case 55:                                /* GUARD_INTERVAL */
+		return answer_value(request, 1u);
 	case 51: {                              /* COUNTRY_CODE */
 		static const char cc[4] = ANNIBALE_STA_COUNTRY;
-
 		return give(request, cc, sizeof(cc));
 	}
-	case 55:                                /* GUARD_INTERVAL */
-		request->req_val = 1;
-		return 0;
-	case 57: {                              /* MCS: an association's, none without one (PROBE A7) */
-		struct annibale_sta_state *joined = kalloc_data(sizeof(*joined), Z_WAITOK | Z_ZERO);
-		int answer = ENOMEM;
-
-		if (joined != NULL) {
-			annibale_sta_state(joined);
-			answer = joined->phase == ANNIBALE_STA_JOINED ? 0 : ENXIO;
-			kfree_data(joined, sizeof(*joined));
+	case 70: case 87: case 96: case 423: case 552:
+		/* WOW_ENABLED, BTCOEX_MODE, primary VIRTUAL_IF_ROLE (0), COUNTRY_BAND_SUPPORT, DEVICE_TYPE_IN_DHCP_ALLOW */
+		return answer_value(request, 0u);
+	case 115: {                             /* POWER_DEBUG_INFO (2152 B in 23G90) */
+		uint8_t *pinfo = kalloc_data(2152, Z_WAITOK | Z_ZERO);
+		if (pinfo == NULL) {
+			return ENOMEM;
 		}
-		if (answer == 0)
-			request->req_val = 7;
-		return answer;
-	}
-	case 87:                                /* BTCOEX_MODE */
-		request->req_val = 0;
-		return 0;
-	case 353: {                             /* 802.11ax/be state */
-		uint8_t zero[16] = { 0 };
-
-		request->req_val = 0;
-		return give(request, zero, sizeof(zero));
+		*(uint32_t *)pinfo = 1;
+		error = give(request, pinfo, 2152);
+		kfree_data(pinfo, 2152);
+		return error;
 	}
 	case 27:
 	case 254: {                             /* the channels the radio may tune to */
@@ -515,11 +528,13 @@ get(struct apple80211req *request)
 		kfree_data(answer, sizeof(*answer));
 		return error;
 	}
-	case 21:                                /* how the last join went (0xffff: not over yet) */
+	case 21: {                              /* ASSOCIATE_RESULT (0xffff: not over yet) */
+		uint32_t res;
 		lck_mtx_lock(&apple80211_lock);
-		request->req_val = (int32_t)join_result;
+		res = join_result;
 		lck_mtx_unlock(&apple80211_lock);
-		return 0;
+		return answer_value(request, res);
+	}
 	case 11: {                              /* what the last scan heard, one access point a request; EIO: that was all */
 		struct annibale_sta_bss *bss = kalloc_data(sizeof(*bss), Z_WAITOK);
 		unsigned index = 0, r;
@@ -565,20 +580,40 @@ get(struct apple80211req *request)
 	}
 	annibale_sta_state(state);
 	switch (request->req_type) {
-	case 13:                                /* the state: APPLE80211_S_INIT 0, _SCAN 1, _AUTH 2, _ASSOC 3, _RUN 4 */
-		request->req_val = state->phase == ANNIBALE_STA_JOINED ? 4 : state->phase == ANNIBALE_STA_JOINING ? 2 :
-		    state->phase == ANNIBALE_STA_SCANNING ? 1 : 0;
+	case 13: {                              /* STATE: INIT 0, SCAN 1, AUTH 2, ASSOC 3, RUN 4 (iOS 26 8B {1, val}) */
+		uint32_t st = state->phase == ANNIBALE_STA_JOINED ? 4u : state->phase == ANNIBALE_STA_JOINING ? 2u :
+		    state->phase == ANNIBALE_STA_SCANNING ? 1u : 0u;
+		error = answer_value(request, st);
 		if (state->phase == ANNIBALE_STA_JOINED) {
 			post_lqm(state->bss.rssi);
 		}
 		break;
+	}
 	case 8:                                 /* RATE (Mbit/s) */
-		if (state->phase != ANNIBALE_STA_JOINED || !state->tx_mbps) {
+		error = state->phase != ANNIBALE_STA_JOINED || !state->tx_mbps ? ENXIO : answer_value(request, state->tx_mbps);
+		break;
+	case 57:                                /* MCS */
+		error = state->phase != ANNIBALE_STA_JOINED ? ENXIO : answer_value(request, 7u);
+		break;
+	case 563:                               /* CONNECTION_ID (4-byte configd L2 epoch; 0 when down) */
+		error = answer_value(request, connection_id_sync(state));
+		break;
+	case 353: {                             /* NSS: negotiated spatial streams (1..N) */
+		if (state->phase != ANNIBALE_STA_JOINED) {
 			error = ENXIO;
 		} else {
-			request->req_val = (int32_t)state->tx_mbps;
+			uint32_t nss = state->rx_nss != 0 ? state->rx_nss : 1u;
+			struct {
+				uint32_t version, nss;
+			} answer = { .version = 1, .nss = nss };
+
+			request->req_val = (int32_t)nss;
+			if (request->req_len > 0) {
+				error = give(request, &answer, sizeof(answer));
+			}
 		}
 		break;
+	}
 	case 1:                                 /* its name; the length goes back in the request */
 		if (state->phase != ANNIBALE_STA_JOINED) {
 			error = ENXIO;
@@ -589,22 +624,14 @@ get(struct apple80211req *request)
 	case 9:                                 /* its access point's address */
 		error = state->phase != ANNIBALE_STA_JOINED ? ENXIO : give(request, state->bss.bssid, 6);
 		break;
-	case 29: {                              /* DEAUTH: why the last association ended (PROBE A7) */
-		struct {
-			uint32_t version;
-			uint16_t reason;        /* 802.11 reason code; 8, leaving the BSS, when none is joined */
-			uint8_t  address[6];
-		} deauth = { .version = 1, .reason = state->phase == ANNIBALE_STA_JOINED ? 0 : 8 };
-
+	case 29: {                              /* DEAUTH: 802.11 reason (8 = leaving BSS when unjoined) */
+		struct { uint32_t version; uint16_t reason; uint8_t address[6]; }
+		    deauth = { .version = 1, .reason = state->phase == ANNIBALE_STA_JOINED ? 0 : 8 };
 		error = give(request, &deauth, sizeof(deauth));
 		break;
 	}
-	case 4: {                               /* its channel */
-		struct {
-			uint32_t version;
-			struct apple80211_channel channel;
-		} answer = { .version = 1 };
-
+	case 4: {                               /* CHANNEL */
+		struct { uint32_t version; struct apple80211_channel channel; } answer = { .version = 1 };
 		if (state->phase != ANNIBALE_STA_JOINED) {
 			error = ENXIO;
 		} else {
@@ -613,14 +640,11 @@ get(struct apple80211req *request)
 		}
 		break;
 	}
-	case 16: {                              /* how strongly it is heard: dBm, per radio and all together, twice over */
+	case 16: {                              /* RSSI (dBm, per radio and aggregate) */
 		int32_t rssi = state->bss.rssi != 0 ? state->bss.rssi : -55;
-		struct {
-			uint32_t version, radios, unit;
-			int32_t each[4], all, each_ext[4], all_ext;
-		} answer = { .version = 1, .radios = 1, .each = { rssi }, .all = rssi,
-			     .each_ext = { rssi }, .all_ext = rssi };
-
+		struct { uint32_t version, radios, unit; int32_t each[4], all, each_ext[4], all_ext; }
+		    answer = { .version = 1, .radios = 1, .each = { rssi }, .all = rssi,
+			       .each_ext = { rssi }, .all_ext = rssi };
 		if (state->phase != ANNIBALE_STA_JOINED) {
 			error = ENXIO;
 		} else {
@@ -629,17 +653,15 @@ get(struct apple80211req *request)
 		}
 		break;
 	}
-	case 17: {                              /* NOISE (dBm, same layout as RSSI) */
-		struct {
-			uint32_t version, radios, unit;
-			int32_t each[4], all, each_ext[4], all_ext;
-		} answer = { .version = 1, .radios = 1, .each = { state->bss.noise }, .all = state->bss.noise,
-			     .each_ext = { state->bss.noise }, .all_ext = state->bss.noise };
-
-		error = state->phase != ANNIBALE_STA_JOINED || !state->bss.noise ? ENXIO : give(request, &answer, sizeof(answer));
+	case 17: {                              /* NOISE (dBm, falls back to NOISE_FLOOR) */
+		int32_t noise = state->bss.noise != 0 ? state->bss.noise : NOISE_FLOOR;
+		struct { uint32_t version, radios, unit; int32_t each[4], all, each_ext[4], all_ext; }
+		    answer = { .version = 1, .radios = 1, .each = { noise }, .all = noise,
+			       .each_ext = { noise }, .all_ext = noise };
+		error = state->phase != ANNIBALE_STA_JOINED ? ENXIO : give(request, &answer, sizeof(answer));
 		break;
 	}
-	case 103:                               /* all of it, as a scan's result */
+	case 103:                               /* CURRENT_NETWORK */
 		if (state->phase != ANNIBALE_STA_JOINED) {
 			error = ENXIO;
 		} else {
@@ -647,11 +669,9 @@ get(struct apple80211req *request)
 			post_lqm(state->bss.rssi);
 		}
 		break;
-	case 2: {                               /* how it was joined: open system, then WPA2 with a passphrase, or nothing more */
-		struct {
-			uint32_t version, lower, upper, extended;
-		} answer = { .version = 1, .lower = 1, .upper = state->open ? 0 : 8 };
-
+	case 2: {                               /* AUTH_TYPE: open system + WPA2-PSK or none */
+		struct { uint32_t version, lower, upper, extended; }
+		    answer = { .version = 1, .lower = 1, .upper = state->open ? 0 : 8 };
 		error = state->phase != ANNIBALE_STA_JOINED ? ENXIO : give(request, &answer, sizeof(answer));
 		break;
 	}
@@ -715,12 +735,8 @@ set_scan(const struct apple80211req *request, char *said, size_t said_size)
 		lck_mtx_unlock(&apple80211_lock);
 	}
 out:
-	if (asked != NULL) {
-		kfree_data(asked, sizeof(*asked));
-	}
-	if (what != NULL) {
-		kfree_data(what, sizeof(*what));
-	}
+	if (asked != NULL) kfree_data(asked, sizeof(*asked));
+	if (what != NULL) kfree_data(what, sizeof(*what));
 	return error;
 }
 
@@ -729,22 +745,15 @@ static int
 assoc_26(const struct apple80211req *request, struct apple80211_assoc *asked)
 {
 	struct apple80211_assoc_26 *sent = kalloc_data(sizeof(*sent), Z_WAITOK | Z_ZERO);
-	int error;
-
-	if (sent == NULL) {
-		return ENOMEM;
-	}
-	error = copyin(request->req_data, sent, offsetof(struct apple80211_assoc_26, rest));
+	if (sent == NULL) return ENOMEM;
+	int error = copyin(request->req_data, sent, offsetof(struct apple80211_assoc_26, rest));
 	if (error == 0) {
-		asked->version = sent->version;
-		asked->mode = sent->mode;
-		asked->auth_lower = (uint16_t)sent->auth_lower;
-		asked->auth_upper = (uint16_t)sent->auth_upper;
+		asked->version = sent->version; asked->mode = sent->mode;
+		asked->auth_lower = (uint16_t)sent->auth_lower; asked->auth_upper = (uint16_t)sent->auth_upper;
 		asked->ssid_length = sent->ssid_length;
 		memcpy(asked->ssid, sent->ssid, sizeof(asked->ssid));
 		memcpy(asked->bssid, sent->bssid, sizeof(asked->bssid));
-		asked->key_length = sent->key_length;
-		asked->key_cipher = sent->key_cipher;
+		asked->key_length = sent->key_length; asked->key_cipher = sent->key_cipher;
 		memcpy(asked->key, sent->key, sizeof(asked->key));
 	}
 	memset_s(sent, sizeof(*sent), 0, sizeof(*sent));
@@ -788,17 +797,28 @@ set_join(const struct apple80211req *request, char *said, size_t said_size)
 	memcpy(what->ssid, asked->ssid, asked->ssid_length);
 	memcpy(what->bssid, asked->bssid, sizeof(what->bssid));
 	if (asked->key_length == 0) {
+		if ((asked->auth_upper & 0xcd85u) != 0) {
+			printf("apple80211: join refused: 802.1X enterprise (auth_upper %#x) is not built\n", asked->auth_upper);
+			error = ENOTSUP;
+			goto out;
+		}
 		what->security = ANNIBALE_STA_OPEN;
 	} else if (asked->key_cipher == CIPHER_PASSPHRASE && asked->key_length >= 8 && asked->key_length <= 63) {
 		what->security = ANNIBALE_STA_WPA2_PSK;
 		what->passphrase_length = (uint8_t)asked->key_length;
 		memcpy(what->passphrase, asked->key, asked->key_length);
+	} else if (asked->key_cipher == CIPHER_PASSPHRASE && asked->key_length == 64 && decode_hex_pmk(asked->key, what->pmk)) {
+		what->security = ANNIBALE_STA_WPA2_PSK;
 	} else if (asked->key_cipher == CIPHER_PMK && asked->key_length == sizeof(what->pmk)) {
 		what->security = ANNIBALE_STA_WPA2_PSK;
 		memcpy(what->pmk, asked->key, sizeof(what->pmk));
 	} else {
 		error = EINVAL;
 		goto out;
+	}
+	if ((asked->auth_upper & 0x1000u) != 0 && what->security == ANNIBALE_STA_WPA2_PSK) {
+		printf("apple80211: join auth_upper %#x includes SAE; will try WPA2-PSK transition fallback if AP allows\n",
+		    asked->auth_upper);
 	}
 	{
 		clock_sec_t sec = 0;
@@ -809,6 +829,7 @@ set_join(const struct apple80211req *request, char *said, size_t said_size)
 		join_result = 0xffff;
 		join_requested_usec = (uint64_t)sec * 1000000ULL + (uint64_t)usec;
 		join_requested = true;
+		conn_active = false;
 		lck_mtx_unlock(&apple80211_lock);
 	}
 	error = annibale_sta_ask_join(what);
@@ -819,14 +840,8 @@ set_join(const struct apple80211req *request, char *said, size_t said_size)
 		lck_mtx_unlock(&apple80211_lock);
 	}
 out:
-	if (asked != NULL) {
-		memset_s(asked, sizeof(*asked), 0, sizeof(*asked));
-		kfree_data(asked, sizeof(*asked));
-	}
-	if (what != NULL) {
-		memset_s(what, sizeof(*what), 0, sizeof(*what));
-		kfree_data(what, sizeof(*what));
-	}
+	if (asked != NULL) { memset_s(asked, sizeof(*asked), 0, sizeof(*asked)); kfree_data(asked, sizeof(*asked)); }
+	if (what != NULL) { memset_s(what, sizeof(*what), 0, sizeof(*what)); kfree_data(what, sizeof(*what)); }
 	return error;
 }
 
@@ -839,19 +854,39 @@ set(const struct apple80211req *request, char *said, size_t said_size)
 		return annibale_sta_ask_powersave(request->req_val != 0);
 	case 20:
 		return set_join(request, said, said_size);
-	case 22:                                /* leave the network */
+	case 22:                                /* DISASSOCIATE */
+	case 29:                                /* DEAUTH */
+		connection_id_reset();
 		return annibale_sta_ask_leave();
 	case 19: {                              /* the radio's power */
-		struct {
-			uint32_t version, radios, state[4];
-		} asked;
+		struct { uint32_t version, radios, state[4]; } asked;
 		int error;
 
 		if (request->req_len < sizeof(asked) || (error = copyin(request->req_data, &asked, sizeof(asked))) != 0) {
 			return request->req_len < sizeof(asked) ? EINVAL : error;
 		}
+		if (!asked.state[0]) {
+			connection_id_reset();
+		}
 		snprintf(said, said_size, " (power: %s)", asked.state[0] ? "on" : "off");
 		return annibale_sta_ask_power(asked.state[0] != 0);
+	}
+	case 90:                                /* SCANCACHE_CLEAR */
+		lck_mtx_lock(&apple80211_lock);
+		bzero(result_readers, sizeof(result_readers));
+		lck_mtx_unlock(&apple80211_lock);
+		return 0;
+	case 560: {                             /* PROTOCOL_CLEANUP_COMPLETE (4-byte configd ack after IP teardown) */
+		uint32_t cid = (uint32_t)request->req_val;
+		if (request->req_data != USER_ADDR_NULL && request->req_len >= sizeof(cid)) {
+			int error = copyin(request->req_data, &cid, sizeof(cid));
+			if (error != 0) {
+				return error;
+			}
+		}
+		connection_id_reset();
+		snprintf(said, said_size, " (cleanup=%u)", cid);
+		return 0;
 	}
 	case 10:
 		return set_scan(request, said, said_size);
@@ -901,27 +936,9 @@ set(const struct apple80211req *request, char *said, size_t said_size)
 		}
 		return 0;
 	}
-	case 25:
-	case 51:
-	case 87:
-	case 383:
-	case 450:
-	case 471:
-	case 473:
-	case 481:
-	case 482:
-	case 483:
-	case 485:
-	case 512:
-	case 539:
-	case 542:
-	case 543:
-	case 544:
-	case 545:
-	case 547:
-	case 548:
-	case 572:
-	case 582:
+	case 25: case 51: case 87: case 365: case 383: case 389: case 450: case 470: case 471: case 473: case 481:
+	case 482: case 483: case 485: case 511: case 512: case 531: case 539: case 542: case 543: case 544: case 545:
+	case 547: case 548: case 566: case 571: case 572: case 582:
 		return 0;
 	default:
 		return EOPNOTSUPP;
@@ -1078,18 +1095,9 @@ annibale_apple80211_event(enum annibale_sta_event event, int status)
 
 /* ---- the requests as they arrive --------------------------------------------------------------------- */
 
-/*
- * How often each kind of request came and how it fared: said when the run ends, because the
- * lines said along the way can be lost with the middle of a long log.
- * Reserve the first entry for ASSOCIATE so a late join still counts when the table is full.
- * A zero count means no main-interface set 20 reached note(), even if the station rejoined on its own.
- */
-static struct {
-	int32_t type;
-	bool set;
-	unsigned times, answered;
-	int last_error;
-} kinds[1 + 96] = { { .type = 20, .set = true } };
+/* Per-request run summary; slot 0 is reserved for ASSOCIATE (set 20). */
+static struct { int32_t type; bool set; unsigned times, answered; int last_error; }
+    kinds[1 + 96] = { { .type = 20, .set = true } };
 static unsigned kind_count = 1;
 
 static void
@@ -1098,12 +1106,9 @@ note(const struct apple80211req *request, bool is_set, int error)
 	unsigned i;
 
 	lck_mtx_lock(&apple80211_lock);
-	for (i = 0; i < kind_count && !(kinds[i].type == request->req_type && kinds[i].set == is_set); i++) {
-	}
+	for (i = 0; i < kind_count && !(kinds[i].type == request->req_type && kinds[i].set == is_set); i++) {}
 	if (i < sizeof(kinds) / sizeof(kinds[0])) {
-		if (i == kind_count) {
-			kinds[kind_count++] = (typeof(kinds[0])) { .type = request->req_type, .set = is_set };
-		}
+		if (i == kind_count) kinds[kind_count++] = (typeof(kinds[0])) { .type = request->req_type, .set = is_set };
 		kinds[i].times++;
 		kinds[i].answered += error == 0;
 		kinds[i].last_error = error != 0 ? error : kinds[i].last_error;
@@ -1116,16 +1121,13 @@ annibale_apple80211_summary(void)
 {
 	static bool said;
 
-	if (said) {
-		return;
-	}
+	if (said) return;
 	said = true;
 	for (unsigned i = 0; i < kind_count; i++) {
 		printf("apple80211: in this run: %s %d (%s) %u times, answered %u times%s", kinds[i].set ? "set" : "get", kinds[i].type,
 		    type_name(kinds[i].type), kinds[i].times, kinds[i].answered, kinds[i].last_error == 0 ? "\n" : "");
-		if (kinds[i].last_error != 0) {
+		if (kinds[i].last_error != 0)
 			printf("; the last refusal: %d%s\n", kinds[i].last_error, kinds[i].last_error == EOPNOTSUPP ? " (not built)" : "");
-		}
 	}
 }
 

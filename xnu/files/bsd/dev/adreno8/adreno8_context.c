@@ -191,13 +191,20 @@ context_slot_health(uint32_t slot)
 }
 
 /*
- * The end of every submission on the Adreno 750 (waffle): what Linux's a7xx_submit() puts after the
- * user's command buffers, and nothing here did -- the CCU cleaned and invalidated, the GPU's L2
- * (UCHE) cleaned to memory, the pipe idle. Mesa's freedreno leaves that to the kernel: its GMEM pass
- * ends with CCU_CLEAN_BLIT_CACHE alone. Without it the last of what a submission drew stayed in the
- * GPU's caches after its fence fired, and a processor reading it then (iconservicesagent reading back
- * the icons it had drawn) found the bottom-right of every picture missing (R8-R11). Event numbers:
- * Mesa adreno_pm4.xml, A7XX. gpu_tail=0 leaves it out.
+ * The end of every submission on the Adreno 750 (waffle): clean and invalidate the CCU (color,
+ * depth, and the A7xx blit/resolve cache), clean the GPU's L2 (UCHE) to memory, and invalidate
+ * CCHE + UCHE before the submission's EOP timestamp fires. Mesa's freedreno leaves cross-submit
+ * coherency to the kernel (its GMEM pass ends with CCU_CLEAN_BLIT_CACHE alone).
+ *
+ * Ordering matters on A750:
+ *   1) CCU_CLEAN_COLOR + CCU_CLEAN_DEPTH + CCU_RESOLVE_CLEAN must drain via CP_WAIT_MEM_WRITES +
+ *      CP_WAIT_FOR_IDLE BEFORE CCU_INVALIDATE_* (issuing CLEAN and INVALIDATE back-to-back drops
+ *      dirty CCU lines before writeback, leaving bin-aligned tile holes in both GMEM and sysmem).
+ *   2) CACHE_CLEAN (UCHE -> memory) must drain via CP_WAIT_MEM_WRITES + CP_WAIT_FOR_IDLE BEFORE
+ *      CP_CCHE_INVALIDATE + CACHE_INVALIDATE7 (back-to-back clean/invalidate drops dirty UCHE
+ *      lines or hangs A750, while omitting invalidate lets subsequent submits sample stale lines).
+ *
+ * Opcodes and event numbers: Mesa adreno_pm4.xml (A7XX). gpu_tail=0 leaves it out.
  */
 static struct adreno8_memory *context_tail;
 static uint32_t context_tail_words;
@@ -221,21 +228,32 @@ context_tail_prepare(void)
 		return false;
 	}
 	w = (uint32_t *)context_tail->memory;
+	/* Stage 1: sync BR/BV -> BR; drain CCU color, depth, and blit/resolve caches to UCHE/DRAM. */
 	w[n++] = adreno8_pm4_type7(0x17, 1);    /* CP_THREAD_CONTROL */
-	w[n++] = (1u << 31) | 1u;               /* SYNC_THREADS, BR */
+	w[n++] = (1u << 31) | 1u;               /* SYNC_THREADS | CP_SET_THREAD_BR */
 	w[n++] = adreno8_pm4_type7(0x46, 1);    /* CP_EVENT_WRITE7 */
 	w[n++] = 0x21;                          /* CCU_CLEAN_COLOR */
 	w[n++] = adreno8_pm4_type7(0x46, 1);
 	w[n++] = 0x20;                          /* CCU_CLEAN_DEPTH */
+	w[n++] = adreno8_pm4_type7(0x46, 1);
+	w[n++] = 0x1a;                          /* CCU_RESOLVE_CLEAN (FD_CCU_CLEAN_BLIT_CACHE) */
+	w[n++] = adreno8_pm4_type7(0x12, 0);    /* CP_WAIT_MEM_WRITES */
+	w[n++] = adreno8_pm4_type7(0x26, 0);    /* CP_WAIT_FOR_IDLE */
+	/* Stage 2: invalidate clean CCU, clean UCHE to memory, and wait for memory writes + idle. */
 	w[n++] = adreno8_pm4_type7(0x46, 1);
 	w[n++] = 0x19;                          /* CCU_INVALIDATE_COLOR */
 	w[n++] = adreno8_pm4_type7(0x46, 1);
 	w[n++] = 0x18;                          /* CCU_INVALIDATE_DEPTH */
 	w[n++] = adreno8_pm4_type7(0x46, 1);
 	w[n++] = 0x31;                          /* CACHE_CLEAN: UCHE to memory */
+	w[n++] = adreno8_pm4_type7(0x12, 0);    /* CP_WAIT_MEM_WRITES */
+	w[n++] = adreno8_pm4_type7(0x26, 0);    /* CP_WAIT_FOR_IDLE */
+	/* Stage 3: invalidate UCHE (which also covers CCHE on A7xx; avoids A8xx-only CP_CCHE_INVALIDATE), idle, BOTH. */
+	w[n++] = adreno8_pm4_type7(0x46, 1);
+	w[n++] = 0x33;                          /* CACHE_INVALIDATE7: UCHE */
 	w[n++] = adreno8_pm4_type7(0x26, 0);    /* CP_WAIT_FOR_IDLE */
 	w[n++] = adreno8_pm4_type7(0x17, 1);
-	w[n++] = 3u;                            /* both threads again */
+	w[n++] = 3u;                            /* CP_SET_THREAD_BOTH */
 	context_tail_words = n;
 	if (!adreno8_memory_publish(context_tail, 0, 4096)) {
 		printf("adreno8: the submission tail could not be published; submissions end without it\n");
@@ -243,7 +261,7 @@ context_tail_prepare(void)
 		context_tail_words = 0;
 		return false;
 	}
-	printf("adreno8: submission tail at GPU %#x, %u words: CCU cleaned and invalidated, UCHE cleaned, idle\n",
+	printf("adreno8: submission tail at GPU %#x, %u words: CCU+blit clean/WMW/WFI -> CCU inv + UCHE clean/WMW/WFI -> UCHE inv/WFI\n",
 	    context_tail->gpu_address, n);
 	return true;
 }
@@ -668,6 +686,13 @@ adreno8_context_submit_slot(uint32_t slot, const uint64_t *addresses, const uint
 	if (!context_register_slot(slot) || (s->last >= depth && !context_wait_slot(slot, s->last - depth + 1)))
 		return 0;
 	tail = context_tail != NULL && context_tail_words != 0 && count < ADRENO8_CONTEXT_MAX_IBS;
+	if (context_tail != NULL && context_tail_words != 0 && !tail) {
+		static uint32_t tail_skip_logs;
+		if (tail_skip_logs++ < 8) {
+			printf("adreno8: submission has %u IBs (max %u); submission tail skipped\n",
+			    count, ADRENO8_CONTEXT_MAX_IBS);
+		}
+	}
 	length = 8 + (count + (tail ? 1u : 0u)) * 3;
 	aligned = (length + 3) & ~3u;
 	if (!context_room(s, slot, aligned, &write)) return 0;

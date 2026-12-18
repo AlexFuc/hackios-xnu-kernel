@@ -382,6 +382,30 @@ protocol_declares(const char *name, SEL selector, struct objc_method_description
 	(void)texture; (void)slice; (void)level;
 }
 
+- (void)annibaleRecordMemoryBarrier
+{
+	if (_ended || _commandBuffer == nil) {
+		return;
+	}
+	AnnibaleMetalWork *work = [[AnnibaleMetalWork alloc] init];
+	work->copyKind = RW_COPY_MEMORY_BARRIER;
+	work->copySize[0] = 0; /* 0 asks rwa_memory_barrier for the full default barrier mask */
+	[_commandBuffer recordWork:work];
+	[work release];
+}
+
+- (void)updateFence:(id)fence
+{
+	(void)fence;
+	[self annibaleRecordMemoryBarrier];
+}
+
+- (void)waitForFence:(id)fence
+{
+	(void)fence;
+	[self annibaleRecordMemoryBarrier];
+}
+
 - (NSMethodSignature *)methodSignatureForSelector:(SEL)selector
 {
 	NSMethodSignature *signature = [super methodSignatureForSelector:selector];

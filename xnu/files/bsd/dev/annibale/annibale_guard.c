@@ -41,8 +41,8 @@ static const uint32_t eighths[48] = {
 };
 #define SIX_DB                  538145694       /* 10^(-6/20) in Q30 */
 
-/* the high-pass filter, 200 Hz at 48 kHz, Q = 1/sqrt(2): b0, b1, b2, a1, a2 in Q30 (RBJ's cookbook) */
-static const int64_t hpf_b0 = 1054047540, hpf_b1 = -2108095079, hpf_b2 = 1054047540;
+/* the high-pass filter, 200 Hz at 48 kHz, Q = 1/sqrt(2): b0, b1, b2, a1, a2 in Q30 (RBJ's cookbook; b1 = -2*b0 for exact DC zero) */
+static const int64_t hpf_b0 = 1054047540, hpf_b1 = -2108095080, hpf_b2 = 1054047540;
 static const int64_t hpf_a1 = -2107733822, hpf_a2 = 1034714513;
 
 static struct {
@@ -53,6 +53,7 @@ static struct {
 	uint64_t input_level;                   /* the gain with the volume at the end of the last block (pcm_volume) */
 	volatile uint32_t monitor;              /* the monitor's reduction, eighths of a dB */
 	int64_t x1[2], x2[2], y1[2], y2[2];     /* the filter's past, in 1/256 of a sample */
+	int64_t hpf_err[2];                     /* first-order fraction-saving remainder (eliminates Q30 HPF DC limit cycle) */
 	uint64_t rms[2], fast[2], slow[2];      /* average powers at each speaker, Q30 of a full-scale square wave at the configured amplifier gain */
 	uint64_t level;                         /* the power guard's and the monitor's gain at the end of the last block */
 	uint64_t envelope;                      /* the peak limiter's, 1/65536 of a sample */
@@ -159,7 +160,12 @@ block(int16_t *frames, uint32_t count)
 			r->peak_in = level;
 		}
 		if (guard.hpf) {
-			y = (hpf_b0 * x + hpf_b1 * guard.x1[c] + hpf_b2 * guard.x2[c] - hpf_a1 * guard.y1[c] - hpf_a2 * guard.y2[c]) >> 30;
+			/* First-order error feedback (fraction saving) keeps DC quantization gain at 0
+			 * instead of 1/(1+a1+a2) ~= 1486x, eliminating the -3..-6 LSB steady DC offset. */
+			int64_t acc = hpf_b0 * x + hpf_b1 * guard.x1[c] + hpf_b2 * guard.x2[c] -
+			    hpf_a1 * guard.y1[c] - hpf_a2 * guard.y2[c] + guard.hpf_err[c];
+			y = (acc + (ONE >> 1)) >> 30;
+			guard.hpf_err[c] = acc - y * ONE;
 			guard.x2[c] = guard.x1[c];
 			guard.x1[c] = x;
 			guard.y2[c] = guard.y1[c];

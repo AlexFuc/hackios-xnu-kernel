@@ -592,7 +592,8 @@ syna_thread(__unused void *parameter, __unused wait_result_t result)
 			    " %u, %u; interrupt line %s\n", seen.messages, seen.idle, seen.bad, seen.reports, seen.fingers,
 			    seen.last_x, seen.last_y, gpio_get(PIN_INT) ? "high" : "low");
 		}
-		sleep_us(syna_any_down() || now - last_active < SYNA_HOLD_US ? SYNA_ACTIVE_US : idle_us);
+		uint32_t dark_us = (annibale_display_is_off() && idle_us < 30000u) ? 30000u : idle_us;
+		sleep_us(syna_any_down() || now - last_active < SYNA_HOLD_US ? SYNA_ACTIVE_US : dark_us);
 	}
 }
 

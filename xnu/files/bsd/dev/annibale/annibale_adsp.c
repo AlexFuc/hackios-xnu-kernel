@@ -227,6 +227,7 @@ struct glink_intent_pool {
 static struct glink_intent_pool glink_gpr_intents, glink_pmic_intents;
 static uint32_t glink_our_read_at, glink_our_write_at, glink_their_read_at, glink_their_write_at;
 static uint32_t glink_our_q, glink_their_q, glink_our_q_size, glink_their_q_size, glink_tx_write_pos;
+static uint64_t glink_last_rx_us;
 static uint32_t smp2p_our_val;
 
 static annibale_gpr_event_fn gpr_event_handler;
@@ -853,7 +854,9 @@ static void glink_poll_rx(void)
 		return;
 	}
 
+	bool rx_any = false;
 	while (r != w && r < glink_their_q_size && w < glink_their_q_size) {
+		rx_any = true;
 		uint32_t w0 = glink_q_read32(glink_their_q, glink_their_q_size, r);
 		uint32_t w1 = glink_q_read32(glink_their_q, glink_their_q_size, r + 4);
 		uint16_t cmd = (uint16_t)(w0 & 0xffffu), param = (uint16_t)(w0 >> 16);
@@ -1066,6 +1069,9 @@ static void glink_poll_rx(void)
 		smem_peek(glink_their_write_at, &w, 4);
 	}
 	lck_mtx_unlock(&glink_rx_lock);
+	if (rx_any) {
+		glink_last_rx_us = now_us();
+	}
 	if (ipcrtr_attach) {
 		say("SMEM GLINK IPCRTR up with ADSP (node %u, rcid=%u)\n", QRTR_NODE_ADSP, adsp_ipcrtr_their_cid);
 		annibale_qrtr_attach_node(QRTR_NODE_ADSP, adsp_qrtr_send);
@@ -1369,7 +1375,9 @@ static void annibale_adsp_boot_thread(void *arg __unused, wait_result_t w __unus
 		 * 0x1004/0x80 and 0x1044/0x20 on SM8650 as on SM8750) only with waffle_sensors=1, for the sensors PD.
 		 */
 		uint32_t battmgr = 0;
-		if (PE_parse_boot_argn("waffle_battmgr", &battmgr, sizeof(battmgr)) && battmgr != 0) {
+		/* battmgr=1 feeds live telemetry in annibale_battery.c / annibale_waffle_qbg.inc;
+		 * keep the legacy 30 s raw dump probe on battmgr>=2 so the two do not contend. */
+		if (PE_parse_boot_argn("waffle_battmgr", &battmgr, sizeof(battmgr)) && battmgr >= 2) {
 			__atomic_store_n(&waffle_battmgr_enabled, true, __ATOMIC_RELAXED);
 		}
 		say("waffle: the ADSP is up; GLINK%s\n", adsp_fastrpc_wanted ? " and FastRPC (waffle_sensors=1)" : " only");
@@ -1379,7 +1387,15 @@ static void annibale_adsp_boot_thread(void *arg __unused, wait_result_t w __unus
 			if (adsp_fastrpc_wanted) {
 				adsp_fastrpc_thread_start();
 			}
-			sleep_ms(adsp_fastrpc_wanted ? 5 : 20);
+			uint64_t tnow = now_us();
+			if (annibale_audio_reach_is_active()) {
+				sleep_us(500);
+			} else if (glink_last_rx_us != 0 && tnow >= glink_last_rx_us &&
+			    tnow - glink_last_rx_us < 20000ULL) {
+				sleep_ms(1);
+			} else {
+				sleep_ms(20);
+			}
 		}
 		thread_terminate(current_thread());
 		return;

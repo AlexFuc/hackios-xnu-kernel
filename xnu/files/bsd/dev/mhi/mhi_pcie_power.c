@@ -354,6 +354,7 @@ static vm_offset_t aoss, ipcc;
 static void
 aop_ring(void)
 {
+	__builtin_arm_dsb(0xf);
 	wr(ipcc + IPCC_SEND, 0);
 }
 
@@ -420,17 +421,22 @@ aop_pdc(void)
 		for (unsigned i = 0; i < QMP_MESSAGE / 4; i++) {
 			wr(aoss + box + 4 + 4 * i, words[i]);
 		}
+		__builtin_arm_dsb(0xf);
 		wr(aoss + box, QMP_MESSAGE);
 		(void)rd(aoss + box);
 		aop_ring();
-		if (!poll(aoss + box, ~0u, 0, 100, 1000000, "AOP's taking of a message")) {
-			/* (R7, OnePlus 12: the sixth of ten stayed untaken) once more with the doorbell, then the next one */
-			aop_ring();
-			if (!poll(aoss + box, ~0u, 0, 100, 1000000, "AOP's taking of a message, rung again")) {
-				printf("pcie: power: AOP left \"%s\" untaken; going on with the next\n", B->pdc[m]);
-				wr(aoss + box, 0);
-				continue;
+		bool ack = false;
+		for (unsigned tries = 0; tries < 4 && !ack; tries++) {
+			if (tries != 0) {
+				aop_ring();
 			}
+			ack = poll(aoss + box, ~0u, 0, 100, 250000, tries == 0 ? "AOP's taking of a message" :
+			    "AOP's taking of a message, rung again");
+		}
+		if (!ack) {
+			printf("pcie: power: AOP left \"%s\" untaken; going on with the next\n", B->pdc[m]);
+			wr(aoss + box, 0);
+			continue;
 		}
 		taken++;
 	}

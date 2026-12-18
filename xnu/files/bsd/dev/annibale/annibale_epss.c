@@ -261,6 +261,7 @@ governor_thread(__unused void *arg, __unused wait_result_t wr)
 				go(d, want);
 			}
 		}
+		AnnibaleGPUIdleSpeed();
 		absolutetime_to_nanoseconds(now - report_at, &ns);
 		if (report_at == 0 || ns >= REPORT_MS * NSEC_PER_MSEC) {
 			report_at = now;

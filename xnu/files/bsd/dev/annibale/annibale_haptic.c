@@ -1062,10 +1062,19 @@ annibale_haptic_init(void)
 	}
 	if (PE_parse_boot_argn("hv_haptic", &level, sizeof(level))) {
 		if (level <= 0) {
+			/*
+			 * iOS 26 audiomxd's HapticServerManager waits for AHSFirmwareReadyNotifier before
+			 * starting ringtone/system audio I/O. Register it even when the motor is disabled;
+			 * the userland Actuator plugin handles missing /dev/annibale-haptic gracefully.
+			 */
+			extern void MiniAHSFirmwareReadyNotifierStart(void);
+			MiniAHSFirmwareReadyNotifierStart();
 			return;
 		}
 	} else if (PE_parse_boot_argn("haptic", &haptic_arg, sizeof(haptic_arg))) {
 		if (haptic_arg <= 0) {
+			extern void MiniAHSFirmwareReadyNotifierStart(void);
+			MiniAHSFirmwareReadyNotifierStart();
 			return;
 		}
 		level = haptic_arg >= 4 ? 4 : haptic_arg;

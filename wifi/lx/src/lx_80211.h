@@ -110,6 +110,7 @@ struct lx_radio {
 	struct ieee80211_key_conf *pairwise_key, *group_key;
 	volatile bool joined;			/* keys set: frames pass */
 	volatile bool joining;
+	uint8_t rx_nss;				/* negotiated spatial streams (protected by lx_os_lock) */
 	int reached;				/* how far the access point has come as the driver's station (IEEE80211_STA_...) */
 	int8_t signal;				/* dBm, of its last frame: an answer while joining, or a beacon */
 	unsigned beacons;			/* its beacons heard since the join began ... */

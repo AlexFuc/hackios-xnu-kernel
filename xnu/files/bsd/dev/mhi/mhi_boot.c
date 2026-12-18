@@ -12,8 +12,9 @@ int mhi_boot_open(MhiBoot *m, const MhiIo *io)
     m->reglen = io->space ? io->space : rd(m, MHI_REGLEN);
     m->bhi = rd(m, MHI_BHIOFF);
     m->bhie = rd(m, MHI_BHIEOFF);
-    const int good = m->reglen >= 0x100 && m->reglen <= 0x100000 && m->bhi >= 0x100 && m->bhi + MHI_BHI_ERRCODE + 4 <= m->reglen &&
-                     m->bhie >= 0x100 && m->bhie + MHI_BHIE_TXVECSTATUS + 4 <= m->reglen && !(m->bhi & 3) && !(m->bhie & 3);
+    const int good = m->reglen >= 0x100 && m->reglen <= 0x100000 &&
+                     m->bhi >= 0x100 && m->bhi <= m->reglen - (MHI_BHI_ERRCODE + 4) &&
+                     m->bhie >= 0x100 && m->bhie <= m->reglen - (MHI_BHIE_TXVECSTATUS + 4) && !(m->bhi & 3) && !(m->bhie & 3);
     if (!good) {m->phase = MhiFailed; m->error = MhiErrLayout; return -1;}
     m->phase = MhiIdle;
     return 0;
