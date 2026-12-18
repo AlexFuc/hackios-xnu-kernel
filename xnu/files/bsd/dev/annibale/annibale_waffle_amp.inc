@@ -175,15 +175,29 @@ t74_configure(unsigned ch)
 static void
 t74_readback(unsigned ch, const char *when)
 {
-	static const uint8_t regs[] = { 0x00, 0x01, 0x02, 0x10, 0x11, 0x13, 0x14, 0x20, 0x21, 0x23, 0x26, 0x27, 0x52, 0x61 };
+	static const uint8_t regs[] = { 0x00, 0x01, 0x02, 0x10, 0x11, 0x13, 0x14, 0x20, 0x21, 0x22, 0x23, 0x26, 0x27, 0x52, 0x61 };
 	uint16_t v[sizeof(regs)] = { 0 };
 	uint8_t addr = waffle_amp_addr[ch];
 
 	for (unsigned i = 0; i < sizeof(regs); i++) {
 		(void)amp_reg_read16(addr, regs[i], &v[i]);
 	}
-	say("waffle: %#x %s: 00=%04x 01=%04x 02=%04x 10=%04x 11=%04x 13=%04x 14=%04x 20=%04x 21=%04x 23=%04x 26=%04x 27=%04x 52=%04x 61=%04x\n",
-	    addr, when, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12], v[13]);
+	say("waffle: %#x %s: 00=%04x 01=%04x 02=%04x 10=%04x 11=%04x 13=%04x 14=%04x 20=%04x 21=%04x 22=%04x 23=%04x 26=%04x 27=%04x 52=%04x 61=%04x\n",
+	    addr, when, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12], v[13], v[14]);
+}
+
+static void
+t74_readback_tdm(unsigned ch, const char *when)
+{
+	static const uint8_t regs[] = { 0x10, 0x11, 0x13, 0x22 };
+	uint16_t v[sizeof(regs)] = { 0 };
+	uint8_t addr = waffle_amp_addr[ch];
+
+	for (unsigned i = 0; i < sizeof(regs); i++) {
+		(void)amp_reg_read16(addr, regs[i], &v[i]);
+	}
+	say("waffle: %#x tdm (%s): 10=%04x 11=%04x 13=%04x 22=%04x\n",
+	    addr, when, v[0], v[1], v[2], v[3]);
 }
 
 static bool
@@ -353,6 +367,8 @@ waffle_amp_power(bool on)
 		power_state = AMP_POWER_ON;
 		say("waffle: both amplifiers operating (muted %d)\n", current_muted);
 	} else {
+		t74_readback_tdm(0, "before powerdown");
+		t74_readback_tdm(1, "before powerdown");
 		bool zero = t74_powerdown(0), one = t74_powerdown(1);
 
 		power_state = zero && one ? AMP_POWER_OFF : AMP_POWER_UNKNOWN;
@@ -365,10 +381,20 @@ waffle_amp_power(bool on)
 static void
 waffle_amp_set_volume(uint32_t below_eighths_db, bool muted)
 {
+	static uint64_t last_tdm_ns;
+	bool mute_changed = (muted != current_muted);
+
 	current_below_eighths = below_eighths_db;
 	current_muted = muted;
 	if (power_state != AMP_POWER_ON) {
 		return;
+	}
+	uint64_t now_ns = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
+	if (mute_changed || now_ns - last_tdm_ns >= 500ull * NSEC_PER_MSEC) {
+		last_tdm_ns = now_ns;
+		t74_readback_tdm(0, "runtime");
+		t74_readback_tdm(1, "runtime");
 	}
 	/*
 	 * The level and the mute are the guard's, in the samples and without a step. AMPE and the analog gain
@@ -383,4 +409,8 @@ waffle_amp_status(const char *when)
 	say("waffle: status (%s): power %d, bus %d, 0x34 rev %#x%s, 0x35 rev %#x%s\n", when, power_state,
 	    amp_bus_online, waffle_amp_rev[0], waffle_amp_configured[0] ? " configured" : "",
 	    waffle_amp_rev[1], waffle_amp_configured[1] ? " configured" : "");
+	if (power_state == AMP_POWER_ON) {
+		t74_readback_tdm(0, when);
+		t74_readback_tdm(1, when);
+	}
 }

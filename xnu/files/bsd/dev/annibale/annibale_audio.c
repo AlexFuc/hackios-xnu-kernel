@@ -391,6 +391,7 @@ annibale_audio_init(void)
 		return;
 	}
 	report_call = thread_call_allocate(audio_report, NULL);
+	audio_recording_init();
 	if (annibale_platform_is_waffle()) {
 		/*
 		 * waffle (OnePlus 12): /dev/annibale-audio stays, with nothing behind it. None of the K90
@@ -481,7 +482,6 @@ annibale_audio_init(void)
 		mhi_pcie_init();
 		return;
 	}
-	audio_recording_init();
 	annibale_virtio_sound_init();
 	annibale_haptic_init();
 	annibale_buttons_init();
