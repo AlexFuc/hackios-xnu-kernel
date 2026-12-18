@@ -1186,8 +1186,11 @@ pcie_thread(void *parameter, __unused wait_result_t result)
 			int error = annibale_lx_start();
 			mhi_pcie_note_driver(error);
 			printf("pcie: step 10: the driver starts (annibale_lx.c): %d\n", error);
-		} else if (mhi_pcie_firmware(&card) && steps >= 8 && mhi_pcie_ipcr() && steps >= 9) {
-			mhi_pcie_wlfw();
+		} else if (mhi_pcie_firmware(&card) && steps >= 8) {
+			mhi_pcie_wake();
+			if (mhi_pcie_ipcr() && steps >= 9) {
+				mhi_pcie_wlfw();
+			}
 		}
 	}
 

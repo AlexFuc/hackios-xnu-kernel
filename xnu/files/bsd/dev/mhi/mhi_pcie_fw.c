@@ -376,10 +376,20 @@ card_power_up(void)
 	ms(5);
 	card_wr(PCIE_INT_ALL_CLEAR, UINT32_MAX);
 	card_wr(WLAON_QFPROM_PWR_CTRL, card_rd(WLAON_QFPROM_PWR_CTRL) & ~4u);
-	card_wr(0x360, 0);                              /* BHIe TX and RX vector doorbells and status */
-	card_wr(0x368, 0);
-	card_wr(0x394, 0);
-	card_wr(0x39c, 0);
+	{
+		/* Clear BHIe TX/RX vector doorbells & status at the card's actual BHIEOFF (0x224 on WCN7850)
+		 * rather than hardcoded 0x360..0x39c from older BHIEOFF=0x324 parts. */
+		uint32_t bhie = rd(bar + MHI_BHIEOFF);
+
+		if (bhie >= 0x100u && bhie + 0x7cu <= BAR_MAP && (bhie & 3u) == 0) {
+			wr(bar + bhie + MHI_BHIE_TXVECDB, 0);
+			wr(bar + bhie + MHI_BHIE_TXVECSTATUS, 0);
+			wr(bar + bhie + 0x70u, 0);      /* BHIE_RXVECDB */
+			wr(bar + bhie + 0x78u, 0);      /* BHIE_RXVECSTATUS */
+		} else {
+			printf("pcie: step 7: BHIEOFF %#x out of range before reset; BHIe clear skipped\n", bhie);
+		}
+	}
 	printf("pcie: step 7: card LTSSM %#x, Q6 cookie %#x, warm entry %#x, reset cause %#x\n", v,
 	    card_rd(PCIE_Q6_COOKIE), card_rd(WLAON_WARM_SW_ENTRY), card_rd(WLAON_SOC_RESET_CAUSE));
 	ms(10);
@@ -823,6 +833,8 @@ mhi_pcie_firmware(const struct mhi_pcie_card *card)
 			    retries, attempt + 1, retries + 1);
 			acks = 0;
 		}
+		bzero(ctx_va, 32 << 10);
+		bzero(events_acked, sizeof(events_acked));
 		load_seen.loads++;
 		load_seen.attempts = attempt + 1;
 		load_seen.began_ms = uptime_ms();
@@ -837,8 +849,13 @@ mhi_pcie_firmware(const struct mhi_pcie_card *card)
 		}
 		contexts(ctx_pa);
 		mhi_pcie_pause("step 7: the boot loader through BHI");
+		/* Distinct nonzero BHIe sequence per attempt (MHI_SEQ_MASK). */
+		uint32_t seq = (0x5eedu + attempt) & MHI_SEQ_MASK;
+		if (seq == 0) {
+			seq = 1u;
+		}
 		phase = mhi_boot_begin(&boot, 0, seg_pa[0], MIN(SEGMENT, size), table_pa,
-		    entries * (uint32_t)sizeof(MhiBhieEntry), 0x5eed);
+		    entries * (uint32_t)sizeof(MhiBhieEntry), seq);
 		printf("pcie: step 7: boot loader asked for (execution environment %u, state %u): %s\n", boot.ee, boot.state,
 		    phases[phase]);
 		last = phase;
@@ -1114,14 +1131,21 @@ channel(struct ring *r, uint32_t number, uint32_t type)
 	put64(c + 20, IPCR_ELEMENTS * ELEMENT);
 	put64(c + 28, r->pa);
 	put64(c + 36, r->pa);
-	ring_put(&cmd, ctx_va + CHANNELS * CTX + EVENT_RINGS * CTX + 36, 0, 0, number << 24 | PKT_START_CHAN << 16);
+	uint8_t *cmd_ctx = ctx_va + CHANNELS * CTX + EVENT_RINGS * CTX;
+	uint8_t *er0_ctx = ctx_va + CHANNELS * CTX;
+	printf("pcie: step 8: pre START_CHAN(%u): chcfg=%#x type=%u er=%u rbase=%#llx rlen=%#llx rp=%#llx wp=%#llx; "
+	    "cmd rp=%#llx wp=%#llx; er0 rp=%#llx wp=%#llx\n", number, chcfg, type, erindex, r->pa,
+	    (unsigned long long)(IPCR_ELEMENTS * ELEMENT), get64(c + 28), get64(c + 36),
+	    get64(cmd_ctx + 28), get64(cmd_ctx + 36), get64(er0_ctx + 28), get64(er0_ctx + 36));
+	ring_put(&cmd, cmd_ctx + 36, 0, 0, number << 24 | PKT_START_CHAN << 16);
 	doorbell(MHI_CRDB, cmd.wp);
 	for (start = uptime_ms(); commands_done == before && uptime_ms() - start < 2000;) {
 		events(0);
 		ms(5);
 	}
-	printf("pcie: step 8: channel %u: %s, context state %#x\n", number, commands_done != before ? "started" : "no answer",
-	    rd((vm_offset_t)c) & 0xff);
+	printf("pcie: step 8: channel %u: %s, context state %#x; post cmd rp=%#llx wp=%#llx er0 rp=%#llx wp=%#llx\n",
+	    number, commands_done != before ? "started" : "no answer", rd((vm_offset_t)c) & 0xff,
+	    get64(cmd_ctx + 28), get64(cmd_ctx + 36), get64(er0_ctx + 28), get64(er0_ctx + 36));
 	return commands_done != before;
 }
 

@@ -598,7 +598,7 @@ sensors_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, _
 	switch (cmd) {
 	case ANNIBALE_SENSORS_GET_ACCEL_V1:
 	case ANNIBALE_SENSORS_GET_ACCEL_V2:
-		if (accel_diag_enabled != 1) return ENOTTY;
+		if (accel_diag_enabled != 1 && !waffle) return ENOTTY;
 		if (suser(kauth_cred_get(), NULL) != 0) return EPERM;
 		return ssc_motion_snapshot(&ssc_accel, data, cmd == ANNIBALE_SENSORS_GET_ACCEL_V2);
 	case ANNIBALE_SENSORS_GET_GYRO_V1:

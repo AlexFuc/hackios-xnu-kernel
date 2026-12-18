@@ -512,15 +512,42 @@ IOSurfaceRootUserClient::lockCommon(uint32_t sid, uint32_t options, user_addr_t 
 	uint32_t seed = 0;
 
 	if (!unlock) {
+		uint32_t waitFence = 0, waitOwner = 0;
+		uint64_t waitDrawnAt = 0;
 		IOLockLock(gSurfaceLock);
 		ref = findRef(sid, false);
 		if (ref != NULL && ref->surface->drawn != 0 && ref->surface->cpuSyncedFence != ref->surface->drawn) {
 			waitSurface = ref->surface;
+			waitFence = waitSurface->drawn;
+			waitOwner = waitSurface->drawnPid;
+			waitDrawnAt = waitSurface->drawnAt;
 			surfaceHold(waitSurface);
 		}
 		IOLockUnlock(gSurfaceLock);
 		if (waitSurface != NULL) {
-			(void) MiniIOSurfaceDrawn(waitSurface, 250);
+			uint64_t t0 = mach_absolute_time();
+			bool drawnOk = MiniIOSurfaceDrawn(waitSurface, 250);
+			uint64_t waitNs = 0, ageNs = 0;
+			absolutetime_to_nanoseconds(mach_absolute_time() - t0, &waitNs);
+			if (waitDrawnAt != 0 && t0 >= waitDrawnAt) {
+				absolutetime_to_nanoseconds(t0 - waitDrawnAt, &ageNs);
+			}
+			uint32_t curPid = (uint32_t)proc_selfpid();
+			static uint32_t xprocLogCount, timeoutLogCount;
+			if (!drawnOk && timeoutLogCount++ < 32) {
+				char who[24] = "?";
+				proc_selfname(who, sizeof(who));
+				IOLog("MiniIOSurface: lock sid %u drawn wait FAILED/TIMEOUT (fence %u owner %u -> %s[%u], age %llu us, waited %llu us)\n",
+				    sid, waitFence, waitOwner, who, curPid, (unsigned long long)(ageNs / 1000),
+				    (unsigned long long)(waitNs / 1000));
+			} else if (waitOwner != 0 && waitOwner != curPid && xprocLogCount++ < 32) {
+				char who[24] = "?";
+				proc_selfname(who, sizeof(who));
+				IOLog("MiniIOSurface: xproc lock sid %u fmt %#x %ux%u (fence %u pid %u -> %s[%u], age %llu us, waited %llu us, ok %u)\n",
+				    sid, waitSurface->info.pixelFormat, waitSurface->info.width, waitSurface->info.height,
+				    waitFence, waitOwner, who, curPid, (unsigned long long)(ageNs / 1000),
+				    (unsigned long long)(waitNs / 1000), drawnOk ? 1u : 0u);
+			}
 			MiniIOSurfaceDrop(waitSurface);
 		}
 	}

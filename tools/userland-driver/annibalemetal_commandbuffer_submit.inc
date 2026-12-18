@@ -386,8 +386,14 @@ rw_yield_adopt(struct rwa_device *device)
 				}
 			}
 			if (!signaled_earlier) {
-				[(id<AnnibaleSharedEventSPI>)w->sharedEvent
+				BOOL waited = [(id<AnnibaleSharedEventSPI>)w->sharedEvent
 				    waitUntilSignaledValue:w->sharedEventValue timeoutMS:5000];
+				if (!waited) {
+					uint64_t cur = [w->sharedEvent respondsToSelector:@selector(signaledValue)] ?
+					    [(id<AnnibaleSharedEventSPI>)w->sharedEvent signaledValue] : 0;
+					rw_print("deferred commit waitUntilSignaledValue:%llu timed out (now %llu)\n",
+					    (unsigned long long)w->sharedEventValue, (unsigned long long)cur);
+				}
 			}
 		}
 	}
@@ -847,12 +853,23 @@ done:
 	[self annibaleReturnSlot];
 	commit_started = prev_started;
 	commit_in_flight = prev_in_flight;
-	/* The handlers run outside the lock: one that waits for another thread's commit would
-	 * otherwise wait for ever. */
+	/* Enqueue the completion item BEFORE releasing rw_commit_lock so two threads committing
+	 * back-to-back can never enqueue their fences out of commit order and advance
+	 * rw_completed_commit prematurely. Handlers are still delivered after unlocking. */
+	BOOL sync_fallback = NO;
+	NSArray *scheduled_handlers = [self annibaleEnqueueCompletion:this_commit
+								fence:submission_fence
+							 syncFallback:&sync_fallback];
 	pthread_mutex_unlock(&rw_commit_lock);
-	/* and only then the handlers, so that a handler which makes the next command buffer
-	 * is not waiting for a slot this one still holds (annibalemetal_completion.inc) */
-	[self annibaleCompleteLater:this_commit fence:submission_fence];
+	[self annibaleDeliverLater:scheduled_handlers];
+	[scheduled_handlers release];
+	if (sync_fallback) {
+		AnnibaleMetalCommandBuffer *buffer = [self retain];
+
+		rw_print("cannot queue a command buffer for completion; waiting for its submission\n");
+		[buffer annibaleCompleteWithFence:submission_fence commit:this_commit queued:rw_now_us()];
+		[buffer release];
+	}
 	/* How long the whole commit took, said only when it was long enough to be a missed
 	 * frame. A commit that never returns leaves the "has run for" line above as the last
 	 * thing this process said, which names the work it was inside. */

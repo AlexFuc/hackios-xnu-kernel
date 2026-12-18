@@ -376,6 +376,21 @@ rw_descriptor_integer(id object, const char *name, NSUInteger fallback)
 		    (unsigned)[attachment sourceAlphaBlendFactor];
 		shape.color_blend[i].destination_alpha_blend_factor =
 		    (unsigned)[attachment destinationAlphaBlendFactor];
+		/* Metal ignores blend factors for Min (3) and Max (4), whereas libannibaleair
+		 * refuses Min/Max unless both factors are MTLBlendFactorOne (1) (Freeform's
+		 * paint_fragment uses Max with Metal's default dst=Zero). */
+		if (shape.color_blend[i].blending_enabled) {
+			if (shape.color_blend[i].rgb_blend_operation == 3 ||
+			    shape.color_blend[i].rgb_blend_operation == 4) {
+				shape.color_blend[i].source_rgb_blend_factor = 1;
+				shape.color_blend[i].destination_rgb_blend_factor = 1;
+			}
+			if (shape.color_blend[i].alpha_blend_operation == 3 ||
+			    shape.color_blend[i].alpha_blend_operation == 4) {
+				shape.color_blend[i].source_alpha_blend_factor = 1;
+				shape.color_blend[i].destination_alpha_blend_factor = 1;
+			}
+		}
 		shape.color_blend[i].write_mask = (unsigned)[attachment writeMask];
 	}
 	shape.color_blend_count = 8;

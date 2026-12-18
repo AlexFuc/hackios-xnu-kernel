@@ -117,7 +117,7 @@ void annibale_audio_reach_init(void);
 #define IN_FLIGHT               4u
 #define RING_FRAMES             32768u          /* 32768 frames (~0.68 s) */
 #define RING_MASK               (RING_FRAMES - 1u)
-#define QUIET_PERIODS           (5u * RATE / PERIOD_FRAMES) /* 5 s silence threshold */
+#define QUIET_PERIODS           (15u * RATE / PERIOD_FRAMES) /* 15 s silence threshold to avoid frequent amp power cycles */
 
 static vm_offset_t smmu_vbase;
 static uint64_t buffer_pa;
@@ -654,7 +654,13 @@ build_audioreach_graphs(void)
 	if (sd_line < 1 || sd_line > 8) {
 		sd_line = 2;
 	}
-	say("I2S sink: secondary MI2S, data line %u (1 = SD0, 2 = SD1)\n", sd_line);
+	uint32_t sink_bits = 32;
+	(void)PE_parse_boot_argn("reach_bits", &sink_bits, sizeof(sink_bits));
+	if (sink_bits != 24 && sink_bits != 32) {
+		sink_bits = 32;
+	}
+	say("I2S sink: secondary MI2S, data line %u (1 = SD0, 2 = SD1), %u-bit media (32-bit slot)\n",
+	    sd_line, sink_bits);
 	uint32_t at = gpr_param_begin(&p, IID_SPEAKER_I2S, 0x08001019);
 	gpr_put32(&p, 0); gpr_put32(&p, 1); gpr_put16(&p, (uint16_t)sd_line); gpr_put16(&p, 1);
 	gpr_param_end(&p, at);
@@ -662,7 +668,7 @@ build_audioreach_graphs(void)
 	gpr_put32(&p, 1);
 	gpr_param_end(&p, at);
 	at = gpr_param_begin(&p, IID_SPEAKER_I2S, 0x08001017);
-	gpr_put32(&p, RATE); gpr_put16(&p, 32); gpr_put16(&p, CHANNELS); gpr_put32(&p, 1);
+	gpr_put32(&p, RATE); gpr_put16(&p, (uint16_t)sink_bits); gpr_put16(&p, CHANNELS); gpr_put32(&p, 1);
 	gpr_param_end(&p, at);
 	gpr_cmd_end(&p, cmd);
 	gpr_finish(&p);
@@ -686,16 +692,18 @@ build_audioreach_graphs(void)
 	gpr_finish(&p);
 	if (!gpr_send_command(&p, "SET_CFG WR_SHMEM PCM input")) return false;
 
-	/* CNV expands Q15 input to Q31 for the 32-bit I2S slots. Payload sizes exclude padding. */
+	/* CNV expands Q15 input to Q31 (or Q23 in 32-bit container when reach_bits=24). */
 	gpr_begin(&p, OUR_PORT, APM_IID, OP_SET_CFG);
 	cmd = gpr_cmd_begin(&p);
 	const uint32_t pcm_iids[] = { IID_PLAY_DEC, IID_PLAY_CNV };
 	for (unsigned i = 0; i < 2; i++) {
-		const uint16_t width = pcm_iids[i] == IID_PLAY_CNV ? 32u : 16u;
+		const uint16_t bit_width = pcm_iids[i] == IID_PLAY_CNV ? (uint16_t)sink_bits : 16u;
+		const uint16_t sample_bits = pcm_iids[i] == IID_PLAY_CNV ? 32u : 16u;
+		const uint16_t q_factor = pcm_iids[i] == IID_PLAY_CNV ? (uint16_t)(sink_bits - 1u) : 15u;
 		const uint16_t interleaved = pcm_iids[i] == IID_PLAY_CNV ? 3u : 1u;
 		at = gpr_param_begin(&p, pcm_iids[i], 0x08001008);
 		gpr_put32(&p, 1); gpr_put32(&p, 0x09001000); gpr_put32(&p, 18);
-		gpr_put16(&p, width); gpr_put16(&p, 1); gpr_put16(&p, width); gpr_put16(&p, width - 1u);
+		gpr_put16(&p, bit_width); gpr_put16(&p, 1); gpr_put16(&p, sample_bits); gpr_put16(&p, q_factor);
 		gpr_put16(&p, 1); gpr_put16(&p, interleaved); gpr_put16(&p, 0); gpr_put16(&p, CHANNELS);
 		gpr_put8(&p, 1); gpr_put8(&p, 2);
 		gpr_param_end(&p, at);
@@ -1026,6 +1034,22 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 						amp_powered = true;
 						quiet_count = 0;
 						say("damp: smart amplifier powered on\n");
+						/* Feed two extra silent periods after the ~90 ms bit-banged I2C start
+						 * so audio never collides with the initial amplifier unmute ramp. */
+						for (uint32_t post = 0; post < 2; post++) {
+							uint32_t cur_if = (uint32_t)__builtin_popcount(in_flight_mask);
+							if (cur_if >= IN_FLIGHT || (in_flight_mask & (1u << (next % SLOTS)))) {
+								break;
+							}
+							uint32_t pslot = next % SLOTS;
+							if (reach_buffer != NULL) {
+								bzero(__DEVOLATILE(void *, reach_buffer + pslot * PERIOD_BYTES), PERIOD_BYTES);
+							}
+							if (reach_sync_mode != 0 ? !send_audio_period(pslot) : !queue_audio_period_async(pslot)) {
+								break;
+							}
+							next++;
+						}
 					} else {
 						amp_retry_cooldown = 50;
 						static uint32_t amp_startup_errors = 0;

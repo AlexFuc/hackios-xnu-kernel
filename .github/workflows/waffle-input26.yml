@@ -40,11 +40,12 @@ jobs:
         working-directory: userland/userland
         run: |
           set -x
+          cp ../../tools/waffle/userland/src/waffle_accel.c src/services/
           xcrun -sdk iphoneos clang --version
           xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 \
             -Isrc/boot -Isrc/inject -Isrc/gfx -Isrc/services -Isrc/apps -Isrc/tests \
             -Os -Wall -Wextra -Werror -framework CoreFoundation -framework IOKit \
-            src/services/input26_service.c -o input26-service
+            src/services/input26_service.c src/services/waffle_accel.c -o input26-service
           codesign --force --sign - --entitlements src/services/input26_service.entitlements input26-service
           codesign --verify --strict input26-service
           codesign -d --entitlements :- input26-service
@@ -95,6 +96,32 @@ jobs:
           strings libannibale-statusbar.dylib | grep -n "statusbar26\|waffle_statusbar" | head
           cp libannibale-statusbar.dylib ../../out/
           shasum -a 256 ../../out/libannibale-statusbar.dylib | tee ../../out/libannibale-statusbar.dylib.sha256
+
+      - name: AnnibaleMetal bundle and libannibalemetal.dylib
+        run: |
+          set -x
+          mkdir -p out
+          DRV="$PWD/tools/userland-driver"
+          xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 \
+            -I"$DRV" -bundle -O1 -fno-objc-arc \
+            -framework Foundation -framework IOKit -framework Metal -lobjc \
+            "$DRV/annibalemetal.m" "$DRV/annibaledrawable.m" -o out/AnnibaleMetal
+          codesign --force --sign - out/AnnibaleMetal
+          codesign --verify --strict out/AnnibaleMetal
+          otool -hv out/AnnibaleMetal
+          otool -L out/AnnibaleMetal
+          shasum -a 256 out/AnnibaleMetal | tee out/AnnibaleMetal.sha256
+
+          xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 \
+            -I"$DRV" -dynamiclib -install_name /annibale/lib/libannibalemetal.dylib \
+            -O1 -fno-objc-arc \
+            -framework Foundation -framework IOKit -framework Metal -lobjc \
+            "$DRV/annibalemetal.m" "$DRV/annibaledrawable.m" -o out/libannibalemetal.dylib
+          codesign --force --sign - out/libannibalemetal.dylib
+          codesign --verify --strict out/libannibalemetal.dylib
+          otool -hv out/libannibalemetal.dylib
+          otool -L out/libannibalemetal.dylib
+          shasum -a 256 out/libannibalemetal.dylib | tee out/libannibalemetal.dylib.sha256
 
       - uses: actions/upload-artifact@v4
         with:

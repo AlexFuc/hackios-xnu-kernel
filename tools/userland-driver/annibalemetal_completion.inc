@@ -156,8 +156,9 @@ static void *rw_completion_main(void *unused);
 	});
 }
 
-/* Takes the retained submission fence from -commit. Handlers remain asynchronous. */
-- (void)annibaleCompleteLater:(unsigned)commit fence:(struct rwa_fence *)fence
+/* Enqueues the completion item in strict commit order (called under rw_commit_lock) and
+ * returns any scheduled handlers (retained) for delivery after unlocking. */
+- (NSArray *)annibaleEnqueueCompletion:(unsigned)commit fence:(struct rwa_fence *)fence syncFallback:(BOOL *)syncFallback
 {
 	static dispatch_once_t once;
 	static BOOL worker_ready;
@@ -178,27 +179,42 @@ static void *rw_completion_main(void *unused);
 	scheduled = _scheduled;
 	_scheduled = nil;
 	__atomic_store_n(&_phase, RW_CB_PHASE_SCHEDULED, __ATOMIC_RELEASE);
+	if (item != NULL && worker_ready) {
+		item->buffer = [self retain];
+		item->commit = commit;
+		item->queued_us = rw_now_us();
+		item->fence = fence;
+		*rw_completion_tail = item;
+		rw_completion_tail = &item->next;
+		pthread_cond_signal(&rw_completion_more);
+		if (syncFallback != NULL) {
+			*syncFallback = NO;
+		}
+	} else {
+		free(item);
+		if (syncFallback != NULL) {
+			*syncFallback = YES;
+		}
+	}
 	pthread_mutex_unlock(&rw_completion_lock);
+	return scheduled;
+}
+
+/* Takes the retained submission fence from -commit. Handlers remain asynchronous. */
+- (void)annibaleCompleteLater:(unsigned)commit fence:(struct rwa_fence *)fence
+{
+	BOOL syncFallback = NO;
+	NSArray *scheduled = [self annibaleEnqueueCompletion:commit fence:fence syncFallback:&syncFallback];
+
 	[self annibaleDeliverLater:scheduled];
 	[scheduled release];
-	if (item == NULL || !worker_ready) {
+	if (syncFallback) {
 		AnnibaleMetalCommandBuffer *buffer = [self retain];
 
 		rw_print("cannot queue a command buffer for completion; waiting for its submission\n");
-		free(item);
 		[buffer annibaleCompleteWithFence:fence commit:commit queued:rw_now_us()];
 		[buffer release];
-		return;
 	}
-	item->buffer = [self retain];
-	item->commit = commit;
-	item->queued_us = rw_now_us();
-	item->fence = fence;
-	pthread_mutex_lock(&rw_completion_lock);
-	*rw_completion_tail = item;
-	rw_completion_tail = &item->next;
-	pthread_cond_signal(&rw_completion_more);
-	pthread_mutex_unlock(&rw_completion_lock);
 }
 
 /* On the completion thread. */

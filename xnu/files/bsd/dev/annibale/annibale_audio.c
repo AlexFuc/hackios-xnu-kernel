@@ -458,13 +458,18 @@ annibale_audio_init(void)
 		extern void annibale_waffle_camera_init(void);
 		annibale_waffle_camera_init();
 		{
-			/* waffle_amp=1/2: the two TFA9874 speaker amplifiers, probed / configured, left powered down */
+			/* waffle_amp=1/2: the two TFA9874 speaker amplifiers, probed / configured, left powered down.
+			 * Skip the second probe when waffle_audio=1 already ran annibale_audio_reach_init() (which
+			 * probed the amplifiers itself), so we do not hard-reset them after AudioReach is up. */
 			extern bool annibale_audio_amp_probe(void);
 			extern void annibale_audio_amp_status(const char *when);
-			uint32_t amp = 0;
+			uint32_t amp = 0, audio_on = 0;
 
+			(void)PE_parse_boot_argn("waffle_audio", &audio_on, sizeof(audio_on));
 			if (PE_parse_boot_argn("waffle_amp", &amp, sizeof(amp)) && amp != 0) {
-				(void)annibale_audio_amp_probe();
+				if (audio_on != 1) {
+					(void)annibale_audio_amp_probe();
+				}
 				annibale_audio_amp_status("waffle_amp");
 			}
 		}

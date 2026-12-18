@@ -193,6 +193,51 @@ AnnibaleGPUUserClient::submit(struct msm_gem_submit * request, struct gpu_io_sta
 	}
 	gGPUStat.rooming += mach_absolute_time() - roomed;
 	seg_room = mach_absolute_time();
+	{
+		/* Cross-process IOSurface GPU sync diagnostic & experiment (gpu_sync_surface=1):
+		 * Before submitting commands that reference an IOSurface last drawn by a DIFFERENT
+		 * process, wait for that producer fence to finish (EOP + cache clean). Collect the
+		 * target fence first because gpuWait() drops and reacquires gGPULock. */
+		static uint32_t xprocSyncMode = 0, xprocSyncParsed = 0;
+		static uint32_t xprocSubmitLogs = 0;
+		if (!xprocSyncParsed) {
+			xprocSyncParsed = 1;
+			(void)PE_parse_boot_argn("gpu_sync_surface", &xprocSyncMode, sizeof(xprocSyncMode));
+		}
+		uint32_t maxOtherFence = 0, maxOtherSid = 0, maxOtherPid = 0;
+		for (uint32_t i = 0; i < request->nr_bos; i++) {
+			struct gpu_buffer * b = buffer(bos[i].handle);
+			if (b == NULL || b->surface == NULL) {
+				continue;
+			}
+			uint32_t df = b->surface->drawn;
+			uint32_t dp = b->surface->drawnPid;
+			if (df != 0 && dp != 0 && dp != (uint32_t)fPid && !annibale_gpu_done(df)) {
+				if (df > maxOtherFence) {
+					maxOtherFence = df;
+					maxOtherSid = b->surface->sid;
+					maxOtherPid = dp;
+				}
+			}
+		}
+		if (maxOtherFence != 0) {
+			uint64_t t0 = mach_absolute_time();
+			bool waited = false, ok = true;
+			if (xprocSyncMode != 0 && !gGPUReported && annibale_gpu_ready()) {
+				waited = true;
+				ok = gpuWait(maxOtherFence, 500);
+			}
+			if (xprocSubmitLogs++ < 48) {
+				uint64_t ns = 0;
+				char who[24] = "?";
+				absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+				proc_selfname(who, sizeof(who));
+				IOLog("AnnibaleGPU: xproc surface sid %u pending fence %u (pid %u -> %s[%d], sync=%u waited=%u ok=%u %llu us)\n",
+				    maxOtherSid, maxOtherFence, maxOtherPid, who, (int)fPid, xprocSyncMode,
+				    waited ? 1u : 0u, ok ? 1u : 0u, (unsigned long long)(ns / 1000));
+			}
+		}
+	}
 	if (gGPUReported || !annibale_gpu_context_healthy(slot)) {
 		ioUnlock(io, acq);
 		ret = kIOReturnNotReady;
@@ -329,6 +374,8 @@ AnnibaleGPUUserClient::submit(struct msm_gem_submit * request, struct gpu_io_sta
 			b->fence = request->fence;
 			if (b->surface != NULL) {
 				b->surface->drawn = request->fence;
+				b->surface->drawnPid = (uint32_t)fPid;
+				b->surface->drawnAt = seg_sub;
 			}
 		}
 	}

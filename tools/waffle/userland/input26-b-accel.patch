@@ -1,0 +1,21 @@
+diff --git a/userland/src/services/input26_service.c b/userland/src/services/input26_service.c
+index c788926..d82a104 100644
+--- a/userland/src/services/input26_service.c
++++ b/userland/src/services/input26_service.c
+@@ -942,6 +942,8 @@ start_sensors_poller(dispatch_queue_t queue, IOHIDEventSystemClientRef client, I
+ 	dispatch_resume(timer);
+ }
+ 
++extern void waffle_accel_start(IOHIDEventSystemClientRef client, dispatch_queue_t sensor_queue);
++
+ static int
+ input_run(void)
+ {
+@@ -974,6 +976,7 @@ input_run(void)
+     prox_service = make_service_ext(client, "Annibale proximity sensor", HID_PAGE_APPLE_VENDOR, HID_USAGE_APPLE_PROXIMITY, false, false);
+     start_sensors_poller(sensor_queue, client, prox_service);
+     say("input26: services registered (prox=%p, ALS pending a real source); reading %s\n", (void *)prox_service, ANNIBALE_TOUCH_DEVICE);
++    waffle_accel_start(client, sensor_queue);
+     start_ringer();
+     device = open(ANNIBALE_TOUCH_DEVICE, O_RDONLY);
+     if (device < 0) {

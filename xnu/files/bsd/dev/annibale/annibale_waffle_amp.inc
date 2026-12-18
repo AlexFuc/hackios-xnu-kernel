@@ -40,6 +40,7 @@
 #define T74_BF_FRACTDEL         0x0255u
 #define T74_BF_CLKS             0x1170u
 #define T74_BF_MANSTATE         0x1433u
+#define T74_BF_TDMSPKG          0x6163u /* reg 0x61[9:6]: analog speaker gain (0..15, vendor tfa98xx_set_ana_volume_v6) */
 #define T74_BF_SWPROFIL         0xee0fu
 #define T74_BF_SWVSTEP          0xef0fu
 #define T74_REG_REV             0x03u
@@ -190,9 +191,12 @@ t74_powerdown(unsigned ch)
 {
 	uint8_t addr = waffle_amp_addr[ch];
 	uint16_t state = 0xf;
+	/* Ramp analog gain down before clearing AMPE, then give the bridge 10 ms to settle before PWDN. */
+	(void)tfa_set_bf(addr, T74_BF_TDMSPKG, 0x0u);
+	delay_for_interval(2, NSEC_PER_MSEC);
 	bool ampe = tfa_set_bf(addr, T74_BF_AMPE, 0);
 
-	delay_for_interval(1, NSEC_PER_MSEC);
+	delay_for_interval(10, NSEC_PER_MSEC);
 	bool pwdn = tfa_set_bf(addr, T74_BF_PWDN, 1);
 	for (unsigned i = 0; i < 50 && pwdn; i++) {
 		if (!tfa_get_bf(addr, T74_BF_MANSTATE, &state) || state == 0) {
@@ -201,6 +205,19 @@ t74_powerdown(unsigned ch)
 		delay_for_interval(1, NSEC_PER_MSEC);
 	}
 	return ampe && pwdn && state == 0;
+}
+
+static uint16_t
+t74_ana_gain_for_volume(void)
+{
+	uint32_t forced = 0xffu;
+
+	if (PE_parse_boot_argn("waffle_amp_anavol", &forced, sizeof(forced)) && forced <= 0xfu) {
+		return (uint16_t)forced;
+	}
+	/* Vendor tfa98xx.cnt 'speaker' profile sets TDMSPKG = 5. Keep it at 5 by default (with
+	 * annibale_guard handling fine attenuation), or 0 when muted. */
+	return current_muted ? 0u : 5u;
 }
 
 /* INIT_CF then OPERATING: needs the I2S bit clock running (CLKS) */
@@ -214,6 +231,8 @@ t74_start(unsigned ch)
 		say("waffle: %#x: configuration failed\n", addr);
 		return false;
 	}
+	/* Bring up PLL/boost at minimum analog gain, wait for stable BCLK, then unmute cleanly. */
+	(void)tfa_set_bf(addr, T74_BF_TDMSPKG, 0u);
 	if (!tfa_set_bf(addr, T74_BF_MANSCONF, 1) || !tfa_set_bf(addr, T74_BF_PWDN, 0)) {
 		return false;
 	}
@@ -228,6 +247,7 @@ t74_start(unsigned ch)
 		t74_readback(ch, "without a clock");
 		return false;
 	}
+	delay_for_interval(5, NSEC_PER_MSEC);
 	if (!tfa_set_bf(addr, T74_BF_AMPE, current_muted ? 0 : 1)) {
 		return false;
 	}
@@ -236,6 +256,10 @@ t74_start(unsigned ch)
 			break;
 		}
 		delay_for_interval(1, NSEC_PER_MSEC);
+	}
+	if (state >= 9u && !current_muted) {
+		delay_for_interval(2, NSEC_PER_MSEC);
+		(void)tfa_set_bf(addr, T74_BF_TDMSPKG, t74_ana_gain_for_volume());
 	}
 	t74_readback(ch, state >= (current_muted ? 6u : 9u) ? "operating" : "not operating");
 	return state >= (current_muted ? 6u : 9u);
@@ -346,8 +370,17 @@ waffle_amp_set_volume(uint32_t below_eighths_db, bool muted)
 	if (power_state != AMP_POWER_ON) {
 		return;
 	}
+	uint16_t gain = t74_ana_gain_for_volume();
+	if (muted) {
+		(void)tfa_set_bf(WAFFLE_AMP_ADDR0, T74_BF_TDMSPKG, 0u);
+		(void)tfa_set_bf(WAFFLE_AMP_ADDR1, T74_BF_TDMSPKG, 0u);
+	}
 	(void)tfa_set_bf(WAFFLE_AMP_ADDR0, T74_BF_AMPE, muted ? 0 : 1);
 	(void)tfa_set_bf(WAFFLE_AMP_ADDR1, T74_BF_AMPE, muted ? 0 : 1);
+	if (!muted) {
+		(void)tfa_set_bf(WAFFLE_AMP_ADDR0, T74_BF_TDMSPKG, gain);
+		(void)tfa_set_bf(WAFFLE_AMP_ADDR1, T74_BF_TDMSPKG, gain);
+	}
 }
 
 static void
