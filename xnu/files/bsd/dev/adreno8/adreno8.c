@@ -118,7 +118,14 @@ bool adreno8_gpu_coherent;                     /* gpu_coherent=1 */
 uint32_t adreno8_gpu7_hbb = 16;               /* gpu_hbb=13..19: the A750's highest bank bit */
 uint32_t adreno8_gpu7_gmem = 0x300000;        /* gpu_gmem=: the GMEM size Mesa is told on the A750 (bins only) */
 bool adreno8_gpu_recover_enabled;              /* gpu_recover=1 */
-bool adreno8_tlb_by_address = true;            /* adreno8_tlbiva=0 invalidates the whole context instead */
+/*
+ * adreno8_tlbiva=1 invalidates by address what a map or an unmap changed, where it is small. The whole
+ * context is invalidated otherwise, as Qualcomm's kgsl and Linux's msm do at every unmap: a write to
+ * a read-write page failed for want of permission 5 ms after the buffer was mapped where a read-only
+ * one had been unmapped 3 ms before (OnePlus 12 R21b, 2026-12-18; G43 on the K90), though both the
+ * unmap and the map had invalidated the page's address.
+ */
+bool adreno8_tlb_by_address;
 
 uint32_t adreno8_step;                         /* the one being performed */
 
@@ -474,8 +481,8 @@ adreno8_init(void)
 	}
 	one = 0;
 	adreno8_gpu_recover_enabled = PE_parse_boot_argn("gpu_recover", &one, sizeof(one)) && one == 1;
-	one = 1;
-	adreno8_tlb_by_address = !PE_parse_boot_argn("adreno8_tlbiva", &one, sizeof(one)) || one != 0;
+	one = 0;
+	adreno8_tlb_by_address = PE_parse_boot_argn("adreno8_tlbiva", &one, sizeof(one)) && one != 0;
 	PE_parse_boot_argn("adreno8_skip", &adreno8_skip_steps, sizeof(adreno8_skip_steps));
 	PE_parse_boot_argn("adreno8_empty_powerup", &empty_powerup, sizeof(empty_powerup));
 	PE_parse_boot_argn("adreno8_raw_nop", &raw_nop, sizeof(raw_nop));

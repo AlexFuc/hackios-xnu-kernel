@@ -339,7 +339,7 @@ int main(void) {
             uint32_t match = space.context == 0 ? 0 : space.context == GMU_CONTEXT ? 1 : 2;
             assert(adreno8_space_on(&space, stream, match));
             uint32_t sctlr = regs[((0x20 + space.context) * 0x1000 + SMMU_CB_SCTLR) / 4];
-            assert(sctlr == (stall && space.context != GMU_CONTEXT ? 0xa7 : 0x27));
+            assert(sctlr == ((stall && space.context != GMU_CONTEXT ? 0xa7 : 0x27) | (space.context == 0 ? SCTLR_HUPCF : 0)));
             assert(!(sctlr & (1u << 6)));
             adreno8_space_off(&space, match);
             assert(!space.is_on);

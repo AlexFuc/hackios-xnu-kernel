@@ -893,7 +893,7 @@ adreno8_space_registers(struct adreno8_gpu_space *space)
 	bool ok;
 
 	/* TBI0/1 can read as one on MMU-500; all IOVAs here are untagged and below SMMU_VA_LIMIT. */
-	ok = adreno8_get(&adreno8_smmu, "cb sctlr", cb + SMMU_CB_SCTLR) == adreno8_smmu_sctlr(space->context);
+	ok = ((adreno8_get(&adreno8_smmu, "cb sctlr", cb + SMMU_CB_SCTLR) ^ adreno8_smmu_sctlr(space->context)) & ~SCTLR_HUPCF) == 0;
 	ok &= adreno8_get(&adreno8_smmu, "cb a2r", adreno8_smmu_page + SMMU_CBA2R(space->context)) == 1;
 	ok &= adreno8_get(&adreno8_smmu, "cb bar", adreno8_smmu_page + SMMU_CBAR(space->context)) == STAGE_1;
 	ok &= (adreno8_get(&adreno8_smmu, "cb tcr2", cb + SMMU_CB_TCR2) & ~SMMU_TCR2_TBI) == TCR2_39_BITS;
@@ -1120,13 +1120,49 @@ adreno8_space_off(struct adreno8_gpu_space *space, uint32_t match)
 	space->is_on = false;
 }
 
+/*
+ * A permission fault in the GPU's context on a page whose entry permits the access: the translation
+ * was an old one (adreno8_tlb_by_address). That access is lost -- some pixels of one frame -- and
+ * the context goes on with its TLB invalidated. If the GPU does not go on, its own timeout says so.
+ */
+static bool
+adreno8_space_stale_permission(struct adreno8_gpu_space *space, uint32_t cb, uint32_t fsr)
+{
+	static uint32_t passed;
+
+	if (space != &adreno8_gpu_space || (fsr & ~(1u << 31)) != FSR_PERMISSION) {
+		return false;
+	}
+	uint64_t address = adreno8_rd(adreno8_smmu.base + cb + SMMU_CB_FAR_LO) |
+	    (uint64_t)adreno8_rd(adreno8_smmu.base + cb + SMMU_CB_FAR_HI) << 32;
+	bool write = (adreno8_rd(adreno8_smmu.base + cb + SMMU_CB_FSYNR0) & FSYNR0_WRITE) != 0;
+	const uint64_t *pte = adreno8_space_entry(space, address);
+
+	if (pte == NULL || (*pte & 3) != 3 || (write && (*pte & 1ULL << 7) != 0)) {
+		return false;
+	}
+	bool quiet = adreno8_quiet, over;
+
+	adreno8_quiet = true;
+	over = adreno8_space_sync(space) && adreno8_space_clear_fault(space);
+	adreno8_quiet = quiet;
+	if (!over) {
+		return false;
+	}
+	if (++passed <= 16 || (passed & 255) == 0) {
+		printf("adreno8: a %s at %#llx was refused by an old translation, its entry %#llx permits it: TLB "
+		    "invalidated, the GPU goes on (%u so far)\n", write ? "write" : "read", address, *pte, passed);
+	}
+	return true;
+}
+
 bool
 adreno8_space_faulted(struct adreno8_gpu_space *space)
 {
 	uint32_t cb = (adreno8_smmu_pages + space->context) * adreno8_smmu_page, fsr;
 
 	fsr = adreno8_rd(adreno8_smmu.base + cb + SMMU_CB_FSR) & FSR_ALL;
-	if (fsr == 0) {
+	if (fsr == 0 || adreno8_space_stale_permission(space, cb, fsr)) {
 		return false;
 	}
 	printf("adreno8: %u: %s SMMU fault %#x at %#x:%#x, syndrome %#x fsynr1 %#x\n", adreno8_step, space->name, fsr,
@@ -1168,7 +1204,7 @@ adreno8_space_clear_fault(struct adreno8_gpu_space *space)
 
 /*
  * Invalidate Stage-1 TLB for a virtual address range (TLBI VAE1IS).
- * Avoids global SMMU TLBIALLNSNH flush on external buffer unmap.
+ * Avoids global SMMU TLBIALLNSNH flush on external buffer unmap. By address only with adreno8_tlbiva=1.
  */
 bool
 adreno8_smmu_tlb_invalidate_range(struct adreno8_gpu_space *space, uint64_t va, uint64_t size)

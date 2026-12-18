@@ -59,10 +59,15 @@ adreno8_bo_attributes(uint32_t prot)
 
 /* Arm IHI 0062D.c: CFCFG selects stall fault handling; CFIE remains clear so
  * fault registers can be polled without enabling an unhandled interrupt. */
+#define SCTLR_HUPCF             (1u << 8)
+#define FSR_PERMISSION          (1u << 3)
+#define FSYNR0_WRITE            (1u << 4)
 static inline uint32_t
 adreno8_smmu_sctlr(uint32_t context)
 {
-	return SCTLR_ON | (adreno8_gpu_stall && (context == 0 || context == SECURE_CONTEXT) ? SCTLR_CFCFG : 0);
+	/* HUPCF in the GPU's context, as Linux's qcom_adreno_smmu_write_sctlr() sets it: accesses that
+	 * follow a fault not yet cleared are still translated, where each of them failed too. */
+	return SCTLR_ON | (context == 0 ? SCTLR_HUPCF : 0) | (adreno8_gpu_stall && (context == 0 || context == SECURE_CONTEXT) ? SCTLR_CFCFG : 0);
 }
 
 #endif
