@@ -12,6 +12,8 @@
  *        event type 10 (kIOHIDEventTypeOrientation)
  *        field 0x000a0003 (OrientationType) = 1 (DeviceOrientation / CMUsage)
  *        field 0x000a0004 (DeviceOrientationUsage) = 0x64 + orientation (0x65..0x6a)
+ *   3. the same number as the state of a Darwin notification, which is what turns the screen:
+ *      backboardd asks CoreMotion and not HID (waffle_orient.m, injected into it).
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <dispatch/dispatch.h>
@@ -99,6 +101,7 @@ static bool opt_notify_fallback;
 static bool opt_swap_xy;
 static int opt_sign_x = 1, opt_sign_y = 1, opt_sign_z = 1;
 static int raw_orient_token = -1;
+static int waffle_orient_token = -1;    /* waffle_orient.m's WO_NAME */
 
 static void
 accel_say(const char *fmt, ...)
@@ -504,6 +507,10 @@ poll_accel(IOHIDEventSystemClientRef client)
 		ok = IOHIDVirtualServiceClientDispatchEvent(accel_service, oev);
 		CFRelease(oev);
 	}
+	if (waffle_orient_token >= 0) {
+		(void)notify_set_state(waffle_orient_token, (uint64_t)want);
+		(void)notify_post("com.annibale.waffle.orientation");
+	}
 	uint64_t raw_state = 0;
 	if (raw_orient_token >= 0) {
 		(void)notify_get_state(raw_orient_token, &raw_state);
@@ -525,6 +532,7 @@ waffle_accel_start(IOHIDEventSystemClientRef client, dispatch_queue_t sensor_que
 	accel_resolve_symbols();
 	parse_accel_bootargs();
 	(void)notify_register_check("com.apple.backboardd.rawOrientation", &raw_orient_token);
+	(void)notify_register_check("com.annibale.waffle.orientation", &waffle_orient_token);
 
 	dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, sensor_queue);
 	if (!timer) {
