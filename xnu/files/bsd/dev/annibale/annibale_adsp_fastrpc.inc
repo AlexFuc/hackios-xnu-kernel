@@ -855,6 +855,7 @@ adsp_fastrpc_sns_start(uint64_t now)
 		s->next_attempt_us = now + ADSP_FASTRPC_SNS_POLL_US;
 		return;
 	}
+	adsp_apps_std_seed();       /* the tree's first files, once (annibale_adsp_apps_std.inc) */
 	if (!adsp_fastrpc_ensure_sns_buf()) {
 		adsp_fastrpc_stop(s, "no invoke buffer");
 		return;

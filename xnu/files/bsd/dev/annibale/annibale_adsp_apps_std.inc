@@ -347,6 +347,158 @@ adsp_apps_std_vfs_unlink(const char *local)
 {
 	return unlink1(vfs_context_kernel(), NULLVP, CAST_USER_ADDR_T(local), UIO_SYSSPACE, 0);
 }
+
+/*
+ * The tree's first files, from the image that travels with the kernel (OnePlus 12, 2026-12-18):
+ * fw/sns/MANIFEST lists, one a line, the paths under /private/var/annibale/ that the image holds
+ * as fw/sns/<path> -- ColorOS's /vendor/etc/sensors, /odm/etc/sensor and /mnt/vendor/persist/sensors
+ * (registry and calibration), copied read-only from the phone. Before the sensors session starts,
+ * every one the data volume does not have yet is written there, its directories made as needed;
+ * one already there is left as it is (the persist tree is the DSP's to change). Nothing happens
+ * without the manifest.
+ */
+#include <sys/namei.h>
+#include <sys/vnode_internal.h>
+extern const uint8_t *annibale_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
+
+#define APPS_STD_SEED_ROOT      "/private/var/annibale/"
+
+static int
+adsp_apps_std_mkdir(const char *path)
+{
+	vfs_context_t ctx = vfs_context_kernel();
+	struct nameidata nd;
+	struct vnode_attr va;
+	vnode_t vp, dvp;
+	int err;
+
+	NDINIT(&nd, CREATE, OP_MKDIR, LOCKPARENT, UIO_SYSSPACE, CAST_USER_ADDR_T(path), ctx);
+	nd.ni_cnd.cn_flags |= WILLBEDIR;
+	if ((err = namei(&nd)) != 0) {
+		return err;
+	}
+	dvp = nd.ni_dvp;
+	vp = nd.ni_vp;
+	if (vp != NULLVP) {
+		err = EEXIST;
+	} else {
+		VATTR_INIT(&va);
+		VATTR_SET(&va, va_type, VDIR);
+		VATTR_SET(&va, va_mode, 0755);
+		err = vn_create(dvp, &vp, &nd, &va, 0, 0, NULL, ctx);
+	}
+	nameidone(&nd);
+	if (vp != NULLVP) {
+		vnode_put(vp);
+	}
+	if (dvp != NULLVP) {
+		vnode_put(dvp);
+	}
+	return err;
+}
+
+static char adsp_apps_std_seed_dst[APPS_STD_PATH_MAX], adsp_apps_std_seed_src[APPS_STD_PATH_MAX],
+    adsp_apps_std_seed_dir[APPS_STD_PATH_MAX];
+
+static void
+adsp_apps_std_seed(void)
+{
+	static bool done;
+	const uint8_t *list;
+	uint64_t list_size = 0;
+	uint32_t written = 0, present = 0, failed = 0, dirs = 0;
+	struct apps_std_stat_wire st;
+
+	if (done) {
+		return;
+	}
+	done = true;
+	list = annibale_image_file("fw", "sns/MANIFEST", &list_size, NULL);
+	if (list == NULL) {
+		return;
+	}
+	adsp_apps_std_seed_dir[0] = '\0';
+	for (uint64_t at = 0; at < list_size;) {
+		uint64_t end = at;
+		size_t n;
+
+		while (end < list_size && list[end] != '\n') {
+			end++;
+		}
+		n = (size_t)(end - at);
+		if (n > 0 && list[at + n - 1] == '\r') {
+			n--;
+		}
+		bool clean = n > 0 && n < APPS_STD_PATH_MAX - sizeof(APPS_STD_SEED_ROOT) - 8 && list[at] != '/';
+
+		for (size_t k = 0; clean && k < n; k++) {
+			clean = list[at + k] >= 0x20 && list[at + k] < 0x7f;
+		}
+		if (clean) {
+			char *dst = adsp_apps_std_seed_dst;
+			const uint8_t *data;
+			uint64_t size = 0;
+			int err;
+
+			snprintf(dst, APPS_STD_PATH_MAX, APPS_STD_SEED_ROOT "%.*s", (int)n, (const char *)list + at);
+			snprintf(adsp_apps_std_seed_src, APPS_STD_PATH_MAX, "sns/%.*s", (int)n, (const char *)list + at);
+			if (strstr(dst, "/../") != NULL) {
+				failed++;
+			} else if (adsp_apps_std_vfs_stat(dst, &st) == 0) {
+				present++;
+			} else if ((data = annibale_image_file("fw", adsp_apps_std_seed_src, &size, NULL)) == NULL) {
+				if (failed++ < 5) {
+					say("seed: %s is not in the image\n", adsp_apps_std_seed_src);
+				}
+			} else {
+				/* its directories, each once: the manifest is sorted, so a directory's files come together */
+				char *slash = dst;
+
+				for (char *q = dst; *q != '\0'; q++) {
+					if (*q == '/') {
+						slash = q;
+					}
+				}
+
+				*slash = '\0';
+				if (strcmp(dst, adsp_apps_std_seed_dir) != 0) {
+					for (char *p = dst + sizeof(APPS_STD_SEED_ROOT) - 1; p != NULL && *p != '\0';) {
+						char *next = strchr(p, '/');
+
+						if (next != NULL) {
+							*next = '\0';
+						}
+						if (adsp_apps_std_mkdir(dst) == 0) {
+							dirs++;
+						}
+						if (next != NULL) {
+							*next = '/';
+							p = next + 1;
+						} else {
+							p = NULL;
+						}
+					}
+					strlcpy(adsp_apps_std_seed_dir, dst, sizeof(adsp_apps_std_seed_dir));
+				}
+				*slash = '/';
+				err = adsp_apps_std_vfs_write(dst, data, size, 0, false, true, true);
+				if (err == 0) {
+					written++;
+				} else if (failed++ < 5) {
+					say("seed: %s not written (%d)\n", dst, err);
+				}
+			}
+		}
+		at = end + 1;
+	}
+	say("seed: from the image's fw/sns: %u files written, %u already there, %u failed, %u directories made\n",
+	    written, present, failed, dirs);
+}
+#else
+static void
+adsp_apps_std_seed(void)
+{
+}
 #endif /* !ADSP_FASTRPC_HOST_TEST */
 
 /* Android name (absolute, or relative to the daemon's working directory "/") -> data volume. */
