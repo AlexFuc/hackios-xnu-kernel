@@ -56,8 +56,9 @@ static struct {
 	uint64_t rms[2], fast[2], slow[2];      /* average powers at each speaker, Q30 of a full-scale square wave at the configured amplifier gain */
 	uint64_t level;                         /* the power guard's and the monitor's gain at the end of the last block */
 	uint64_t envelope;                      /* the peak limiter's, 1/65536 of a sample */
+	uint64_t peak_gain;                     /* smoothed peak limiter gain, Q16 (up to 65536) */
 	struct annibale_guard_report report;
-} guard = { .hpf = true, .attenuation = ANNIBALE_GUARD_SILENT, .gain = ONE, .level = ONE, .report = { .least_gain = ONE, .least_peak_gain = 65536 } };
+} guard = { .hpf = true, .attenuation = ANNIBALE_GUARD_SILENT, .gain = ONE, .level = ONE, .peak_gain = 65536, .report = { .least_gain = ONE, .least_peak_gain = 65536 } };
 
 static int32_t work[2 * MAX_FRAMES];
 
@@ -230,11 +231,20 @@ block(int16_t *frames, uint32_t count)
 			guard.envelope = level << 16;
 		}
 		if (guard.envelope > ceiling << 16) {
-			peak_gain = (ceiling << 32) / guard.envelope;
+			uint64_t target_gain = (ceiling << 32) / guard.envelope;
+			/* smooth downward attack so sharp transients don't click */
+			if (target_gain < guard.peak_gain) {
+				guard.peak_gain -= (guard.peak_gain - target_gain + 3) >> 2;
+			} else {
+				guard.peak_gain = target_gain;
+			}
+			peak_gain = guard.peak_gain;
 			r->limited_frames++;
 			if (peak_gain < r->least_peak_gain) {
 				r->least_peak_gain = (uint32_t)peak_gain;
 			}
+		} else {
+			guard.peak_gain = 65536;
 		}
 		for (unsigned c = 0; c < 2; c++) {
 			int64_t out = pcm_muted && input_start == 0 ? 0 : y[c] * (int64_t)peak_gain >> 16;

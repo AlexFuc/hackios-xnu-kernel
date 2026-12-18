@@ -905,9 +905,11 @@ set(const struct apple80211req *request, char *said, size_t said_size)
 	case 51:
 	case 87:
 	case 383:
+	case 450:
 	case 471:
 	case 473:
 	case 481:
+	case 482:
 	case 483:
 	case 485:
 	case 512:
