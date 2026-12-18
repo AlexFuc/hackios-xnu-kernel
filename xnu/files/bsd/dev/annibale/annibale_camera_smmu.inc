@@ -63,9 +63,14 @@ static uint32_t cam_smmu_page_size, cam_smmu_cb_offset, cam_smmu_stream_count;
 static uint32_t cam_smmu_cbar, cam_smmu_cba2r;
 static bool cam_smmu_ready, cam_smmu_sync_failed;
 
+extern bool annibale_waffle_camera_smmu_bank_retained(uint32_t bank);
+
 bool
 annibale_camera_smmu_bank_retained(uint32_t bank)
 {
+	if (annibale_platform_is_waffle()) {
+		return annibale_waffle_camera_smmu_bank_retained(bank);
+	}
 	return cam_smmu_bank != 0xffu && cam_smmu_bank == bank;
 }
 

@@ -202,6 +202,7 @@ AnnibaleGPUUserClient::submit(struct msm_gem_submit * request, struct gpu_io_sta
 		static uint32_t xprocSubmitLogs = 0;
 		if (!xprocSyncParsed) {
 			xprocSyncParsed = 1;
+			xprocSyncMode = annibale_platform_is_waffle() ? 1u : 0u;
 			(void)PE_parse_boot_argn("gpu_sync_surface", &xprocSyncMode, sizeof(xprocSyncMode));
 		}
 		uint32_t maxOtherFence = 0, maxOtherSid = 0, maxOtherPid = 0;

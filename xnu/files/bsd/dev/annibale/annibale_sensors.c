@@ -108,6 +108,8 @@ static bool initialized;
  * FastRPC for its sensors PD (annibale_adsp.c). None of the K90's pins, buses or rails is touched.
  */
 static bool waffle;
+static uint32_t waffle_sensors_ext = 1u;
+static uint32_t waffle_periph_mode;
 static int hw_i2c_mode;
 static uint32_t accel_diag_enabled, gyro_diag_enabled;
 static int probe_mode;
@@ -195,6 +197,7 @@ rd(vm_offset_t address)
 #include "annibale_sensors_probe.inc"
 #include "annibale_sensors_scan.inc"
 #include "annibale_sensors_ssc.inc"
+#include "annibale_waffle_periph.inc"
 
 /* ---- bitbang hardware driver ------------------------------------------------------------------------ */
 
@@ -423,6 +426,7 @@ sysctl_als_lux(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused i
 	sensor_state.sample.clear_raw = (uint32_t)value * 4;
 	sensor_state.sample.source_flags |= ANNIBALE_SENSOR_SRC_INJECTED;
 	sensor_state.sample.timestamp = mach_absolute_time();
+	ssc_als_smooth_init = false;
 	record_environment_locked(ENV_ALS, false);
 	lck_mtx_unlock(&sensors_lck);
 	say("sensors: sysctl kern.annibale.als_lux set to %d lux\n", value);
@@ -529,6 +533,7 @@ sensors_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 			sensor_state.sample.timestamp = mach_absolute_time();
 		}
 		sensor_state.sample.source_flags |= ANNIBALE_SENSOR_SRC_INJECTED;
+		ssc_als_smooth_init = false;
 		record_environment_locked(ENV_ALS | ENV_PROX, false);
 		lck_mtx_unlock(&sensors_lck);
 		return 0;
@@ -574,6 +579,7 @@ sensors_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 			sensor_state.sample.als_lux = v;
 			sensor_state.sample.clear_raw = v * 4;
 			sensor_state.sample.source_flags |= ANNIBALE_SENSOR_SRC_INJECTED;
+			ssc_als_smooth_init = false;
 			record_environment_locked(ENV_ALS, false);
 		}
 	} else {
@@ -582,6 +588,7 @@ sensors_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 			sensor_state.sample.als_lux = v;
 			sensor_state.sample.clear_raw = v * 4;
 			sensor_state.sample.source_flags |= ANNIBALE_SENSOR_SRC_INJECTED;
+			ssc_als_smooth_init = false;
 			record_environment_locked(ENV_ALS, false);
 		}
 	}
@@ -630,6 +637,7 @@ sensors_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, _
 			sensor_state.sample.timestamp = mach_absolute_time();
 		}
 		sensor_state.sample.source_flags |= ANNIBALE_SENSOR_SRC_INJECTED;
+		ssc_als_smooth_init = false;
 		record_environment_locked(ENV_ALS | ENV_PROX, false);
 		lck_mtx_unlock(&sensors_lck);
 		return 0;
@@ -714,7 +722,11 @@ static void
 sensors_thread(__unused void *parameter, __unused wait_result_t result)
 {
 	if (waffle) {
-		say("sensors: waffle (OnePlus 12): the ADSP's sensors through SNS_CLIENT only (als, proximity, accel, gyro)\n");
+		say("sensors: waffle (OnePlus 12): ADSP SNS_CLIENT (als/als_rear/wise_light, prox, accel, gyro, mag, pressure; ext=%u periph=%u)\n",
+		    waffle_sensors_ext, waffle_periph_mode);
+		if (waffle_periph_mode != 0) {
+			waffle_periph_probe_once(waffle_periph_mode);
+		}
 		sensors_ssc_init();
 		for (;;) {
 			sensors_ssc_tick();
@@ -799,6 +811,14 @@ annibale_sensors_init(void)
 	PE_parse_boot_argn("sensors_probe", &probe_mode, sizeof(probe_mode));
 	if (waffle) {
 		uint32_t adsp = 0, audio = 0;
+
+		/* OnePlus 12 ADSP SSC already applies factory ALS calibration (alsps_platform.als.fac_cal
+		 * and cct_rear_platform.als.fac_cal); default scale is 1.000x rather than K90's 1.034x. */
+		lck_mtx_lock(&sensors_lck);
+		sensor_state.als_scale_milli = 1000u;
+		lck_mtx_unlock(&sensors_lck);
+		PE_parse_boot_argn("waffle_sensors_ext", &waffle_sensors_ext, sizeof(waffle_sensors_ext));
+		PE_parse_boot_argn("waffle_periph", &waffle_periph_mode, sizeof(waffle_periph_mode));
 
 		/* the K90's pins and rails are not this phone's: their boot-args are not even read */
 		if (!(PE_parse_boot_argn("waffle_adsp", &adsp, sizeof(adsp)) && adsp == 1) &&

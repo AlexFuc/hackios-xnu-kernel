@@ -223,6 +223,9 @@ iris_vfs_read_fw(const char *path, uint64_t *size_out)
 bool
 iris_hw_probe_firmware(void)
 {
+	if (iris_is_waffle()) {
+		return waffle_iris_hw_probe_firmware();
+	}
 	struct iris_mbn_image img;
 	uint64_t sz = 0;
 	int disk = 0;
@@ -586,7 +589,9 @@ iris_smmu_setup(void)
 	bool fresh_tables = g_iris.table_count == 0;
 	bool ready = iris_smmu_get_table(0, 0, &root_pa) != 0 &&
 	    iris_smmu_map_page(IRIS_IOVA_DEV_QTIMER, IRIS_PHYS_DEV_QTIMER, IRIS_PTE_DEVICE_XN) &&
-	    iris_smmu_map_page(IRIS_IOVA_DEV_QDSS, IRIS_PHYS_DEV_QDSS, IRIS_PTE_DEVICE_XN);
+	    iris_smmu_map_page(IRIS_IOVA_DEV_QDSS, IRIS_PHYS_DEV_QDSS, IRIS_PTE_DEVICE_XN) &&
+	    (!iris_is_waffle() ||
+	        iris_smmu_map_page(IRIS_IOVA_DEV_AON, IRIS_PHYS_DEV_AON, IRIS_PTE_DEVICE_XN));
 	if (ready) {
 		annibale_apps_smmu_lock();
 		ready = iris_smmu_setup_routes(page, pages, streams, banks, root_pa);
@@ -1005,7 +1010,7 @@ annibale_iris_return_quiesce(void)
 		g_iris.pas_shutdown_required = false;
 		g_iris.pas_authed = false;
 		iris_say("PAS 9 shutdown succeeded\n");
-		if (iris_return_power_off()) {
+		if (iris_is_waffle() ? waffle_iris_return_power_off() : iris_return_power_off()) {
 			g_iris.dma_shutdown_unconfirmed = false;
 			iris_say("return confirmed four idle pipes, NoC acknowledgements and both power domains off\n");
 		}
@@ -1119,6 +1124,9 @@ iris_boot_controller(void)
 bool
 iris_hw_ensure_ready(void)
 {
+	if (iris_is_waffle()) {
+		return waffle_iris_hw_ensure_ready();
+	}
 	uint32_t hw_enable = 1u;
 
 	iris_say("ensure ready attempted=%u ready=%u firmware=%u\n",
@@ -1166,3 +1174,5 @@ iris_hw_ensure_ready(void)
 	iris_say("SM8750 Iris VPU v3.5 online (HFI Gen2 ready)\n");
 	return true;
 }
+
+#include "annibale_waffle_iris.inc"

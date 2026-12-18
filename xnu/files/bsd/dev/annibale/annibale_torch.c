@@ -78,7 +78,7 @@ extern bool disable_serial_output;
 extern bool disable_kprintf_output;
 
 static uint32_t secs, milliamps = 125;
-static bool configured, lit, broken, leaving, timer_cleared;
+static bool configured, lit, broken, leaving, timer_cleared, waffle_torch_armed;
 static uint8_t timer_original;                  /* channel 0's safety timer as found, restored on the way out */
 
 /*
@@ -455,6 +455,12 @@ bring_up_locked(void)
 	}
 	if (!flash.found) {
 		say("torch: no channel of the arbiter is the flash module (slave 1, function %#x)\n", FLASH_FUNCTION);
+		broken = true;
+		return false;
+	}
+	if (annibale_platform_is_waffle() && (!flash.exact || !flash.ours)) {
+		say("torch: waffle refuses flash module ppid=%#x exact=%u owner=%u (requires exact 0x1ee owned by EE 0)\n",
+		    FLASH_PPID, flash.exact ? 1u : 0u, flash.owner);
 		broken = true;
 		return false;
 	}
@@ -936,19 +942,55 @@ done:
 	thread_terminate(current_thread());
 }
 
+/*
+ * OnePlus 12 (waffle, SM8650 live-dts.txt:6037-6121) uses the identical PM8550 flash_led@ee00
+ * block on SPMI slave 1 (PPID 0x1ee, qcom,pm8350c-flash-led, torch_0 12.5 mA steps, max 500 mA),
+ * with the same SPMI arbiter v7 windows (0x0c400000/0x0c42d000/0x0c500000/0x0c440000, EE 0).
+ * On waffle, torch stays strictly OFF by default and activates ONLY on torch=3 or torch_secs=N.
+ */
+static bool
+torch_select_mode(bool is_waffle, bool has_torch_arg, int mode, uint32_t secs_arg, bool *use_blind_test)
+{
+	*use_blind_test = false;
+	if (has_torch_arg && mode == 0) {
+		return false;
+	}
+	if (is_waffle) {
+		if (has_torch_arg && mode == 3) {
+			return true;
+		}
+		if (secs_arg > 0) {
+			*use_blind_test = true;
+			return true;
+		}
+		return false;
+	}
+	if (mode != 3 && secs_arg > 0) {
+		*use_blind_test = true;
+	}
+	return true;
+}
+
 void
 annibale_torch_init(void)
 {
 	thread_t thread;
 	int mode = -1;
-	thread_continue_t body = serve_thread;
+	uint32_t secs_arg = 0;
+	bool is_waffle = annibale_platform_is_waffle();
+	bool has_torch_arg, use_blind_test = false;
+	thread_continue_t body;
 
-	if (!annibale_platform_is_annibale()) {
+	if (!annibale_platform_is_annibale() && !is_waffle) {
 		return;
 	}
-	annibale_sensors_init();
+	if (!is_waffle) {
+		annibale_sensors_init();
+	}
 
-	if (PE_parse_boot_argn("torch", &mode, sizeof(mode)) && mode == 0) {
+	has_torch_arg = PE_parse_boot_argn("torch", &mode, sizeof(mode)) != 0;
+	(void)PE_parse_boot_argn("torch_secs", &secs_arg, sizeof(secs_arg));
+	if (!torch_select_mode(is_waffle, has_torch_arg, mode, secs_arg, &use_blind_test)) {
 		return;
 	}
 	PE_parse_boot_argn("torch_ma", &milliamps, sizeof(milliamps));
@@ -958,11 +1000,16 @@ annibale_torch_init(void)
 	PE_parse_boot_argn("torch_max_s", &max_secs, sizeof(max_secs));
 	max_secs = max_secs == 0 || max_secs > 120 ? 30 : max_secs;
 
-	if (mode != 3 && PE_parse_boot_argn("torch_secs", &secs, sizeof(secs)) && secs > 0) {
-		if (secs > 5) {
-			secs = 5;
-		}
+	if (use_blind_test) {
+		secs = secs_arg > 5 ? 5 : secs_arg;
 		body = torch_thread;
+	} else {
+		body = serve_thread;
+	}
+	if (is_waffle) {
+		waffle_torch_armed = true;
+		say("torch: waffle PM8550 flash_led@ee00 (PPID %#x) armed (%s, %u mA, max %u s)\n",
+		    FLASH_PPID, use_blind_test ? "blind test" : "/dev/annibale-torch", milliamps, max_secs);
 	}
 	if (kernel_thread_start(body, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
@@ -976,6 +1023,9 @@ annibale_torch_low_on(uint32_t milliamps_wanted)
 {
 	bool done;
 
+	if (annibale_platform_is_waffle() && !waffle_torch_armed) {
+		return false;
+	}
 	lck_mtx_lock(&torch_hv_lck);
 	done = bring_up_locked() && light_locked(milliamps_wanted);
 	lck_mtx_unlock(&torch_hv_lck);

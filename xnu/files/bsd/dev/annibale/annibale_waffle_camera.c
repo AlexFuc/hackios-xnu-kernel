@@ -26,6 +26,19 @@
  *      of the phone's sensor module), power up in the module's order, the init and mode registers,
  *      stream on, the sensor's frame counter read while it streams, stream off, everything off again.
  *      Nothing on the SoC receives the frames yet (CSIPHY4, CSID-lite, IFE-lite are the next step).
+ *   5  full SM8650 hardware capture self-test: LUCID_OLE PLL0 + CAMCC + CAM_CRM v1, CPAS AON mux
+ *      clear (0x1e0) + QChannel + CAMNOC RT3 QoS, apps_smmu SID 0x0800/0x20 S1 bypass, CSIPHY4 v2.2.0,
+ *      CSID-lite0 / VFE-lite0 RDI0/WM0 (0x1400), captures N frames (waffle_cam_frames=3), prints IRQ,
+ *      consumed DMA address match, and integer RAW10 pixel statistics, then cleanly tears everything down.
+ *
+ * Additional boot-args (SM8650 waffle only):
+ *   waffle_cam_rear=1      safe read-only power-on + chip ID probe for rear LYT-808, IMX581, OV64B40
+ *   waffle_cam_dev=1       register /dev/annibale-camera bridge backed by IMX615 SM8650 pipeline
+ *   waffle_cam_frames=N    frame count for waffle_cam=5 (default 3, max 16)
+ *   waffle_cam_rt_mhz=M    CAMNOC RT clock MHz vote (default 300, range 200..400)
+ *   waffle_cam_settle=S    CSIPHY4 settle_count override (default 28 from mode 1)
+ *   waffle_cam_bcm=1       optional RPMh MM/SH/MC/ACV interconnect BCM votes
+ *   waffle_cam_keep_stream=0|1  keep stream active across CAMIOC_CAPTURE on /dev/annibale-camera (default 1)
  *
  * The reset pin, like SDA and SCL, is an eGPIO: it must be claimed (CFG bit 12) or it does not move;
  * waffle_cam_egpio=0 skips that for the reset pin, to compare with the runs before it was found.
@@ -390,9 +403,10 @@ static uint32_t cam_claim_egpio = 1;
 static void
 reset_line(bool high)
 {
-	uint32_t cfg = (1u << 9);               /* function 0, output, 2 mA, no pull */
+	uint32_t cur = rd(GPIO_CFG(PIN_RESET));
+	uint32_t cfg = (cur & ~0x3ffu) | (1u << 9);     /* function 0, output, 2 mA, no pull; keep eGPIO flag */
 
-	if (cam_claim_egpio && (rd(GPIO_CFG(PIN_RESET)) & (1u << 11)) != 0) {
+	if (cam_claim_egpio && (cur & (1u << 11)) != 0) {
 		cfg |= (1u << 12);
 	}
 	wr(GPIO_IO(PIN_RESET), high ? 2u : 0u);
@@ -647,29 +661,38 @@ down:
 	show("put back");
 }
 
+#include "annibale_camera_waffle.inc"
+
 static void
 camera_thread(void *arg __unused, wait_result_t wr_ __unused)
 {
-	show("as found");
-	if (cam_level >= 4) {
-		stream_test();
-	} else if (cam_level >= 2) {
-		bool powered = supplies(true);
-		bool clocked = gdsc_on() && mclk_on();
+	if (cam_level > 0u) {
+		show("as found");
+		if (cam_level >= 5u) {
+			wcam_capture_selftest();
+		} else if (cam_level == 4u) {
+			stream_test();
+		} else if (cam_level >= 2u) {
+			bool powered = supplies(true);
+			bool clocked = gdsc_on() && mclk_on();
 
-		reset_line(false);
-		ms(2);
-		reset_line(true);
-		ms(12);
-		say("powered %s, clocked %s; reset released\n", powered ? "yes" : "no", clocked ? "yes" : "no");
-		show("powered");
-		probe_id();
-		if (cam_level == 2) {
 			reset_line(false);
-			mclk_off();
-			(void)supplies(false);
-			show("put back");
+			ms(2);
+			reset_line(true);
+			ms(12);
+			say("powered %s, clocked %s; reset released\n", powered ? "yes" : "no", clocked ? "yes" : "no");
+			show("powered");
+			probe_id();
+			if (cam_level == 2u) {
+				reset_line(false);
+				mclk_off();
+				(void)supplies(false);
+				show("put back");
+			}
 		}
+	}
+	if (wcam_boot_rear != 0u) {
+		wcam_probe_rear_sensors();
 	}
 	say("done\n");
 	thread_terminate(current_thread());
@@ -680,7 +703,10 @@ annibale_waffle_camera_init(void)
 {
 	thread_t thread;
 
-	if (!PE_parse_boot_argn("waffle_cam", &cam_level, sizeof(cam_level)) || cam_level == 0) {
+	(void)PE_parse_boot_argn("waffle_cam", &cam_level, sizeof(cam_level));
+	(void)PE_parse_boot_argn("waffle_cam_rear", &wcam_boot_rear, sizeof(wcam_boot_rear));
+	(void)PE_parse_boot_argn("waffle_cam_dev", &wcam_boot_dev, sizeof(wcam_boot_dev));
+	if (cam_level == 0u && wcam_boot_rear == 0u && wcam_boot_dev == 0u) {
 		return;
 	}
 	tlmm = ml_io_map(TLMM_PHYS, TLMM_SIZE);
@@ -691,9 +717,18 @@ annibale_waffle_camera_init(void)
 		return;
 	}
 	(void)PE_parse_boot_argn("waffle_cam_egpio", &cam_claim_egpio, sizeof(cam_claim_egpio));
-	say("waffle_cam=%u: the front camera (IMX615 on QUPv3_2 SE9, GPIO4/5); reset eGPIO claimed: %s\n",
-	    cam_level, cam_claim_egpio ? "yes" : "no (waffle_cam_egpio=0)");
-	if (kernel_thread_start(camera_thread, NULL, &thread) == KERN_SUCCESS) {
+	(void)PE_parse_boot_argn("waffle_cam_frames", &wcam_boot_frames, sizeof(wcam_boot_frames));
+	(void)PE_parse_boot_argn("waffle_cam_rt_mhz", &wcam_boot_rt_mhz, sizeof(wcam_boot_rt_mhz));
+	(void)PE_parse_boot_argn("waffle_cam_settle", &wcam_boot_settle, sizeof(wcam_boot_settle));
+	(void)PE_parse_boot_argn("waffle_cam_bcm", &wcam_boot_bcm, sizeof(wcam_boot_bcm));
+	(void)PE_parse_boot_argn("waffle_cam_keep_stream", &wcam_boot_keep_stream, sizeof(wcam_boot_keep_stream));
+	if (wcam_boot_dev != 0u) {
+		wcam_register_dev_bridge();
+	}
+	say("waffle_cam=%u rear=%u dev=%u: front IMX615 (QUPv3_2 SE9 GPIO4/5); reset eGPIO claimed: %s\n",
+	    cam_level, wcam_boot_rear, wcam_boot_dev, cam_claim_egpio ? "yes" : "no (waffle_cam_egpio=0)");
+	if ((cam_level != 0u || wcam_boot_rear != 0u) &&
+	    kernel_thread_start(camera_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_set_thread_name(thread, "waffle-camera");
 		thread_deallocate(thread);
 	}

@@ -42,6 +42,9 @@ extern bool annibale_audio_amp_probe(void);
 extern bool annibale_audio_amp_power(bool on);
 extern void annibale_audio_amp_set_volume(uint32_t below_eighths_db, bool muted);
 extern void annibale_audio_amp_status(const char *when);
+#if defined(KERNEL)
+extern bool annibale_platform_is_waffle(void);
+#endif
 
 #define say(...) printf("daudio: " __VA_ARGS__)
 
@@ -600,8 +603,30 @@ reach_prm_vote(struct gpr_pkt *p, uint32_t param, const uint32_t *words, unsigne
 	    ok && rop == REACH_PRM_CMD_RSP_REQUEST_HW_RSC ? "" : ": not granted");
 }
 
+static uint32_t
+reach_desired_sink_bits(void)
+{
+	uint32_t sink_bits = 32u;
+#if defined(KERNEL)
+	if (annibale_platform_is_waffle()) {
+		/* ColorOS resourcemanager.xml (PAL_DEVICE_OUT_SPEAKER) + acdb_cal.acdb IID 0x42c8:
+		 * 24-bit S24_LE in 32-bit slot ("some module in ADSP does not support Q31 format"). */
+		sink_bits = 24u;
+	}
+#endif
+	(void)PE_parse_boot_argn("reach_bits", &sink_bits, sizeof(sink_bits));
+	if (sink_bits != 16u && sink_bits != 24u && sink_bits != 32u) {
+#if defined(KERNEL)
+		sink_bits = annibale_platform_is_waffle() ? 24u : 32u;
+#else
+		sink_bits = 32u;
+#endif
+	}
+	return sink_bits;
+}
+
 static void
-reach_prm_votes(struct gpr_pkt *p)
+reach_prm_votes(struct gpr_pkt *p, uint32_t sink_bits)
 {
 	uint32_t want = 1;
 	(void)PE_parse_boot_argn("reach_ibit", &want, sizeof(want));
@@ -609,9 +634,11 @@ reach_prm_votes(struct gpr_pkt *p)
 		return;
 	}
 	static const uint32_t core[] = { 1u };                                  /* Q6PRM_HW_CORE_ID_LPASS */
-	static const uint32_t ibit[] = { 1u, 0x102u, 3072000u, 1u, 0u };        /* one clock, COUPLE_NO, ROOT_DEFAULT */
+	const uint32_t bclk_hz = (sink_bits == 16u) ? 1536000u : 3072000u;
+	const uint32_t ibit[] = { 1u, 0x102u, bclk_hz, 1u, 0u };                /* one clock, COUPLE_NO, ROOT_DEFAULT */
 	reach_prm_vote(p, 0x08001032u, core, 1, "REQ LPASS CORE (speaker)");
-	reach_prm_vote(p, 0x0800102cu, ibit, 5, "REQ SEC_MI2S_IBIT 3.072 MHz");
+	reach_prm_vote(p, 0x0800102cu, ibit, 5,
+	    sink_bits == 16u ? "REQ SEC_MI2S_IBIT 1.536 MHz" : "REQ SEC_MI2S_IBIT 3.072 MHz");
 }
 
 /* Build AudioReach APM Playback Graphs */
@@ -659,13 +686,14 @@ build_audioreach_graphs(void)
 	say("OP_MEM_MAP_DONE: dsp_address=%#llx size=%#x map_handle=%#x\n",
 	    dsp_address, BUFFER_BYTES, map_handle);
 
-	reach_prm_votes(&p);
+	const uint32_t sink_bits = reach_desired_sink_bits();
+	reach_prm_votes(&p, sink_bits);
 
 	/* 2. Open SG_SPEAKER */
 	gpr_graph_open(&p, SG_SPEAKER, 1, speaker_mods, 1, NULL, 0);
 	if (!gpr_send_command(&p, "OPEN SG_SPEAKER (0x4005)")) return false;
 
-	/* 3. Configure I2S sink (secondary MI2S, 48 kHz 32-bit stereo) */
+	/* 3. Configure I2S sink (secondary MI2S, 48 kHz 16/24/32-bit stereo) */
 	gpr_begin(&p, OUR_PORT, APM_IID, OP_SET_CFG);
 	uint32_t cmd = gpr_cmd_begin(&p);
 	/* PARAM_ID_I2S_INTF_CFG: LPAIF, secondary, data line (1 = SD0, 2 = SD1; boot-arg reach_sd=), WS
@@ -676,13 +704,9 @@ build_audioreach_graphs(void)
 	if (sd_line < 1 || sd_line > 8) {
 		sd_line = 2;
 	}
-	uint32_t sink_bits = 32;
-	(void)PE_parse_boot_argn("reach_bits", &sink_bits, sizeof(sink_bits));
-	if (sink_bits != 24 && sink_bits != 32) {
-		sink_bits = 32;
-	}
-	say("I2S sink: secondary MI2S, data line %u (1 = SD0, 2 = SD1), %u-bit media (32-bit slot)\n",
-	    sd_line, sink_bits);
+	const uint16_t slot_bits = (sink_bits == 16u) ? 16u : 32u;
+	say("I2S sink: secondary MI2S, data line %u (1 = SD0, 2 = SD1), %u-bit media (%u-bit slot)\n",
+	    sd_line, sink_bits, slot_bits);
 	uint32_t at = gpr_param_begin(&p, IID_SPEAKER_I2S, 0x08001019);
 	gpr_put32(&p, 0); gpr_put32(&p, 1); gpr_put16(&p, (uint16_t)sd_line); gpr_put16(&p, 1);
 	gpr_param_end(&p, at);
@@ -695,6 +719,26 @@ build_audioreach_graphs(void)
 	gpr_cmd_end(&p, cmd);
 	gpr_finish(&p);
 	if (!gpr_send_command(&p, "SET_CFG I2S SINK")) return false;
+#if defined(KERNEL)
+	if (annibale_platform_is_waffle()) {
+		uint32_t acdb_extra = 1u;
+		(void)PE_parse_boot_argn("reach_acdb_extra", &acdb_extra, sizeof(acdb_extra));
+		if (acdb_extra != 0u) {
+			/* ColorOS acdb_cal.acdb IID 0x42c8 extra params (non-fatal if rejected by minimal graph). */
+			gpr_begin(&p, OUR_PORT, APM_IID, OP_SET_CFG);
+			cmd = gpr_cmd_begin(&p);
+			at = gpr_param_begin(&p, IID_SPEAKER_I2S, 0x0800113cu);
+			gpr_put32(&p, 0); gpr_put32(&p, 0); gpr_put32(&p, 0); gpr_put32(&p, 0);
+			gpr_param_end(&p, at);
+			at = gpr_param_begin(&p, IID_SPEAKER_I2S, 0x08001176u);
+			gpr_put32(&p, 0);
+			gpr_param_end(&p, at);
+			gpr_cmd_end(&p, cmd);
+			gpr_finish(&p);
+			(void)gpr_send_command(&p, "SET_CFG I2S SINK (waffle ACDB extra)");
+		}
+	}
+#endif
 
 	/* 4. Open SG_PLAY */
 	gpr_graph_open(&p, SG_PLAY, 2, play_mods, 3, play_links, 3);
@@ -714,13 +758,13 @@ build_audioreach_graphs(void)
 	gpr_finish(&p);
 	if (!gpr_send_command(&p, "SET_CFG WR_SHMEM PCM input")) return false;
 
-	/* CNV expands Q15 input to Q31 (or Q23 in 32-bit container when reach_bits=24). */
+	/* CNV converts Q15 input to Q15 (16-bit), Q23 in 32-bit slot (24-bit), or Q31 (32-bit). */
 	gpr_begin(&p, OUR_PORT, APM_IID, OP_SET_CFG);
 	cmd = gpr_cmd_begin(&p);
 	const uint32_t pcm_iids[] = { IID_PLAY_DEC, IID_PLAY_CNV };
 	for (unsigned i = 0; i < 2; i++) {
 		const uint16_t bit_width = pcm_iids[i] == IID_PLAY_CNV ? (uint16_t)sink_bits : 16u;
-		const uint16_t sample_bits = pcm_iids[i] == IID_PLAY_CNV ? 32u : 16u;
+		const uint16_t sample_bits = pcm_iids[i] == IID_PLAY_CNV ? slot_bits : 16u;
 		const uint16_t q_factor = pcm_iids[i] == IID_PLAY_CNV ? (uint16_t)(sink_bits - 1u) : 15u;
 		const uint16_t interleaved = pcm_iids[i] == IID_PLAY_CNV ? 3u : 1u;
 		at = gpr_param_begin(&p, pcm_iids[i], 0x08001008);

@@ -43,6 +43,8 @@
 #define SNS_STD_SENSOR_MSGID_ON_CHANGE  514u
 #define SNS_STD_SENSOR_MSGID_PHYS_CFG   768u    /* from a physical sensor's SUID */
 #define SSC_MOTION_RATE_F32              0x40a00000u /* 5.0 Hz, sns_std_sensor_config.sample_rate */
+#define SSC_PRESSURE_RATE_F32            0x3f800000u /* 1.0 Hz, barometer stream rate */
+#define SSC_ALS_FALLBACK_RATE_F32        0x40000000u /* 2.0 Hz, fallback if ALS rejects on-change */
 #define SNS_PROXIMITY_MSGID_EVENT       769u
 #define SNS_STD_SENSOR_MSGID_EVENT      1025u
 
@@ -56,21 +58,45 @@ static struct annibale_qrtr_port *ssc_port;
 static uint32_t ssc_srv_node, ssc_srv_port;
 static bool ssc_srv_up;
 static uint32_t ssc_pending_lookups, ssc_pending_configs;
+static uint32_t ssc_als_stream_fallback;
 static uint64_t ssc_service_generation;
 static uint16_t ssc_txn_id;
 static struct ssc_suid ssc_als_suid, ssc_prox_suid;
+static struct ssc_suid ssc_als_rear_suid, ssc_wise_light_suid;
 static uint32_t ssc_resp_logs, ssc_als_logs, ssc_prox_logs, ssc_ind_count, ssc_rx_diag_logs;
-static uint32_t ssc_cfg_logs;
+static uint32_t ssc_cfg_logs, ssc_als_rear_logs, ssc_wise_logs;
+static bool ssc_front_als_seen, ssc_als_smooth_init;
+static uint32_t ssc_als_smooth_lux;
 static struct ssc_motion_stream {
 	struct ssc_suid suid;
 	annibale_motion_snapshot_v1 sample;
 	uint64_t ssc_ticks;
 	bool has_ssc_ticks;
-} ssc_accel, ssc_gyro;
+} ssc_accel, ssc_gyro, ssc_mag;
+static struct ssc_pressure_stream {
+	struct ssc_suid suid;
+	uint64_t received_at;
+	uint64_t ssc_ticks;
+	uint64_t ssc_status;
+	uint32_t sequence;
+	int32_t  pressure_mhpa;         /* milli-hPa (1013250 = 1013.250 hPa = 101325 Pa) */
+	bool     has_ssc_ticks;
+} ssc_pressure;
 
 enum ssc_sensor_id {
-	SSC_ALS, SSC_PROX, SSC_REGISTRY, SSC_ACCEL, SSC_GYRO, SSC_SENSOR_COUNT
+	SSC_ALS,
+	SSC_PROX,
+	SSC_REGISTRY,
+	SSC_ACCEL,
+	SSC_GYRO,
+	SSC_ALS_REAR,
+	SSC_WISE_LIGHT,
+	SSC_MAG,
+	SSC_PRESSURE,
+	SSC_SENSOR_COUNT
 };
+
+static uint16_t ssc_cfg_txn[SSC_SENSOR_COUNT];
 
 static const struct {
 	const char *name;
@@ -81,7 +107,62 @@ static const struct {
 	[SSC_REGISTRY] = { "registry", NULL },
 	[SSC_ACCEL] = { "accel", &ssc_accel.suid },
 	[SSC_GYRO] = { "gyro", &ssc_gyro.suid },
+	[SSC_ALS_REAR] = { "ambient_light_rear", &ssc_als_rear_suid },
+	[SSC_WISE_LIGHT] = { "wise_light", &ssc_wise_light_suid },
+	[SSC_MAG] = { "mag", &ssc_mag.suid },
+	[SSC_PRESSURE] = { "pressure", &ssc_pressure.suid },
 };
+
+static bool
+ssc_is_als_sensor(unsigned sensor)
+{
+	return sensor == SSC_ALS || sensor == SSC_ALS_REAR || sensor == SSC_WISE_LIGHT;
+}
+
+static bool
+ssc_sensor_enabled(unsigned sensor)
+{
+	if (sensor == SSC_GYRO) {
+		return gyro_diag_enabled == 1;
+	}
+	if (sensor >= SSC_ALS_REAR) {
+		return waffle && waffle_sensors_ext != 0;
+	}
+	return true;
+}
+
+/* Integer-only ALS calibration + anti-flicker filter for waffle (OnePlus 12).
+ * Applies sensor_state.als_scale_milli (default 1000 = 1.0x on waffle) and smooths
+ * small PWM/fluorescent ripples while tracking large lighting transitions (>=25% and >=10 lux) fast. */
+static uint32_t
+ssc_waffle_filter_als_locked(uint32_t raw_lux)
+{
+	uint32_t scaled = raw_lux;
+	uint32_t scale = sensor_state.als_scale_milli;
+
+	if (scale != 0 && scale != 1000u) {
+		uint64_t tmp = ((uint64_t)raw_lux * scale + 500u) / 1000u;
+		scaled = tmp > 100000u ? 100000u : (uint32_t)tmp;
+	}
+	if (!ssc_als_smooth_init) {
+		ssc_als_smooth_lux = scaled;
+		ssc_als_smooth_init = true;
+		return scaled;
+	}
+	uint32_t prev = ssc_als_smooth_lux;
+	uint32_t diff = scaled > prev ? (scaled - prev) : (prev - scaled);
+	uint32_t out;
+	if (diff >= 10u && (uint64_t)diff * 4u >= (uint64_t)prev) {
+		out = (prev + scaled * 3u + 2u) / 4u;
+	} else {
+		out = (prev * 3u + scaled + 2u) / 4u;
+	}
+	if (out > 100000u) {
+		out = 100000u;
+	}
+	ssc_als_smooth_lux = out;
+	return out;
+}
 
 static int
 ssc_motion_snapshot(const struct ssc_motion_stream *stream, void *data, bool timed)
@@ -368,7 +449,8 @@ ssc_encode_qmi_req(uint8_t *qmi, size_t cap, uint16_t txn, const uint8_t *pb, si
 }
 
 static int
-ssc_send_pb(uint32_t node, uint32_t port, uint64_t suid_low, uint64_t suid_high, uint32_t msg_id, const uint8_t *inner, size_t inner_len)
+ssc_send_pb_txn(uint32_t node, uint32_t port, uint64_t suid_low, uint64_t suid_high, uint32_t msg_id,
+    const uint8_t *inner, size_t inner_len, uint16_t *txn_out)
 {
 	uint8_t pb[192], qmi[256];
 
@@ -380,15 +462,28 @@ ssc_send_pb(uint32_t node, uint32_t port, uint64_t suid_low, uint64_t suid_high,
 		return EINVAL;
 	}
 	uint16_t txn = ++ssc_txn_id;
+	if (txn == 0) {
+		txn = ++ssc_txn_id;
+	}
 	size_t qmi_len = ssc_encode_qmi_req(qmi, sizeof(qmi), txn, pb, pb_len);
 	if (qmi_len == 0) {
 		return EINVAL;
+	}
+	if (txn_out != NULL) {
+		*txn_out = txn;
 	}
 	return annibale_qrtr.send(ssc_port, node, port, qmi, qmi_len);
 }
 
 static int
-ssc_send_suid_lookup(uint32_t node, uint32_t port, const char *data_type)
+ssc_send_pb(uint32_t node, uint32_t port, uint64_t suid_low, uint64_t suid_high, uint32_t msg_id,
+    const uint8_t *inner, size_t inner_len)
+{
+	return ssc_send_pb_txn(node, port, suid_low, suid_high, msg_id, inner, inner_len, NULL);
+}
+
+static int
+ssc_send_suid_lookup(uint32_t node, uint32_t port, const char *data_type, bool all_matches)
 {
 	uint8_t inner[48];
 	struct pb_writer w = { inner, sizeof(inner), 0, false };
@@ -396,6 +491,10 @@ ssc_send_suid_lookup(uint32_t node, uint32_t port, const char *data_type)
 	pb_put_len_delim(&w, 1u, data_type, strlen(data_type));
 	pb_put_tag(&w, 2u, 0u);
 	pb_put_varint(&w, 1u); /* register_updates = true */
+	if (all_matches) {
+		pb_put_tag(&w, 3u, 0u);
+		pb_put_varint(&w, 0u); /* default_only = false: discover non-default/streaming sensors */
+	}
 	if (w.overflow) {
 		return EINVAL;
 	}
@@ -472,7 +571,7 @@ ssc_handle_suid_event(const uint8_t *buf, size_t len)
 	lck_mtx_lock(&sensors_lck);
 	for (unsigned i = 0; i < SSC_SENSOR_COUNT; i++) {
 		struct ssc_suid *suid = ssc_sensors[i].suid;
-		if (suid != NULL && !suid->valid && (i != SSC_GYRO || gyro_diag_enabled == 1) &&
+		if (suid != NULL && !suid->valid && ssc_sensor_enabled(i) &&
 		    strcmp(dtype, ssc_sensors[i].name) == 0) {
 			*suid = first;
 			ssc_pending_configs |= 1u << i;
@@ -488,12 +587,27 @@ ssc_suid_is(const struct ssc_suid *uid, const struct ssc_suid *known)
 	return known->valid && uid->low == known->low && uid->high == known->high;
 }
 
+static const char *
+ssc_suid_name(const struct ssc_suid *uid)
+{
+	if (ssc_suid_is(uid, &ssc_accel.suid)) return "accel";
+	if (ssc_suid_is(uid, &ssc_gyro.suid)) return "gyro";
+	if (ssc_suid_is(uid, &ssc_mag.suid)) return "mag";
+	if (ssc_suid_is(uid, &ssc_pressure.suid)) return "pressure";
+	if (ssc_suid_is(uid, &ssc_als_suid)) return "ambient_light";
+	if (ssc_suid_is(uid, &ssc_als_rear_suid)) return "ambient_light_rear";
+	if (ssc_suid_is(uid, &ssc_wise_light_suid)) return "wise_light";
+	if (ssc_suid_is(uid, &ssc_prox_suid)) return "proximity";
+	return "sensor";
+}
+
 /* sns_std_sensor_physical_config_event: field 1 is the sample rate the sensor runs at. */
 static void
 ssc_handle_physical_config(const struct ssc_suid *uid, const uint8_t *buf, size_t len)
 {
 	struct pb_reader r = { buf, len, 0 };
 	uint32_t rate = 0;
+	uint32_t cfg_cap = waffle ? 16u : 8u;
 
 	while (r.pos < r.len) {
 		uint64_t tag = 0;
@@ -505,15 +619,14 @@ ssc_handle_physical_config(const struct ssc_suid *uid, const uint8_t *buf, size_
 			break;
 		}
 	}
-	if (ssc_cfg_logs < 8u) {
+	if (ssc_cfg_logs < cfg_cap) {
 		ssc_cfg_logs++;
 		say("sensors-ssc: %s stream config: %u Hz\n",
-		    ssc_suid_is(uid, &ssc_accel.suid) ? "accel" : ssc_suid_is(uid, &ssc_gyro.suid) ? "gyro" : (ssc_suid_is(uid, &ssc_als_suid) ? "ambient_light" :
-		    (ssc_suid_is(uid, &ssc_prox_suid) ? "proximity" : "sensor")), ssc_f32_bits_to_u32(rate, 100000u));
+		    ssc_suid_name(uid), ssc_f32_bits_to_u32(rate, 100000u));
 	}
 }
 
-/* QSH sns_std_sensor_event axes are m/s² for accel and rad/s for gyro. */
+/* QSH sns_std_sensor_event axes are m/s^2 for accel, rad/s for gyro, uT for mag. */
 static void
 ssc_handle_motion_sample(struct ssc_motion_stream *stream, const struct ssc_suid *uid, const uint32_t *f32,
     uint32_t n, uint64_t status, const uint64_t *ssc_ticks)
@@ -541,9 +654,42 @@ ssc_handle_motion_sample(struct ssc_motion_stream *stream, const struct ssc_suid
 	memcpy(xyz, stream->sample.sensor_xyz_milli, sizeof(xyz));
 	lck_mtx_unlock(&sensors_lck);
 	if (count <= 8u || count % 300u == 0) {
+		const char *label = stream == &ssc_accel ? "accel" :
+		    (stream == &ssc_gyro ? "gyro" : "mag");
+		const char *unit = stream == &ssc_accel ? "mm/s^2" :
+		    (stream == &ssc_gyro ? "mrad/s" : "mUT");
 		say("sensors-ssc: %s #%u x=%d y=%d z=%d %s status=%llu\n",
-		    stream == &ssc_accel ? "accel" : "gyro", count, xyz[0], xyz[1], xyz[2],
-		    stream == &ssc_accel ? "mm/s^2" : "mrad/s", (unsigned long long)status);
+		    label, count, xyz[0], xyz[1], xyz[2], unit, (unsigned long long)status);
+	}
+}
+
+/* QSH pressure sns_std_sensor_event: data[0] is atmospheric pressure in hPa (millibars). */
+static void
+ssc_handle_pressure_sample(const struct ssc_suid *uid, const uint32_t *f32,
+    uint32_t n, uint64_t status, const uint64_t *ssc_ticks)
+{
+	if (n < 1u) {
+		return;
+	}
+	if ((f32[0] >> 31) != 0 || ((f32[0] >> 23) & 0xffu) == 0xffu) {
+		return;
+	}
+	int32_t mhpa = ssc_f32_bits_to_milli(f32[0]);
+	lck_mtx_lock(&sensors_lck);
+	if (!ssc_srv_up || !ssc_suid_is(uid, &ssc_pressure.suid)) {
+		lck_mtx_unlock(&sensors_lck);
+		return;
+	}
+	ssc_pressure.pressure_mhpa = mhpa;
+	ssc_pressure.ssc_ticks = ssc_ticks ? *ssc_ticks : 0;
+	ssc_pressure.has_ssc_ticks = ssc_ticks != NULL;
+	ssc_pressure.received_at = mach_absolute_time();
+	ssc_pressure.ssc_status = status;
+	uint32_t count = ++ssc_pressure.sequence;
+	lck_mtx_unlock(&sensors_lck);
+	if (count <= 8u || count % 300u == 0) {
+		say("sensors-ssc: pressure #%u %d.%03d hPa status=%llu\n",
+		    count, mhpa / 1000, mhpa % 1000, (unsigned long long)status);
 	}
 }
 
@@ -585,11 +731,20 @@ ssc_handle_std_sensor_event(const struct ssc_suid *uid, const uint8_t *buf, size
 		ssc_handle_motion_sample(&ssc_accel, uid, f32, n, status, ssc_ticks);
 	} else if (ssc_suid_is(uid, &ssc_gyro.suid)) {
 		ssc_handle_motion_sample(&ssc_gyro, uid, f32, n, status, ssc_ticks);
+	} else if (ssc_suid_is(uid, &ssc_mag.suid)) {
+		ssc_handle_motion_sample(&ssc_mag, uid, f32, n, status, ssc_ticks);
+	} else if (ssc_suid_is(uid, &ssc_pressure.suid)) {
+		ssc_handle_pressure_sample(uid, f32, n, status, ssc_ticks);
 	} else if (ssc_suid_is(uid, &ssc_als_suid)) {
 		uint32_t lux = ssc_f32_bits_to_u32(f32[0], 100000u);
 		uint32_t raw = n >= 2u ? ssc_f32_bits_to_u32(f32[1], 1000000u) : lux * 4u;
+		uint32_t pub_lux = lux;
 		lck_mtx_lock(&sensors_lck);
-		sensor_state.sample.als_lux = lux;
+		if (waffle) {
+			ssc_front_als_seen = true;
+			pub_lux = ssc_waffle_filter_als_locked(lux);
+		}
+		sensor_state.sample.als_lux = pub_lux;
 		sensor_state.sample.clear_raw = raw;
 		sensor_state.sample.source_flags |= ANNIBALE_SENSOR_SRC_ADSP_SSC | ANNIBALE_SENSOR_SRC_FRONT_OK;
 		record_environment_locked(ENV_ALS, true);
@@ -597,8 +752,51 @@ ssc_handle_std_sensor_event(const struct ssc_suid *uid, const uint8_t *buf, size
 		lck_mtx_unlock(&sensors_lck);
 		if (ssc_als_logs < 8u) {
 			ssc_als_logs++;
-			say("sensors-ssc: ambient_light lux=%u raw=%u status=%llu (n=%u)\n",
-			    lux, raw, (unsigned long long)status, n);
+			say("sensors-ssc: ambient_light lux=%u pub=%u raw=%u status=%llu (n=%u)\n",
+			    lux, pub_lux, raw, (unsigned long long)status, n);
+		}
+	} else if (waffle && ssc_suid_is(uid, &ssc_wise_light_suid)) {
+		uint32_t lux = ssc_f32_bits_to_u32(f32[0], 100000u);
+		uint32_t raw = n >= 2u ? ssc_f32_bits_to_u32(f32[1], 1000000u) : lux * 4u;
+		uint32_t pub_lux = lux;
+		lck_mtx_lock(&sensors_lck);
+		if (!ssc_als_suid.valid) {
+			ssc_front_als_seen = true;
+			pub_lux = ssc_waffle_filter_als_locked(lux);
+			sensor_state.sample.als_lux = pub_lux;
+			sensor_state.sample.clear_raw = raw;
+			sensor_state.sample.source_flags |= ANNIBALE_SENSOR_SRC_ADSP_SSC | ANNIBALE_SENSOR_SRC_FRONT_OK;
+			record_environment_locked(ENV_ALS, true);
+			sensor_state.sample.timestamp = mach_absolute_time();
+		}
+		lck_mtx_unlock(&sensors_lck);
+		if (ssc_wise_logs < 8u) {
+			ssc_wise_logs++;
+			say("sensors-ssc: wise_light lux=%u pub=%u raw=%u status=%llu (n=%u)\n",
+			    lux, pub_lux, raw, (unsigned long long)status, n);
+		}
+	} else if (waffle && ssc_suid_is(uid, &ssc_als_rear_suid)) {
+		uint32_t lux = ssc_f32_bits_to_u32(f32[0], 100000u);
+		uint32_t raw = n >= 2u ? ssc_f32_bits_to_u32(f32[1], 1000000u) : lux * 4u;
+		uint32_t pub_lux = lux;
+		bool used_as_primary = false;
+		lck_mtx_lock(&sensors_lck);
+		sensor_state.back_als_lux = lux;
+		sensor_state.sample.source_flags |= ANNIBALE_SENSOR_SRC_BACK_OK;
+		if (!ssc_front_als_seen) {
+			pub_lux = ssc_waffle_filter_als_locked(lux);
+			sensor_state.sample.als_lux = pub_lux;
+			sensor_state.sample.clear_raw = raw;
+			sensor_state.sample.source_flags |= ANNIBALE_SENSOR_SRC_ADSP_SSC;
+			record_environment_locked(ENV_ALS, true);
+			sensor_state.sample.timestamp = mach_absolute_time();
+			used_as_primary = true;
+		}
+		lck_mtx_unlock(&sensors_lck);
+		if (ssc_als_rear_logs < 8u) {
+			ssc_als_rear_logs++;
+			say("sensors-ssc: ambient_light_rear lux=%u pub=%u raw=%u primary=%u status=%llu (n=%u)\n",
+			    lux, pub_lux, raw, used_as_primary ? 1u : 0u, (unsigned long long)status, n);
 		}
 	}
 }
@@ -758,9 +956,29 @@ ssc_qrtr_rx(void *context __unused, uint32_t node, uint32_t port,
 			}
 			at += l;
 		}
-		if (ssc_resp_logs < 6u) {
+		uint32_t resp_cap = waffle ? 24u : 6u;
+		if (ssc_resp_logs < resp_cap) {
 			ssc_resp_logs++;
 			say("sensors-ssc: QMI resp txn=%u res=%u err=%u sns_err=%u\n", txn, qres, qerr, sns_err);
+		}
+		if (waffle && sns_err != 0 && txn != 0) {
+			const char *retry_name = NULL;
+			lck_mtx_lock(&sensors_lck);
+			for (unsigned i = 0; i < SSC_SENSOR_COUNT; i++) {
+				if (ssc_is_als_sensor(i) && ssc_cfg_txn[i] == txn &&
+				    (ssc_als_stream_fallback & (1u << i)) == 0) {
+					ssc_als_stream_fallback |= 1u << i;
+					ssc_cfg_txn[i] = 0;
+					ssc_pending_configs |= 1u << i;
+					retry_name = ssc_sensors[i].name;
+					break;
+				}
+			}
+			lck_mtx_unlock(&sensors_lck);
+			if (retry_name != NULL) {
+				say("sensors-ssc: %s rejected on-change (sns_err=%u), retrying stream 2 Hz\n",
+				    retry_name, sns_err);
+			}
 		}
 	} else if (type == QMI_HDR_TYPE_IND &&
 	    (msg_id == QMI_SNS_CLIENT_REPORT_IND || msg_id == QMI_SNS_CLIENT_JUMBO_IND)) {
@@ -806,8 +1024,15 @@ ssc_qrtr_server(void *context __unused, bool arrived, uint32_t service, uint32_t
 	if (ssc_channels & ENV_ALS) als_received_at = 0;
 	if (ssc_channels & ENV_PROX) prox_received_at = 0;
 	ssc_channels = 0;
-	ssc_accel.sample.received_at = ssc_gyro.sample.received_at = 0;
-	ssc_als_suid.valid = ssc_prox_suid.valid = ssc_accel.suid.valid = ssc_gyro.suid.valid = false;
+	ssc_accel.sample.received_at = ssc_gyro.sample.received_at = ssc_mag.sample.received_at = 0;
+	ssc_pressure.received_at = 0;
+	ssc_als_suid.valid = ssc_prox_suid.valid = false;
+	ssc_als_rear_suid.valid = ssc_wise_light_suid.valid = false;
+	ssc_accel.suid.valid = ssc_gyro.suid.valid = ssc_mag.suid.valid = ssc_pressure.suid.valid = false;
+	ssc_front_als_seen = false;
+	ssc_als_smooth_init = false;
+	ssc_als_stream_fallback = 0;
+	bzero(ssc_cfg_txn, sizeof(ssc_cfg_txn));
 	ssc_pending_configs = 0;
 	ssc_pending_lookups = 0;
 	ssc_service_generation++;
@@ -819,24 +1044,37 @@ ssc_qrtr_server(void *context __unused, bool arrived, uint32_t service, uint32_t
 	ssc_srv_node = node;
 	ssc_srv_port = port;
 	ssc_srv_up = true;
-	ssc_pending_lookups = (1u << SSC_SENSOR_COUNT) - 1;
-	if (gyro_diag_enabled != 1) {
-		ssc_pending_lookups &= ~(1u << SSC_GYRO);
+	for (unsigned i = 0; i < SSC_SENSOR_COUNT; i++) {
+		if (ssc_sensor_enabled(i)) {
+			ssc_pending_lookups |= 1u << i;
+		}
 	}
 	lck_mtx_unlock(&sensors_lck);
 	say("sensors-ssc: SNS_CLIENT online at node %u port %u\n", node, port);
 }
 
 static int
-ssc_send_config(uint32_t node, uint32_t port, unsigned sensor, const struct ssc_suid *suid)
+ssc_send_config(uint32_t node, uint32_t port, unsigned sensor, const struct ssc_suid *suid,
+    bool stream_fallback, uint16_t *txn_out)
 {
-	if (sensor == SSC_ACCEL || sensor == SSC_GYRO) {
+	uint32_t rate_f32 = 0;
+
+	if (sensor == SSC_ACCEL || sensor == SSC_GYRO || sensor == SSC_MAG) {
+		rate_f32 = SSC_MOTION_RATE_F32;
+	} else if (sensor == SSC_PRESSURE) {
+		rate_f32 = SSC_PRESSURE_RATE_F32;
+	} else if (stream_fallback && ssc_is_als_sensor(sensor)) {
+		rate_f32 = SSC_ALS_FALLBACK_RATE_F32;
+	}
+	if (rate_f32 != 0) {
 		uint8_t cfg[8];
 		struct pb_writer w = { cfg, sizeof(cfg), 0, false };
-		pb_put_fixed32(&w, 1u, SSC_MOTION_RATE_F32);
-		return ssc_send_pb(node, port, suid->low, suid->high, SNS_STD_SENSOR_MSGID_CONFIG, cfg, w.pos);
+		pb_put_fixed32(&w, 1u, rate_f32);
+		return ssc_send_pb_txn(node, port, suid->low, suid->high,
+		    SNS_STD_SENSOR_MSGID_CONFIG, cfg, w.pos, txn_out);
 	}
-	return ssc_send_pb(node, port, suid->low, suid->high, SNS_STD_SENSOR_MSGID_ON_CHANGE, NULL, 0);
+	return ssc_send_pb_txn(node, port, suid->low, suid->high,
+	    SNS_STD_SENSOR_MSGID_ON_CHANGE, NULL, 0, txn_out);
 }
 
 static void
@@ -845,6 +1083,7 @@ ssc_run_request(unsigned sensor, bool lookup, uint64_t generation)
 	uint32_t *pending = lookup ? &ssc_pending_lookups : &ssc_pending_configs;
 	uint32_t bit = 1u << sensor;
 	struct ssc_suid suid = { 0 };
+	bool stream_fb = false;
 
 	lck_mtx_lock(&sensors_lck);
 	if (ssc_service_generation != generation || (*pending & bit) == 0) {
@@ -855,11 +1094,15 @@ ssc_run_request(unsigned sensor, bool lookup, uint64_t generation)
 	uint32_t port = ssc_srv_port;
 	if (!lookup) {
 		suid = *ssc_sensors[sensor].suid;
+		stream_fb = (ssc_als_stream_fallback & bit) != 0;
 	}
 	lck_mtx_unlock(&sensors_lck);
 
 	const char *name = ssc_sensors[sensor].name;
-	int err = lookup ? ssc_send_suid_lookup(node, port, name) : ssc_send_config(node, port, sensor, &suid);
+	uint16_t txn = 0;
+	bool all_matches = waffle && ssc_is_als_sensor(sensor);
+	int err = lookup ? ssc_send_suid_lookup(node, port, name, all_matches)
+	                 : ssc_send_config(node, port, sensor, &suid, stream_fb, &txn);
 	/* The ADSP transport returned before publishing the datagram. Try on the next worker tick. */
 	if (err == EAGAIN || err == ENOMEM || err == ENOTCONN || err == EIO) {
 		return;
@@ -867,15 +1110,24 @@ ssc_run_request(unsigned sensor, bool lookup, uint64_t generation)
 	lck_mtx_lock(&sensors_lck);
 	if (ssc_service_generation == generation) {
 		*pending &= ~bit;
+		if (!lookup && err == 0) {
+			ssc_cfg_txn[sensor] = txn;
+		}
 	}
 	lck_mtx_unlock(&sensors_lck);
 	if (err != 0) {
 		say("sensors-ssc: %s %s failed err=%d\n", lookup ? "SUID lookup" : "subscription", name, err);
 	} else if (lookup) {
-		say("sensors-ssc: SUID lookup \"%s\" -> err=%d\n", name, err);
-	} else if (sensor == SSC_ACCEL || sensor == SSC_GYRO) {
+		say("sensors-ssc: SUID lookup \"%s\"%s -> err=%d\n", name, all_matches ? " (all)" : "", err);
+	} else if (sensor == SSC_ACCEL || sensor == SSC_GYRO || sensor == SSC_MAG) {
 		say("sensors-ssc: subscribed %s (stream %u Hz) err=%d\n", name,
 		    ssc_f32_bits_to_u32(SSC_MOTION_RATE_F32, 1000u), err);
+	} else if (sensor == SSC_PRESSURE) {
+		say("sensors-ssc: subscribed %s (stream %u Hz) err=%d\n", name,
+		    ssc_f32_bits_to_u32(SSC_PRESSURE_RATE_F32, 1000u), err);
+	} else if (stream_fb) {
+		say("sensors-ssc: subscribed %s (stream %u Hz fallback) err=%d\n", name,
+		    ssc_f32_bits_to_u32(SSC_ALS_FALLBACK_RATE_F32, 1000u), err);
 	} else {
 		say("sensors-ssc: subscribed %s (on-change) err=%d\n", name, err);
 	}

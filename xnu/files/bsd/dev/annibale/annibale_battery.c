@@ -110,20 +110,26 @@ static vm_offset_t arb_core, arb_cnfg, arb_obsrvr;
 #define BATTMGR_OP_SUBSCRIBE    0x0004u         /* 28B type=2 notify subscribe request */
 #define BATTMGR_OP_NOTIFY       0x0007u         /* 16B type=2 unsolicited notification */
 #define BATTMGR_OP_BATT_GET     0x0030u         /* 24B type=1 battery property GET */
+#define BATTMGR_OP_BATT_SET     0x0031u         /* 24B type=1 battery property SET */
 #define BATTMGR_OP_USB_GET      0x0032u         /* 24B type=1 USB property GET */
+#define BATTMGR_OP_USB_SET      0x0033u         /* 24B type=1 USB property SET */
 #define BATTMGR_BATT_STATUS     0u              /* POWER_SUPPLY_STATUS_* (1..4) */
 #define BATTMGR_BATT_PRESENT    2u
 #define BATTMGR_BATT_CAPACITY   4u              /* hundredths of % (0..10000) */
 #define BATTMGR_BATT_VOLT_NOW   7u              /* uV */
 #define BATTMGR_BATT_CURR_NOW   9u              /* uA (>0 discharging on waffle) */
-#define BATTMGR_BATT_TEMP       12u             /* hundredths of deg C */
+#define BATTMGR_BATT_CHG_LIMIT  10u             /* uA, charge control limit (standard QTI & OPLUS) */
+#define BATTMGR_BATT_TEMP       12u             /* hundredths of deg C (OPLUS layout) */
+#define BATTMGR_BATT_TECH       13u             /* OPLUS layout probe: POWER_SUPPLY_TECHNOLOGY_* (0..15) */
 #define BATTMGR_BATT_CHG_CNTR   14u             /* uAh */
 #define BATTMGR_BATT_CYCLES     15u
 #define BATTMGR_BATT_DESIGN     16u             /* uAh */
 #define BATTMGR_BATT_FULL       17u             /* uAh */
+#define BATTMGR_BATT_OPLUS_EN   24u             /* OPLUS-only BATT_CHG_EN (0/1), gated on verified OPLUS layout */
 #define BATTMGR_USB_ONLINE      0u
 #define BATTMGR_USB_VOLT_NOW    1u              /* uV */
 #define BATTMGR_USB_CURR_NOW    3u              /* uA */
+#define BATTMGR_USB_ICL         5u              /* uA, USB input current limit */
 #define BATTMGR_USB_TYPE        6u
 #define BATTMGR_USB_REAL_TYPE   11u
 #define BATTMGR_W_STATUS        0u
@@ -136,16 +142,21 @@ static vm_offset_t arb_core, arb_cnfg, arb_obsrvr;
 #define BATTMGR_W_CYCLES        7u
 #define BATTMGR_W_DESIGN        8u
 #define BATTMGR_W_FULL          9u
-#define BATTMGR_W_BATT_COUNT    10u
+#define BATTMGR_W_CHG_LIMIT     10u
+#define BATTMGR_W_TECH          11u
+#define BATTMGR_W_BATT_COUNT    12u
 #define BATTMGR_W_USB_ONLINE    0u
 #define BATTMGR_W_USB_VOLT      1u
 #define BATTMGR_W_USB_CURR      2u
 #define BATTMGR_W_USB_TYPE      3u
 #define BATTMGR_W_USB_REAL_TYPE 4u
-#define BATTMGR_W_USB_COUNT     5u
+#define BATTMGR_W_USB_ICL       5u
+#define BATTMGR_W_USB_COUNT     6u
 #define BATTMGR_W_STALE_NS      (45ULL * NSEC_PER_SEC)
 #define BATTMGR_W_POLL_NS       (4ULL * NSEC_PER_SEC)
 #define BATTMGR_W_RX_QUIET_NS   (2ULL * NSEC_PER_SEC)
+#define BATTMGR_W_CHG_FAST_NS   (10ULL * NSEC_PER_SEC)
+#define BATTMGR_W_CHG_KEEP_NS   (20ULL * NSEC_PER_SEC)
 #define BATTMGR_W_DESIGN_UAH    5400000         /* OnePlus 12 5400 mAh nominal */
 
 #define MCA_PROP_CHG_STATUS     0x2001u         /* 4B: the charger's state, enum chgr_state */
@@ -237,10 +248,18 @@ static struct {
 	uint32_t notice_op, notice_id;
 	int32_t  notice_value;
 	bool     waffle_subscribed;
+	bool     waffle_oplus_verified;
+	bool     waffle_chg_last_en;
 	uint32_t waffle_poll_round;
+	uint32_t waffle_chg_ticks;
+	uint32_t waffle_set_ok;
+	uint32_t waffle_set_err;
+	uint32_t waffle_last_set_op;
+	int32_t  waffle_last_set_result;
 	uint64_t waffle_last_rx_at;
 	uint64_t waffle_last_poll_at;
 	uint64_t waffle_notify_at;
+	uint64_t waffle_chg_last_at;
 	int32_t  waffle_batt_val[BATTMGR_W_BATT_COUNT];
 	uint64_t waffle_batt_at[BATTMGR_W_BATT_COUNT];
 	int32_t  waffle_usb_val[BATTMGR_W_USB_COUNT];
@@ -467,10 +486,18 @@ annibale_pmic_glink_set_tx(int (*tx_fn)(const void *data, uint32_t len))
 	pmic_glink_state.applied_set = false;
 	bzero(pmic_glink_state.mca, sizeof(pmic_glink_state.mca));
 	pmic_glink_state.waffle_subscribed = false;
+	pmic_glink_state.waffle_oplus_verified = false;
+	pmic_glink_state.waffle_chg_last_en = false;
 	pmic_glink_state.waffle_poll_round = 0;
+	pmic_glink_state.waffle_chg_ticks = 0;
+	pmic_glink_state.waffle_set_ok = 0;
+	pmic_glink_state.waffle_set_err = 0;
+	pmic_glink_state.waffle_last_set_op = 0;
+	pmic_glink_state.waffle_last_set_result = 0;
 	pmic_glink_state.waffle_last_rx_at = 0;
 	pmic_glink_state.waffle_last_poll_at = 0;
 	pmic_glink_state.waffle_notify_at = 0;
+	pmic_glink_state.waffle_chg_last_at = 0;
 	bzero(pmic_glink_state.waffle_batt_val, sizeof(pmic_glink_state.waffle_batt_val));
 	bzero(pmic_glink_state.waffle_batt_at, sizeof(pmic_glink_state.waffle_batt_at));
 	bzero(pmic_glink_state.waffle_usb_val, sizeof(pmic_glink_state.waffle_usb_val));
@@ -516,6 +543,18 @@ annibale_pmic_glink_rx(const void *data, uint32_t len)
 		pmic_glink_state.waffle_subscribed = true;
 		pmic_glink_state.waffle_last_rx_at = now;
 	}
+	if (len >= 24 && header[1] == BATTMGR_TYPE_REQ &&
+	    (header[2] == BATTMGR_OP_BATT_SET || header[2] == BATTMGR_OP_USB_SET)) {
+		int32_t res = (int32_t)header[5];
+		pmic_glink_state.waffle_last_rx_at = now;
+		pmic_glink_state.waffle_last_set_op = header[2];
+		pmic_glink_state.waffle_last_set_result = res;
+		if (res == 0) {
+			pmic_glink_state.waffle_set_ok++;
+		} else {
+			pmic_glink_state.waffle_set_err++;
+		}
+	}
 	if (len >= 24 && header[1] == BATTMGR_TYPE_REQ && header[5] == 0 &&
 	    (header[2] == BATTMGR_OP_BATT_GET || header[2] == BATTMGR_OP_USB_GET)) {
 		uint32_t prop = header[3];
@@ -524,21 +563,33 @@ annibale_pmic_glink_rx(const void *data, uint32_t len)
 		if (header[2] == BATTMGR_OP_BATT_GET) {
 			unsigned idx = BATTMGR_W_BATT_COUNT;
 			switch (prop) {
-			case BATTMGR_BATT_STATUS:   idx = BATTMGR_W_STATUS; break;
-			case BATTMGR_BATT_PRESENT:  idx = BATTMGR_W_PRESENT; break;
-			case BATTMGR_BATT_CAPACITY: idx = BATTMGR_W_CAPACITY; break;
-			case BATTMGR_BATT_VOLT_NOW: idx = BATTMGR_W_VOLT; break;
-			case BATTMGR_BATT_CURR_NOW: idx = BATTMGR_W_CURR; break;
-			case BATTMGR_BATT_TEMP:     idx = BATTMGR_W_TEMP; break;
-			case BATTMGR_BATT_CHG_CNTR: idx = BATTMGR_W_CHG_CNTR; break;
-			case BATTMGR_BATT_CYCLES:   idx = BATTMGR_W_CYCLES; break;
-			case BATTMGR_BATT_DESIGN:   idx = BATTMGR_W_DESIGN; break;
-			case BATTMGR_BATT_FULL:     idx = BATTMGR_W_FULL; break;
+			case BATTMGR_BATT_STATUS:    idx = BATTMGR_W_STATUS; break;
+			case BATTMGR_BATT_PRESENT:   idx = BATTMGR_W_PRESENT; break;
+			case BATTMGR_BATT_CAPACITY:  idx = BATTMGR_W_CAPACITY; break;
+			case BATTMGR_BATT_VOLT_NOW:  idx = BATTMGR_W_VOLT; break;
+			case BATTMGR_BATT_CURR_NOW:  idx = BATTMGR_W_CURR; break;
+			case BATTMGR_BATT_CHG_LIMIT: idx = BATTMGR_W_CHG_LIMIT; break;
+			case BATTMGR_BATT_TEMP:      idx = BATTMGR_W_TEMP; break;
+			case BATTMGR_BATT_TECH:      idx = BATTMGR_W_TECH; break;
+			case BATTMGR_BATT_CHG_CNTR:  idx = BATTMGR_W_CHG_CNTR; break;
+			case BATTMGR_BATT_CYCLES:    idx = BATTMGR_W_CYCLES; break;
+			case BATTMGR_BATT_DESIGN:    idx = BATTMGR_W_DESIGN; break;
+			case BATTMGR_BATT_FULL:      idx = BATTMGR_W_FULL; break;
 			default: break;
 			}
 			if (idx < BATTMGR_W_BATT_COUNT) {
 				pmic_glink_state.waffle_batt_val[idx] = val;
 				pmic_glink_state.waffle_batt_at[idx] = now;
+			}
+			/* OPLUS firmware layout check (PaganiBattery invariant): prop 12 = temp (-40..90 C),
+			 * prop 13 = POWER_SUPPLY_TECHNOLOGY_* (0..15). Vendor prop 24 writes stay locked until true. */
+			if (pmic_glink_state.waffle_batt_at[BATTMGR_W_TEMP] != 0 &&
+			    pmic_glink_state.waffle_batt_at[BATTMGR_W_TECH] != 0) {
+				int32_t p12 = pmic_glink_state.waffle_batt_val[BATTMGR_W_TEMP];
+				int32_t p13 = pmic_glink_state.waffle_batt_val[BATTMGR_W_TECH];
+				if (p12 >= -4000 && p12 <= 9000 && p13 >= 0 && p13 <= 15) {
+					pmic_glink_state.waffle_oplus_verified = true;
+				}
 			}
 		} else {
 			unsigned idx = BATTMGR_W_USB_COUNT;
@@ -546,6 +597,7 @@ annibale_pmic_glink_rx(const void *data, uint32_t len)
 			case BATTMGR_USB_ONLINE:    idx = BATTMGR_W_USB_ONLINE; break;
 			case BATTMGR_USB_VOLT_NOW:  idx = BATTMGR_W_USB_VOLT; break;
 			case BATTMGR_USB_CURR_NOW:  idx = BATTMGR_W_USB_CURR; break;
+			case BATTMGR_USB_ICL:       idx = BATTMGR_W_USB_ICL; break;
 			case BATTMGR_USB_TYPE:      idx = BATTMGR_W_USB_TYPE; break;
 			case BATTMGR_USB_REAL_TYPE: idx = BATTMGR_W_USB_REAL_TYPE; break;
 			default: break;
@@ -918,6 +970,8 @@ waffle_battmgr_map_usb_type(int32_t raw_type, bool external, int32_t usb_voltage
 bool annibale_waffle_battmgr_poll(bool force);
 bool annibale_waffle_battmgr_build_state(int32_t chgr_hw_state, int32_t curr_sign, uint32_t temp_cap_c,
     struct annibale_battery_state *out, int32_t *raw_temp_hundredths_out);
+bool annibale_waffle_battmgr_charge_tick(int32_t chgr_hw_state, bool external, int32_t raw_temp_c100,
+    int32_t volt_uv);
 
 /*
  * Issue read-only standard Qualcomm battmgr GET queries (0x30 battery, 0x32 USB) through the active
@@ -940,10 +994,13 @@ annibale_waffle_battmgr_poll(bool force)
 	};
 	static const uint32_t slow_queries[][2] = {
 		{ BATTMGR_OP_BATT_GET, BATTMGR_BATT_PRESENT },
+		{ BATTMGR_OP_BATT_GET, BATTMGR_BATT_CHG_LIMIT },
+		{ BATTMGR_OP_BATT_GET, BATTMGR_BATT_TECH },
 		{ BATTMGR_OP_BATT_GET, BATTMGR_BATT_CHG_CNTR },
 		{ BATTMGR_OP_BATT_GET, BATTMGR_BATT_CYCLES },
 		{ BATTMGR_OP_BATT_GET, BATTMGR_BATT_DESIGN },
 		{ BATTMGR_OP_BATT_GET, BATTMGR_BATT_FULL },
+		{ BATTMGR_OP_USB_GET,  BATTMGR_USB_ICL },
 		{ BATTMGR_OP_USB_GET,  BATTMGR_USB_TYPE },
 	};
 	int (*tx_fn)(const void *data, uint32_t len) = NULL;
@@ -1154,6 +1211,124 @@ annibale_waffle_battmgr_build_state(int32_t chgr_hw_state, int32_t curr_sign, ui
 	out->usb_voltage_uv = usb_volt_uv;
 	out->usb_current_ua = usb_curr_ua;
 	return true;
+}
+
+static void
+waffle_battmgr_compute_limits(int32_t raw_usb_type, int32_t raw_temp_c100, int32_t volt_uv,
+    uint32_t *icl_ua_out, uint32_t *ichg_ua_out, bool *enable_out)
+{
+	uint32_t icl_ua = (raw_usb_type >= 2) ? 1500000u : 900000u;
+	uint32_t ichg_ua = (raw_usb_type >= 2) ? 1500000u : 1200000u;
+	bool enable = true;
+
+	if (raw_temp_c100 < 0 || raw_temp_c100 >= 4500 || volt_uv >= 4460000) {
+		/* Thermal or cell-voltage safety envelope: never force charging above 45 C or 4.46 V. */
+		enable = false;
+		icl_ua = 500000u;
+		ichg_ua = 0u;
+	} else if (raw_temp_c100 >= 4100) {
+		/* Warm envelope (41..45 C): derate gently while keeping USB powered. */
+		if (icl_ua > 900000u) {
+			icl_ua = 900000u;
+		}
+		ichg_ua = 800000u;
+	}
+	*icl_ua_out = icl_ua;
+	*ichg_ua_out = ichg_ua;
+	*enable_out = enable;
+}
+
+/*
+ * Safe ADSP-mediated continuous charging keepalive for OnePlus 12 (waffle).
+ * Sends standard USB_SET(prop 5 ICL) + BATT_SET(prop 10 charge control limit) and, strictly after
+ * prop 12/13 probe verification of OPLUS layout, BATT_SET(prop 24 OPLUS BATT_CHG_EN). Zero SPMI writes.
+ */
+bool
+annibale_waffle_battmgr_charge_tick(int32_t chgr_hw_state, bool external, int32_t raw_temp_c100, int32_t volt_uv)
+{
+	int (*tx_fn)(const void *data, uint32_t len) = NULL;
+	bool oplus_ok = false, prev_en = false;
+	int32_t raw_usb_type = 0, last_res = 0;
+	uint32_t ticks = 0, ok_cnt = 0, err_cnt = 0;
+	uint64_t last_at = 0, now = mach_absolute_time(), fast_ticks = 0, keep_ticks = 0;
+
+	if (!external) {
+		return false;
+	}
+	nanoseconds_to_absolutetime(BATTMGR_W_CHG_FAST_NS, &fast_ticks);
+	nanoseconds_to_absolutetime(BATTMGR_W_CHG_KEEP_NS, &keep_ticks);
+
+	lck_mtx_lock(&waffle_battmgr_tx_lock);
+	lck_mtx_lock(&pmic_glink_lock);
+	tx_fn = pmic_glink_state.tx_fn;
+	oplus_ok = pmic_glink_state.waffle_oplus_verified;
+	prev_en = pmic_glink_state.waffle_chg_last_en;
+	last_at = pmic_glink_state.waffle_chg_last_at;
+	ticks = pmic_glink_state.waffle_chg_ticks;
+	ok_cnt = pmic_glink_state.waffle_set_ok;
+	err_cnt = pmic_glink_state.waffle_set_err;
+	last_res = pmic_glink_state.waffle_last_set_result;
+	raw_usb_type = pmic_glink_state.waffle_usb_at[BATTMGR_W_USB_REAL_TYPE] != 0 ?
+	    pmic_glink_state.waffle_usb_val[BATTMGR_W_USB_REAL_TYPE] :
+	    pmic_glink_state.waffle_usb_val[BATTMGR_W_USB_TYPE];
+	lck_mtx_unlock(&pmic_glink_lock);
+
+	if (tx_fn == NULL) {
+		lck_mtx_unlock(&waffle_battmgr_tx_lock);
+		return false;
+	}
+
+	uint32_t icl_ua = 0, ichg_ua = 0;
+	bool enable = false;
+	waffle_battmgr_compute_limits(raw_usb_type, raw_temp_c100, volt_uv, &icl_ua, &ichg_ua, &enable);
+
+	uint64_t elapsed = (last_at != 0 && now >= last_at) ? (now - last_at) : UINT64_MAX;
+	bool need_fast = (chgr_hw_state == CHGR_DISABLE) && (elapsed >= fast_ticks);
+	bool need_keep = (last_at == 0) || (enable != prev_en) || (elapsed >= keep_ticks);
+	if (!need_fast && !need_keep) {
+		lck_mtx_unlock(&waffle_battmgr_tx_lock);
+		return false;
+	}
+
+	const uint32_t msg_icl[6] = {
+		BATTMGR_OWNER, BATTMGR_TYPE_REQ, BATTMGR_OP_USB_SET, 0, BATTMGR_USB_ICL, icl_ua
+	};
+	const uint32_t msg_ichg[6] = {
+		BATTMGR_OWNER, BATTMGR_TYPE_REQ, BATTMGR_OP_BATT_SET, 0, BATTMGR_BATT_CHG_LIMIT, ichg_ua
+	};
+	const uint32_t msg_en[6] = {
+		BATTMGR_OWNER, BATTMGR_TYPE_REQ, BATTMGR_OP_BATT_SET, 0, BATTMGR_BATT_OPLUS_EN, enable ? 1u : 0u
+	};
+
+	bool sent = (tx_fn(msg_icl, sizeof(msg_icl)) == 0);
+	if (sent) {
+		sent = (tx_fn(msg_ichg, sizeof(msg_ichg)) == 0);
+	}
+	if (sent && oplus_ok) {
+		sent = (tx_fn(msg_en, sizeof(msg_en)) == 0);
+	}
+
+	lck_mtx_lock(&pmic_glink_lock);
+	pmic_glink_state.waffle_chg_last_at = mach_absolute_time();
+	pmic_glink_state.waffle_chg_last_en = enable;
+	if (sent) {
+		pmic_glink_state.waffle_chg_ticks++;
+		ticks = pmic_glink_state.waffle_chg_ticks;
+	}
+	ok_cnt = pmic_glink_state.waffle_set_ok;
+	err_cnt = pmic_glink_state.waffle_set_err;
+	last_res = pmic_glink_state.waffle_last_set_result;
+	lck_mtx_unlock(&pmic_glink_lock);
+	lck_mtx_unlock(&waffle_battmgr_tx_lock);
+
+	if (ticks <= 3u || enable != prev_en || (ticks % 6u) == 0u) {
+		int32_t tmag = raw_temp_c100 < 0 ? -raw_temp_c100 : raw_temp_c100;
+		printf("battery: waffle battmgr chg #%u: icl=%u mA ichg=%u mA en=%u (oplus=%u chgr=%d usb=%d T=%s%d.%02d C sets ok=%u err=%u last=%d)\n",
+		    ticks, icl_ua / 1000u, ichg_ua / 1000u, enable ? 1u : 0u, oplus_ok ? 1u : 0u,
+		    chgr_hw_state, raw_usb_type, raw_temp_c100 < 0 ? "-" : "", tmag / 100, tmag % 100,
+		    ok_cnt, err_cnt, last_res);
+	}
+	return sent;
 }
 
 /* Fallback SPMI slave 2 qbg@4c00 read if BQ27Z561 I2C sample fails. */

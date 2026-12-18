@@ -112,16 +112,8 @@ static struct peripheral qbg_chgr_blocks[8];    /* 0x725..0x72c, found once when
 extern bool annibale_waffle_battmgr_poll(bool force);
 extern bool annibale_waffle_battmgr_build_state(int32_t chgr_hw_state, int32_t curr_sign, uint32_t temp_cap_c,
     struct annibale_battery_state *out, int32_t *raw_temp_hundredths_out);
-
-static struct {
-	uint32_t    mode;               /* boot-arg waffle_chgr_wdt: 0=RO, 1=pet-only, 2=pet+bite recovery */
-	bool        armed;              /* true only after all read-only PM8550B SCPQ signatures match */
-	vm_offset_t write_ch;           /* single 4 KiB SPMI v7 APPS write page for PPID 0x726 (APID 634) */
-	uint32_t    pets;
-	uint32_t    recoveries;
-	uint32_t    consec_errs;
-	uint64_t    last_recovery_at;
-} qbg_chgr_wdt;
+extern bool annibale_waffle_battmgr_charge_tick(int32_t chgr_hw_state, bool external, int32_t raw_temp_c100,
+    int32_t volt_uv);
 
 /* Inverse of PmicDxe 0x2ac74 (pm_scpq_chgr_set_wdog_timeout): 5-bit code -> milliseconds (250..32000). */
 static uint32_t
@@ -140,200 +132,32 @@ qbg_wdog_timeout_ms(uint8_t code)
 	return 16000u + ((uint32_t)code - 23u) * 2000u;
 }
 
-static const char *
-qbg_spmi_write_byte_once(vm_offset_t channel, uint8_t reg, uint8_t value)
-{
-	uint64_t start = mach_absolute_time(), interval;
-	uint32_t status = 0;
-
-	nanoseconds_to_absolutetime(READ_TIMEOUT_US * (uint64_t)NSEC_PER_USEC, &interval);
-	annibale_spmi_lock();
-	wr(channel + QBG_SPMI_CH_WDATA0, value);
-	wr(channel + CH_CMD, CMD_OPC(QBG_SPMI_OPC_EXT_WRITEL) | CMD_REG(reg));
-	do {
-		status = rd(channel + CH_STATUS);
-	} while (!(status & STATUS_DONE) && mach_absolute_time() - start < interval);
-	annibale_spmi_unlock();
-
-	if (!(status & STATUS_DONE)) {
-		return "write timeout";
-	}
-	if (status & STATUS_DENIED) {
-		return "write denied";
-	}
-	if (status & STATUS_FAILURE) {
-		return "write failed";
-	}
-	if (status & STATUS_DROPPED) {
-		return "write dropped";
-	}
-	return NULL;
-}
-
-static const char *
-qbg_spmi_write_byte(vm_offset_t channel, uint8_t reg, uint8_t value)
-{
-	const char *problem = NULL;
-
-	for (unsigned tries = 0; tries < 3; tries++) {
-		problem = qbg_spmi_write_byte_once(channel, reg, value);
-		if (problem == NULL || strcmp(problem, "write dropped") != 0) {
-			break;
-		}
-		delay_for_interval(100, NSEC_PER_USEC);
-	}
-	return problem;
-}
-
 /*
- * Verify read-only PM8550B SCPQ CHGR signatures (0x725=02/a8, 0x726=02/a9, EE0-owned write APID,
- * plausible FV_CFG at +0x58, valid WDOG_CFG/TIME/PET at +0x94..+0x97) before mapping the single
- * 4 KiB write channel for PPID 0x726. With waffle_chgr_wdt=0 (default), strictly read-only.
+ * Read-only PM8550B SCPQ CHGR watchdog diagnostic.
+ * R26a hardware verification proved SM8650 TZ XPU locks ARB_CHNLS_PHYS write access to PPID 0x726
+ * (APID 634 -> synchronous external abort esr=0x96000010). Direct SPMI writes are therefore permanently
+ * disabled here; continuous charging is handled safely via ADSP PMIC_RTR_ADSP_APPS (waffle_battmgr_chg=1).
  */
 static void
 qbg_chgr_wdt_init(void)
 {
 	uint32_t mode = 0;
-	uint8_t id25[2] = { 0, 0 }, id26[2] = { 0, 0 }, fv = 0, wdog[4] = { 0, 0, 0, 0 };
+	uint8_t wdog[4] = { 0, 0, 0, 0 };
 
-	memset(&qbg_chgr_wdt, 0, sizeof(qbg_chgr_wdt));
 	if (!annibale_platform_is_waffle() || !qbg_chgr.found) {
 		return;
 	}
 	(void)PE_parse_boot_argn("waffle_chgr_wdt", &mode, sizeof(mode));
-	if (mode > 2u) {
-		mode = 2u;
-	}
-	qbg_chgr_wdt.mode = mode;
-
 	if (spmi_read(&qbg_chgr, QBG_CHGR_WDOG_CFG, wdog, 4) != NULL) {
 		printf("qbg: wdt: failed to read %#x+94..97; leaving read-only\n", qbg_chgr.ppid);
 		return;
 	}
-	if (mode == 0u) {
-		printf("qbg: wdt: %#x+94=0x%02x +95=0x%02x (%u ms) +96=0x%02x +97=0x%02x; read-only (waffle_chgr_wdt=0)\n",
-		    qbg_chgr.ppid, wdog[0], wdog[1], qbg_wdog_timeout_ms(wdog[1]), wdog[2], wdog[3]);
-		return;
+	if (mode != 0u) {
+		printf("qbg: wdt: %#x (APID %u) SPMI write is TZ XPU-locked on SM8650; refusing waffle_chgr_wdt=%u (use waffle_battmgr_chg=1)\n",
+		    qbg_chgr.ppid, qbg_chgr.channel, mode);
 	}
-	if (!qbg_chgr.exact || qbg_chgr.ppid != QBG_CHGR_PPID || qbg_chgr.owner != ARB_SYSTEM) {
-		printf("qbg: wdt: %#x channel %u not exact EE0-owned (exact=%u owner=%u); refusing writes\n",
-		    qbg_chgr.ppid, qbg_chgr.channel, qbg_chgr.exact, qbg_chgr.owner);
-		return;
-	}
-	if (!qbg_chgr_blocks[0].found || !qbg_chgr_blocks[0].exact ||
-	    qbg_chgr_blocks[0].ppid != QBG_CHGR_QBAT2_PPID ||
-	    spmi_read(&qbg_chgr_blocks[0], REG_TYPE, id25, 2) != NULL ||
-	    id25[0] != QBG_CHGR_TYPE || id25[1] != QBG_CHGR_QBAT2_SUBTYPE) {
-		printf("qbg: wdt: %#x signature mismatch (0x%02x/0x%02x); refusing writes\n",
-		    QBG_CHGR_QBAT2_PPID, id25[0], id25[1]);
-		return;
-	}
-	if (spmi_read(&qbg_chgr, REG_TYPE, id26, 2) != NULL ||
-	    id26[0] != QBG_CHGR_TYPE || id26[1] != QBG_CHGR_SUBTYPE) {
-		printf("qbg: wdt: %#x signature mismatch (0x%02x/0x%02x); refusing writes\n",
-		    QBG_CHGR_PPID, id26[0], id26[1]);
-		return;
-	}
-	if (spmi_read(&qbg_chgr, QBG_CHGR_FV_CFG, &fv, 1) != NULL ||
-	    fv < QBG_CHGR_FV_MIN || fv > QBG_CHGR_FV_MAX) {
-		printf("qbg: wdt: %#x+58 FV_CFG=0x%02x outside expected PM8550B range [0x%02x..0x%02x]; refusing writes\n",
-		    qbg_chgr.ppid, fv, QBG_CHGR_FV_MIN, QBG_CHGR_FV_MAX);
-		return;
-	}
-	if ((wdog[0] & 0x83u) == 0 || (wdog[1] & 0x1fu) == 0 || (wdog[3] & 0xfeu) != 0) {
-		printf("qbg: wdt: %#x+94..97 (%02x %02x %02x %02x) does not match armed PM8550B WDOG; refusing writes\n",
-		    qbg_chgr.ppid, wdog[0], wdog[1], wdog[2], wdog[3]);
-		return;
-	}
-	qbg_chgr_wdt.write_ch = ml_io_map(ARB_CHNLS_PHYS + 0x1000UL * qbg_chgr.channel, 0x1000);
-	if (qbg_chgr_wdt.write_ch == 0) {
-		printf("qbg: wdt: failed to map write channel %u for %#x\n", qbg_chgr.channel, qbg_chgr.ppid);
-		return;
-	}
-	qbg_chgr_wdt.armed = true;
-	printf("qbg: wdt: armed mode=%u on %#x (APID %u, FV=%u mV, +94=0x%02x, +95=0x%02x=%u ms); petting every %u s\n",
-	    mode, qbg_chgr.ppid, qbg_chgr.channel, 3600u + 10u * (uint32_t)fv,
-	    wdog[0], wdog[1], qbg_wdog_timeout_ms(wdog[1]), QBG_PERIOD_S);
-}
-
-static bool
-qbg_chgr_wdt_pet_twice(uint8_t pet_orig)
-{
-	uint8_t val = (uint8_t)(pet_orig | 0x01u);
-	const char *p1 = qbg_spmi_write_byte(qbg_chgr_wdt.write_ch, QBG_CHGR_WDOG_PET, val);
-	const char *p2 = p1 == NULL ? qbg_spmi_write_byte(qbg_chgr_wdt.write_ch, QBG_CHGR_WDOG_PET, val) : p1;
-
-	if (p2 != NULL) {
-		qbg_chgr_wdt.consec_errs++;
-		printf("qbg: wdt: pet %#x+%02x failed (%s, err #%u)\n",
-		    qbg_chgr.ppid, QBG_CHGR_WDOG_PET, p2, qbg_chgr_wdt.consec_errs);
-		if (qbg_chgr_wdt.consec_errs >= 3u) {
-			qbg_chgr_wdt.armed = false;
-			printf("qbg: wdt: disarmed after %u consecutive write errors\n", qbg_chgr_wdt.consec_errs);
-		}
-		return false;
-	}
-	qbg_chgr_wdt.consec_errs = 0;
-	qbg_chgr_wdt.pets++;
-	if (qbg_chgr_wdt.pets == 1u || (qbg_chgr_wdt.pets % 12u) == 0u) {
-		printf("qbg: wdt: pet #%u on %#x+%02x ok\n", qbg_chgr_wdt.pets, qbg_chgr.ppid, QBG_CHGR_WDOG_PET);
-	}
-	return true;
-}
-
-static void
-qbg_chgr_wdt_tick(int32_t chgr_state, bool supply_present)
-{
-	uint8_t wdog[4] = { 0, 0, 0, 0 };
-
-	if (!qbg_chgr_wdt.armed || qbg_chgr_wdt.write_ch == 0) {
-		return;
-	}
-	if (spmi_read(&qbg_chgr, QBG_CHGR_WDOG_CFG, wdog, 4) != NULL) {
-		return;
-	}
-	if ((wdog[3] & 0xfeu) != 0) {
-		qbg_chgr_wdt.armed = false;
-		printf("qbg: wdt: unexpected reserved bits in %#x+%02x (0x%02x); disarmed\n",
-		    qbg_chgr.ppid, QBG_CHGR_WDOG_PET, wdog[3]);
-		return;
-	}
-	if ((wdog[0] & 0x03u) != 0) {
-		(void)qbg_chgr_wdt_pet_twice(wdog[3]);
-	}
-	if (!qbg_chgr_wdt.armed || qbg_chgr_wdt.mode < 2u || chgr_state != QBG_CHGR_DISABLE || !supply_present) {
-		return;
-	}
-
-	uint64_t now = mach_absolute_time(), cool_ticks = 0;
-	nanoseconds_to_absolutetime((uint64_t)QBG_WDT_RECOVERY_COOL_S * NSEC_PER_SEC, &cool_ticks);
-	if (qbg_chgr_wdt.last_recovery_at != 0 && now >= qbg_chgr_wdt.last_recovery_at &&
-	    (now - qbg_chgr_wdt.last_recovery_at) < cool_ticks) {
-		return;
-	}
-	uint8_t en = 0, st_after = 0;
-	if (spmi_read(&qbg_chgr, QBG_CHGR_ENABLE_CMD, &en, 1) != NULL || (en & 0x01u) == 0) {
-		return;
-	}
-	/* QcomChargerDxeLA 0x13740..0x13770: WDOG bite recovery toggles CHARGING_ENABLE_CMD (0x2646) 0 -> 1. */
-	qbg_chgr_wdt.last_recovery_at = now;
-	const char *p0 = qbg_spmi_write_byte(qbg_chgr_wdt.write_ch, QBG_CHGR_ENABLE_CMD, (uint8_t)(en & ~0x01u));
-	if (p0 != NULL) {
-		printf("qbg: wdt: bite recovery disable %#x+%02x failed (%s)\n", qbg_chgr.ppid, QBG_CHGR_ENABLE_CMD, p0);
-		return;
-	}
-	delay_for_interval(20, NSEC_PER_MSEC);
-	const char *p1 = qbg_spmi_write_byte(qbg_chgr_wdt.write_ch, QBG_CHGR_ENABLE_CMD, (uint8_t)(en | 0x01u));
-	if (p1 != NULL) {
-		printf("qbg: wdt: bite recovery re-enable %#x+%02x failed (%s)\n", qbg_chgr.ppid, QBG_CHGR_ENABLE_CMD, p1);
-		return;
-	}
-	(void)qbg_chgr_wdt_pet_twice(0);
-	delay_for_interval(20, NSEC_PER_MSEC);
-	(void)spmi_read(&qbg_chgr, QBG_CHGR_STATUS_1, &st_after, 1);
-	qbg_chgr_wdt.recoveries++;
-	printf("qbg: wdt: bite recovery #%u toggled %#x+%02x (0->1); status_1 now 0x%02x (state %u)\n",
-	    qbg_chgr_wdt.recoveries, qbg_chgr.ppid, QBG_CHGR_ENABLE_CMD, st_after, st_after & 7u);
+	printf("qbg: wdt: %#x+94=0x%02x +95=0x%02x (%u ms) +96=0x%02x +97=0x%02x; read-only telemetry\n",
+	    qbg_chgr.ppid, wdog[0], wdog[1], qbg_wdog_timeout_ms(wdog[1]), wdog[2], wdog[3]);
 }
 
 static bool
@@ -460,11 +284,12 @@ qbg_battery_thread(__unused void *parameter, __unused wait_result_t result)
 	int32_t smooth = -1, shown = -1;        /* hundredths of a percent */
 	int32_t chgr_last = -2;
 	unsigned chgr_logged = 0;
-	uint32_t battmgr_mode = 0, battmgr_tempcap = 0;
+	uint32_t battmgr_mode = 0, battmgr_tempcap = 0, battmgr_chg = 1;
 	int32_t battmgr_curr_sign = -1;
 	bool using_battmgr = false;
 
 	(void)PE_parse_boot_argn("waffle_battmgr", &battmgr_mode, sizeof(battmgr_mode));
+	(void)PE_parse_boot_argn("waffle_battmgr_chg", &battmgr_chg, sizeof(battmgr_chg));
 	(void)PE_parse_boot_argn("waffle_battmgr_curr_sign", &battmgr_curr_sign, sizeof(battmgr_curr_sign));
 	(void)PE_parse_boot_argn("waffle_battmgr_tempcap", &battmgr_tempcap, sizeof(battmgr_tempcap));
 	if (battmgr_curr_sign != 1) {
@@ -476,11 +301,6 @@ qbg_battery_thread(__unused void *parameter, __unused wait_result_t result)
 		uint8_t chgr_status = 0;
 		bool usbin_hw = false;
 
-		if (qbg_chgr.found && spmi_read(&qbg_chgr, QBG_CHGR_STATUS_1, &chgr_status, 1) == NULL) {
-			chgr = chgr_status & 7;
-			usbin_hw = qbg_chgr_usbin_present(chgr_status);
-		}
-		qbg_chgr_wdt_tick(chgr, usbin_hw);
 		if (qbg_chgr.found && spmi_read(&qbg_chgr, QBG_CHGR_STATUS_1, &chgr_status, 1) == NULL) {
 			chgr = chgr_status & 7;
 			usbin_hw = qbg_chgr_usbin_present(chgr_status);
@@ -502,6 +322,10 @@ qbg_battery_thread(__unused void *parameter, __unused wait_result_t result)
 			(void)annibale_waffle_battmgr_poll(false);
 			if (annibale_waffle_battmgr_build_state(chgr, battmgr_curr_sign, battmgr_tempcap,
 			    &bm_state, &raw_temp)) {
+				if (battmgr_chg != 0u) {
+					(void)annibale_waffle_battmgr_charge_tick(chgr, bm_state.external != 0,
+					    raw_temp, bm_state.voltage_uv);
+				}
 				smooth = bm_state.percent_hundredths;
 				shown = bm_state.percent_hundredths;
 				annibale_battery_report(&bm_state);

@@ -923,11 +923,15 @@ cam_return_lens_park(void)
 	cam_native_applied_focus = ANNIBALE_CAMERA_NO_FOCUS;
 }
 
+extern bool annibale_waffle_camera_return_quiesce(void);
 bool annibale_camera_return_quiesce(void);
 
 bool
 annibale_camera_return_quiesce(void)
 {
+	if (annibale_platform_is_waffle()) {
+		return annibale_waffle_camera_return_quiesce();
+	}
 	/* Other CPUs are stopped; use lockless MMIO and spin delays only. */
 	if (cam_hw_mmio == 0 ||
 	    (cpas_base == 0 && cam_smmu_slot == 0xffu && cam_smmu_bank == 0xffu)) {

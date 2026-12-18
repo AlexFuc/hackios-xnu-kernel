@@ -245,6 +245,15 @@ static const struct cdevsw iris_cdevsw = {
 	.d_type = 0
 };
 
+bool
+iris_ensure_ready_locked(void)
+{
+	iris_lock_acquire();
+	bool ok = iris_hw_ensure_ready();
+	iris_lock_release();
+	return ok;
+}
+
 void
 annibale_iris_init(void)
 {
@@ -254,7 +263,21 @@ annibale_iris_init(void)
 	}
 	initialized = true;
 
-	iris_say("registering SM8750 Iris VPU v3.5 (/dev/annibale-iris)...\n");
+	if (iris_is_waffle()) {
+		uint32_t mode = waffle_iris_boot_mode();
+		if (mode == 0u) {
+			iris_say("waffle SM8650 Iris VPU v3.3 disabled (pass waffle_iris=1 probe or waffle_iris=2 full)\n");
+			return;
+		}
+		if (mode == 1u) {
+			iris_say("waffle SM8650 Iris VPU v3.3 stage-1 probe requested (waffle_iris=1)\n");
+			waffle_iris_boot_probe();
+			return;
+		}
+		iris_say("registering SM8650 Iris VPU v3.3 (/dev/annibale-iris, waffle_iris=%u)...\n", mode);
+	} else {
+		iris_say("registering SM8750 Iris VPU v3.5 (/dev/annibale-iris)...\n");
+	}
 
 	int major = cdevsw_add(-1, &iris_cdevsw);
 	if (major >= 0) {
@@ -265,5 +288,9 @@ annibale_iris_init(void)
 		}
 	} else {
 		iris_say("warning: failed to allocate cdevsw major for iris\n");
+	}
+
+	if (iris_is_waffle()) {
+		waffle_iris_boot_probe();
 	}
 }

@@ -58,7 +58,7 @@
 #define APPS_STD_EXT_STAT           31u
 #define APPS_STD_EXT_FOPEN_ENV_FD   36u
 
-#define APPS_STD_SEARCH_PATH        ";/vendor/lib/rfsa/adsp;/vendor/dsp;"
+#define APPS_STD_SEARCH_PATH        ";/vendor/lib/rfsa/adsp;/odm/lib/rfsa/adsp;/vendor/dsp;"
 #define APPS_STD_SUBSYSTEM          "adsp"
 #define APPS_STD_AEE_EBADPARM       ((int32_t)0x8000040e)
 #define APPS_STD_PATH_MAX           256u

@@ -42,12 +42,25 @@
 #define T74_BF_FRACTDEL         0x0255u
 #define T74_BF_CLKS             0x1170u
 #define T74_BF_MANSTATE         0x1433u
+#define T74_BF_TDME             0x2040u /* reg 0x20[4]: enable TDM interface (must be 0 while editing TDM format) */
 #define T74_BF_TDMCLINV         0x2060u /* reg 0x20[6]: BCK clock polarity inversion (0 = ColorOS default) */
+#define T74_BF_TDMFSPOL         0x20b0u /* reg 0x20[11]: FS polarity (1 = active low, standard I2S) */
+#define T74_BF_TDMNBCK          0x20c3u /* reg 0x20[15:12]: N-BCK per FS (0 = 32, 1 = 48, 2 = 64) */
+#define T74_BF_TDMSLLN          0x2144u /* reg 0x21[8:4]: slot length - 1 (15 or 31) */
+#define T74_BF_TDMDEL           0x21e0u /* reg 0x21[14]: 1-BCK data delay after FS edge (1 = I2S) */
+#define T74_BF_TDMADJ           0x21f0u /* reg 0x21[15]: data adjustment */
+#define T74_BF_TDMSSIZE         0x2224u /* reg 0x22[6:2]: sample size - 1 (15, 23, or 31) */
 #define T74_BF_TDMDCE           0x2310u /* reg 0x23[1]: enable TDM sink 1 (cross-channel DCDC boost tracking) */
+#define T74_BF_TDMCSE           0x2330u /* reg 0x23[3]: current sense TX feedback on DATAO (SD0) */
+#define T74_BF_TDMVSE           0x2340u /* reg 0x23[4]: voltage sense TX feedback on DATAO (SD0) */
 #define T74_BF_TDMSPKG          0x6163u /* reg 0x61[9:6] (ctrl_attr): speaker ATTENUATION 0..15; gain = (INPLEV ? 15 : 21) - val dB */
 #define T74_BF_SWPROFIL         0xee0fu
 #define T74_BF_SWVSTEP          0xef0fu
 #define T74_REG_REV             0x03u
+#define T74_REG_STATUS0         0x10u
+#define T74_REG_IRQ_STATUS      0x40u
+#define T74_REG_IRQ_CLEAR       0x44u
+#define T74_REG_IRQ_ENABLE      0x48u
 #define T74_PROFILE_SPEAKER     1u      /* the container's second profile */
 #define T74_TDMSPKG_DEFAULT     5u      /* vendor 'speaker' profile: +16 dB (INPLEV=0) */
 #define T74_TDMSPKG_MIN_GAIN    0xfu    /* maximum attenuation: +6 dB (INPLEV=0) / 0 dB (INPLEV=1) */
@@ -182,12 +195,21 @@ t74_configure(unsigned ch)
 	uint8_t addr = waffle_amp_addr[ch];
 	uint16_t audfs = 0, fractdel = 0;
 	uint32_t nodca = 0, inplev = 0, clkinv = 0, solo = 0;
+	uint32_t amp_bits = 0, reach_bits = 24u, fb = 0;
+	uint32_t fspol = 0xffu, tdmdel = 0xffu, tdmadj = 0xffu, ssize = 0xffu;
 
 	waffle_amp_configured[ch] = false;
 	if (!tfa_get_bf(addr, T74_BF_AUDFS, &audfs) || !tfa_get_bf(addr, T74_BF_FRACTDEL, &fractdel) ||
 	    !t74_init_hw(addr, waffle_amp_rev[ch]) ||
 	    !tfa_set_bf(addr, T74_BF_AUDFS, audfs) || !tfa_set_bf(addr, T74_BF_FRACTDEL, fractdel) ||
 	    !t74_unlock_cnt(addr)) {
+		return false;
+	}
+	/* Mask and clear latched IRQs, then disable TDM (TDME=0) before updating TDM format registers.
+	 * Modifying TDMNBCK/TDMSLLN/TDMSSIZE while POR TDME=1 leaves TFA9874 stuck in TDMERR=1 / TDMSTAT=7. */
+	if (!amp_reg_write16(addr, T74_REG_IRQ_ENABLE, 0x0000u) ||
+	    !amp_reg_write16(addr, T74_REG_IRQ_CLEAR, 0xffffu) ||
+	    !tfa_set_bf(addr, T74_BF_TDME, 0u)) {
 		return false;
 	}
 	for (size_t i = 0; i < sizeof(t74_dev_common) / sizeof(t74_dev_common[0]); i++) {
@@ -214,16 +236,57 @@ t74_configure(unsigned ch)
 		return false;
 	}
 	/*
-	 * Boot-arg A/B acoustic overrides (applied once at cold configure, zero playback I2C cost):
+	 * Boot-arg A/B acoustic & TDM overrides (applied while TDME=0, zero playback I2C cost):
 	 *   waffle_amp_nodca=1  : DCA=0 + TDMDCE=0 (VBAT direct, no adaptive boost or cross-channel tracking)
 	 *   waffle_amp_nodca=2  : TDMDCE=0 only (keeps DCA=1, disables cross-channel DCDC tracking)
 	 *   waffle_amp_inplev=1 : INPLEV=1 (-6 dB TDM input attenuation)
 	 *   waffle_amp_clkinv=1 : TDMCLINV=1 (invert BCK clock sampling edge)
+	 *   waffle_amp_fb=0|1   : TDMCSE/TDMVSE TX feedback on SD0 (default 0: no ADSP VI-sense consumer)
+	 *   waffle_amp_bits=16|24|32 : match I2S slot width (16 -> 32 BCK/16-bit slot; 24/32 -> 64 BCK/32-bit slot)
+	 *   waffle_amp_ssize=15..31  : override TDMSSIZE sample bits - 1
+	 *   waffle_amp_fspol/tdmdel/tdmadj=0|1 : optional I2S framing overrides
 	 */
 	(void)PE_parse_boot_argn("waffle_amp_nodca", &nodca, sizeof(nodca));
 	(void)PE_parse_boot_argn("waffle_amp_inplev", &inplev, sizeof(inplev));
 	(void)PE_parse_boot_argn("waffle_amp_clkinv", &clkinv, sizeof(clkinv));
 	(void)PE_parse_boot_argn("waffle_amp_solo", &solo, sizeof(solo));
+	(void)PE_parse_boot_argn("waffle_amp_fb", &fb, sizeof(fb));
+	(void)PE_parse_boot_argn("reach_bits", &reach_bits, sizeof(reach_bits));
+	if (!PE_parse_boot_argn("waffle_amp_bits", &amp_bits, sizeof(amp_bits))) {
+		amp_bits = (reach_bits == 16u) ? 16u : 32u;
+	}
+	if (amp_bits == 16u) {
+		if (!tfa_set_bf(addr, T74_BF_TDMNBCK, 0u) ||
+		    !tfa_set_bf(addr, T74_BF_TDMSLLN, 15u) ||
+		    !tfa_set_bf(addr, T74_BF_TDMSSIZE, 15u)) {
+			return false;
+		}
+	}
+	if (PE_parse_boot_argn("waffle_amp_ssize", &ssize, sizeof(ssize)) && ssize <= 31u) {
+		if (!tfa_set_bf(addr, T74_BF_TDMSSIZE, (uint16_t)ssize)) {
+			return false;
+		}
+	}
+	if (PE_parse_boot_argn("waffle_amp_fspol", &fspol, sizeof(fspol)) && fspol <= 1u) {
+		if (!tfa_set_bf(addr, T74_BF_TDMFSPOL, (uint16_t)fspol)) {
+			return false;
+		}
+	}
+	if (PE_parse_boot_argn("waffle_amp_tdmdel", &tdmdel, sizeof(tdmdel)) && tdmdel <= 1u) {
+		if (!tfa_set_bf(addr, T74_BF_TDMDEL, (uint16_t)tdmdel)) {
+			return false;
+		}
+	}
+	if (PE_parse_boot_argn("waffle_amp_tdmadj", &tdmadj, sizeof(tdmadj)) && tdmadj <= 1u) {
+		if (!tfa_set_bf(addr, T74_BF_TDMADJ, (uint16_t)tdmadj)) {
+			return false;
+		}
+	}
+	if (fb == 0u) {
+		if (!tfa_set_bf(addr, T74_BF_TDMCSE, 0u) || !tfa_set_bf(addr, T74_BF_TDMVSE, 0u)) {
+			return false;
+		}
+	}
 	if (nodca == 1u) {
 		if (!tfa_set_bf(addr, T74_BF_DCA, 0u) || !tfa_set_bf(addr, T74_BF_TDMDCE, 0u)) {
 			return false;
@@ -243,11 +306,16 @@ t74_configure(unsigned ch)
 			return false;
 		}
 	}
+	/* Re-enable TDM interface cleanly after all TDM format/slot/sense fields are written. */
+	if (!tfa_set_bf(addr, T74_BF_TDME, 1u)) {
+		return false;
+	}
 	{
 		uint16_t pkg = t74_ana_gain_for_channel(ch);
 		int gain_db = (inplev != 0u ? 15 : 21) - (int)pkg;
-		say("waffle: %#x cfg: nodca=%u inplev=%u clkinv=%u solo=%u tdmskg=%u (%+d dB)\n",
-		    addr, nodca, inplev != 0u ? 1u : 0u, clkinv != 0u ? 1u : 0u, solo, pkg, gain_db);
+		say("waffle: %#x cfg: bits=%u fb=%u nodca=%u inplev=%u clkinv=%u solo=%u tdmskg=%u (%+d dB)\n",
+		    addr, amp_bits, fb != 0u ? 1u : 0u, nodca, inplev != 0u ? 1u : 0u,
+		    clkinv != 0u ? 1u : 0u, solo, pkg, gain_db);
 	}
 	waffle_amp_configured[ch] = true;
 	return true;
@@ -256,29 +324,32 @@ t74_configure(unsigned ch)
 static void
 t74_readback(unsigned ch, const char *when)
 {
-	static const uint8_t regs[] = { 0x00, 0x01, 0x02, 0x10, 0x11, 0x13, 0x14, 0x20, 0x21, 0x22, 0x23, 0x26, 0x27, 0x52, 0x61 };
+	static const uint8_t regs[] = {
+		0x00, 0x01, 0x02, 0x04, 0x10, 0x11, 0x13, 0x14, 0x20, 0x21, 0x22, 0x23, 0x26, 0x27, 0x40, 0x52, 0x61
+	};
 	uint16_t v[sizeof(regs)] = { 0 };
 	uint8_t addr = waffle_amp_addr[ch];
 
 	for (unsigned i = 0; i < sizeof(regs); i++) {
 		(void)amp_reg_read16(addr, regs[i], &v[i]);
 	}
-	say("waffle: %#x %s: 00=%04x 01=%04x 02=%04x 10=%04x 11=%04x 13=%04x 14=%04x 20=%04x 21=%04x 22=%04x 23=%04x 26=%04x 27=%04x 52=%04x 61=%04x\n",
-	    addr, when, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12], v[13], v[14]);
+	say("waffle: %#x %s: 00=%04x 01=%04x 02=%04x 04=%04x 10=%04x 11=%04x 13=%04x 14=%04x 20=%04x 21=%04x 22=%04x 23=%04x 26=%04x 27=%04x 40=%04x 52=%04x 61=%04x\n",
+	    addr, when, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12], v[13], v[14],
+	    v[15], v[16]);
 }
 
 static void
 t74_readback_tdm(unsigned ch, const char *when)
 {
-	static const uint8_t regs[] = { 0x10, 0x11, 0x13, 0x22 };
+	static const uint8_t regs[] = { 0x10, 0x11, 0x13, 0x14, 0x22 };
 	uint16_t v[sizeof(regs)] = { 0 };
 	uint8_t addr = waffle_amp_addr[ch];
 
 	for (unsigned i = 0; i < sizeof(regs); i++) {
 		(void)amp_reg_read16(addr, regs[i], &v[i]);
 	}
-	say("waffle: %#x tdm (%s): 10=%04x 11=%04x 13=%04x 22=%04x\n",
-	    addr, when, v[0], v[1], v[2], v[3]);
+	say("waffle: %#x tdm (%s): 10=%04x 11=%04x 13=%04x 14=%04x 22=%04x\n",
+	    addr, when, v[0], v[1], v[2], v[3], v[4]);
 }
 
 static bool
@@ -341,8 +412,13 @@ t74_start(unsigned ch)
 		delay_for_interval(1, NSEC_PER_MSEC);
 	}
 	if (state >= 9u && want_amp) {
+		uint16_t dummy = 0;
 		delay_for_interval(2, NSEC_PER_MSEC);
 		(void)tfa_set_bf(addr, T74_BF_TDMSPKG, t74_ana_gain_for_channel(ch));
+		/* Clear any sticky startup flag latched before CLKS/TDM stabilized so readback shows live state. */
+		(void)amp_reg_read16(addr, T74_REG_STATUS0, &dummy);
+		(void)amp_reg_write16(addr, T74_REG_IRQ_CLEAR, 0xffffu);
+		delay_for_interval(2, NSEC_PER_MSEC);
 	}
 	t74_readback(ch, state >= (want_amp ? 9u : 6u) ? (want_amp ? "operating" : "standby") : "not operating");
 	return state >= (want_amp ? 9u : 6u);

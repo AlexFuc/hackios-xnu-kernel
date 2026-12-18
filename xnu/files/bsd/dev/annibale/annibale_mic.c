@@ -30,11 +30,14 @@
 #include <sys/param.h>
 #include <sys/proc.h>
 #include <sys/annibale_audio.h>
+#include <sys/annibale_input.h>
+#include <sys/annibale_rpmh.h>
 #include <sys/systm.h>
 #include <sys/uio.h>
 #include <sys/vnode.h>
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+extern kern_return_t thread_terminate(thread_t thread);
 extern bool annibale_adsp_is_hw_up(void);
 extern bool annibale_audio_reach_is_active(void);
 extern bool annibale_adsp_gpr_send(const void *pkt, uint32_t len, uint32_t wait_ms,
@@ -44,6 +47,7 @@ extern bool annibale_audio_reach_dma_info(volatile uint8_t **va_out, uint64_t *p
 extern bool annibale_audio_reach_send_cmd(const void *raw_pkt, uint32_t raw_len, const char *descr,
     uint32_t *rsp_opcode, uint32_t *rsp_words, uint32_t max_words);
 
+bool annibale_mic_is_active(void);
 bool annibale_mic_gpr_event(uint32_t src_port, uint32_t dst_port, uint32_t opcode,
     const void *payload, uint32_t len);
 
@@ -472,6 +476,17 @@ mic_prm_set_clk(uint32_t clk_id, uint32_t freq_hz, const char *descr)
 	mpkt_finish(&p);
 	return annibale_audio_reach_send_cmd(p.buf, p.len, descr, &rop, NULL, 0) &&
 	    rop == PRM_CMD_RSP_REQUEST_HW_RSC;
+}
+
+#include "annibale_waffle_mic.inc"
+
+bool
+annibale_mic_is_active(void)
+{
+	if (annibale_platform_is_waffle()) {
+		return waffle_mic_is_active();
+	}
+	return mic_graphs_started;
 }
 
 static bool
@@ -1135,6 +1150,9 @@ bool
 annibale_mic_gpr_event(uint32_t src_port, uint32_t dst_port, uint32_t opcode,
     const void *payload, uint32_t len)
 {
+	if (annibale_platform_is_waffle()) {
+		return waffle_mic_gpr_event(src_port, dst_port, opcode, payload, len);
+	}
 	if (src_port != IID_CAP_SHMEM || dst_port != OUR_MIC_PORT || opcode != OP_READ_BUF_DONE) {
 		static int stray_logged;
 		/* While capture slots are in flight, every unmatched packet is suspect:
@@ -1407,6 +1425,9 @@ void annibale_mic_init(void);
 int
 annibale_mic_read(struct uio *uio, int ioflag)
 {
+	if (annibale_platform_is_waffle()) {
+		return waffle_mic_read(uio, ioflag);
+	}
 	int16_t chunk[1024];
 	int error = 0;
 	bool nonblock = (ioflag & IO_NDELAY) != 0;
@@ -1588,6 +1609,10 @@ static const struct cdevsw mic_cdevsw = {
 void
 annibale_mic_init(void)
 {
+	if (annibale_platform_is_waffle()) {
+		waffle_mic_init();
+		return;
+	}
 	say("initializing LPASS DMIC / VA Macro / AudioReach microphone subsystem...\n");
 
 	if (amic_ring_lock == NULL) {

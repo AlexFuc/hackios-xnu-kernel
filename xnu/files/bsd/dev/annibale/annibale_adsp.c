@@ -1388,7 +1388,8 @@ static void annibale_adsp_boot_thread(void *arg __unused, wait_result_t w __unus
 				adsp_fastrpc_thread_start();
 			}
 			uint64_t tnow = now_us();
-			if (annibale_audio_reach_is_active()) {
+			extern bool annibale_mic_is_active(void);
+			if (annibale_audio_reach_is_active() || annibale_mic_is_active()) {
 				sleep_us(500);
 			} else if (glink_last_rx_us != 0 && tnow >= glink_last_rx_us &&
 			    tnow - glink_last_rx_us < 20000ULL) {

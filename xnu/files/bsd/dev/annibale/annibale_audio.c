@@ -425,6 +425,8 @@ annibale_audio_init(void)
 			if (PE_parse_boot_argn("waffle_audio", &audio, sizeof(audio)) && audio == 1) {
 				extern void annibale_audio_reach_init(void);
 				annibale_audio_reach_init();
+				extern void annibale_mic_init(void);
+				annibale_mic_init();
 			} else if (PE_parse_boot_argn("waffle_adsp", &adsp, sizeof(adsp)) && adsp == 1) {
 				extern void annibale_adsp_init(void);
 				annibale_adsp_init();
@@ -441,6 +443,8 @@ annibale_audio_init(void)
 		 */
 		extern void annibale_sensors_init(void);
 		annibale_sensors_init();
+		/* torch=3 / torch_secs=N (off by default on waffle): PM8550 flash_led@ee00 (PPID 0x1ee) */
+		annibale_torch_init();
 		/* the DDR details in SMEM (item 603), read only: the highest bank bit for gpu_hbb= */
 		extern void annibale_waffle_ddr_report(void);
 		annibale_waffle_ddr_report();
@@ -458,6 +462,9 @@ annibale_audio_init(void)
 		/* waffle_cam=N: the front camera's first steps (annibale_waffle_camera.c) */
 		extern void annibale_waffle_camera_init(void);
 		annibale_waffle_camera_init();
+		/* waffle_iris=N: SM8650 Iris VPU v3.3 (annibale_iris.c + annibale_waffle_iris.inc) */
+		extern void annibale_iris_init(void);
+		annibale_iris_init();
 		{
 			/* waffle_amp=1/2: the two TFA9874 speaker amplifiers, probed / configured, left powered down.
 			 * Skip the second probe when waffle_audio=1 already ran annibale_audio_reach_init() (which

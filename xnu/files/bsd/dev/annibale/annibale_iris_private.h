@@ -40,6 +40,15 @@ extern const uint8_t *annibale_image_file(const char *dir, const char *name, uin
 extern bool annibale_ufs_fat16_fw_read(const char *name, uint64_t *size_out, volatile void *dst_buf, uint64_t dst_cap);
 extern int32_t adreno8_scm_call(uint64_t function, uint64_t arginfo, uint64_t argument0,
     uint64_t argument1, uint64_t argument2, uint64_t argument3, uint64_t *answer);
+extern bool annibale_platform_is_waffle(void);
+static inline bool iris_is_waffle(void) { return annibale_platform_is_waffle(); }
+#else /* ANNIBALE_IRIS_HOST_TEST */
+#ifdef ANNIBALE_IRIS_WAFFLE_TEST
+bool annibale_platform_is_waffle(void);
+static inline bool iris_is_waffle(void) { return annibale_platform_is_waffle(); }
+#else
+static inline bool iris_is_waffle(void) { return false; }
+#endif
 #endif /* !ANNIBALE_IRIS_HOST_TEST */
 
 #ifdef ANNIBALE_IRIS_HOST_TEST
@@ -169,6 +178,11 @@ extern int32_t adreno8_scm_call(uint64_t function, uint64_t arginfo, uint64_t ar
 #define IRIS_PHYS_DEV_QTIMER            0x17421000ULL
 #define IRIS_IOVA_DEV_QDSS              0xffadf000u
 #define IRIS_PHYS_DEV_QDSS              0x00508000ULL
+/* SM8650 ("waffle" / VPU3.3) extra AON device page and video_region@9bb00000 */
+#define IRIS_IOVA_DEV_AON               0xffae0000u
+#define IRIS_PHYS_DEV_AON               0x0aae0000ULL
+#define WAFFLE_IRIS_VIDEO_MEM_PHYS      0x9bb00000ULL
+#define WAFFLE_IRIS_VIDEO_MEM_SIZE      0x00800000u
 
 /* HFI Gen2 queue constants (indices and q_size in 32-bit dwords) */
 #define IRIS_HFI_Q_DWORDS               0x32000u
@@ -202,6 +216,7 @@ extern int32_t adreno8_scm_call(uint64_t function, uint64_t arginfo, uint64_t ar
 #define HFI_INFO_HFI_FLAG_DRAIN_LAST    0x06000006u
 #define HFI_INFO_HFI_FLAG_PSC_LAST      0x06000007u
 
+#define HFI_PROP_IMAGE_VERSION          0x03000001u
 #define HFI_PROP_UBWC_MAX_CHANNELS      0x03000003u
 #define HFI_PROP_UBWC_MAL_LENGTH        0x03000004u
 #define HFI_PROP_UBWC_HBB               0x03000005u
@@ -256,6 +271,7 @@ extern int32_t adreno8_scm_call(uint64_t function, uint64_t arginfo, uint64_t ar
 #define HFI_HOST_FLAGS_INTR_REQUIRED    1u
 #define HFI_HOST_FLAGS_RESPONSE_REQUIRED 2u
 #define HFI_HOST_FLAGS_NON_DISCARDABLE   4u
+#define HFI_HOST_FLAGS_GET_PROPERTY      8u
 #define HFI_MODE_PORT_SETTINGS_CHANGE   1u
 #define HFI_MODE_PROPERTY               2u
 #define HFI_CODEC_DECODE_AVC             1u
@@ -471,6 +487,10 @@ struct iris_controller {
 	uint32_t                next_wire_session_id;
 
 	struct iris_session     sessions[IRIS_MAX_SESSIONS];
+
+	uint32_t                waffle_mode;
+	uint32_t                hw_version;
+	bool                    waffle_mode_parsed;
 };
 
 extern struct iris_controller g_iris;
@@ -483,6 +503,21 @@ bool iris_dma_alloc_map(struct iris_dma_buf *buf, uint32_t iova, uint32_t size, 
 bool iris_dma_free_unmap(struct iris_dma_buf *buf);
 bool iris_hw_probe_firmware(void);
 bool iris_hw_ensure_ready(void);
+bool iris_ensure_ready_locked(void);
+
+#if !defined(ANNIBALE_IRIS_HOST_TEST) || defined(ANNIBALE_IRIS_WAFFLE_TEST)
+uint32_t waffle_iris_boot_mode(void);
+void     waffle_iris_boot_probe(void);
+bool     waffle_iris_hw_probe_firmware(void);
+bool     waffle_iris_hw_ensure_ready(void);
+bool     waffle_iris_return_power_off(void);
+#else
+static inline uint32_t waffle_iris_boot_mode(void) { return 0u; }
+static inline void     waffle_iris_boot_probe(void) {}
+static inline bool     waffle_iris_hw_probe_firmware(void) { return false; }
+static inline bool     waffle_iris_hw_ensure_ready(void) { return false; }
+static inline bool     waffle_iris_return_power_off(void) { return false; }
+#endif
 
 bool iris_hfi_sys_init(void);
 int  iris_hfi_session_open(struct iris_session *s);
