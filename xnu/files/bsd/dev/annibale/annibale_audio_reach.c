@@ -874,9 +874,15 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 	bool report_drain = false;
 
 	say("feeder thread running, waiting for LPASS ADSP GPR channel...\n");
-	for (unsigned wait = 0; wait < 240 && !annibale_adsp_gpr_ready(); wait++) {
+	/*
+	 * 12 s was the K90's; the OnePlus 12's ADSP comes up some 40 s after boot (R15b: READY at 42.5 s, its GPR
+	 * channel after that), so its feeder gave up first (R18). Up to 180 s now.
+	 */
+	unsigned wait = 0;
+	for (; wait < 3600 && !annibale_adsp_gpr_ready(); wait++) {
 		delay_for_interval(50, NSEC_PER_MSEC);
 	}
+	say("GPR channel %s after %u ms\n", annibale_adsp_gpr_ready() ? "ready" : "still not there", wait * 50);
 	if (annibale_adsp_gpr_ready()) {
 		graphs_built_on_hw = build_audioreach_graphs();
 	}

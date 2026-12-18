@@ -131,6 +131,33 @@ extern int unlink1(vfs_context_t, vnode_t, user_addr_t, enum uio_seg, int);
 
 static struct vnode_attr adsp_apps_std_va;   /* service thread only, like adsp_apps_std_buf */
 
+static int adsp_apps_std_mkdir(const char *path);
+
+/*
+ * /private/var/annibale itself, made once the data volume is mounted on /private/var (2026-12-18, R18: it was never
+ * there, so the store never became ready and the seed below never ran).
+ */
+static void
+adsp_apps_std_make_store(void)
+{
+	static bool made;
+	vfs_context_t ctx = vfs_context_kernel();
+	vnode_t vp = NULLVP;
+	int err;
+
+	if (made || rootvnode == NULLVP || vnode_lookup("/private/var", 0, &vp, ctx) != 0) {
+		return;
+	}
+	if (vnode_mount(vp) == vnode_mount(rootvnode)) {
+		vnode_put(vp);
+		return;                         /* the data volume is not mounted yet */
+	}
+	vnode_put(vp);
+	err = adsp_apps_std_mkdir("/private/var/annibale");
+	made = true;
+	say("seed: /private/var/annibale %s (%d)\n", err == 0 ? "made" : err == EEXIST ? "already there" : "NOT made", err);
+}
+
 /* The data volume holds the tree; the root (system) volume does not. */
 static bool
 adsp_apps_std_store_ready(void)
@@ -139,6 +166,7 @@ adsp_apps_std_store_ready(void)
 	vnode_t vp = NULLVP;
 	bool ready = false;
 
+	adsp_apps_std_make_store();
 	if (rootvnode == NULLVP || vnode_lookup("/private/var/annibale", 0, &vp, ctx) != 0) {
 		return false;
 	}
