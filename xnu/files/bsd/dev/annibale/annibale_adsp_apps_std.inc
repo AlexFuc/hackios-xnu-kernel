@@ -442,7 +442,12 @@ adsp_apps_std_seed(void)
 
 			snprintf(dst, APPS_STD_PATH_MAX, APPS_STD_SEED_ROOT "%.*s", (int)n, (const char *)list + at);
 			snprintf(adsp_apps_std_seed_src, APPS_STD_PATH_MAX, "sns/%.*s", (int)n, (const char *)list + at);
-			if (strstr(dst, "/../") != NULL) {
+			bool dotdot = false;
+
+			for (const char *q = dst; *q != '\0' && !dotdot; q++) {
+				dotdot = q[0] == '/' && q[1] == '.' && q[2] == '.' && (q[3] == '/' || q[3] == '\0');
+			}
+			if (dotdot) {
 				failed++;
 			} else if (adsp_apps_std_vfs_stat(dst, &st) == 0) {
 				present++;
