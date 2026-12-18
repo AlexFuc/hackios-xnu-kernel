@@ -603,8 +603,17 @@ build_audioreach_graphs(void)
 	/* 3. Configure I2S sink (secondary MI2S, 48 kHz 32-bit stereo) */
 	gpr_begin(&p, OUR_PORT, APM_IID, OP_SET_CFG);
 	uint32_t cmd = gpr_cmd_begin(&p);
+	/* PARAM_ID_I2S_INTF_CFG: LPAIF, secondary, data line (1 = SD0, 2 = SD1; boot-arg reach_sd=), WS
+	 * from the LPASS. The K90's amplifiers listen on SD1; the OnePlus 12 has SD0 (GPIO122) and SD1
+	 * (GPIO124) both set up in its device tree and the line is in ColorOS's ACDB, so it is tried. */
+	uint32_t sd_line = 2;
+	(void)PE_parse_boot_argn("reach_sd", &sd_line, sizeof(sd_line));
+	if (sd_line < 1 || sd_line > 8) {
+		sd_line = 2;
+	}
+	say("I2S sink: secondary MI2S, data line %u (1 = SD0, 2 = SD1)\n", sd_line);
 	uint32_t at = gpr_param_begin(&p, IID_SPEAKER_I2S, 0x08001019);
-	gpr_put32(&p, 0); gpr_put32(&p, 1); gpr_put16(&p, 2); gpr_put16(&p, 1);
+	gpr_put32(&p, 0); gpr_put32(&p, 1); gpr_put16(&p, (uint16_t)sd_line); gpr_put16(&p, 1);
 	gpr_param_end(&p, at);
 	at = gpr_param_begin(&p, IID_SPEAKER_I2S, 0x08001018);
 	gpr_put32(&p, 1);
