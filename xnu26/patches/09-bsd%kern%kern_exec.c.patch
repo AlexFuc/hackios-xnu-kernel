@@ -42,7 +42,7 @@ index 2467b24..96f1f5e 100644
  	if (error) {
  		goto bad;
  	}
-@@ -3517,6 +3529,58 @@ exec_handle_exception_port_actions(const struct image_params *imgp,
+@@ -3517,6 +3529,59 @@ exec_handle_exception_port_actions(const struct image_params *imgp,
  }
  
  
@@ -60,6 +60,7 @@ index 2467b24..96f1f5e 100644
 + */
 +static TUNABLE(uint32_t, exec_applog, "applog", 0);
 +static TUNABLE_STR(exec_applog_name, 128, "applog_name", "");
++static TUNABLE_STR(exec_fd_debug, 64, "fd_debug", "");   /* FD_MESA_DEBUG for every program */
 +
 +static bool
 +exec_applog_oslog(struct image_params *imgp)
@@ -101,7 +102,7 @@ index 2467b24..96f1f5e 100644
  /*
   * exec_handle_file_actions
   *
-@@ -3587,7 +3651,7 @@ exec_handle_file_actions(struct image_params *imgp, short psa_flags)
+@@ -3587,7 +3652,7 @@ exec_handle_file_actions(struct image_params *imgp, short psa_flags)
  			AUDIT_SUBCALL_ENTER(OPEN, p, uthread);
  
  			NDINIT(ndp, LOOKUP, OP_OPEN, FOLLOW | AUDITVNPATH1, UIO_SYSSPACE,
@@ -110,7 +111,7 @@ index 2467b24..96f1f5e 100644
  			    imgp->ip_vfs_context);
  
  			error = open1(imgp->ip_vfs_context, ndp,
-@@ -3750,6 +3814,12 @@ exec_handle_file_actions(struct image_params *imgp, short psa_flags)
+@@ -3750,6 +3815,12 @@ exec_handle_file_actions(struct image_params *imgp, short psa_flags)
  
  		/* All file actions failures are considered fatal, per POSIX */
  
@@ -123,7 +124,7 @@ index 2467b24..96f1f5e 100644
  		if (error) {
  			if (PSFA_OPEN == psfa->psfaa_type) {
  				DTRACE_PROC1(spawn__open__failure, uintptr_t,
-@@ -3968,12 +4038,17 @@ spawn_validate_persona(struct _posix_spawn_persona_info *px_persona)
+@@ -3968,12 +4039,17 @@ spawn_validate_persona(struct _posix_spawn_persona_info *px_persona)
  {
  	int error = 0;
  	struct persona *persona = NULL;
@@ -146,7 +147,7 @@ index 2467b24..96f1f5e 100644
  	if (px_persona->pspi_flags & POSIX_SPAWN_PERSONA_GROUPS) {
  		if (px_persona->pspi_ngroups > NGROUPS_MAX) {
  			return EINVAL;
-@@ -3981,17 +4056,9 @@ spawn_validate_persona(struct _posix_spawn_persona_info *px_persona)
+@@ -3981,17 +4057,9 @@ spawn_validate_persona(struct _posix_spawn_persona_info *px_persona)
  	}
  
  	persona = persona_lookup(px_persona->pspi_id);
@@ -166,7 +167,7 @@ index 2467b24..96f1f5e 100644
  	return error;
  }
  
-@@ -4038,7 +4105,38 @@ spawn_persona_adopt(proc_t p, struct _posix_spawn_persona_info *px_persona)
+@@ -4038,7 +4106,38 @@ spawn_persona_adopt(proc_t p, struct _posix_spawn_persona_info *px_persona)
  	 */
  	persona = persona_lookup(px_persona->pspi_id);
  	if (!persona) {
@@ -206,7 +207,7 @@ index 2467b24..96f1f5e 100644
  	}
  
  	return persona_proc_adopt(p, persona,
-@@ -4913,6 +5011,9 @@ do_fork1:
+@@ -4913,6 +5012,9 @@ do_fork1:
  		uthread->uu_ar = NULL;
  #endif
  		error = exec_handle_port_actions(imgp, &port_actions);
@@ -216,7 +217,7 @@ index 2467b24..96f1f5e 100644
  #if CONFIG_AUDIT
  		/* Restore the AUE_POSIX_SPAWN audit record. */
  		uthread->uu_ar = save_uu_ar;
-@@ -4954,6 +5055,9 @@ do_fork1:
+@@ -4954,6 +5056,9 @@ do_fork1:
  			}
  
  			error = spawn_posix_cred_adopt(p, imgp->ip_px_pcred_info);
@@ -226,7 +227,7 @@ index 2467b24..96f1f5e 100644
  			if (error != 0) {
  				goto bad;
  			}
-@@ -4975,6 +5079,9 @@ do_fork1:
+@@ -4975,6 +5080,9 @@ do_fork1:
  			 * being executed.
  			 */
  			error = spawn_persona_adopt(p, imgp->ip_px_persona);
@@ -236,7 +237,7 @@ index 2467b24..96f1f5e 100644
  			if (error != 0) {
  				goto bad;
  			}
-@@ -5219,6 +5326,9 @@ bad_px_sa:
+@@ -5219,6 +5327,9 @@ bad_px_sa:
  	}
  
  bad:
@@ -246,7 +247,7 @@ index 2467b24..96f1f5e 100644
  
  	if (error == 0) {
  		/* reset delay idle sleep status if set */
-@@ -6724,10 +6834,75 @@ bad:
+@@ -6724,10 +6835,75 @@ bad:
   * Note:	The argument and environment vectors are user space pointers
   *		to arrays of user space pointers.
   */
@@ -322,7 +323,7 @@ index 2467b24..96f1f5e 100644
  	int error = 0;
  	int     ptr_size = (imgp->ip_flags & IMGPF_WAS_64BIT_ADDR) ? 8 : 4;
  	int new_ptr_size = (imgp->ip_flags & IMGPF_IS_64BIT_ADDR) ? 8 : 4;
-@@ -6897,6 +7072,41 @@ exec_extract_strings(struct image_params *imgp)
+@@ -6897,6 +7073,62 @@ exec_extract_strings(struct image_params *imgp)
  		imgp->ip_envc++;
  	}
  
@@ -338,6 +339,27 @@ index 2467b24..96f1f5e 100644
 +		}
 +		imgp->ip_argspace -= new_ptr_size;
 +		imgp->ip_envc++;
++	}
++	/*
++	 * fd_debug=FLAGS (boot-arg): freedreno's FD_MESA_DEBUG for every program. The injected library's own copy
++	 * never reached iconservicesagent, which draws the icons (2026-12-18: no waffle_fdenv line from it in R16b).
++	 */
++	if (exec_fd_debug[0] != '\0') {
++		char fd_env[96];
++
++		{
++			snprintf(fd_env, sizeof(fd_env), "FD_MESA_DEBUG=%s", exec_fd_debug);
++			error = exec_add_user_string(imgp, CAST_USER_ADDR_T(fd_env), UIO_SYSSPACE, TRUE);
++			if (error) {
++				goto bad;
++			}
++			if (imgp->ip_argspace < new_ptr_size) {
++				error = E2BIG;
++				goto bad;
++			}
++			imgp->ip_argspace -= new_ptr_size;
++			imgp->ip_envc++;
++		}
 +	}
 +	/*
 +	 * ... and three for everybody when the logs are wanted on the console (see
@@ -364,7 +386,7 @@ index 2467b24..96f1f5e 100644
  	/* Save space for envv[] NULL terminator */
  	if (imgp->ip_argspace < new_ptr_size) {
  		error = E2BIG;
-@@ -7788,12 +7998,26 @@ handle_mac_transition:
+@@ -7788,12 +8020,26 @@ handle_mac_transition:
  	/* Update the process' identity version and set the security token.
  	 * Also, ensure we always see a modified identity version (rdar://129775819).
  	 */
@@ -397,7 +419,7 @@ index 2467b24..96f1f5e 100644
  	task_set_uniqueid(proc_task(p));
  
  	/*
-@@ -8767,6 +8991,11 @@ process_signature(proc_t p, struct image_params *imgp)
+@@ -8767,6 +9013,11 @@ process_signature(proc_t p, struct image_params *imgp)
  	}
  
  done:
