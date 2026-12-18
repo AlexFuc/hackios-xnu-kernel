@@ -960,14 +960,30 @@ bb_device_tree_node(void)
 	root->release();
 }
 
+extern "C" bool annibale_platform_is_waffle(void);
+
+static bool
+bb_boot_enabled(void)
+{
+	uint32_t enabled = 0;
+
+	if (annibale_platform_is_waffle()) {
+		return PE_parse_boot_argn("waffle_bb", &enabled, sizeof(enabled)) && enabled == 1u;
+	}
+	return PE_parse_boot_argn("bb", &enabled, sizeof(enabled)) && enabled != 0u;
+}
+
 void
 annibale_bb_start(void)
 {
 	IOService *provider = IOService::getPlatform();
-	uint32_t enabled = 0, no_wds = 0, sim_activation = 0, made = 0, wanted = 4u + BBB_CHANNEL_COUNT;
+	uint32_t no_wds = 0, sim_activation = 0, made = 0, wanted = 4u + BBB_CHANNEL_COUNT;
 
-	if (!PE_parse_boot_argn("bb", &enabled, sizeof(enabled)) || enabled == 0 || bb_published || provider == NULL) {
+	if (!bb_boot_enabled() || bb_published || provider == NULL) {
 		return;
+	}
+	if (annibale_platform_is_waffle()) {
+		IOLog("annibale-bb: waffle SM8650 CommCenter bridge enabled (waffle_bb=1)\n");
 	}
 	bb_lock = IOLockAlloc();
 	bb_complete_call = thread_call_allocate(bb_complete, NULL);

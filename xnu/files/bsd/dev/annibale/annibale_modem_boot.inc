@@ -870,6 +870,12 @@ modem_pas_auth(uint32_t pas, volatile bool *authed, uint64_t *res1)
 static void
 modem_bringup_sequence(void)
 {
+#if defined(KERNEL) || defined(ANNIBALE_MODEM_WAFFLE_TEST)
+	if (modem_is_waffle()) {
+		waffle_modem_bringup_sequence();
+		return;
+	}
+#endif
 	extern bool adreno8_init_done;
 	extern bool annibale_adsp_is_hw_up(void);
 	uint32_t dtb_pas = MPSS_DTB_PAS_ID, fw_pas = MPSS_FW_PAS_ID;
@@ -1146,6 +1152,12 @@ bool annibale_modem_return_quiesce(void);
 void
 annibale_modem_stop(void)
 {
+#if defined(KERNEL) || defined(ANNIBALE_MODEM_WAFFLE_TEST)
+	if (modem_is_waffle()) {
+		waffle_modem_stop();
+		return;
+	}
+#endif
 	if (modem_boot_arg == 0 || os_atomic_xchg(&mpss_stopping, true, seq_cst)) {
 		return;
 	}
@@ -1162,6 +1174,11 @@ annibale_modem_stop(void)
 bool
 annibale_modem_return_quiesce(void)
 {
+#if defined(KERNEL) || defined(ANNIBALE_MODEM_WAFFLE_TEST)
+	if (modem_is_waffle()) {
+		return waffle_modem_return_quiesce();
+	}
+#endif
 	os_atomic_store(&mpss_stopping, true, seq_cst);
 	if (modem_boot_arg == 0) {
 		return true;

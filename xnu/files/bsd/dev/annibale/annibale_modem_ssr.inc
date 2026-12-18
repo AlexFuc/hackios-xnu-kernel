@@ -174,6 +174,11 @@ modem_ssr_handle_crash(void)
 		outcome = "restarting";
 	}
 	mpss_offline = !restart;
+#if defined(KERNEL) || defined(ANNIBALE_MODEM_WAFFLE_TEST)
+	if (modem_is_waffle() && released) {
+		waffle_modem_ssr_post_release(restart);
+	}
+#endif
 	printf("annibale-modem: MPSS crash #%u handled: GLINK rx=%u tx=%u, PAS_SHUTDOWN modem=(%lld,%#llx) tries=%u "
 	    "dtb=(%lld,%#llx), load_state off=%d, proxy votes dropped=%d, SMEM lock owner=%#x; %s (restart %u of %u)\n",
 	    mpss_crash_count, glink_rx, glink_tx, fw_rc, fw_res1, fw_tries, dtb_rc, dtb_res1, load_state_off ? 1 : 0,

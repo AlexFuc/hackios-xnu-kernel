@@ -298,6 +298,11 @@ svc_servreg_rx(void *context, uint32_t from_node, uint32_t from_port, const void
 					memcpy(list_buf + lpos, servreg_pd_table[i].domain, dlen);
 					lpos += dlen;
 					uint32_t inst = servreg_pd_table[i].instance;
+#if defined(KERNEL) || defined(ANNIBALE_MODEM_WAFFLE_TEST)
+					if (modem_is_waffle() && strncmp(servreg_pd_table[i].domain, "msm/modem/", 10) == 0) {
+						inst = waffle_modem_servreg_inst();
+					}
+#endif
 					memcpy(list_buf + lpos, &inst, 4u);
 					lpos += 4u;
 					list_buf[lpos++] = 0u; /* service_data_valid */
@@ -357,6 +362,11 @@ static struct annibale_qrtr_port *svc_memshare_port;
 static struct memshare_client_slot *
 memshare_find_client(uint32_t client_id)
 {
+#if defined(KERNEL) || defined(ANNIBALE_MODEM_WAFFLE_TEST)
+	if (modem_is_waffle() && client_id > 6u) {
+		return NULL;
+	}
+#endif
 	for (unsigned i = 0; i < MEMSHARE_MAX_CLIENTS; i++) {
 		if (memshare_clients[i].client_id == client_id) {
 			return &memshare_clients[i];
@@ -871,7 +881,13 @@ modem_start_local_services(void)
 			(void)annibale_qrtr_publish(svc_servreg_port, QMI_SVC_SERVREG_LOC, 1u, 1u);
 		}
 	}
+#if defined(KERNEL) || defined(ANNIBALE_MODEM_WAFFLE_TEST)
+	if (!modem_is_waffle() || waffle_modem_qteels_wanted()) {
+		svc_qteels_start();
+	}
+#else
 	svc_qteels_start();
+#endif
 }
 
 #endif /* _ANNIBALE_MODEM_SVC_INC_ */

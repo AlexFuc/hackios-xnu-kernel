@@ -487,6 +487,15 @@ annibale_audio_init(void)
 		 * sequence). Nothing happens without pcie= (R5 had pcie=10 and this call missing).
 		 */
 		mhi_pcie_init();
+		/* waffle_ipa=1/2 (default 0): SM8650 IPA v5.5 probe / bring-up */
+		extern void annibale_ipa_init(void);
+		annibale_ipa_init();
+		/* waffle_modem=1/2 (default 0): SM8650 MPSS + read-only RAM-shadow RMTFS (UFS writes forbidden) */
+		extern void annibale_modem_init(void);
+		annibale_modem_init();
+		/* waffle_bb=1 (default 0): AnnibaleBaseband + /baseband IODT before launchd */
+		extern void annibale_bb_start(void);
+		annibale_bb_start();
 		return;
 	}
 	annibale_virtio_sound_init();

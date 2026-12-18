@@ -830,7 +830,8 @@ loader_return(void)
 	bool ufs_quiesced = cpus_stopped && annibale_ufs_quiesce();
 	bool iris_quiesced = cpus_stopped && annibale_iris_return_quiesce();
 	bool cam_quiesced = cpus_stopped && annibale_camera_return_quiesce();
-	bool modem_quiesced = annibale_modem_return_quiesce();
+	extern bool annibale_ipa_return_quiesce(void);
+	bool modem_quiesced = annibale_modem_return_quiesce() && annibale_ipa_return_quiesce();
 #if defined(GENERIC_GIC_V3_IRQ)
 	bool its_quiesced = gic_v3_its_queue_close();
 #else
@@ -921,6 +922,8 @@ loader_return_timer(__unused thread_call_param_t p0, __unused thread_call_param_
 		annibale_var_save_on_return();   /* the data volume kept, while the system is still whole */
 		annibale_wifi_stop();            /* and the Wi-Fi DSP, if it runs, shut down */
 		annibale_modem_stop();
+		extern void annibale_ipa_modem_stop(void);
+		annibale_ipa_modem_stop();
 	}
 	annibale_adsp_stop();                    /* the OnePlus 12's ADSP, if waffle_adsp=1 started it */
 	if (PE_parse_boot_argn("return_cpu", &cpu, sizeof(cpu)) && cpu <= (uint32_t)ml_get_max_cpu_number() &&
@@ -967,6 +970,8 @@ loader_stop_poll(__unused thread_call_param_t p0, __unused thread_call_param_t p
 		annibale_var_save_on_return();
 		annibale_wifi_stop();
 		annibale_modem_stop();
+		extern void annibale_ipa_modem_stop(void);
+		annibale_ipa_modem_stop();
 		loader_return();
 	}
 	clock_interval_to_deadline(100, NSEC_PER_MSEC, &deadline);

@@ -45,6 +45,7 @@ struct ipa_qmi_init_params {
 	uint32_t per_stats_smem_pa;     /* 0 if unavailable */
 	uint32_t per_stats_smem_size;
 	bool is_ssr_bootup;
+	const struct ipa_mem_part_cfg *mem_part; /* NULL -> K90 SM8750 default */
 };
 
 struct ipa_qmi_state {
@@ -183,13 +184,14 @@ ipa_qmi_encode_init_modem_req(uint16_t txn, const struct ipa_qmi_init_params *p,
 	if (p == NULL || buf == NULL || cap < 240u || txn == 0) {
 		return 0;
 	}
+	const struct ipa_mem_part_cfg *mp = p->mem_part != NULL ? p->mem_part : &ipa_mem_part_k90;
 	uint32_t r = p->smem_restr_bytes;
 	size_t off = 7u;
 	uint8_t fnr[10];
 	ipa_qmi_put32(fnr + 0, IPA_MEM55_STATS_FNR_OFST);
-	ipa_qmi_put32(fnr + 4, IPA_MEM55_STATS_FNR_Q6_SIZE);
+	ipa_qmi_put32(fnr + 4, mp->fnr_q6_size);
 	fnr[8] = (uint8_t)IPA_MEM55_STATS_FNR_Q6_START;
-	fnr[9] = (uint8_t)IPA_MEM55_STATS_FNR_Q6_END;
+	fnr[9] = (uint8_t)mp->fnr_q6_end;
 
 	bool ok = ipa_qmi_tlv_u32(buf, cap, &off, 0x10u, (uint32_t)QMI_IPA_PLATFORM_MSM_ANDROID_V01) &&
 	    ipa_qmi_tlv_u32x2(buf, cap, &off, 0x11u, r + IPA_MEM55_MODEM_HDR_OFST,
@@ -200,8 +202,8 @@ ipa_qmi_encode_init_modem_req(uint16_t txn, const struct ipa_qmi_init_params *p,
 		IPA_MEM55_MODEM_RT_INDEX_HI) &&
 	    ipa_qmi_tlv_u32(buf, cap, &off, 0x14u, r + IPA_MEM55_V4_FLT_NHASH_OFST) &&
 	    ipa_qmi_tlv_u32(buf, cap, &off, 0x15u, r + IPA_MEM55_V6_FLT_NHASH_OFST) &&
-	    ipa_qmi_tlv_u32x2(buf, cap, &off, 0x16u, r + IPA_MEM55_MODEM_MEM_OFST,
-		IPA_MEM55_MODEM_MEM_SIZE) &&
+	    ipa_qmi_tlv_u32x2(buf, cap, &off, 0x16u, r + mp->modem_mem_ofst,
+		mp->modem_mem_size) &&
 	    ipa_qmi_tlv_u32(buf, cap, &off, 0x17u, p->wan_cons_ep);
 	if (ok && p->is_ssr_bootup) {
 		uint8_t ssr = 1u;
@@ -218,8 +220,8 @@ ipa_qmi_encode_init_modem_req(uint16_t txn, const struct ipa_qmi_init_params *p,
 	    ipa_qmi_tlv_u32(buf, cap, &off, 0x1eu, r + IPA_MEM55_V6_FLT_HASH_OFST) &&
 	    ipa_qmi_tlv_u32(buf, cap, &off, 0x1fu, r + IPA_MEM55_STATS_QUOTA_Q6_OFST) &&
 	    ipa_qmi_tlv_u32(buf, cap, &off, 0x20u, IPA_MEM55_STATS_QUOTA_Q6_SIZE) &&
-	    ipa_qmi_tlv_u32(buf, cap, &off, 0x21u, r + IPA_MEM55_STATS_DROP_OFST) &&
-	    ipa_qmi_tlv_u32(buf, cap, &off, 0x22u, IPA_MEM55_STATS_DROP_SIZE) &&
+	    ipa_qmi_tlv_u32(buf, cap, &off, 0x21u, r + mp->stats_drop_ofst) &&
+	    ipa_qmi_tlv_u32(buf, cap, &off, 0x22u, mp->stats_drop_size) &&
 	    ipa_qmi_tlv_add(buf, cap, &off, 0x23u, fnr, sizeof(fnr));
 	if (ok && p->q6_smem_size != 0) {
 		ok = ipa_qmi_tlv_u32x2(buf, cap, &off, 0x24u, 0u, p->q6_smem_size);

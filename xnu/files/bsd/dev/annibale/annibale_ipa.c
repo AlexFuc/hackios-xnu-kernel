@@ -1168,3 +1168,4 @@ annibale_tz_assign_mem(uint64_t region_pa, uint64_t region_sz, uint32_t peer_vmi
 #include "annibale_ipa_smmu.inc"
 #include "annibale_ipa_bringup.inc"
 #include "annibale_ipa_data.inc"
+#include "annibale_waffle_ipa.inc"

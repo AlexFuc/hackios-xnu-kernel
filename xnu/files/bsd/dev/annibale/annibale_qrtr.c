@@ -61,7 +61,7 @@ static struct {
 	uint32_t service, instance, node, port;
 	bool there;
 	uint64_t generation;
-} qrtr_servers[96];
+} qrtr_servers[128];
 static uint64_t qrtr_server_generation;
 #define QRTR_MAX_LOCAL_SERVERS  16
 static struct {
@@ -85,6 +85,7 @@ static uint32_t qrtr_resume_deferred;
 #define QRTR_MAX_LINKS          4
 static struct {
 	uint32_t node;
+	bool known;
 	bool active;
 	bool hello_answered;
 	int (*send)(const void *data, uint32_t length);
@@ -96,8 +97,8 @@ static int (*qrtr_find_send(uint32_t to_node))(const void *data, uint32_t length
 
 	lck_mtx_lock(&qrtr_lock);
 	for (unsigned i = 0; i < QRTR_MAX_LINKS; i++) {
-		if (qrtr_links[i].active && qrtr_links[i].node == to_node && qrtr_links[i].send != NULL) {
-			fn = qrtr_links[i].send;
+		if (qrtr_links[i].known && qrtr_links[i].node == to_node) {
+			fn = qrtr_links[i].active ? qrtr_links[i].send : NULL;
 			break;
 		}
 	}
@@ -316,17 +317,18 @@ qrtr_control(const struct qrtr_header *header, const struct qrtr_control *contro
 
 	switch (control->command) {
 	case QRTR_HELLO: {
-		bool already = false;
+		bool already = false, has_link = false;
 
 		lck_mtx_lock(&qrtr_lock);
 		for (unsigned i = 0; i < QRTR_MAX_LINKS; i++) {
 			if (qrtr_links[i].active && qrtr_links[i].node == header->from_node) {
+				has_link = true;
 				already = qrtr_links[i].hello_answered;
 				break;
 			}
 		}
 		lck_mtx_unlock(&qrtr_lock);
-		if (already || qrtr_hellos > 8) {
+		if (already || (!has_link && qrtr_hellos > 8)) {
 			break;                                  /* (answered once per peer node) */
 		}
 		error = qrtr_out_packet(QRTR_HELLO, QRTR_CONTROL, header->from_node, QRTR_CONTROL, &hello, sizeof(hello));
@@ -802,12 +804,20 @@ annibale_qrtr_attach_node(uint32_t peer_node, int (*send)(const void *data, uint
 
 	lck_mtx_lock(&qrtr_lock);
 	for (unsigned i = 0; i < QRTR_MAX_LINKS; i++) {
-		if (qrtr_links[i].active && qrtr_links[i].node == peer_node) {
+		if (qrtr_links[i].known && qrtr_links[i].node == peer_node) {
 			slot = (int)i;
 			break;
 		}
-		if (!qrtr_links[i].active && slot < 0) {
+		if (!qrtr_links[i].known && slot < 0) {
 			slot = (int)i;
+		}
+	}
+	if (slot < 0) {
+		for (unsigned i = 0; i < QRTR_MAX_LINKS; i++) {
+			if (!qrtr_links[i].active) {
+				slot = (int)i;
+				break;
+			}
 		}
 	}
 	if (slot >= 0) {
@@ -815,14 +825,12 @@ annibale_qrtr_attach_node(uint32_t peer_node, int (*send)(const void *data, uint
 		    qrtr_links[slot].send == send;
 		already_answered = same && qrtr_links[slot].hello_answered;
 		qrtr_links[slot].node = peer_node;
+		qrtr_links[slot].known = true;
 		qrtr_links[slot].send = send;
 		qrtr_links[slot].active = (send != NULL);
 		if (!same) {
 			qrtr_links[slot].hello_answered = false;
 		}
-	}
-	if (link_send == NULL && send != NULL) {
-		link_send = send;
 	}
 	if (send == NULL) {
 		for (unsigned i = 0; i < sizeof(qrtr_servers) / sizeof(qrtr_servers[0]); i++) {

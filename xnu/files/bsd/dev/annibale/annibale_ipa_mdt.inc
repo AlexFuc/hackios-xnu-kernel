@@ -107,8 +107,12 @@ annibale_load_mdt_image(const char *prefix, uint32_t pas_id, uint32_t alt_pas_id
 	bzero((void *)hdr_va, IPA_TZ_HDR_SLOT_SZ);
 	memcpy((void *)hdr_va, mdt_buf, mdt_sz);
 	for (uint32_t off = 0; off < IPA_TZ_HDR_SLOT_SZ; off += 64u) {
+#ifdef __aarch64__
 		uintptr_t line = (uintptr_t)hdr_va + off;
 		__asm__ volatile("dc civac, %0" :: "r"(line) : "memory");
+#else
+		(void)off;
+#endif
 	}
 	__builtin_arm_dsb(0xf);
 

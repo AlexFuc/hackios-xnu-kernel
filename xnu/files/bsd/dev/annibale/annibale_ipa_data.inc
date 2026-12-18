@@ -53,6 +53,10 @@ extern void annibale_qrtr_fresh(void);
 extern int annibale_qrtr_publish(struct annibale_qrtr_port *port, uint32_t service,
     uint32_t version, uint32_t instance);
 extern void annibale_modem_smp2p_set_ipa_clk(bool valid, bool enabled);
+#ifdef KERNEL
+static int waffle_ipa_power_acquire(void);
+static void waffle_ipa_init(void);
+#endif
 
 static LCK_MTX_DECLARE(ipa_bringup_lock, &ipa_lck_grp);
 static struct ipa_bringup ipa_bringup_state;
@@ -91,6 +95,11 @@ annibale_ipa_return_safe(void)
 static int
 ipa_data_power_acquire(void)
 {
+#ifdef KERNEL
+	if (annibale_platform_is_waffle()) {
+		return waffle_ipa_power_acquire();
+	}
+#endif
 	const uint8_t *aux = NULL;
 	uint32_t len = 0;
 	uint32_t addr = annibale_cmd_db_lookup("IP0", &aux, &len);
@@ -350,7 +359,8 @@ ipa_data_mmio_verify(void)
 			return EIO;
 		}
 	}
-	int rc = ipa_hw_validate_sram(&ipa_device_ep_ops, &ipa_sram_cfg);
+	const struct ipa_mem_part_cfg *mp = ipa_hw_mem_part(annibale_platform_is_waffle());
+	int rc = ipa_hw_validate_sram_for(&ipa_device_ep_ops, mp, &ipa_sram_cfg);
 	if (rc != 0) {
 		printf("annibale-ipa: IPA 0x03f40000 SRAM validation failed rc=%d ver=%#x raw=%#x\n",
 		    rc, ipa_reg_rd(IPA_HW_REG_VERSION), ipa_reg_rd(IPA_HW_REG_SHARED_MEM_SIZE));
@@ -358,7 +368,7 @@ ipa_data_mmio_verify(void)
 	}
 	printf("annibale-ipa: IPA_VERSION=%#x SRAM sz=%#x restr=%#x (need >=%#x)\n",
 	    ipa_sram_cfg.ipa_version, ipa_sram_cfg.smem_sz, ipa_sram_cfg.smem_restr_bytes,
-	    IPA_MEM55_END_OFST);
+	    mp->end_ofst);
 
 	rc = annibale_gsi_ee0_preflight(&gsi_ver);
 	if (rc != 0) {
@@ -716,13 +726,15 @@ ipa_data_qmi_handshake(void)
 		clock_interval_to_deadline(8, NSEC_PER_SEC, &ipa_qmi_deadline);
 	}
 
+	const struct ipa_mem_part_cfg *mp = ipa_hw_mem_part(annibale_platform_is_waffle());
 	struct ipa_qmi_init_params params = {
 		.smem_restr_bytes = ipa_sram_cfg.smem_restr_bytes,
 		.wan_cons_ep = IPA_EP_WAN_RX,
-		.q6_smem_size = IPA_Q6_SMEM_SIZE,
+		.q6_smem_size = mp->q6_smem_size,
 		.per_stats_smem_pa = ipa_per_stats_smem_pa,
 		.per_stats_smem_size = ipa_per_stats_smem_pa != 0 ? IPA_PER_STATS_SMEM_SIZE : 0u,
 		.is_ssr_bootup = ipa_ssr_generation > 0u,
+		.mem_part = mp,
 	};
 
 	lck_mtx_lock(&ipa_qmi_lock);
@@ -1029,32 +1041,13 @@ SYSCTL_PROC(_kern_annibale, OID_AUTO, ipa_stage, CTLTYPE_INT | CTLFLAG_RW | CTLF
 SYSCTL_PROC(_kern_annibale, OID_AUTO, ipa_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, annibale_ipa_status_sysctl, "A", "IPA bring-up status snapshot");
 
-void
-annibale_ipa_init(void)
+static void
+ipa_attach_pdp_ifnets(void)
 {
-	uint32_t mpss_diag = 0;
-	uint32_t ipa_data_arg = 0;
-	uint32_t ipa_hold_arg = 0;
-	uint32_t ipa_stage_arg = 0;
-	unsigned unit;
-
-	if (!annibale_platform_is_annibale() || ipa_inited) {
-		return;
-	}
-	ipa_inited = true;
-
-	if (PE_parse_boot_argn("mpss_diag", &mpss_diag, sizeof(mpss_diag)) && mpss_diag == 1) {
-		const uint8_t *aux = NULL;
-		uint32_t aux_len = 0;
-		uint32_t addr = annibale_cmd_db_lookup("IP0", &aux, &aux_len);
-		printf("annibale-ipa: CMD_DB IP0 addr=%#x aux_len=%u vote_120mhz=%u\n",
-		    addr, aux_len, ipa_ip0_vote(addr, aux, aux_len));
-	}
-
 	(void)proto_register_plumber(PF_INET, IFNET_FAMILY_CELLULAR, ipa_attach_proto, NULL);
 	(void)proto_register_plumber(PF_INET6, IFNET_FAMILY_CELLULAR, ipa_attach_proto, NULL);
 
-	for (unit = 0; unit < IPA_PDP_COUNT; unit++) {
+	for (unsigned unit = 0; unit < IPA_PDP_COUNT; unit++) {
 		struct ipa_pdp_ctx *ctx = &ipa_pdp[unit];
 		char uniqueid[32];
 		struct ifnet_init_eparams init = {
@@ -1107,6 +1100,38 @@ annibale_ipa_init(void)
 		    unit, ctx->mux_id, IPA_DEFAULT_MTU);
 	}
 	ipa_ifp = ipa_pdp[0].ifp;
+}
+
+void
+annibale_ipa_init(void)
+{
+	uint32_t mpss_diag = 0;
+	uint32_t ipa_data_arg = 0;
+	uint32_t ipa_hold_arg = 0;
+	uint32_t ipa_stage_arg = 0;
+
+	if (ipa_inited) {
+		return;
+	}
+	if (annibale_platform_is_waffle()) {
+		ipa_inited = true;
+		waffle_ipa_init();
+		return;
+	}
+	if (!annibale_platform_is_annibale()) {
+		return;
+	}
+	ipa_inited = true;
+
+	if (PE_parse_boot_argn("mpss_diag", &mpss_diag, sizeof(mpss_diag)) && mpss_diag == 1) {
+		const uint8_t *aux = NULL;
+		uint32_t aux_len = 0;
+		uint32_t addr = annibale_cmd_db_lookup("IP0", &aux, &aux_len);
+		printf("annibale-ipa: CMD_DB IP0 addr=%#x aux_len=%u vote_120mhz=%u\n",
+		    addr, aux_len, ipa_ip0_vote(addr, aux, aux_len));
+	}
+
+	ipa_attach_pdp_ifnets();
 
 	ipa_data_requested = PE_parse_boot_argn("ipa_data", &ipa_data_arg, sizeof(ipa_data_arg)) && ipa_data_arg == 1;
 	ipa_hold_active = PE_parse_boot_argn("ipa_hold", &ipa_hold_arg, sizeof(ipa_hold_arg)) && ipa_hold_arg == 1;

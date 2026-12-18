@@ -127,7 +127,64 @@
 #define IPA_Q6_SMEM_HOST_MPSS                   1u
 #define IPA_Q6_SMEM_ITEM_FILTER_TABLE           497u
 #define IPA_Q6_SMEM_SIZE                        0xd800u
+#define IPA_Q6_SMEM_SIZE_WAFFLE                 0xb000u
 #define IPA_PER_STATS_SMEM_SIZE                 2048u
+
+/*
+ * Platform-specific IPA 5.5 SRAM tail offsets & Q6 SMEM sizing.
+ * SM8750 (annibale / K90) and SM8650 (pineapple / OnePlus 12 waffle) share identical IPA 5.5
+ * hardware registers, GSI v5.5 EE0 offsets, endpoints, and SRAM offsets up to STATS_FNR_OFST
+ * (0x2cd0), but diverge in Q6 FNR count (68 vs 52) which shifts DROP/MODEM/PDN by -0xa0 and
+ * changes PDN_CONFIG_SIZE (0x50 vs 0x100), END_OFST (0x4fd8 vs 0x4fe8), and Q6 SMEM (0xd800 vs 0xb000).
+ */
+struct ipa_mem_part_cfg {
+	uint32_t fnr_q6_count;
+	uint32_t fnr_q6_end;
+	uint32_t fnr_q6_size;
+	uint32_t stats_drop_ofst;
+	uint32_t stats_drop_size;
+	uint32_t modem_mem_ofst;
+	uint32_t modem_mem_size;
+	uint32_t pdn_config_ofst;
+	uint32_t pdn_config_size;
+	uint32_t end_ofst;
+	uint32_t q6_smem_size;
+};
+
+static const struct ipa_mem_part_cfg ipa_mem_part_k90 = {
+	.fnr_q6_count    = IPA_MEM55_STATS_FNR_Q6_COUNT,
+	.fnr_q6_end      = IPA_MEM55_STATS_FNR_Q6_END,
+	.fnr_q6_size     = IPA_MEM55_STATS_FNR_Q6_SIZE,
+	.stats_drop_ofst = IPA_MEM55_STATS_DROP_OFST,
+	.stats_drop_size = IPA_MEM55_STATS_DROP_SIZE,
+	.modem_mem_ofst  = IPA_MEM55_MODEM_MEM_OFST,
+	.modem_mem_size  = IPA_MEM55_MODEM_MEM_SIZE,
+	.pdn_config_ofst = IPA_MEM55_PDN_CONFIG_OFST,
+	.pdn_config_size = IPA_MEM55_PDN_CONFIG_SIZE,
+	.end_ofst        = IPA_MEM55_END_OFST,
+	.q6_smem_size    = IPA_Q6_SMEM_SIZE,
+};
+
+/* OnePlus 12 (waffle, SM8650 pineapple) verified from stock ipam.ko ipa_5_5_mem_part & live-dts.txt. */
+static const struct ipa_mem_part_cfg ipa_mem_part_waffle = {
+	.fnr_q6_count    = 52u,
+	.fnr_q6_end      = IPA_MEM55_STATS_FNR_Q6_START + 52u - 1u,
+	.fnr_q6_size     = 52u * 16u,
+	.stats_drop_ofst = 0x3870u,
+	.stats_drop_size = 0x0020u,
+	.modem_mem_ofst  = 0x3898u,
+	.modem_mem_size  = 0x0d48u,
+	.pdn_config_ofst = 0x4ee8u,
+	.pdn_config_size = 0x0100u,
+	.end_ofst        = 0x4fe8u,
+	.q6_smem_size    = IPA_Q6_SMEM_SIZE_WAFFLE,
+};
+
+static inline const struct ipa_mem_part_cfg *
+ipa_hw_mem_part(bool is_waffle)
+{
+	return is_waffle ? &ipa_mem_part_waffle : &ipa_mem_part_k90;
+}
 
 struct ipa_sram_info {
 	uint32_t ipa_version;
@@ -137,14 +194,18 @@ struct ipa_sram_info {
 };
 
 /*
- * Parse and validate IPA_VERSION (+0x44) and IPA_SHARED_MEM_SIZE (+0x5c) against ipa_5_5_mem_part
- * and the 0x84000 register window.
+ * Parse and validate IPA_VERSION (+0x44) and IPA_SHARED_MEM_SIZE (+0x5c) against the active
+ * platform's ipa_5_5_mem_part and the 0x84000 register window.
  */
 static int
-ipa_hw_validate_sram(const struct ipa_ep_ops *ops, struct ipa_sram_info *out)
+ipa_hw_validate_sram_for(const struct ipa_ep_ops *ops, const struct ipa_mem_part_cfg *mp,
+    struct ipa_sram_info *out)
 {
 	if (ops == NULL || ops->rd == NULL || out == NULL) {
 		return EINVAL;
+	}
+	if (mp == NULL) {
+		mp = &ipa_mem_part_k90;
 	}
 	uint32_t ver = ops->rd(IPA_HW_REG_VERSION);
 	uint32_t raw = ops->rd(IPA_HW_REG_SHARED_MEM_SIZE);
@@ -153,7 +214,7 @@ ipa_hw_validate_sram(const struct ipa_ep_ops *ops, struct ipa_sram_info *out)
 	}
 	uint32_t smem_sz = (raw & 0xffffu) * 8u;
 	uint32_t restr = (raw >> 16) * 8u;
-	if (smem_sz < IPA_MEM55_END_OFST ||
+	if (smem_sz < mp->end_ofst ||
 	    (uint64_t)IPA_HW_REG_SRAM_BASE + restr + smem_sz > IPA_REG_SIZE) {
 		return ENOSPC;
 	}
@@ -164,6 +225,12 @@ ipa_hw_validate_sram(const struct ipa_ep_ops *ops, struct ipa_sram_info *out)
 		.smem_restr_bytes = restr,
 	};
 	return 0;
+}
+
+static inline int
+ipa_hw_validate_sram(const struct ipa_ep_ops *ops, struct ipa_sram_info *out)
+{
+	return ipa_hw_validate_sram_for(ops, &ipa_mem_part_k90, out);
 }
 
 static inline void
@@ -186,7 +253,8 @@ ipa_hw_sram_zero_range(const struct ipa_ep_ops *ops, uint32_t restr, uint32_t of
  * and initialize local SRAM canaries, empty rule terminator at +0x1000, and zeroed modem regions.
  */
 static int
-ipa_hw_init_core_and_sram(const struct ipa_ep_ops *ops, const struct ipa_sram_info *sram)
+ipa_hw_init_core_and_sram_for(const struct ipa_ep_ops *ops, const struct ipa_sram_info *sram,
+    const struct ipa_mem_part_cfg *mp)
 {
 	static const uint32_t src_rsrc_v55[5][3] = {
 		{ 0x0a040903u, 0x00000000u, 0x3f003f01u },
@@ -200,7 +268,7 @@ ipa_hw_init_core_and_sram(const struct ipa_ep_ops *ops, const struct ipa_sram_in
 		{ 0x03000300u, 0x00000000u, 0x00000000u, 0x00000000u },
 		{ 0x3f003f00u, 0x00000000u, 0x00000000u, 0x00000000u },
 	};
-	static const uint32_t canaries[] = {
+	static const uint32_t common_canaries[] = {
 		IPA_MEM55_V4_FLT_HASH_OFST - 4u, IPA_MEM55_V4_FLT_HASH_OFST,
 		IPA_MEM55_V4_FLT_NHASH_OFST - 4u, IPA_MEM55_V4_FLT_NHASH_OFST,
 		IPA_MEM55_V6_FLT_HASH_OFST - 4u, IPA_MEM55_V6_FLT_HASH_OFST,
@@ -212,14 +280,15 @@ ipa_hw_init_core_and_sram(const struct ipa_ep_ops *ops, const struct ipa_sram_in
 		IPA_MEM55_MODEM_HDR_OFST - 4u, IPA_MEM55_MODEM_HDR_OFST,
 		IPA_MEM55_MODEM_PROC_CTX_OFST - 4u, IPA_MEM55_MODEM_PROC_CTX_OFST,
 		IPA_MEM55_STATS_QUOTA_Q6_OFST - 4u, IPA_MEM55_STATS_QUOTA_Q6_OFST,
-		IPA_MEM55_MODEM_MEM_OFST - 4u, IPA_MEM55_MODEM_MEM_OFST,
-		IPA_MEM55_PDN_CONFIG_OFST - 4u, IPA_MEM55_PDN_CONFIG_OFST,
 	};
 
 	static const uint8_t apps_flt_eps_v55[] = { 2u, 10u, 12u, 15u };
 
+	if (mp == NULL) {
+		mp = &ipa_mem_part_k90;
+	}
 	if (ops == NULL || ops->rd == NULL || ops->wr == NULL || sram == NULL ||
-	    sram->smem_sz < IPA_MEM55_END_OFST) {
+	    sram->smem_sz < mp->end_ofst) {
 		return EINVAL;
 	}
 	ops->wr(IPA_HW_REG_QSB_MAX_WRITES, IPA_QSB_MAX_WRITES_V55);
@@ -282,24 +351,34 @@ ipa_hw_init_core_and_sram(const struct ipa_ep_ops *ops, const struct ipa_sram_in
 		ops->wr(IPA_HW_REG_SRAM_BASE + IPA_MEM55_EMPTY_RULE_OFST + 4u, 0u);
 	}
 	ipa_hw_sram_zero_range(ops, r, IPA_MEM55_EMPTY_RULE_OFST, 16u);
-	for (unsigned i = 0; i < sizeof(canaries) / sizeof(canaries[0]); i++) {
-		ipa_hw_sram_wr(ops, r, canaries[i], IPA_MEM55_SRAM_CANARY);
+	for (unsigned i = 0; i < sizeof(common_canaries) / sizeof(common_canaries[0]); i++) {
+		ipa_hw_sram_wr(ops, r, common_canaries[i], IPA_MEM55_SRAM_CANARY);
 	}
+	ipa_hw_sram_wr(ops, r, mp->modem_mem_ofst - 4u, IPA_MEM55_SRAM_CANARY);
+	ipa_hw_sram_wr(ops, r, mp->modem_mem_ofst, IPA_MEM55_SRAM_CANARY);
+	ipa_hw_sram_wr(ops, r, mp->pdn_config_ofst - 4u, IPA_MEM55_SRAM_CANARY);
+	ipa_hw_sram_wr(ops, r, mp->pdn_config_ofst, IPA_MEM55_SRAM_CANARY);
 	ipa_hw_sram_zero_range(ops, r, IPA_MEM55_MODEM_HDR_OFST,
 	    IPA_MEM55_MODEM_HDR_SIZE + IPA_MEM55_APPS_HDR_SIZE);
 	ipa_hw_sram_zero_range(ops, r, IPA_MEM55_MODEM_PROC_CTX_OFST,
 	    IPA_MEM55_MODEM_PROC_CTX_SIZE + IPA_MEM55_APPS_PROC_CTX_SIZE);
 	ipa_hw_sram_zero_range(ops, r, IPA_MEM55_STATS_QUOTA_Q6_OFST, IPA_MEM55_STATS_QUOTA_Q6_SIZE);
-	ipa_hw_sram_zero_range(ops, r, IPA_MEM55_STATS_DROP_OFST, IPA_MEM55_STATS_DROP_SIZE);
-	ipa_hw_sram_zero_range(ops, r, IPA_MEM55_MODEM_MEM_OFST, IPA_MEM55_MODEM_MEM_SIZE);
-	ipa_hw_sram_zero_range(ops, r, IPA_MEM55_PDN_CONFIG_OFST, IPA_MEM55_PDN_CONFIG_SIZE);
-	if (IPA_HW_REG_SRAM_BASE + IPA_MEM55_STATS_FNR_OFST + IPA_MEM55_STATS_FNR_Q6_SIZE <= IPA_REG_SIZE) {
-		for (uint32_t i = 0; i < IPA_MEM55_STATS_FNR_Q6_SIZE; i += 4u) {
+	ipa_hw_sram_zero_range(ops, r, mp->stats_drop_ofst, mp->stats_drop_size);
+	ipa_hw_sram_zero_range(ops, r, mp->modem_mem_ofst, mp->modem_mem_size);
+	ipa_hw_sram_zero_range(ops, r, mp->pdn_config_ofst, mp->pdn_config_size);
+	if (IPA_HW_REG_SRAM_BASE + IPA_MEM55_STATS_FNR_OFST + mp->fnr_q6_size <= IPA_REG_SIZE) {
+		for (uint32_t i = 0; i < mp->fnr_q6_size; i += 4u) {
 			ops->wr(IPA_HW_REG_SRAM_BASE + IPA_MEM55_STATS_FNR_OFST + i, 0u);
 		}
 	}
 	ops->wr(IPA_HW_REG_LOCAL_PKT_PROC_CNTXT_BASE, r + IPA_MEM55_MODEM_PROC_CTX_OFST);
 	return 0;
+}
+
+static inline int
+ipa_hw_init_core_and_sram(const struct ipa_ep_ops *ops, const struct ipa_sram_info *sram)
+{
+	return ipa_hw_init_core_and_sram_for(ops, sram, &ipa_mem_part_k90);
 }
 
 /* Build empty IPA 5.5 routing and filtering header images matching ipahal_*_generate_empty_img. */

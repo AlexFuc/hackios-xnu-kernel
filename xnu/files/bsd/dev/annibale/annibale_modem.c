@@ -376,37 +376,27 @@ static const uint8_t loc_stop_tlvs[] = { 0x01, 0x01, 0x00, 0x01 };
 
 /* ---- Low-level MMIO & SMEM helpers ----------------------------------------------------------------- */
 
-static void
-modem_sleep_ms(uint32_t ms)
-{
-	delay_for_interval(ms, NSEC_PER_MSEC);
-}
-
-static inline void
-mmio_wr(vm_offset_t addr, uint32_t v)
-{
-	__builtin_arm_dsb(0xf);
-	*(volatile uint32_t *)addr = v;
-	__builtin_arm_dsb(0xf);
-}
-
-static inline uint32_t
-smem_rd(uint32_t byte_off)
-{
-	uint32_t v = smem_base[byte_off / 4];
-	__builtin_arm_dsb(0xf);
-	return v;
-}
-
-static inline void
-smem_wr(uint32_t byte_off, uint32_t v)
-{
-	__builtin_arm_dsb(0xf);
-	smem_base[byte_off / 4] = v;
-	__builtin_arm_dsb(0xf);
-}
-
+static inline void modem_sleep_ms(uint32_t ms) { delay_for_interval(ms, NSEC_PER_MSEC); }
+static inline void mmio_wr(vm_offset_t addr, uint32_t v) { __builtin_arm_dsb(0xf); *(volatile uint32_t *)addr = v; __builtin_arm_dsb(0xf); }
+static inline uint32_t smem_rd(uint32_t byte_off) { uint32_t v = smem_base[byte_off / 4]; __builtin_arm_dsb(0xf); return v; }
+static inline void smem_wr(uint32_t byte_off, uint32_t v) { __builtin_arm_dsb(0xf); smem_base[byte_off / 4] = v; __builtin_arm_dsb(0xf); }
 static void modem_format_loc_status(char *out, size_t cap, bool loc_reg, bool loc_fb);
+
+#if defined(KERNEL) || defined(ANNIBALE_MODEM_WAFFLE_TEST)
+struct rmtfs_part_desc;
+static inline bool modem_is_waffle(void) { return annibale_platform_is_waffle(); }
+static uint32_t waffle_modem_servreg_inst(void);
+static bool waffle_modem_qteels_wanted(void);
+static bool waffle_rmtfs_preload_shadow(struct rmtfs_part_desc *p);
+static void waffle_modem_record_rmtfs_op(uint32_t part_idx, bool is_write, bool from_shadow, uint64_t bytes);
+static void waffle_modem_record_rmtfs_sync(void);
+static bool waffle_modem_prepare_stage2(void);
+static void waffle_modem_bringup_sequence(void);
+static void waffle_modem_stop(void);
+static bool waffle_modem_return_quiesce(void);
+static void waffle_modem_ssr_post_release(bool will_restart);
+static void waffle_modem_init(void);
+#endif
 
 static void
 modem_sync_sysctls(void)
@@ -431,13 +421,9 @@ static bool modem_nas_trace_enabled(void);
 static int modem_uim_query_status(void);
 #include "annibale_modem_pin.inc"
 #include "annibale_modem_trace.inc"
-extern void annibale_tftp_start(uint32_t instance);
-extern void annibale_bb_start(void);
-extern void annibale_bb_poll(void);
+extern void annibale_tftp_start(uint32_t instance), annibale_tftp_poll(void (*rx_poll)(void));
+extern void annibale_bb_start(void), annibale_bb_poll(void), annibale_bb_modem_reset(void), annibale_bb_report(void);
 extern int annibale_bb_pending(void);
-extern void annibale_bb_modem_reset(void);
-extern void annibale_bb_report(void);
-extern void annibale_tftp_poll(void (*rx_poll)(void));
 static bool modem_wds_route_clear(void);
 static void modem_wds_route_remove(void);
 
@@ -1066,7 +1052,11 @@ modem_worker_thread(__unused void *arg, __unused wait_result_t wres)
 	smem_base = (volatile uint32_t *)ml_io_map_unmappable(SM8750_SMEM_PHYS, SM8750_SMEM_SIZE, VM_WIMG_WCOMB);
 	ipcc_base = ml_io_map(SM8750_IPCC_MPROC_PHYS, SM8750_IPCC_MPROC_SIZE);
 	tcsr_lock_base = ml_io_map(SM8750_TCSR_SPINLOCK_PHYS, 0x1000);
-
+#if defined(KERNEL) || defined(ANNIBALE_MODEM_WAFFLE_TEST)
+	if (modem_is_waffle() && !waffle_modem_prepare_stage2()) {
+		return;
+	}
+#endif
 	modem_open_qmi_clients();
 	modem_start_local_services();
 	annibale_tftp_start(0u);
@@ -1145,6 +1135,9 @@ modem_worker_thread(__unused void *arg, __unused wait_result_t wres)
 /* ---- /dev/annibale-modem character device ----------------------------------------------------------- */
 
 #include "annibale_modem_dev.inc"
+#if defined(KERNEL) || defined(ANNIBALE_MODEM_WAFFLE_TEST)
+#include "annibale_waffle_modem.inc"
+#endif
 
 void
 annibale_modem_init(void)
@@ -1152,6 +1145,12 @@ annibale_modem_init(void)
 	thread_t th;
 	int major;
 
+#if defined(KERNEL) || defined(ANNIBALE_MODEM_WAFFLE_TEST)
+	if (modem_is_waffle()) {
+		if (!modem_inited) { modem_inited = true; waffle_modem_init(); }
+		return;
+	}
+#endif
 	if (!annibale_platform_is_annibale() || modem_inited) {
 		return;
 	}

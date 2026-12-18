@@ -167,6 +167,11 @@ rmtfs_ensure_shared_buf(void)
 static bool
 rmtfs_ensure_shadow(struct rmtfs_part_desc *p)
 {
+#if defined(KERNEL) || defined(ANNIBALE_MODEM_WAFFLE_TEST)
+	if (modem_is_waffle()) {
+		return waffle_rmtfs_preload_shadow(p);
+	}
+#endif
 	vm_offset_t va = 0;
 
 	if (p->shadow != NULL && p->shadow_loaded) {
@@ -238,6 +243,11 @@ rmtfs_do_iovec(struct rmtfs_caller *c, bool is_write, uint32_t sector_addr,
 		if (source != NULL) {
 			*source = RMTFS_DIAG_SHADOW_WRITE;
 		}
+#if defined(KERNEL) || defined(ANNIBALE_MODEM_WAFFLE_TEST)
+		if (modem_is_waffle()) {
+			waffle_modem_record_rmtfs_op(c->part_idx, true, true, byte_len);
+		}
+#endif
 		c->wr_ops++;
 		return true;
 	}
@@ -248,6 +258,11 @@ rmtfs_do_iovec(struct rmtfs_caller *c, bool is_write, uint32_t sector_addr,
 			*source = RMTFS_DIAG_SHADOW_READ;
 		}
 		annibale_mpss_discovery_add(MPSS_DISCOVERY_RMTFS_SHADOW, num_sector);
+#if defined(KERNEL) || defined(ANNIBALE_MODEM_WAFFLE_TEST)
+		if (modem_is_waffle()) {
+			waffle_modem_record_rmtfs_op(c->part_idx, false, true, byte_len);
+		}
+#endif
 		c->rd_ops++;
 		return true;
 	}
@@ -270,6 +285,11 @@ rmtfs_do_iovec(struct rmtfs_caller *c, bool is_write, uint32_t sector_addr,
 		    rmtfs_bounce, (size_t)chunk);
 		done += chunk;
 	}
+#if defined(KERNEL) || defined(ANNIBALE_MODEM_WAFFLE_TEST)
+	if (modem_is_waffle()) {
+		waffle_modem_record_rmtfs_op(c->part_idx, false, false, byte_len);
+	}
+#endif
 	c->rd_ops++;
 	return true;
 }
@@ -462,6 +482,18 @@ svc_rmtfs_rx(void *context, uint32_t from_node, uint32_t from_port, const void *
 		svc_tlv_put_u8(resp, sizeof(resp), &rpos, 0x10u, 0u);
 		break;
 	}
+#if defined(KERNEL) || defined(ANNIBALE_MODEM_WAFFLE_TEST)
+	case 0x0006u: /* QMI_RMTFS_FORCE_SYNC: no-op on waffle (UFS strictly read-only) */
+		if (modem_is_waffle()) {
+			waffle_modem_record_rmtfs_sync();
+			printf("annibale-modem: waffle rmtfs FORCE_SYNC acked in RAM (UFS untouched)\n");
+			svc_tlv_put_result(resp, sizeof(resp), &rpos, 0u, 0u);
+			break;
+		}
+		printf("annibale-modem: rmtfs unknown msg=%#x\n", msg_id);
+		svc_tlv_put_result(resp, sizeof(resp), &rpos, 1u, 1u);
+		break;
+#endif
 	default:
 		printf("annibale-modem: rmtfs unknown msg=%#x\n", msg_id);
 		svc_tlv_put_result(resp, sizeof(resp), &rpos, 1u, 1u);

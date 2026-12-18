@@ -147,6 +147,11 @@ ipa_data_init_q6_smem(void)
 {
 	uint8_t stats_buf[IPA_PER_STATS_SMEM_SIZE];
 	uint32_t part_sz = 0, cacheline = 0, data_off = 0;
+#ifdef KERNEL
+	uint32_t q6_smem_sz = ipa_hw_mem_part(annibale_platform_is_waffle())->q6_smem_size;
+#else
+	uint32_t q6_smem_sz = IPA_Q6_SMEM_SIZE;
+#endif
 
 	if (ipa_smem_vbase == 0) {
 		ipa_smem_vbase = ml_io_map_unmappable((vm_offset_t)IPA_SMEM_PHYS_PRIMARY,
@@ -177,7 +182,7 @@ ipa_data_init_q6_smem(void)
 					break;
 				}
 				if ((hdr >> 16) == IPA_Q6_SMEM_ITEM_FILTER_TABLE) {
-					if (sz - pad_data >= IPA_Q6_SMEM_SIZE) {
+					if (sz - pad_data >= q6_smem_sz) {
 						data_off = part + at + 16u + pad_hdr;
 					}
 					break;
@@ -199,7 +204,7 @@ ipa_data_init_q6_smem(void)
 						break;
 					}
 					if ((hdr >> 16) == IPA_Q6_SMEM_ITEM_FILTER_TABLE) {
-						if (sz - pad_data >= IPA_Q6_SMEM_SIZE) {
+						if (sz - pad_data >= q6_smem_sz) {
 							data_off = part + at - (uint32_t)sub_off;
 						}
 						break;
@@ -210,17 +215,17 @@ ipa_data_init_q6_smem(void)
 					at -= (uint32_t)decr;
 				}
 			}
-			if (data_off == 0u && uncached_end + 16u + IPA_Q6_SMEM_SIZE <= cached_start) {
+			if (data_off == 0u && uncached_end + 16u + q6_smem_sz <= cached_start) {
 				uint32_t off = part + uncached_end + 16u;
-				for (uint32_t i = 0; i < IPA_Q6_SMEM_SIZE; i += 4u) {
+				for (uint32_t i = 0; i < q6_smem_sz; i += 4u) {
 					ipa_smem_wr32(off + i, 0u);
 				}
 				ipa_smem_wr32(part + uncached_end + 0u,
 				    IPA_SMEM_CANARY | (IPA_Q6_SMEM_ITEM_FILTER_TABLE << 16));
-				ipa_smem_wr32(part + uncached_end + 4u, IPA_Q6_SMEM_SIZE);
+				ipa_smem_wr32(part + uncached_end + 4u, q6_smem_sz);
 				ipa_smem_wr32(part + uncached_end + 8u, 0u);
 				ipa_smem_wr32(part + uncached_end + 12u, 0u);
-				ipa_smem_wr32(part + 12u, uncached_end + 16u + IPA_Q6_SMEM_SIZE);
+				ipa_smem_wr32(part + 12u, uncached_end + 16u + q6_smem_sz);
 				data_off = off;
 			}
 			if (data_off != 0u) {
@@ -311,7 +316,12 @@ ipa_data_exec_imm_cmd(uint32_t *slot_io, uint16_t opcode, const uint8_t *pyld, s
 static int
 ipa_data_prep_hw_and_cmd_pipe(void)
 {
+#ifdef KERNEL
+	int rc = ipa_hw_init_core_and_sram_for(&ipa_device_ep_ops, &ipa_sram_cfg,
+	    ipa_hw_mem_part(annibale_platform_is_waffle()));
+#else
 	int rc = ipa_hw_init_core_and_sram(&ipa_device_ep_ops, &ipa_sram_cfg);
+#endif
 	if (rc != 0) {
 		return rc;
 	}
