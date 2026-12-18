@@ -445,6 +445,7 @@ card_link_setup(uint64_t sink)
 static const uint32_t ev_len[EVENT_RINGS] = { 32 * ELEMENT, 256 * ELEMENT };
 static uint8_t *ctx_va;
 static uint64_t ctx_pa, ev_pa[EVENT_RINGS], cmd_pa;
+static uint64_t events_acked[EVENT_RINGS];        /* events_ack(): the read pointer last taken, per ring */
 
 static void
 contexts(uint64_t pa)
@@ -492,17 +493,19 @@ contexts(uint64_t pa)
 	wr(bar + 0xa4, 0);
 	wr(bar + 0x10, (rd(bar + 0x10) & ~0xffff0000u) | EVENT_RINGS << 16);
 	erdb = rd(bar + 0x20);
+	/* a 64-bit doorbell takes its high half first, as Linux's mhi_write_db: the low write rings it */
 	for (uint32_t i = 0; erdb + 8 * EVENT_RINGS <= BAR_MAP && i < EVENT_RINGS; i++) {
-		wr(bar + erdb + 8 * i, (uint32_t)(ev_base[i] + ev_len[i] - ELEMENT));
 		wr(bar + erdb + 8 * i + 4, (uint32_t)((ev_base[i] + ev_len[i] - ELEMENT) >> 32));
+		wr(bar + erdb + 8 * i, (uint32_t)(ev_base[i] + ev_len[i] - ELEMENT));
 	}
+	memset(events_acked, 0, sizeof(events_acked));  /* a new load starts with nothing taken */
 }
 
 /* the host's half of the event rings: what the device posted is taken, the ring given back (UniXNU eventAck) */
 static unsigned
 events_ack(void)
 {
-	static uint64_t acked[EVENT_RINGS];
+	uint64_t *acked = events_acked;
 	uint32_t erdb = rd(bar + 0x20);
 	unsigned moved = 0;
 
@@ -520,8 +523,8 @@ events_ack(void)
 		wp = rp == base ? base + len - ELEMENT : rp - ELEMENT;
 		memcpy(c + 36, &wp, 8);
 		__builtin_arm_dsb(0xf);
-		wr(bar + erdb + 8 * r, (uint32_t)wp);
 		wr(bar + erdb + 8 * r + 4, (uint32_t)(wp >> 32));
+		wr(bar + erdb + 8 * r, (uint32_t)wp);
 		moved++;
 	}
 	return moved;

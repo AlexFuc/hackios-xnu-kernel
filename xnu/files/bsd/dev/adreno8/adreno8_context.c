@@ -404,6 +404,8 @@ adreno8_context_done(uint32_t timestamp)
 	}
 	adreno8_settle();
 	uint32_t eop = adreno8_rd(s->timestamp_view + CONTEXT_EOP);
+	/* acquire: what the GPU wrote before its EOP is not read ahead of it (review 2026-12-18) */
+	__asm__ volatile ("dmb oshld" ::: "memory");
 	if (context_ts_before(s->last, eop)) return context_slot_fail(slot, "EOP exceeds submitted timestamp");
 	return !context_ts_before(eop, ts);
 }

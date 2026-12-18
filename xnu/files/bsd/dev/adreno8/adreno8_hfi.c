@@ -796,6 +796,23 @@ adreno8_speed_tick(void)
 		speed_why[0]++;
 		return;
 	}
+	{
+		/* gpu_snap=N: a register snapshot every N seconds, from a submission (adreno8_gpu7_snapshot). */
+		extern void adreno8_gpu7_snapshot(const char *when);
+		static uint32_t snap_s = 0xffffffffu;
+		static uint64_t snap_last;
+		uint64_t snap_gap;
+
+		if (snap_s == 0xffffffffu) {
+			snap_s = 0;
+			(void)PE_parse_boot_argn("gpu_snap", &snap_s, sizeof(snap_s));
+		}
+		absolutetime_to_nanoseconds(now - snap_last, &snap_gap);
+		if (snap_s != 0 && snap_gap >= (uint64_t)snap_s * NSEC_PER_SEC) {
+			snap_last = now;
+			adreno8_gpu7_snapshot("speed tick");
+		}
+	}
 	touched = annibale_cpufreq_touched();
 	absolutetime_to_nanoseconds(now - touched, &touch_age);
 	touch_boost = touched != 0 && touched <= now && touch_age < (uint64_t)adreno8_touch_ms * 1000000;

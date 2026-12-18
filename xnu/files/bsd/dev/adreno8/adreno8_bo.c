@@ -81,6 +81,17 @@ adreno8_bo_enable(void)
 		if (kmem_alloc(kernel_map, &bo_guard, PAGE_SIZE, KMA_KOBJECT | KMA_ZERO | KMA_DATA,
 		    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS)
 			return bo_fail("guard page");
+		/*
+		 * gpu_guard_fill=0xAARRGGBB (diagnostic, OnePlus 12 2026-12-18): the guard page holds that
+		 * word instead of zeroes, so what a shader or a resolve reads past a buffer's end shows up
+		 * in that colour instead of black (0xffff00ff: magenta in BGRA memory).
+		 */
+		uint32_t fill = 0;
+		if (PE_parse_boot_argn("gpu_guard_fill", &fill, sizeof(fill)) && fill != 0) {
+			for (unsigned i = 0; i < PAGE_SIZE / 4; i++)
+				((volatile uint32_t *)bo_guard)[i] = fill;
+			printf("adreno8: BO guard page filled with %#x (gpu_guard_fill)\n", fill);
+		}
 		adreno8_to_memory(bo_guard, PAGE_SIZE);
 		bo_guard_pte = kvtophys(bo_guard) | adreno8_space_attributes(ADRENO8_MEM_READ) | ADRENO8_PTE_EXTERNAL;
 	}

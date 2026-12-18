@@ -52,7 +52,7 @@ gpu_read(uint32_t reg)
 		gpu_fail("register read outside mapped aperture");
 		return 0;
 	}
-	if (adreno8_pause_ms && adreno8_step == adreno8_newest_step)
+	if (adreno8_pause_ms && adreno8_step == adreno8_newest_step && gpu_state != GPU_TESTED)
 		value = adreno8_get(&adreno8_gpu, "command register", 4u * reg);
 	else
 		value = adreno8_rd(adreno8_gpu.base + 4u * reg);
@@ -70,7 +70,7 @@ gpu_write(uint32_t reg, uint32_t value)
 		return;
 	}
 	adreno8_settle();
-	if (adreno8_pause_ms && adreno8_step == adreno8_newest_step)
+	if (adreno8_pause_ms && adreno8_step == adreno8_newest_step && gpu_state != GPU_TESTED)
 		adreno8_put(&adreno8_gpu, "command register", 4u * reg, value);
 	else
 		adreno8_wr(adreno8_gpu.base + 4u * reg, value);
@@ -452,6 +452,100 @@ gpu7_powerup_list(void)
 	return true;
 }
 
+/*
+ * BR's and BV's own GRAS_NC_MODE_CNTL (OnePlus 12, 2026-12-18). Linux's a6xx_set_ubwc_config writes
+ * it once per pipe through CP_APERTURE_CNTL_HOST (0xa00 on the A7xx, PIPE in bits 13:12: BR 1, BV 2)
+ * and keeps both in its dynamic power-up list; this port wrote it once with the aperture at none.
+ * Both are read before and after; gras_pipes=0 leaves them as the single write left them.
+ */
+#define A7_CP_APERTURE_CNTL_HOST 0xa00u
+
+static uint32_t
+gpu7_pipe_read(uint32_t pipe, uint32_t reg)
+{
+	uint32_t value;
+
+	adreno8_settle();
+	adreno8_wr(adreno8_gpu.base + 4u * A7_CP_APERTURE_CNTL_HOST, pipe << 12);
+	adreno8_settle();
+	value = adreno8_rd(adreno8_gpu.base + 4u * reg);
+	adreno8_settle();
+	adreno8_wr(adreno8_gpu.base + 4u * A7_CP_APERTURE_CNTL_HOST, 0);
+	adreno8_settle();
+	return value;
+}
+
+static void
+gpu7_pipe_write(uint32_t pipe, uint32_t reg, uint32_t value)
+{
+	adreno8_settle();
+	adreno8_wr(adreno8_gpu.base + 4u * A7_CP_APERTURE_CNTL_HOST, pipe << 12);
+	adreno8_settle();
+	adreno8_wr(adreno8_gpu.base + 4u * reg, value);
+	adreno8_settle();
+	adreno8_wr(adreno8_gpu.base + 4u * A7_CP_APERTURE_CNTL_HOST, 0);
+	adreno8_settle();
+}
+
+static void
+gpu7_gras_pipes(uint32_t value)
+{
+	uint32_t pipes = 1, br0, bv0, br1, bv1;
+
+	(void)PE_parse_boot_argn("gras_pipes", &pipes, sizeof(pipes));
+	if (gpu_state == GPU_FAILED || !adreno8_gpu.base)
+		return;
+	br0 = gpu7_pipe_read(1, A7_GRAS_NC_MODE_CNTL);
+	bv0 = gpu7_pipe_read(2, A7_GRAS_NC_MODE_CNTL);
+	if (pipes != 0) {
+		gpu7_pipe_write(1, A7_GRAS_NC_MODE_CNTL, value);
+		gpu7_pipe_write(2, A7_GRAS_NC_MODE_CNTL, value);
+	}
+	br1 = gpu7_pipe_read(1, A7_GRAS_NC_MODE_CNTL);
+	bv1 = gpu7_pipe_read(2, A7_GRAS_NC_MODE_CNTL);
+	printf("adreno8: GRAS_NC_MODE_CNTL %#x: BR %#x BV %#x before, BR %#x BV %#x after (gras_pipes=%u); "
+	    "GBIF_SCACHE_CNTL0 %#x CNTL1 %#x\n", value, br0, bv0, br1, bv1, pipes,
+	    gpu_read(0x3c01), gpu_read(0x3c02));
+}
+
+/*
+ * A look at the registers the A750 review named (gpu_snap=N: every N seconds from the speed tick,
+ * under a short OOB so GX stays up): both pipes' GRAS, the CCU and attribute-buffer layout Mesa
+ * last set (RB_CCU_CACHE_CNTL 0x88e5, RB_CCU_DBG_ECO_CNTL 0x8e06, RB_CCU_CNTL 0x8e07, VPC 0x9308/9,
+ * PC 0x9b09), the system cache controls and the fault registers. Reads only.
+ */
+void
+adreno8_gpu7_snapshot(const char *when)
+{
+	static const uint32_t regs[] = { 0x88e5, 0x8e06, 0x8e07, 0x9308, 0x9309, 0x9b09, 0x3c01, 0x3c02,
+	    0x201, 0x821, 0x824, 0xa64, 0xa61 };
+	uint32_t v[A8_COUNT(regs)], br, bv;
+	bool temp_oob = false;
+
+	if (!adreno8_gen7 || gpu_state != GPU_TESTED || !adreno8_gpu.base || !adreno8_hwsched_ready() ||
+	    !adreno8_gpu_memory_ready() || adreno8_gpu_faulted())
+		return;
+	if (!oob_held) {
+		if (!adreno8_gpu_oob_acquire())
+			return;
+		temp_oob = true;
+	}
+	if (GMU_PWR_GX_UP(gpu_gmu_read(GMU_PWR_CLK_STATUS))) {
+		br = gpu7_pipe_read(1, A7_GRAS_NC_MODE_CNTL);
+		bv = gpu7_pipe_read(2, A7_GRAS_NC_MODE_CNTL);
+		for (unsigned i = 0; i < A8_COUNT(regs); i++) {
+			adreno8_settle();
+			v[i] = adreno8_rd(adreno8_gpu.base + 4u * regs[i]);
+		}
+		adreno8_settle();
+		printf("adreno8: snapshot (%s): GRAS BR %#x BV %#x; CCU_CACHE %#x CCU_ECO %#x CCU_CNTL %#x VPC %#x@%#x PC %#x; "
+		    "SCACHE %#x/%#x; RBBM_INT %#x CP_HW_FAULT %#x PROTECT %#x BV_HW_FAULT %#x BV_PROTECT %#x\n", when, br, bv,
+		    v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12]);
+	}
+	if (temp_oob)
+		adreno8_gpu_oob_release();
+}
+
 /* gen7_start for gen7_9_1 (adreno_gen7.c), in its order. As on gen8, interrupts stay masked
  * (polling owns errors), no LLCC slice is activated, and the secure range is the one the
  * gen8 path uses. Values: highest bank bit 16 gives hbb_lo 3, hbb_hi 0; UBWC 4 sets the
@@ -493,6 +587,7 @@ gpu7_register_config(void)
 	gpu_write(A7_TPL1_BICUBIC_WEIGHTS_TABLE_1 + 3, 0x3f0243f0);
 	gpu_write(A7_SP_NC_MODE_CNTL, (hbb_hi << 10) | (2u << 4) | (hbb_lo << 1));
 	gpu_write(A7_GRAS_NC_MODE_CNTL, hbb_lo << 5);
+	gpu7_gras_pipes(hbb_lo << 5);
 	gpu_write(A7_UCHE_MODE_CNTL, hbb_lo << 21);
 	/*
 	 * The macrotile mode: 1, eight channels, as Linux's a6xx_calc_ubwc_config sets for the A750 and as
