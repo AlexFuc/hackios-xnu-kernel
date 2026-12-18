@@ -726,6 +726,92 @@ static int adsp_pmic_glink_tx(const void *data, uint32_t len)
 	return 0;
 }
 
+/*
+ * OnePlus 12 (waffle) read-only ADSP PMIC_RTR_ADSP_APPS battmgr probe (boot-arg waffle_battmgr=1).
+ * The stock driver subscribes to notifications with a 28-byte request and
+ * reads both battery and USB properties with the same 24-byte GET message.
+ */
+static bool waffle_battmgr_enabled;
+static uint32_t waffle_battmgr_rx_logs;
+static unsigned waffle_battmgr_step;
+static uint64_t waffle_battmgr_next_poll;
+
+static void
+waffle_battmgr_on_rx(const void *data, uint32_t len)
+{
+	if (!__atomic_load_n(&waffle_battmgr_enabled, __ATOMIC_RELAXED) || len < 12 ||
+	    waffle_battmgr_rx_logs >= 96) {
+		return;
+	}
+	uint32_t words[6] = { 0 };
+	memcpy(words, data, MIN(len, sizeof(words)));
+	if (words[0] != 0x800au) {
+		return;
+	}
+	waffle_battmgr_rx_logs++;
+	if (len == sizeof(words) && words[1] == 1 && (words[2] == 0x30 || words[2] == 0x32)) {
+		say("waffle: battmgr reply op=%#x property=%u value=%d result=%u\n",
+		    words[2], words[3], (int32_t)words[4], words[5]);
+	} else {
+		say("waffle: battmgr rx len=%u type=%u op=%#x w3=%#x w4=%#x w5=%#x\n",
+		    len, words[1], words[2], words[3], words[4], words[5]);
+	}
+}
+
+static int
+waffle_battmgr_send_get(uint32_t opcode, uint32_t property)
+{
+	const uint32_t msg[6] = { 0x800au, 1u, opcode, 0, property, 0 };
+	int rc = adsp_pmic_glink_tx(msg, sizeof(msg));
+	say("waffle: battmgr get op=%#x property=%u -> rc=%d\n", opcode, property, rc);
+	return rc;
+}
+
+static void
+waffle_battmgr_poll(void)
+{
+	static const uint32_t queries[][2] = {
+		{ 0x30, 0 },   /* battery status */
+		{ 0x30, 4 },   /* capacity */
+		{ 0x30, 7 },   /* battery voltage */
+		{ 0x30, 9 },   /* battery current */
+		{ 0x30, 12 },  /* battery temperature */
+		{ 0x32, 0 },   /* USB online */
+		{ 0x32, 1 },   /* USB voltage */
+		{ 0x32, 3 },   /* USB current */
+		{ 0x32, 11 },  /* USB real type */
+	};
+	if (!__atomic_load_n(&waffle_battmgr_enabled, __ATOMIC_RELAXED) ||
+	    glink_pmic_our_cid == 0 || glink_pmic_their_cid == 0) {
+		return;
+	}
+	uint64_t now = mach_absolute_time();
+	if (now < waffle_battmgr_next_poll) {
+		return;
+	}
+
+	int rc;
+	if (waffle_battmgr_step == 0) {
+		const uint32_t msg[7] = { 0x800au, 2u, 0x04u };
+		rc = adsp_pmic_glink_tx(msg, sizeof(msg));
+		say("waffle: battmgr subscribe -> rc=%d\n", rc);
+	} else {
+		const uint32_t *query = queries[waffle_battmgr_step - 1];
+		rc = waffle_battmgr_send_get(query[0], query[1]);
+	}
+
+	uint64_t delay = NSEC_PER_SEC / 4;
+	if (rc != 0) {
+		delay = 2ULL * NSEC_PER_SEC;
+	} else if (++waffle_battmgr_step > sizeof(queries) / sizeof(queries[0])) {
+		waffle_battmgr_step = 1;
+		delay = 30ULL * NSEC_PER_SEC;
+	}
+	uint64_t ticks = 0;
+	nanoseconds_to_absolutetime(delay, &ticks);
+	waffle_battmgr_next_poll = now + ticks;
+}
+
 #define GLINK_REASM_MAX 2048u
 
 struct glink_reasm {
@@ -917,6 +1003,7 @@ static void glink_poll_rx(void)
 									handle_incoming_gpr(reasm->buf, reasm->assembled_len);
 								} else {
 									annibale_pmic_glink_rx(reasm->buf, reasm->assembled_len);
+									waffle_battmgr_on_rx(reasm->buf, reasm->assembled_len);
 								}
 								reasm->in_progress = false;
 							}
@@ -947,6 +1034,7 @@ static void glink_poll_rx(void)
 											handle_incoming_gpr(reasm->buf, reasm->assembled_len);
 										} else {
 											annibale_pmic_glink_rx(reasm->buf, reasm->assembled_len);
+											waffle_battmgr_on_rx(reasm->buf, reasm->assembled_len);
 										}
 									}
 									reasm->in_progress = false;
@@ -1280,9 +1368,14 @@ static void annibale_adsp_boot_thread(void *arg __unused, wait_result_t w __unus
 		 * opens them. The K90's TFTP is not this phone's; its FastRPC (the SMMU streams of compute-cb@4,
 		 * 0x1004/0x80 and 0x1044/0x20 on SM8650 as on SM8750) only with waffle_sensors=1, for the sensors PD.
 		 */
+		uint32_t battmgr = 0;
+		if (PE_parse_boot_argn("waffle_battmgr", &battmgr, sizeof(battmgr)) && battmgr != 0) {
+			__atomic_store_n(&waffle_battmgr_enabled, true, __ATOMIC_RELAXED);
+		}
 		say("waffle: the ADSP is up; GLINK%s\n", adsp_fastrpc_wanted ? " and FastRPC (waffle_sensors=1)" : " only");
 		while (!adsp_stopped) {
 			glink_poll_rx();
+			waffle_battmgr_poll();
 			if (adsp_fastrpc_wanted) {
 				adsp_fastrpc_thread_start();
 			}

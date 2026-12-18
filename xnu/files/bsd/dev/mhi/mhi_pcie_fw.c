@@ -37,6 +37,7 @@
 #include <sys/errno.h>
 #include <sys/param.h>
 #include <sys/systm.h>
+#include <sys/annibale_input.h>
 #include <sys/annibale_qrtr.h>
 #include <vm/vm_kern.h>
 #include <vm/memory_types.h>
@@ -161,7 +162,7 @@ card_wr(uint32_t off, uint32_t value)
 	wr(bar + WINDOW_START + (off & 0x7ffff), value);
 }
 
-/* ---- DMA memory: the loader's below 4 GB, write-combined (Normal non-cacheable, pmap.c) ------------------- */
+/* ---- DMA memory: the loader's below 4 GB ----------------------------------------------------------------- */
 
 static struct {
 	vm_offset_t va;
@@ -199,7 +200,18 @@ dma_open(void)
 		}
 	}
 	/* lowdma stays mapped for the whole boot; pinning it permanently avoids a 256 MiB guard-object chunk in kmem_io. */
-	dma.va = io_map((vm_map_offset_t)dma.pa, (vm_size_t)dma.size, VM_WIMG_DEFAULT, VM_PROT_DEFAULT, false);
+	/*
+	 * The OnePlus 12 endpoint cannot snoop the CPU cache in this DMA window.
+	 * The device's read pointer and our write pointer share a cache line, so
+	 * cleaning a cached mapping could overwrite a newer device update.
+	 */
+	bool noncacheable = annibale_platform_is_waffle();
+	dma.va = io_map((vm_map_offset_t)dma.pa, (vm_size_t)dma.size,
+	    noncacheable ? VM_WIMG_WCOMB : VM_WIMG_DEFAULT, VM_PROT_DEFAULT, false);
+	if (dma.va != 0) {
+		printf("pcie: DMA window %#llx (%llu MB) mapped %s\n", dma.pa, dma.size >> 20,
+		    noncacheable ? "non-cacheable (WCOMB)" : "cached (DEFAULT)");
+	}
 	return dma.va != 0;
 }
 
@@ -694,6 +706,7 @@ rddm_collect(void)
 			ms(5);
 		}
 	}
+	__builtin_arm_dsb(0xf);
 	while (used > 0 && rddm.va[used - 1] == 0) {
 		used--;
 	}
@@ -998,6 +1011,7 @@ ring_put(struct ring *r, uint8_t *context_wp, uint64_t pointer, uint32_t dword0,
 	if (r->wp == r->pa + (uint64_t)r->elements * ELEMENT) {
 		r->wp = r->pa;
 	}
+	__builtin_arm_dsb(0xf);  /* publish the descriptor before the new write pointer */
 	put64(context_wp, r->wp);
 }
 
