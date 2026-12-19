@@ -416,6 +416,8 @@ reset_line(bool high)
 	    rd(GPIO_CFG(PIN_RESET)), rd(GPIO_IO(PIN_RESET)), (rd(GPIO_IO(PIN_RESET)) & 1u) ? "high" : "low");
 }
 
+static uint16_t wcam_front_chip_id;
+
 static void
 probe_id(void)
 {
@@ -428,6 +430,9 @@ probe_id(void)
 		uint16_t id = 0;
 
 		if (sensor_read16(addrs[i], SONY_MODEL_ID, &id)) {
+			if (addrs[i] == 0x10u && id == 0x0615u) {
+				wcam_front_chip_id = id;
+			}
 			say("0x%02x answers: model id (0x0016) %#06x%s\n", addrs[i], id,
 			    id == 0x0615 ? " -- the IMX615" : "");
 			found = true;
@@ -696,6 +701,7 @@ camera_thread(void *arg __unused, wait_result_t wr_ __unused)
 	} else if (wcam_boot_rear >= 2u) {
 		wcam_rear_capture_selftest();
 	}
+	__atomic_store_n(&wcam_boot_busy, false, __ATOMIC_RELEASE);
 	say("done\n");
 	thread_terminate(current_thread());
 }
@@ -724,6 +730,7 @@ annibale_waffle_camera_init(void)
 	(void)PE_parse_boot_argn("waffle_cam_settle", &wcam_boot_settle, sizeof(wcam_boot_settle));
 	(void)PE_parse_boot_argn("waffle_cam_bcm", &wcam_boot_bcm, sizeof(wcam_boot_bcm));
 	(void)PE_parse_boot_argn("waffle_cam_keep_stream", &wcam_boot_keep_stream, sizeof(wcam_boot_keep_stream));
+	wcam_boot_busy = cam_level != 0u || wcam_boot_rear != 0u;
 	if (wcam_boot_dev != 0u) {
 		wcam_register_dev_bridge();
 	}
@@ -733,5 +740,7 @@ annibale_waffle_camera_init(void)
 	    kernel_thread_start(camera_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_set_thread_name(thread, "waffle-camera");
 		thread_deallocate(thread);
+	} else {
+		__atomic_store_n(&wcam_boot_busy, false, __ATOMIC_RELEASE);
 	}
 }

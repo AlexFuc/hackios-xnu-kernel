@@ -173,6 +173,8 @@ struct bbq_client {
 	uint8_t wds_bind_pending, wds_ipfam_pending, wds_start_pending, wds_stop_pending, wds_runtime_pending;
 	uint16_t wds_bind_txn, wds_ipfam_txn, wds_start_txn, wds_stop_txn, wds_runtime_txn;
 	uint32_t wds_pkt_handle;
+	uint16_t wds_status_txn;
+	uint8_t wds_status_pending;
 };
 
 /* The generation and node:port of the selected server, or zero if absent. */
@@ -661,6 +663,10 @@ bbq_host(struct bbq_bridge *b, uint32_t channel, const uint8_t *f, uint32_t n, u
 				c->wds_bind_pending = 1;
 			}
 		} else switch (r.message) {
+		case BBQ_WDS_GET_STATUS:
+			c->wds_status_pending = 1;
+			c->wds_status_txn = (uint16_t)bbq_rd16(s + 1);
+			break;
 		case BBQ_WDS_SET_IP_FAMILY:
 			v = bbq_tlv(tlvs, tlen, 0x01, &vlen);
 			if (v != BBQ_NULL && vlen >= 1u && (v[0] == 4u || v[0] == 6u)) {
@@ -986,6 +992,37 @@ bbq_modem(struct bbq_bridge *b, unsigned slot, uint32_t node, uint32_t port, con
 		b->dropped++;
 		return r;
 	}
+	/* A bound WDS client can inherit a live PDN without issuing Start itself.
+	 * Only the client's matched status response or unsolicited packet-service
+	 * indication can restore it. Wait for real runtime settings before link up. */
+	if (c->service == BBQ_SERVICE_WDS && bbq_rd16(sdu + 3) == BBQ_WDS_GET_STATUS) {
+		uint32_t result = 0, error = 0, sl = 0, fl = 0;
+		int ind = sdu[0] == BBQ_INDICATION;
+		int matched = !ind && c->wds_status_pending && bbq_rd16(sdu + 1) == c->wds_status_txn;
+		if (matched) {
+			c->wds_status_pending = 0;
+		}
+		const uint8_t *st = bbq_tlv(sdu + BBQ_SDU_HDR, n - BBQ_SDU_HDR, 0x01, &sl);
+		const uint8_t *family = ind ? bbq_tlv(sdu + BBQ_SDU_HDR, n - BBQ_SDU_HDR, 0x12, &fl) : BBQ_NULL;
+		if ((ind || (matched && bbq_wds_result(sdu, n, &result, &error) && result == 0)) &&
+		    st != BBQ_NULL && sl == (ind ? 2u : 1u) &&
+		    c->wds_mux_id != 0 && (c->wds_ip_ver == 4u || c->wds_ip_ver == 6u) &&
+		    (!family || (fl == 1u && *family == c->wds_ip_ver))) {
+			if (st[0] == 2u && !c->wds_stop_pending) {
+				c->wds_up = 1;
+			} else if (st[0] == 1u && c->wds_up) {
+				c->wds_up = 0;
+				c->wds_pkt_handle = 0;
+				c->wds_runtime_pending = 0;
+				r.wds_event |= BBQ_WDS_EVT_DOWN;
+				r.wds_mux = c->wds_mux_id;
+				r.wds_ip_ver = c->wds_ip_ver;
+			}
+			if (ind) {
+				c->wds_status_pending = 0;
+			}
+		}
+	}
 	if (c->service == BBQ_SERVICE_WDS && sdu[0] == BBQ_RESPONSE) {
 		/* Reconcile tracked WDS requests (task-9 step 2); the response still goes to the client unchanged. */
 		uint32_t result = 0, error = 0, txn = bbq_rd16(sdu + 1), msg = bbq_rd16(sdu + 3);
@@ -1008,6 +1045,7 @@ bbq_modem(struct bbq_bridge *b, unsigned slot, uint32_t node, uint32_t port, con
 			const uint8_t *v = bbq_tlv(sdu + BBQ_SDU_HDR, n - BBQ_SDU_HDR, 0x01, &vlen);
 			uint32_t handle = v && vlen == 4 ? bbq_rd32(v) : 0;
 			c->wds_start_pending = 0;
+			c->wds_status_pending = 0;
 			if (result == 0 && handle != 0) {
 				c->wds_pkt_handle = handle;
 				if (c->wds_start_ip_ver) {
@@ -1021,6 +1059,7 @@ bbq_modem(struct bbq_bridge *b, unsigned slot, uint32_t node, uint32_t port, con
 				r.wds_event |= BBQ_WDS_EVT_START_FAIL;
 			}
 		} else if (have_result && msg == BBQ_WDS_STOP_NETWORK && c->wds_stop_pending && txn == c->wds_stop_txn && result == 0) {
+			c->wds_status_pending = 0;
 			c->wds_start_pending = c->wds_stop_pending = c->wds_runtime_pending = 0;
 			r.wds_event |= BBQ_WDS_EVT_STOP_OK;
 			if (c->wds_up) {

@@ -516,7 +516,7 @@ IOSurfaceRootUserClient::lockCommon(uint32_t sid, uint32_t options, user_addr_t 
 		uint64_t waitDrawnAt = 0;
 		IOLockLock(gSurfaceLock);
 		ref = findRef(sid, false);
-		if (ref != NULL && ref->surface->drawn != 0 && ref->surface->cpuSyncedFence != ref->surface->drawn) {
+		if (ref != NULL && ref->surface->drawn != 0 && __atomic_load_n(&ref->surface->cpuSyncedFence, __ATOMIC_ACQUIRE) != ref->surface->drawn) {
 			waitSurface = ref->surface;
 			waitFence = waitSurface->drawn;
 			waitOwner = waitSurface->drawnPid;
@@ -551,6 +551,9 @@ IOSurfaceRootUserClient::lockCommon(uint32_t sid, uint32_t options, user_addr_t 
 				    (unsigned long long)(waitNs / 1000), drawnOk ? 1u : 0u);
 			}
 			MiniIOSurfaceDrop(waitSurface);
+			if (!drawnOk) {
+				return kIOReturnTimeout;
+			}
 		}
 	}
 	IOLockLock(gSurfaceLock);

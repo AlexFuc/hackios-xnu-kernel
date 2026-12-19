@@ -89,7 +89,7 @@ enum {
 
 #define FRAME_TIMES             64                      /* milliseconds told apart between two frames */
 #define FRAME_PAUSE             90                      /* from so many on, nothing was moving: not a slow frame */
-#define SWAP_GPU_MS             500                     /* a frame the GPU has not drawn by then is shown as it is */
+#define SWAP_GPU_MS             500                     /* retain the previous panel image on GPU timeout */
 #define SWAP_HELD_MS            700                     /* a swap that cannot be taken by then is not shown at all */
 
 #define FOURCC(a, b, c, d) ((uint32_t)(a) << 24 | (uint32_t)(b) << 16 | (uint32_t)(c) << 8 | (uint32_t)(d))
@@ -791,7 +791,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			gpu_up = unfinished ? gpu_up : !MiniIOSurfaceGPUStopped();
 			unfinished = true;
 			if (gpu_up) {
-				IOLog("MiniIOMobileFramebuffer: swap %u: the GPU is not done with surface %u after %u ms; shown as it is\n",
+				IOLog("MiniIOMobileFramebuffer: swap %u: the GPU is not done with surface %u after %u ms; keeping last complete frame\n",
 				    swapWord(swap, SWAP_ID), swapWord(swap, SWAP_SURFACE(layer)), SWAP_GPU_MS);
 			}
 		}
@@ -803,8 +803,8 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	 * swap is taken and let go without drawing: the panel keeps its last finished frame, as a display
 	 * controller waiting on the GPU's fence would.
 	 */
-	if (unfinished && !gpu_up) {
-		if (!fGPUStopSaid) {
+	if (unfinished) {
+		if (!gpu_up && !fGPUStopSaid) {
 			fGPUStopSaid = true;
 			IOLog("MiniIOMobileFramebuffer: swap %u and later ones with surfaces the GPU never finished are not shown: "
 			    "the GPU has stopped; the panel keeps its last frame\n", swapWord(swap, SWAP_ID));

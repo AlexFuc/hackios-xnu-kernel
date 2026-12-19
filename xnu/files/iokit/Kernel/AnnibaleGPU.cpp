@@ -373,24 +373,41 @@ static uint32_t gGPUIrqsSeen;                   /* annibale_gpu_irqs() at the la
 bool
 MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds)
 {
-	uint32_t fence = surface->drawn;
-	bool done = true;
-	bool syncCache = false;
-
-	if (gGPULock != NULL) {
-		IOLockLock(gGPULock);
-		done = !gGPUReported && (fence == 0 || (annibale_gpu_ready() && gpuWait(fence, milliseconds)));
-		if (done && fence != 0 && surface->cpuSyncedFence != fence) {
-			surface->cpuSyncedFence = fence;
-			syncCache = !gGPUCoherent && surface->client == NULL && surface->kbase != NULL &&
-			    surface->info.allocSize != 0;
-		}
-		IOLockUnlock(gGPULock);
-		if (syncCache) {
-			/* Clean/invalidate stale CPU cache lines before CPU reads GPU-rendered DRAM pixels. */
-			annibale_gpu_to_memory(surface->kbase + PAGE_SIZE, round_page_64(surface->info.allocSize));
-		}
+	if (gGPULock == NULL) {
+		return true;
 	}
+	/* gpuWait drops the lock. Do not mark a newer submission CPU-visible,
+	 * or publish a cache sync before it actually completed. */
+	uint64_t began = mach_absolute_time();
+	IOLockLock(gGPULock);
+	bool done = false;
+	for (unsigned pass = 0; pass < 4 && !gGPUReported; pass++) {
+		uint32_t fence = surface->drawn;
+		if (!fence) {
+			done = true;
+			break;
+		}
+		uint64_t elapsed;
+		absolutetime_to_nanoseconds(mach_absolute_time() - began, &elapsed);
+		elapsed /= NSEC_PER_MSEC;
+		if (!annibale_gpu_ready() ||
+		    !gpuWait(fence, elapsed < milliseconds ? milliseconds - elapsed : 0)) {
+			break;
+		}
+		if (surface->drawn != fence) {
+			continue;
+		}
+		if (surface->cpuSyncedFence != fence) {
+			if (!gGPUCoherent && surface->client == NULL && surface->kbase != NULL &&
+			    surface->info.allocSize != 0) {
+				annibale_gpu_to_memory(surface->kbase + PAGE_SIZE, round_page_64(surface->info.allocSize));
+			}
+			__atomic_store_n(&surface->cpuSyncedFence, fence, __ATOMIC_RELEASE);
+		}
+		done = true;
+		break;
+	}
+	IOLockUnlock(gGPULock);
 	return done;
 }
 

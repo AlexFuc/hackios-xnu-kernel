@@ -124,7 +124,7 @@ AnnibaleGPUUserClient::submit(struct msm_gem_submit * request, struct gpu_io_sta
 	 * depth wait, the validation, the cache maintenance, the backend's own submit, the "tl: Q"
 	 * line's making, the per-buffer fence bookkeeping, reap(), and the statistics. The tail of
 	 * a submit -- everything after "tl: Q" -- reached 16 ms in batch 8 (tlL-strict-comparison
-	 * §7) without any line saying which part of it that was; these say it.
+	 * 搂7) without any line saying which part of it that was; these say it.
 	 */
 	uint64_t seg_room, seg_val, seg_flush, seg_sub, seg_qlog, seg_book, seg_reap, seg_end;
 	struct gpu_garbage garbage = {};
@@ -205,7 +205,9 @@ AnnibaleGPUUserClient::submit(struct msm_gem_submit * request, struct gpu_io_sta
 			xprocSyncMode = annibale_platform_is_waffle() ? 1u : 0u;
 			(void)PE_parse_boot_argn("gpu_sync_surface", &xprocSyncMode, sizeof(xprocSyncMode));
 		}
-		for (uint32_t xprocPass = 0; xprocPass < 4; xprocPass++) {
+		/* Fence numbers can belong to different GPU contexts. Recheck every
+		 * BO after each wait, including after the final allowed wait. */
+		for (uint32_t xprocPass = 0; ; xprocPass++) {
 			uint32_t maxOtherFence = 0, maxOtherSid = 0, maxOtherPid = 0;
 			for (uint32_t i = 0; i < request->nr_bos; i++) {
 				struct gpu_buffer * b = buffer(bos[i].handle);
@@ -227,7 +229,7 @@ AnnibaleGPUUserClient::submit(struct msm_gem_submit * request, struct gpu_io_sta
 			}
 			uint64_t t0 = mach_absolute_time();
 			bool waited = false, ok = true;
-			if (xprocSyncMode != 0 && !gGPUReported && annibale_gpu_ready()) {
+			if (xprocSyncMode != 0 && xprocPass < 4 && !gGPUReported && annibale_gpu_ready()) {
 				waited = true;
 				ok = gpuWait(maxOtherFence, 500);
 			}
@@ -240,8 +242,13 @@ AnnibaleGPUUserClient::submit(struct msm_gem_submit * request, struct gpu_io_sta
 				    maxOtherSid, maxOtherFence, maxOtherPid, who, (int)fPid, xprocSyncMode,
 				    waited ? 1u : 0u, ok ? 1u : 0u, (unsigned long long)(ns / 1000));
 			}
-			if (!waited || !ok) {
+			if (xprocSyncMode == 0) {
 				break;
+			}
+			if (!waited || !ok) {
+				ioUnlock(io, acq);
+				ret = waited ? kIOReturnTimeout : kIOReturnNotReady;
+				goto out;
 			}
 		}
 	}

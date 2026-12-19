@@ -531,11 +531,24 @@ bb_wds_reconcile(const struct bbq_result *r, const uint8_t *sdu, uint32_t n)
 	IOLog("annibale-bb: WDS reconcile slot=%d evt=0x%x mux=%u ip_ver=%u\n",
 	    r->slot, r->wds_event, mux, r->wds_ip_ver);
 	if ((r->wds_event & BBQ_WDS_EVT_DOWN) != 0) {
-		if (r->wds_ip_ver != 6u) {
+		/* More than one CID can share a PDN family. Release only the last
+		 * owner, without holding bb_lock across an IPA callback. */
+		bool keep4 = false, keep6 = false;
+		IOLockLock(bb_lock);
+		for (unsigned i = 0; i < BBQ_MAX_CLIENTS; ++i) {
+			const struct bbq_client *peer = &bb_qmux.client[i];
+			if (peer->state == BBQ_OPEN && peer->service == BBQ_SERVICE_WDS &&
+			    peer->wds_up && (peer->wds_mux_id ? peer->wds_mux_id : 1u) == mux) {
+				keep4 |= peer->wds_ip_ver == 4u;
+				keep6 |= peer->wds_ip_ver == 6u;
+			}
+		}
+		IOLockUnlock(bb_lock);
+		if (!keep4 && r->wds_ip_ver != 6u) {
 			annibale_ipa_configure_pdp(mux, 0, 0, 0, 0, 0, 1500);
 			annibale_ipa_set_pdp_family_up(mux, 4, false, 0);
 		}
-		if (r->wds_ip_ver != 4u) {
+		if (!keep6 && r->wds_ip_ver != 4u) {
 			annibale_ipa_set_pdp_family_up(mux, 6, false, 0);
 		}
 	}

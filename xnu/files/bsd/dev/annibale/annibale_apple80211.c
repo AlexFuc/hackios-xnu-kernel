@@ -884,8 +884,11 @@ set(const struct apple80211req *request, char *said, size_t said_size)
 				return error;
 			}
 		}
-		connection_id_reset();
-		snprintf(said, said_size, " (cleanup=%u)", cid);
+		/* Delayed IP cleanup (cookie 0) must not retire the current association. */
+		lck_mtx_lock(&apple80211_lock);
+		uint32_t live_id = conn_active ? conn_id : 0u;
+		lck_mtx_unlock(&apple80211_lock);
+		snprintf(said, said_size, " (cleanup=%u active=%u)", cid, live_id);
 		return 0;
 	}
 	case 10:
@@ -1058,6 +1061,9 @@ annibale_apple80211_event(enum annibale_sta_event event, int status)
 		break;
 	}
 	case ANNIBALE_STA_LINK: {
+		if (status != 1) {
+			connection_id_reset();
+		}
 		struct apple80211_link_changed link = { .down = status != 1, .involuntary = status != 1 && status != 0,
 			                                .reason = status != 1 && status != 0 ? 4 : 0,      /* (4: gone, not asked) */
 		};
@@ -1070,6 +1076,7 @@ annibale_apple80211_event(enum annibale_sta_event event, int status)
 			annibale_sta_state(state);
 			link.rssi = status == 1 ? (state->bss.rssi != 0 ? state->bss.rssi : -55) : 0;
 			if (status == 1) {
+				(void)connection_id_sync(state);
 				link.noise = (uint16_t)state->bss.noise;
 				link.snr = signal_to_noise(state->bss.rssi, state->bss.noise);
 				ssid.ssid_length = MIN(state->bss.ssid_length, sizeof(ssid.ssid));
@@ -1175,8 +1182,11 @@ annibale_apple80211_ioctl(u_long command, void *data, bool awdl)
 		error = is_set ? set(request, what, sizeof(what)) : get(request);
 		note(request, is_set, error);
 	}
-	/* Keep logging non-wifid callers (configd/captiveagent/nehelper) and refusals after the first 800 wifid calls. */
-	if (said < 800 || (said < 1200 && ((error != 0 && error != ENXIO) || strcmp(who, "wifid") != 0))) {
+	/* Preserve configd transitions after scans exhaust the general quota. */
+	static unsigned transitions;
+	bool transition = request->req_type == 560 || request->req_type == 563 ||
+	    strcmp(who, "captiveagent") == 0 || strcmp(who, "configd") == 0;
+	if ((transition && transitions++ < 96) || said < 800 || (said < 1200 && ((error != 0 && error != ENXIO) || strcmp(who, "wifid") != 0))) {
 		said++;
 		printf("apple80211: %s %s %d (%s), value %d, %u bytes%s: %s", who, is_set ? "sets" : "gets", request->req_type,
 		    type_name(request->req_type), request->req_val, request->req_len, what, error == 0 ? "answered\n" : error ==

@@ -899,8 +899,15 @@ build_audioreach_graphs(void)
 		(void)send_audio_period(s);
 	}
 #endif
-	(void)annibale_audio_amp_power(true);
-	(void)annibale_audio_amp_power(false);
+	/* Waffle uses an external TFA9874. Configure it cold without a boot-time
+	 * AMPE pulse. The first non-silent stream already has a BCLK warmup. */
+#if defined(KERNEL)
+	if (!annibale_platform_is_waffle())
+#endif
+	{
+		(void)annibale_audio_amp_power(true);
+		(void)annibale_audio_amp_power(false);
+	}
 #if defined(KERNEL)
 	uint32_t wait_iters = 0;
 	while (__atomic_load_n(&in_flight_mask, __ATOMIC_ACQUIRE) != 0) {

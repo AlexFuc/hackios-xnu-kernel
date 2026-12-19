@@ -208,6 +208,20 @@ bb_trace(const char *dir, uint32_t channel, uint32_t service, uint32_t cid, cons
 		bb_dms_mode = v[0];
 		bb_dms_sets++;
 	}
+	/* Preserve the PDN transitions after general QMI tracing rolls off.
+	 * Never log the APN, addresses, SIM identifiers or authentication TLVs. */
+	if (service == BBQ_SERVICE_WDS && (msg == BBQ_WDS_START_NETWORK ||
+	    msg == BBQ_WDS_STOP_NETWORK || msg == BBQ_WDS_GET_STATUS || msg == BBQ_WDS_GET_SETTINGS)) {
+		static uint32_t pdn_lines;
+		if (pdn_lines++ < 256) {
+			uint32_t result = 0, code = 0, len = 0;
+			int valid = sdu[0] == BBQ_RESPONSE && bbq_wds_result(sdu, n, &result, &code);
+			const uint8_t *st = msg == BBQ_WDS_GET_STATUS ?
+			    bbq_tlv(sdu + BBQ_SDU_HDR, n - BBQ_SDU_HDR, 1, &len) : NULL;
+			IOLog("annibale-bb: PDN %s cid=%u txn=%u type=%u msg=%#x valid=%d result=%u err=%#x status=%u\n",
+			    dir, cid, bbq_rd16(sdu + 1), sdu[0], msg, valid, result, code, st && len ? st[0] : 0u);
+		}
+	}
 	if (bb_trace_lines >= BB_TRACE_BUDGET) {
 		return;
 	}
@@ -638,7 +652,7 @@ bb_qrtr_receive(void *context, uint32_t node, uint32_t port, const void *data, s
 		r.action = BBQ_DROP;
 	}
 	if (r.action == BBQ_REPLY) {
-		if (bb_wds_selftest_arg && r.service == BBQ_SERVICE_WDS && sdu[0] == BBQ_RESPONSE &&
+		if (r.service == BBQ_SERVICE_WDS && sdu[0] == BBQ_RESPONSE &&
 		    bbq_rd16(sdu + 3) == BBQ_WDS_START_NETWORK) {
 			uint32_t result = 0, error = 0;
 			int valid = bbq_wds_result(sdu, (uint32_t)length, &result, &error);
@@ -650,7 +664,7 @@ bb_qrtr_receive(void *context, uint32_t node, uint32_t port, const void *data, s
 		bb_sim_answer(r, sdu, (uint32_t)length);
 	}
 	IOLockUnlock(bb_lock);
-	if (r.wds_event != 0) {
+	if (r.action == BBQ_REPLY && r.wds_event != 0) {
 		bb_wds_reconcile(&r, sdu, (uint32_t)length);
 	}
 }
@@ -835,7 +849,7 @@ annibale_bb_poll(void)
 		}
 		if (live && port != NULL) {
 			IOLockLock(bb_lock);
-			if (bb_wds_selftest_arg && tx.service == BBQ_SERVICE_WDS && bbq_rd16(tx.data + 3) == BBQ_WDS_START_NETWORK) {
+			if (tx.service == BBQ_SERVICE_WDS && bbq_rd16(tx.data + 3) == BBQ_WDS_START_NETWORK) {
 				uint32_t len = 0;
 				const uint8_t *profile = bbq_tlv(tx.data + BBQ_SDU_HDR, tx.len - BBQ_SDU_HDR, 0x31, &len);
 				IOLog("annibale-bb: WDS Start request cid=%u txn=%u mux=%u profile=%u known=%u reg=%u ps=%u rat=%u\n",

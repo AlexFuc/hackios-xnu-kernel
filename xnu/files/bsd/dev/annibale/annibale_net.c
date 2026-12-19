@@ -581,11 +581,16 @@ net_ioctl(ifnet_t ifp, u_long command, void *data)
 	}
 	switch (command) {
 	case SIOCSIFADDR:
-		ifnet_set_flags(ifp, IFF_UP, IFF_UP);
+		/* A DHCP address can be reinstalled without a new SIOCSIFFLAGS
+		 * (e.g. after portal cleanup). Match the flags path below. */
+		error = ifnet_set_flags(ifp, IFF_UP | IFF_RUNNING, IFF_UP | IFF_RUNNING);
+		if (net_link->wireless && ifp == net_ifp) {
+			printf("net: en0 address flags=%#x link=%d rc=%d\n", ifnet_flags(ifp), net_link_up, error);
+		}
 		break;
 	case SIOCSIFFLAGS:
 		/* running whenever it is up: the link is there or it is not, nothing is switched on */
-		ifnet_set_flags(ifp, (ifnet_flags(ifp) & IFF_UP) ? IFF_RUNNING : 0, IFF_RUNNING);
+		error = ifnet_set_flags(ifp, (ifnet_flags(ifp) & IFF_UP) ? IFF_RUNNING : 0, IFF_RUNNING);
 		break;
 	case SIOCGIFMEDIA32:
 	case SIOCGIFMEDIA64:

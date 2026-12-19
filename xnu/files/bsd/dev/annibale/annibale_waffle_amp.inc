@@ -355,13 +355,41 @@ t74_readback_tdm(unsigned ch, const char *when)
 	    addr, when, v[0], v[1], v[2], v[3], v[4]);
 }
 
+/* Only during a silence window. A live volume update must never block PCM on I2C. */
+static bool
+t74_slew(uint8_t addr, uint16_t from, uint16_t to)
+{
+	if (from > 15u || to > 15u) {
+		return false;
+	}
+	while (from != to) {
+		/* At most 2 dB per step, ending exactly at the calibrated code. */
+		if (from < to) {
+			from = (uint16_t)MIN(from + 2u, (unsigned)to);
+		} else {
+			from = (uint16_t)(from - MIN(2u, (unsigned)(from - to)));
+		}
+		if (!tfa_set_bf(addr, T74_BF_TDMSPKG, from)) {
+			return false;
+		}
+		delay_for_interval(500, NSEC_PER_USEC);
+	}
+	uint16_t actual = 0;
+	return tfa_get_bf(addr, T74_BF_TDMSPKG, &actual) && actual == to;
+}
+
 static bool
 t74_powerdown(unsigned ch)
 {
 	uint8_t addr = waffle_amp_addr[ch];
 	uint16_t state = 0xf;
 	/* Ramp analog gain down to minimum (TDMSPKG=0xf, +6 dB) before clearing AMPE, then let bridge settle. */
-	(void)tfa_set_bf(addr, T74_BF_TDMSPKG, T74_TDMSPKG_MIN_GAIN);
+	uint16_t gain = 0;
+	if (!tfa_get_bf(addr, T74_BF_TDMSPKG, &gain) || !t74_slew(addr, gain, T74_TDMSPKG_MIN_GAIN)) {
+		/* Still disable the bridge on an I2C error. */
+		say("waffle: %#x: gain down failed, forcing standby\n", addr);
+		(void)tfa_set_bf(addr, T74_BF_TDMSPKG, T74_TDMSPKG_MIN_GAIN);
+	}
 	delay_for_interval(2, NSEC_PER_MSEC);
 	bool ampe = tfa_set_bf(addr, T74_BF_AMPE, 0);
 
@@ -389,8 +417,8 @@ t74_start(unsigned ch)
 		return false;
 	}
 	/* Bring up PLL/boost at minimum analog gain (TDMSPKG=0xf), wait for stable BCLK, then unmute cleanly. */
-	(void)tfa_set_bf(addr, T74_BF_TDMSPKG, T74_TDMSPKG_MIN_GAIN);
-	if (!tfa_set_bf(addr, T74_BF_MANSCONF, 1) || !tfa_set_bf(addr, T74_BF_PWDN, 0)) {
+	if (!tfa_set_bf(addr, T74_BF_TDMSPKG, T74_TDMSPKG_MIN_GAIN) ||
+	    !tfa_set_bf(addr, T74_BF_MANSCONF, 1) || !tfa_set_bf(addr, T74_BF_PWDN, 0)) {
 		return false;
 	}
 	for (unsigned i = 0; i < 50; i++) {
@@ -417,7 +445,11 @@ t74_start(unsigned ch)
 	if (state >= 9u && want_amp) {
 		uint16_t dummy = 0;
 		delay_for_interval(2, NSEC_PER_MSEC);
-		(void)tfa_set_bf(addr, T74_BF_TDMSPKG, t74_ana_gain_for_channel(ch));
+		if (!t74_slew(addr, T74_TDMSPKG_MIN_GAIN, t74_ana_gain_for_channel(ch)) ||
+		    !tfa_get_bf(addr, T74_BF_CLKS, &clks) || clks != 1u) {
+			say("waffle: %#x: gain verification or BCLK failed\n", addr);
+			return false;
+		}
 		/* Clear any sticky startup flag latched before CLKS/TDM stabilized so readback shows live state. */
 		(void)amp_reg_read16(addr, T74_REG_STATUS0, &dummy);
 		(void)amp_reg_write16(addr, T74_REG_IRQ_CLEAR, 0xffffu);
@@ -430,7 +462,7 @@ t74_start(unsigned ch)
 static bool
 waffle_amp_probe(void)
 {
-	uint32_t asked = 0;
+	uint32_t asked = 2; /* preload both profiles while AMPE is off */
 	char responding[96];
 	int pos = 0;
 
@@ -506,9 +538,8 @@ waffle_amp_power(bool on)
 		bool zero = t74_start(0), one = zero && t74_start(1);
 
 		if (!zero || !one) {
-			(void)t74_powerdown(0);
-			(void)t74_powerdown(1);
-			power_state = AMP_POWER_OFF;
+			bool off0 = t74_powerdown(0), off1 = t74_powerdown(1);
+			power_state = off0 && off1 ? AMP_POWER_OFF : AMP_POWER_UNKNOWN;
 			say("waffle: amplifier start failed (0x34 %d, 0x35 %d)\n", zero, one);
 			return false;
 		}
