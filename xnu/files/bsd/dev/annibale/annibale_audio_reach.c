@@ -95,6 +95,7 @@ extern bool annibale_platform_is_waffle(void);
 #define MOD_PCM_CNV             0x07001003u
 #define MOD_PCM_DEC             0x07001005u
 #define MOD_I2S_SINK            0x0700100au
+#define MOD_NXP_SPKR_PROT       0x1700b911u
 
 #define SG_PLAY                 0x4001u
 #define SG_SPEAKER              0x4005u
@@ -102,10 +103,17 @@ extern bool annibale_platform_is_waffle(void);
 #define IID_PLAY_SHMEM          0x6001u
 #define IID_PLAY_DEC            0x6002u
 #define IID_PLAY_CNV            0x6003u
+#define IID_PLAY_NXP            0x6004u
 #define IID_SPEAKER_I2S         0x6051u
+
+#if defined(KERNEL)
+#include "annibale_waffle_nxp_cal.inc"
+#endif
 
 bool annibale_audio_reach_send_cmd(const void *raw_pkt, uint32_t raw_len, const char *descr,
     uint32_t *rsp_opcode, uint32_t *rsp_words, uint32_t max_words);
+bool annibale_audio_reach_send_cfg_blob(uint32_t dst_port, const void *cfg_body, uint32_t cfg_len,
+    const char *descr);
 bool annibale_audio_reach_dma_info(volatile uint8_t **va_out, uint64_t *pa_out,
     uint64_t *dsp_addr_out, uint32_t *map_handle_out);
 bool annibale_audio_reach_is_active(void);
@@ -239,63 +247,87 @@ smmu_configure_bypass(uint16_t stream)
 /* ---- GPR packet builder & command dispatcher ------------------------------------------------- */
 
 struct gpr_pkt {
-	uint8_t  buf[1024];
+	uint8_t  inline_buf[1024];
+	uint8_t *buf;
+	uint32_t cap;
 	uint32_t len;
+	bool     overflow;
 };
+
+static void
+gpr_put_bytes(struct gpr_pkt *p, const void *data, uint32_t n)
+{
+	if (n == 0) {
+		return;
+	}
+	if (p->buf == NULL || p->len > p->cap || n > p->cap - p->len) {
+		p->overflow = true;
+		return;
+	}
+	memcpy(p->buf + p->len, data, n);
+	p->len += n;
+}
 
 static void
 gpr_put32(struct gpr_pkt *p, uint32_t val)
 {
-	if (p->len + 4 <= sizeof(p->buf)) {
-		memcpy(p->buf + p->len, &val, 4);
-		p->len += 4;
-	}
+	gpr_put_bytes(p, &val, 4u);
 }
 
 static void
 gpr_put16(struct gpr_pkt *p, uint16_t val)
 {
-	if (p->len + 2 <= sizeof(p->buf)) {
-		memcpy(p->buf + p->len, &val, 2);
-		p->len += 2;
-	}
+	gpr_put_bytes(p, &val, 2u);
 }
 
 static void
 gpr_put8(struct gpr_pkt *p, uint8_t val)
 {
-	if (p->len < sizeof(p->buf)) {
-		p->buf[p->len++] = val;
-	}
+	gpr_put_bytes(p, &val, 1u);
 }
 
 static void
 gpr_set32(struct gpr_pkt *p, uint32_t offset, uint32_t val)
 {
-	if (offset + 4 <= sizeof(p->buf)) {
-		memcpy(p->buf + offset, &val, 4);
+	if (p->buf == NULL || offset > p->cap || 4u > p->cap - offset) {
+		p->overflow = true;
+		return;
 	}
+	memcpy(p->buf + offset, &val, 4u);
 }
 
 static void
 gpr_pad_to(struct gpr_pkt *p, uint32_t target)
 {
-	while (p->len < target && p->len < sizeof(p->buf)) {
+	if (target > p->cap) {
+		p->overflow = true;
+		return;
+	}
+	while (p->len < target) {
 		p->buf[p->len++] = 0;
 	}
 }
 
 static void
-gpr_begin(struct gpr_pkt *p, uint32_t src, uint32_t dst, uint32_t opcode)
+gpr_begin_buf(struct gpr_pkt *p, uint8_t *buf, uint32_t cap, uint32_t src, uint32_t dst, uint32_t opcode)
 {
 	uint32_t tok = __atomic_add_fetch(&gpr_token, 1u, __ATOMIC_RELAXED);
+	p->buf = buf;
+	p->cap = cap;
 	p->len = 0;
+	p->overflow = false;
 	gpr_put32(p, 0);
 	gpr_put32(p, GPR_DOMAIN_ADSP | (GPR_DOMAIN_APPS << 8));
 	gpr_put32(p, src);
 	gpr_put32(p, dst);
 	gpr_put32(p, tok);
 	gpr_put32(p, opcode);
+}
+
+static void
+gpr_begin(struct gpr_pkt *p, uint32_t src, uint32_t dst, uint32_t opcode)
+{
+	gpr_begin_buf(p, p->inline_buf, (uint32_t)sizeof(p->inline_buf), src, dst, opcode);
 }
 
 static uint32_t
@@ -426,6 +458,10 @@ annibale_audio_reach_send_cmd(const void *raw_pkt, uint32_t raw_len, const char 
 	}
 	const uint8_t *raw = (const uint8_t *)raw_pkt;
 	struct gpr_pkt p;
+	p.buf = p.inline_buf;
+	p.cap = (uint32_t)sizeof(p.inline_buf);
+	p.len = 0;
+	p.overflow = false;
 
 	lck_mtx_lock(cmd_oob_lock);
 	if (raw_len > 512u) {
@@ -488,9 +524,38 @@ annibale_audio_reach_send_cmd(const void *raw_pkt, uint32_t raw_len, const char 
 static bool
 gpr_send_command(struct gpr_pkt *p, const char *descr)
 {
+	if (p->overflow) {
+		say("APM command '%s' overflowed GPR packet buffer (cap %u)\n", descr != NULL ? descr : "?", p->cap);
+		return false;
+	}
 	uint32_t opcode = 0;
 	return annibale_audio_reach_send_cmd(p->buf, p->len, descr, &opcode, NULL, 0) &&
 	    opcode == GPR_BASIC_RSP_RESULT;
+}
+
+/* Send an arbitrarily large APM_CMD_SET_CFG payload (up to 16 KiB via OOB shared memory). */
+bool
+annibale_audio_reach_send_cfg_blob(uint32_t dst_port, const void *cfg_body, uint32_t cfg_len,
+    const char *descr)
+{
+	const uint32_t max_body = BUFFER_BYTES - CMD_OFFSET;
+	if (cfg_body == NULL || cfg_len == 0 || cfg_len > max_body) {
+		return false;
+	}
+	uint32_t total = 40u + cfg_len;
+	uint8_t *heap_buf = kalloc_data(total, Z_WAITOK);
+	if (heap_buf == NULL) {
+		return false;
+	}
+	struct gpr_pkt p;
+	gpr_begin_buf(&p, heap_buf, total, OUR_PORT, dst_port, OP_SET_CFG);
+	uint32_t cmd = gpr_cmd_begin(&p);
+	gpr_put_bytes(&p, cfg_body, cfg_len);
+	gpr_cmd_end(&p, cmd);
+	gpr_finish(&p);
+	bool ok = gpr_send_command(&p, descr);
+	kfree_data(heap_buf, total);
+	return ok;
 }
 
 static bool
@@ -650,6 +715,20 @@ build_audioreach_graphs(void)
 		{ IID_PLAY_DEC, IID_PLAY_CNV },
 		{ IID_PLAY_CNV, IID_SPEAKER_I2S }
 	};
+#if defined(KERNEL)
+	static const struct reach_module play_mods_nxp[] = {
+		{ MOD_WR_SHMEM, IID_PLAY_SHMEM, 0, 1 },
+		{ MOD_PCM_DEC, IID_PLAY_DEC, 1, 1 },
+		{ MOD_PCM_CNV, IID_PLAY_CNV, 1, 1 },
+		{ MOD_NXP_SPKR_PROT, IID_PLAY_NXP, 1, 1 }
+	};
+	static const struct reach_link play_links_nxp[] = {
+		{ IID_PLAY_SHMEM, IID_PLAY_DEC },
+		{ IID_PLAY_DEC, IID_PLAY_CNV },
+		{ IID_PLAY_CNV, IID_PLAY_NXP },
+		{ IID_PLAY_NXP, IID_SPEAKER_I2S }
+	};
+#endif
 
 	struct gpr_pkt p;
 	uint32_t rop = 0;
@@ -730,8 +809,26 @@ build_audioreach_graphs(void)
 #endif
 
 	/* 4. Open SG_PLAY */
-	gpr_graph_open(&p, SG_PLAY, 2, play_mods, 3, play_links, 3);
-	if (!gpr_send_command(&p, "OPEN SG_PLAY (0x4001)")) return false;
+	bool nxp_active = false;
+#if defined(KERNEL)
+	if (annibale_platform_is_waffle()) {
+		uint32_t want_nxp = 0u;
+		(void)PE_parse_boot_argn("reach_nxp", &want_nxp, sizeof(want_nxp));
+		if (want_nxp != 0u) {
+			gpr_graph_open(&p, SG_PLAY, 2, play_mods_nxp, 4, play_links_nxp, 4);
+			if (gpr_send_command(&p, "OPEN SG_PLAY (0x4001 + NXP 0x1700b911)")) {
+				nxp_active = true;
+				say("audioreach: NXP 0x1700b911 (IID %#x) inserted in SG_PLAY\n", IID_PLAY_NXP);
+			} else {
+				say("audioreach: OPEN SG_PLAY with NXP 0x1700b911 failed; falling back to standard SG_PLAY\n");
+			}
+		}
+	}
+#endif
+	if (!nxp_active) {
+		gpr_graph_open(&p, SG_PLAY, 2, play_mods, 3, play_links, 3);
+		if (!gpr_send_command(&p, "OPEN SG_PLAY (0x4001)")) return false;
+	}
 
 	/* The shared-memory endpoint needs its input format before PREPARE. */
 	gpr_begin(&p, OUR_PORT, IID_PLAY_SHMEM, OP_SET_CFG);
@@ -766,6 +863,19 @@ build_audioreach_graphs(void)
 	gpr_cmd_end(&p, cmd);
 	gpr_finish(&p);
 	if (!gpr_send_command(&p, "SET_CFG PCM_DEC & CNV")) return false;
+
+#if defined(KERNEL)
+	if (nxp_active) {
+		if (annibale_audio_reach_send_cfg_blob(APM_IID, waffle_nxp_cal_blob,
+		    (uint32_t)sizeof(waffle_nxp_cal_blob), "SET_CFG NXP 0x1700b911 (18 params)")) {
+			say("audioreach: NXP 0x1700b911 calibration applied (%u params, %u bytes)\n",
+			    WAFFLE_NXP_CAL_PARAM_COUNT, (uint32_t)sizeof(waffle_nxp_cal_blob));
+		} else {
+			say("audioreach: NXP 0x1700b911 calibration SET_CFG failed (%u params, %u bytes); continuing\n",
+			    WAFFLE_NXP_CAL_PARAM_COUNT, (uint32_t)sizeof(waffle_nxp_cal_blob));
+		}
+	}
+#endif
 
 	/* 6. Start Subgraphs */
 	if (!gpr_graph_cmd(OP_GRAPH_PREPARE, SG_SPEAKER, "PREPARE SG_SPEAKER")) return false;
