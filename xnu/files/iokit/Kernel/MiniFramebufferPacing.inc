@@ -202,21 +202,13 @@ IOMobileFramebuffer::settle(const uint8_t * swap, MiniIOSurface ** surfaces)
 	fBase = target;
 	fSettling = true;
 	fRowHashRows = 0;
-	fIslandFresh = false;
-	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
-		MiniIOSurface * s = surfaces[layer];
-		int32_t src[4], dst[4];
-
-		if (s == NULL || s->info.bytesPerElement != 4 || s->info.planeCount != 0) {
-			continue;
-		}
-		memcpy(src, swap + SWAP_SOURCE(layer), sizeof(src));
-		memcpy(dst, swap + SWAP_DEST(layer), sizeof(dst));
-		drawLayer(s, src, dst);
-	}
-	if (fIslandFresh) {
-		islandPanel();
-	}
+	/* Replay the same YUV underlays and premultiplied overlays in
+	 * the same order as the original swap. */
+	uint32_t layers = 0;
+	MiniIOSurface * recorded = NULL;
+	bool cleared = false;
+	showLayers(swap, surfaces, swapWord(swap, SWAP_LAYERS_SET), false,
+	    &layers, &recorded, &cleared, NULL);
 	flip_present(0);                    /* the same swap filtered again: no new frame in the timeline */
 	fSettling = false;
 	fStatBandRows = bandRows;

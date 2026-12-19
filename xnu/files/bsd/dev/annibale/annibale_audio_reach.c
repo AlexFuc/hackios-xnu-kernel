@@ -938,8 +938,7 @@ build_audioreach_graphs(void)
 		(void)send_audio_period(s);
 	}
 #endif
-	/* Waffle uses an external TFA9874. Configure it cold without a boot-time
-	 * AMPE pulse. The first non-silent stream already has a BCLK warmup. */
+	/* Waffle configures the TFA9874 cold. The first real stream supplies BCLK. */
 #if defined(KERNEL)
 	if (!annibale_platform_is_waffle())
 #endif
@@ -1098,13 +1097,13 @@ queue_audio_period_async(uint32_t slot)
  * One period out of the ring. iOS stops and restarts its stream whenever the sound changes (a ringtone
  * picked after another), in the middle of a wave and of a period: what is missing is never cut to zero but
  * faded out from the last sample, and the next stream starts only with PRIME_FRAMES waiting -- or with what
- * there is, if nothing more came for a period -- and is faded in. Called with audio_spin_lock held.
+ * there is, after one real period of priming -- and is faded in. Called with audio_spin_lock held.
  */
 static struct {
 	bool playing, fading;           /* fading: its end is being faded out; nothing new till that is done */
 	int16_t last[CHANNELS];
 	uint32_t faded_in;              /* frames of the stream so far, up to FADE_IN_FRAMES */
-	uint32_t waiting;               /* what waited in the ring at the last period, while not playing */
+	uint64_t prime_since;           /* oldest pending sample observed by the feeder */
 	uint32_t gaps;                  /* how often a stream ended or ran dry */
 	bool joint;                     /* a new stream starts in the ring at joint_at, behind the rest of another */
 	uint32_t joint_at;
@@ -1119,11 +1118,22 @@ take_period(int16_t *out, uint32_t frames)
 	bool has_audio = false;
 
 	if (!stream.playing) {
-		if (available >= PRIME_FRAMES || (available != 0 && available == stream.waiting)) {
+		/* The feeder can fill three DMA slots in one wakeup. Two calls
+		 * with the same backlog do not mean a period has elapsed. */
+		uint64_t now = mach_absolute_time(), age = 0;
+		if (!available) {
+			stream.prime_since = 0;
+		} else if (!stream.prime_since) {
+			stream.prime_since = now;
+		} else {
+			absolutetime_to_nanoseconds(now - stream.prime_since, &age);
+		}
+		if (available >= PRIME_FRAMES || (available && (stream.joint ||
+		    age >= (uint64_t)PERIOD_FRAMES * NSEC_PER_SEC / RATE))) {
 			stream.playing = true;
 			stream.faded_in = 0;
+			stream.prime_since = 0;
 		}
-		stream.waiting = available;
 	}
 	if (stream.playing && !stream.fading) {
 		n = available < frames ? available : frames;
@@ -1163,7 +1173,7 @@ take_period(int16_t *out, uint32_t frames)
 		if (!stream.fading) {
 			stream.playing = false;
 			stream.joint = false;
-			stream.waiting = 0;
+			stream.prime_since = 0;
 			stream.gaps++;
 		}
 	}
@@ -1220,7 +1230,7 @@ recover_audioreach_playback(void)
 	stream.playing = false;
 	stream.fading = false;
 	stream.faded_in = 0;
-	stream.waiting = 0;
+	stream.prime_since = 0;
 	stream.joint = false;
 	for (unsigned c = 0; c < CHANNELS; c++) {
 		stream.last[c] = 0;

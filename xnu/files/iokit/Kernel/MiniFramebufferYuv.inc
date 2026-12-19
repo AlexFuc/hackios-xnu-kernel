@@ -137,7 +137,7 @@ fbDrawYuv420Rect(uint8_t * dstBase, uint32_t dstW, uint32_t dstH, uint32_t dstRo
 	if ((uint64_t) (uint32_t) sy + (uint64_t) (uint32_t) sh > v->yH) {
 		sh = (int32_t) (v->yH - (uint32_t) sy);
 	}
-	if (sw <= 0 || sh <= 0 || px1 <= px0 || py1 <= py0) {
+	if (sw <= 0 || sh <= 0 || px1 <= px0 || py1 <= py0 || px1 <= 0 || py1 <= 0) {
 		return false;
 	}
 
@@ -211,7 +211,7 @@ fbCompositeOverRect(uint8_t * dstBase, uint32_t dstW, uint32_t dstH, uint32_t ds
 	if ((uint64_t) (uint32_t) sy + (uint64_t) (uint32_t) sh > srcH) {
 		sh = (int32_t) (srcH - (uint32_t) sy);
 	}
-	if (sw <= 0 || sh <= 0 || px1 <= px0 || py1 <= py0) {
+	if (sw <= 0 || sh <= 0 || px1 <= px0 || py1 <= py0 || px1 <= 0 || py1 <= 0) {
 		return false;
 	}
 

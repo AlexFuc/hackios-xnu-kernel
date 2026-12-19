@@ -23,7 +23,7 @@ RESIDENT_SAFE_MAX = 0x4FC0000
 CMDLINE_MAX_LEN = 849
 
 WORKSPACE_ROOT = pathlib.Path(__file__).resolve().parents[4]
-DEFAULT_MKPAYLOAD = WORKSPACE_ROOT / "p1-loader" / "waffle" / "xnuloader" / "mkpayload.py"
+DEFAULT_MKPAYLOAD = pathlib.Path(__file__).resolve().parents[2] / "xnuloader" / "mkpayload.py"
 DEFAULT_OUTDIR = WORKSPACE_ROOT / "stageB" / "payload"
 DEFAULT_BT_ADDR = os.environ.get("WAFFLE_BT_ADDR", "")
 
@@ -32,8 +32,8 @@ COMMON_ARGS = (
     "launchd_unsecure_cache=1 ufs=2 ufs_native=1 dl_max=1 buttons=1 touchscreen=1 "
     "trikey=3 qbg=2 grip=1 fb_flip=2 fb_hz=120 fb_ca_hz=120 fb_vrr=2 adreno8=23 "
     "adreno8_keep=1 adreno8_secure_preflight=4 fbwidth=1206 fbheight=2622 fbpitch=460 "
-    "fb_threads=2 metal=1 gpu_cached=1 gpu_coherent=1 adreno8_speed=12 adreno8_uv=1 "
-    "island_w=840 island_h=260 island_top=91 waffle_audio=1 waffle_sensors=1 "
+    "fb_threads=2 fb_idle_probe=3 metal=1 gpu_cached=1 gpu_coherent=1 adreno8_speed=12 "
+    "adreno8_uv=1 island_w=840 island_h=260 island_top=91 waffle_audio=1 waffle_sensors=1 "
     "surf_rowalign=512 waffle_battmgr=1"
 )
 
@@ -76,15 +76,17 @@ def build_cmdline(
     parts = [COMMON_ARGS, WIFI_ARGS_BASE]
     if bt_addr and profile != "verify":
         parts.append(f"bt_addr={bt_addr}")
-    use_ifpc = ifpc or perf
-    poll_ms = 10 if (perf and wifi_idle_poll_ms is None) else wifi_idle_poll_ms
-    if use_ifpc:
+    if ifpc:
         parts.append("adreno8_ifpc=1")
-    if poll_ms is not None:
-        parts.append(f"wifi_idle_poll_ms={poll_ms}")
+    if wifi_idle_poll_ms is not None:
+        parts.append(f"wifi_idle_poll_ms={wifi_idle_poll_ms}")
     if perf:
         parts.append("waffle_iris_lazy=1")
         parts.append("waffle_iris_bcm=1")
+    if profile in ("live", "full") and not any(
+        arg.startswith("bb_sim_activation=") for arg in " ".join(extra_args or []).split()
+    ):
+        parts.append("bb_sim_activation=1")
     parts.append(PROFILE_SPECS[profile])
     if extra_args:
         parts.extend(a.strip() for a in extra_args if a.strip())
@@ -105,20 +107,34 @@ def check_resident_fit(kernel_path: pathlib.Path, ramdisk_path: pathlib.Path) ->
         header = f.read(32)
         if len(header) < 32:
             raise ValueError(f"Kernel too small to be a 64-bit Mach-O: {kernel_path}")
-        magic, _, _, _, ncmds, sizeofcmds, _, _ = struct.unpack("<IIIIIIII", header)
+        magic, cputype, _, _, ncmds, sizeofcmds, _, _ = struct.unpack("<IIIIIIII", header)
         if magic != 0xFEEDFACF:
             raise ValueError(f"Unexpected Mach-O magic {magic:#x} in {kernel_path} (expected 0xfeedfacf)")
+        if cputype != 0x0100000C or ncmds > sizeofcmds // 8:
+            raise ValueError(f"Invalid arm64 Mach-O header: {kernel_path}")
+        if sizeofcmds > os.fstat(f.fileno()).st_size - len(header):
+            raise ValueError(f"Truncated Mach-O load commands: {kernel_path}")
         cmds = f.read(sizeofcmds)
 
     off = 0
     vmax = 0
     for _ in range(ncmds):
+        if off + 8 > len(cmds):
+            raise ValueError("Truncated Mach-O load command")
         cmd, cmdsize = struct.unpack_from("<II", cmds, off)
+        if cmdsize < 8 or cmdsize % 8 or off + cmdsize > len(cmds):
+            raise ValueError(f"Invalid Mach-O load command size: {cmdsize}")
         if cmd == 0x19:  # LC_SEGMENT_64
+            if cmdsize < 72:
+                raise ValueError("Truncated LC_SEGMENT_64")
             _, vmaddr, vmsize = struct.unpack_from("<16sQQ", cmds, off + 8)
-            if vmsize > 0 and vmaddr + vmsize > vmax:
-                vmax = vmaddr + vmsize
+            if vmsize:
+                if vmaddr < RESIDENT_BASE or vmaddr + vmsize > 1 << 64:
+                    raise ValueError("Mach-O segment falls outside the kernel address range")
+                vmax = max(vmax, vmaddr + vmsize)
         off += cmdsize
+    if off != sizeofcmds or not vmax:
+        raise ValueError("Mach-O does not contain a complete kernel segment table")
 
     rel_hi = vmax - RESIDENT_BASE
     rd_size = ramdisk_path.stat().st_size
@@ -142,6 +158,8 @@ def validate_cmdline(profile: str, cmd: str) -> None:
     except UnicodeEncodeError as exc:
         raise AssertionError(f"[{profile}] cmdline contains non-ASCII characters") from exc
     print(f"[{profile}] cmd len={len(raw)} (limit {CMDLINE_MAX_LEN})")
+    if any(byte < 32 or byte == 127 for byte in raw):
+        raise ValueError(f"[{profile}] cmdline contains control characters")
     if len(raw) > CMDLINE_MAX_LEN:
         raise AssertionError(f"[{profile}] cmdline too long: {len(raw)} > {CMDLINE_MAX_LEN}")
 
@@ -153,6 +171,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--kernel", type=pathlib.Path, required=True, help="Path to Mach-O kernel.bin")
     parser.add_argument("--root", type=pathlib.Path, required=True, help="Path to root APFS ramdisk (e.g. root-r27.apfs)")
     parser.add_argument("--flashboot", type=pathlib.Path, required=True, help="Path to flashboot.apfs rdimage")
+    parser.add_argument(
+        "--apfs-tools", type=pathlib.Path,
+        help="Path to the K90 userland tools/apfs directory used for firmware validation",
+    )
     parser.add_argument(
         "--outdir",
         type=pathlib.Path,
@@ -195,7 +217,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--perf",
         action="store_true",
-        help="Enable verified peak-perf + efficiency args (adreno8_ifpc=1, wifi_idle_poll_ms=10, waffle_iris_lazy=1, waffle_iris_bcm=1)",
+        help="Enable verified Iris perf/efficiency args (waffle_iris_lazy=1, waffle_iris_bcm=1); keep adreno8_ifpc=1 and wifi_idle_poll_ms opt-in",
     )
     parser.add_argument(
         "--extra-arg",
@@ -223,16 +245,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"ERROR: mkpayload.py not found: {args.mkpayload}", file=sys.stderr)
         return 2
 
-    check_resident_fit(args.kernel, args.root)
-    ksha = sha256_file(args.kernel)
-    rsha = sha256_file(args.root)
-    fsha = sha256_file(args.flashboot)
-    print(f"sha256: kernel={ksha[:16]} root={rsha[:16]} flashboot={fsha[:16]}")
-
     selected = list(PROFILE_SPECS.keys()) if args.profile == "all" else [args.profile]
-    if not args.dry_run:
-        args.outdir.mkdir(parents=True, exist_ok=True)
-
+    commands = {}
     for profile in selected:
         cmd = build_cmdline(
             profile,
@@ -243,6 +257,20 @@ def main(argv: list[str] | None = None) -> int:
             extra_args=args.extra_arg,
         )
         validate_cmdline(profile, cmd)
+        commands[profile] = cmd
+
+    if any(profile != "verify" for profile in selected):
+        from waffle_root import inspect_root
+        inspect_root(args.root, apfs_tools=args.apfs_tools)
+    check_resident_fit(args.kernel, args.root)
+    ksha = sha256_file(args.kernel)
+    rsha = sha256_file(args.root)
+    fsha = sha256_file(args.flashboot)
+    print(f"sha256: kernel={ksha[:16]} root={rsha[:16]} flashboot={fsha[:16]}")
+    if not args.dry_run:
+        args.outdir.mkdir(parents=True, exist_ok=True)
+
+    for profile, cmd in commands.items():
         out_path = args.outdir / f"{args.prefix}_{profile}.bin"
         invoke = [
             sys.executable,

@@ -234,8 +234,8 @@ struct annibale_worked {
 #define GPU_SUBMIT_BOS          8192
 #define GPU_PATIENCE_MS         5000            /* for a buffer or a submission that somebody waits for without a limit */
 #define GPU_STALL_MS            30000           /* no submission retired for this long with one waited for: the core has stopped */
-#define GPU_ASK_AGAIN_US        50              /* while waiting for the core: low-latency poll interval */
-#define GPU_ASK_LONGEST_US      1000            /* ... and with its completion interrupt (gpu_irq): longest sleep between two */
+#define GPU_ASK_AGAIN_US        150             /* while waiting for the core: balanced poll interval without gGPULock contention */
+#define GPU_ASK_LONGEST_US      2000            /* ... and with its completion interrupt (gpu_irq): longest sleep between two */
 #define GPU_PUSH_AGAIN_MS       4               /* a surface is pushed out of the cache again for a submission this long after the last */
 
 static IOLock * gGPULock;                       /* around everything that is the GPU's (annibale_gpu_...) */
@@ -362,7 +362,7 @@ MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds)
 	uint64_t began = mach_absolute_time();
 	IOLockLock(gGPULock);
 	bool done = false;
-	for (unsigned pass = 0; pass < 4 && !gGPUReported; pass++) {
+	for (unsigned pass = 0; pass < 8 && !gGPUReported; pass++) {
 		uint32_t fence = surface->drawn;
 		if (!fence) {
 			done = true;

@@ -458,8 +458,8 @@ bool
 IOMobileFramebuffer::dirtyBand(RowJob * job)
 {
 	// Identical source words can produce different scanout pixels after a format change.
-	int32_t geometry[10] = { job->sx, job->sy, job->sw, job->sh, job->px0, job->py0, job->px1, job->py1,
-	    static_cast<int32_t>(job->pixelFormat), static_cast<int32_t>(job->copyStride) };
+	int32_t geometry[11] = { job->sx, job->sy, job->sw, job->sh, job->px0, job->py0, job->px1, job->py1,
+	    static_cast<int32_t>(job->pixelFormat), static_cast<int32_t>(job->copyStride), job->filter ? 1 : 0 };
 	int32_t first = -1, last = -1, changed = 0;
 	int64_t span = job->py1 - job->py0;
 	uint64_t now = mach_absolute_time(), gap;
@@ -716,6 +716,19 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	if (px1 <= px0 || py1 <= py0) {
 		return;
 	}
+	/* An animated base can leave the viewport entirely. Never turn
+	 * a negative edge into an unsigned full-panel span. */
+	if (px1 <= 0 || py1 <= 0 || px0 >= (int32_t)fPanelWidth || py0 >= (int32_t)fPanelHeight) {
+		flip_dpu_scale_fallback();
+		for (uint32_t y = 0; y < fPanelHeight; y++) {
+			bzero(fBase + (size_t)y * fRowBytes, (size_t)fPanelWidth * 4);
+		}
+		flip_whole();
+		fRowHashRows = 0;
+		fAllChangedSeq = ++fRowSeq;
+		fIslandFresh = true;
+		return;
+	}
 	if (fSingleLayer && drawDpuScaled(s, sx, sy, sw, sh, px0, py0, px1, py1, timing)) {
 		return;
 	}
@@ -775,7 +788,10 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 		return;
 	}
 	fIslandFresh = fIslandFresh || (!fSingleLayer && islandCovers(cx0, py0, cx1, py1));
-	if (fSingleLayer && (cx0 > 0 || py0 > 0 || cx1 < (int32_t) fPanelWidth || py1 < (int32_t) fPanelHeight)) {
+	/* drawLayer draws the base. Transparent overlays must never blend
+	 * against stale margins in the alternating back buffers. */
+	if (cx0 > 0 || py0 > 0 || cx1 < (int32_t) fPanelWidth || py1 < (int32_t) fPanelHeight) {
+		fIslandFresh = !fSingleLayer;
 		int32_t cy0 = py0 < 0 ? 0 : py0;
 		int32_t cy1 = (uint32_t) py1 > fPanelHeight ? (int32_t) fPanelHeight : py1;
 

@@ -7,7 +7,7 @@ name: waffle-rootfs
 
 on:
   push:
-    branches: [waffle-gate]
+    branches: [waffle-gate, codex/waffle-r36-integration]
     paths: ['tools/waffle/rootfs/**', '.github/workflows/waffle-rootfs.yml']
   workflow_dispatch:
 

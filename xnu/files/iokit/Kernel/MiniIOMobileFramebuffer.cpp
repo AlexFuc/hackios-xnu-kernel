@@ -335,7 +335,7 @@ public:
 	uint32_t *      fRowChanged;
 	uint32_t        fRowHashSize, fRowHashRows;
 	uint32_t        fRowSeq, fAllChangedSeq, fBufferSeq[2];
-	int32_t         fRowHashGeometry[10];
+	int32_t         fRowHashGeometry[11];
 	uint64_t        fBandAt;                /* when the frame before came; frames in a row that changed whole, frames unhashed since */
 	uint32_t        fWholeFrames, fUnhashed, fStatUnhashed, fLastChangedRows;
 	uint32_t        fSourceTl;
@@ -816,7 +816,9 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	}
 	fStatWaiting += mach_absolute_time() - began;
 	began = ready = mach_absolute_time();
-	if (gOnTheBeat) {
+	/* VRR already gates reuse on the previous flush. A second software
+	 * beat can add nearly a full refresh to an interactive frame. */
+	if (gOnTheBeat && !(flip.ready && flip.vrr && annibale_platform_is_waffle())) {
 		uint64_t period, aim, next;
 
 		nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz(), &period);

@@ -187,6 +187,13 @@ static void test_multilayer_safari_composite(void) {
 }
 
 int main(void) {
+    uint32_t dst = 0xff112233u, src = 0xffffffffu;
+    for (int axis = 0; axis < 2; axis++) {
+        int x = axis ? 0 : -3, y = axis ? -3 : 0;
+        assert(!fbCompositeOverRect((uint8_t *)&dst, 1, 1, 4, (const uint8_t *)&src,
+            1, 1, 4, FOURCC('B','G','R','A'), 0, 0, 1, 1, x, y, x+1, y+1));
+        assert(dst == 0xff112233u);
+    }
     assert(fbIsBiplanarYuv8(FOURCC('4','2','0','v'), 2));
     assert(fbIsBiplanarYuv8(FOURCC('4','2','0','f'), 2));
     assert(!fbIsBiplanarYuv8(FOURCC('B','G','R','A'), 0));

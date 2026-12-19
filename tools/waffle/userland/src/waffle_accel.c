@@ -100,6 +100,8 @@ static IOHIDEventRef (*fn_hid_accel_create)(CFAllocatorRef, uint64_t, double, do
 static IOHIDEventRef (*fn_hid_gyro_create)(CFAllocatorRef, uint64_t, double, double, double, uint32_t);
 static IOHIDEventRef (*fn_hid_compass_create)(CFAllocatorRef, uint64_t, double, double, double, uint32_t);
 
+static pthread_mutex_t property_lock = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic unsigned poll_us[3] = {25000, 25000, 100000};
 static pthread_mutex_t accel_state_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t last_sample_ts;
 static double last_ax, last_ay, last_az;
@@ -238,9 +240,12 @@ static CFTypeRef
 accel_copy_property(__unused void *target, void *refcon, __unused IOHIDServiceClientRef service, CFStringRef key)
 {
 	struct waffle_accel_service *srv = (struct waffle_accel_service *)refcon;
+	pthread_mutex_lock(&property_lock);
 	CFTypeRef val = (key && srv && srv->properties) ? CFDictionaryGetValue(srv->properties, key) : NULL;
 
-	return val ? CFRetain(val) : NULL;
+	if (val) CFRetain(val);
+	pthread_mutex_unlock(&property_lock);
+	return val;
 }
 
 static Boolean
@@ -249,14 +254,26 @@ accel_set_property(__unused void *target, void *refcon, IOHIDServiceClientRef se
 	struct waffle_accel_service *srv = (struct waffle_accel_service *)refcon;
 	static unsigned prop_logs;
 
-	if (key && value && srv && srv->properties) {
-		CFDictionarySetValue(srv->properties, key, value);
+	if (!key || !srv || !srv->properties) return false;
+	pthread_mutex_lock(&property_lock);
+	if (value) CFDictionarySetValue(srv->properties, key, value);
+	else CFDictionaryRemoveValue(srv->properties, key);
+	bool log_property = prop_logs < 48;
+	if (log_property) prop_logs++;
+	if (CFEqual(key, CFSTR("ReportInterval"))) {
+		int us = 0;
+		unsigned index = !strcmp(srv->name, "accel") ? 0 : !strcmp(srv->name, "gyro") ? 1 : 2;
+		if (value && CFGetTypeID(value) == CFNumberGetTypeID() &&
+		    !CFNumberGetValue(value, kCFNumberIntType, &us)) {
+			us = 0;
+		}
+		atomic_store(&poll_us[index], us > 0 ? (unsigned)us : (index == 2 ? 100000u : 25000u));
 	}
-	if (key && prop_logs < 48) {
+	pthread_mutex_unlock(&property_lock);
+	if (log_property) {
 		char kbuf[96] = "?";
 		const char *sname = (srv && srv->name) ? srv->name : "sensor";
 		CFStringGetCString(key, kbuf, sizeof(kbuf), kCFStringEncodingUTF8);
-		prop_logs++;
 		if (value && CFGetTypeID(value) == CFNumberGetTypeID()) {
 			long long nv = 0;
 			CFNumberGetValue(value, kCFNumberLongLongType, &nv);
@@ -625,7 +642,7 @@ poll_accel(IOHIDEventSystemClientRef client)
 	uint32_t prev = current_orient;
 	pthread_mutex_unlock(&accel_state_lock);
 
-	/* Dispatch accelerometer sample (40 Hz via timer). */
+	/* Dispatch each fresh accelerometer sample. */
 	IOHIDEventRef aev = make_accel_event(ts, ax, ay, az);
 	if (aev) {
 		Boolean ok = IOHIDVirtualServiceClientDispatchEvent(accel_service, aev);
@@ -746,16 +763,7 @@ poll_gyro(IOHIDEventSystemClientRef client)
 	double gz = rz * opt_sign_z;
 	uint64_t ts = snap.received_at;
 
-	static double prev_gx, prev_gy, prev_gz;
-	bool gyro_changed = (gyro_dispatches == 0) ||
-	    fabs(gx - prev_gx) > 0.05 || fabs(gy - prev_gy) > 0.05 || fabs(gz - prev_gz) > 0.05;
-	if (!gyro_changed) {
-		return;
-	}
-	prev_gx = gx;
-	prev_gy = gy;
-	prev_gz = gz;
-
+	/* Sequence already deduplicated. Fusion needs stationary samples too. */
 	pthread_mutex_lock(&accel_state_lock);
 	last_gyro_ts = ts;
 	last_gx = gx;
@@ -837,16 +845,7 @@ poll_mag(IOHIDEventSystemClientRef client)
 	double mz = rz * opt_sign_z;
 	uint64_t ts = snap.received_at;
 
-	static double prev_mx, prev_my, prev_mz;
-	bool mag_changed = (mag_dispatches == 0) ||
-	    fabs(mx - prev_mx) > 0.1 || fabs(my - prev_my) > 0.1 || fabs(mz - prev_mz) > 0.1;
-	if (!mag_changed) {
-		return;
-	}
-	prev_mx = mx;
-	prev_my = my;
-	prev_mz = mz;
-
+	/* Sequence already deduplicated. Fusion needs stationary samples too. */
 	pthread_mutex_lock(&accel_state_lock);
 	last_mag_ts = ts;
 	last_mx = mx;
@@ -880,12 +879,25 @@ waffle_accel_start(IOHIDEventSystemClientRef client, dispatch_queue_t sensor_que
 	}
 	dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 25 * NSEC_PER_MSEC),
 	    25 * NSEC_PER_MSEC, 5 * NSEC_PER_MSEC);
+	__block unsigned period = 25000;
 	dispatch_source_set_event_handler(timer, ^{
 		poll_accel(client);
 		poll_gyro(client);
 		poll_mag(client);
+		/* Keep orientation responsive, honor faster HID clients down to 5 ms. */
+		unsigned next = 25000;
+		for (unsigned i = 0; i < 3; i++) {
+			unsigned requested = atomic_load(&poll_us[i]);
+			if (requested < next) next = requested;
+		}
+		if (next < 5000) next = 5000;
+		if (period != next) {
+			period = next;
+			uint64_t ns = (uint64_t)next * NSEC_PER_USEC;
+			dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, ns), ns, ns / 10);
+		}
 	});
 	dispatch_resume(timer);
-	accel_say("input26: waffle_accel: poller started (25 ms, accel+gyro+compass, notify_fallback=%u, swap=%u)\n",
+	accel_say("input26: waffle_accel: poller started (adaptive 5-25 ms, accel+gyro+compass, notify_fallback=%u, swap=%u)\n",
 	    opt_notify_fallback, opt_swap_xy);
 }

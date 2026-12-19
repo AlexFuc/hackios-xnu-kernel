@@ -7,7 +7,7 @@ name: waffle-input26
 
 on:
   push:
-    branches: [waffle-gate]
+    branches: [waffle-gate, codex/waffle-r36-integration]
     paths: ['tools/waffle/userland/**', '.github/workflows/waffle-input26.yml']
   workflow_dispatch:
 

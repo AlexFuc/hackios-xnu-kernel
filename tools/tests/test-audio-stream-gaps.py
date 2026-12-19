@@ -32,6 +32,10 @@ code = r'''
 ''' + defines + '''
 static int16_t ring_storage[2 * RING_FRAMES];
 static uint32_t ring_head, ring_tail;
+#define NSEC_PER_SEC 1000000000ULL
+static uint64_t ticks = 1;
+static uint64_t mach_absolute_time(void) { return ticks; }
+static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
 ''' + body('static struct {\n\tbool playing') + ' stream;\n' + body('static bool\ntake_period(') + r'''
 static double phase, step;
 static long wrote;
@@ -66,6 +70,7 @@ int main(void) {
                 put(n);
                 sent += n;
             }
+            ticks += 10000000; /* 480 frames at 48 kHz */
             clock += 480;
             next -= 480;
             if (next <= 0) {

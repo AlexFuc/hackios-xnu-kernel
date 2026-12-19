@@ -229,7 +229,7 @@ AnnibaleGPUUserClient::submit(struct msm_gem_submit * request, struct gpu_io_sta
 			}
 			uint64_t t0 = mach_absolute_time();
 			bool waited = false, ok = true;
-			if (xprocSyncMode != 0 && xprocPass < 4 && !gGPUReported && annibale_gpu_ready()) {
+			if (xprocSyncMode != 0 && xprocPass < 8 && !gGPUReported && annibale_gpu_ready()) {
 				waited = true;
 				ok = gpuWait(maxOtherFence, 500);
 			}
@@ -256,7 +256,7 @@ AnnibaleGPUUserClient::submit(struct msm_gem_submit * request, struct gpu_io_sta
 				goto out;
 			}
 			if (!waited) {
-				/* Producer kept advancing drawn across 4 completed waits; proceed
+				/* Producer kept advancing drawn across the completed waits; proceed
 				 * rather than spuriously aborting the consumer submission. */
 				break;
 			}

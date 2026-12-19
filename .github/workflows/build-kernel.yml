@@ -6,7 +6,7 @@ name: build-kernel
 
 on:
   push:
-    branches: [oneplus12]
+    branches: [oneplus12, codex/waffle-r36-integration]
     paths-ignore: ['**.md']
   workflow_dispatch:
     inputs:
@@ -23,6 +23,33 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  loader:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Host regressions
+        run: |
+          python3 -m unittest discover -v -s tools/waffle/tests
+          python3 tools/tests/test-audio-stream-gaps.py
+          python3 tools/tests/test-framebuffer-yuv-composite.py
+      - name: Build AArch64 EFI loaders
+        env:
+          BUILD_ID: ${{ github.sha }}
+        run: |
+          clang --version
+          lld-link --version
+          bash xnuloader/build.sh
+          EXTRA_CFLAGS=-DDIRECT_PHONE_PLAT bash xnuloader/build.sh
+          file xnuloader/loader-{generic,phone}.efi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xnuloader-${{ github.sha }}
+          path: |
+            xnuloader/loader-generic.efi
+            xnuloader/loader-phone.efi
+          if-no-files-found: error
+
   kernel:
     strategy:
       fail-fast: false
@@ -44,6 +71,7 @@ jobs:
     env:
       DEVELOPER_DIR: /Applications/Xcode_${{ matrix.xcode }}.app/Contents/Developer
       MAKE: gmake
+      EXPECTED_SHA256: ${{ inputs.expect_sha256 }}
     steps:
       - uses: actions/checkout@v4
 
@@ -108,8 +136,10 @@ jobs:
             echo "- size: $(stat -f %z out/kernel.bin) bytes"
             echo "- sha256: \`$sum\`"
           } >> "$GITHUB_STEP_SUMMARY"
-          want='${{ github.event.inputs.expect_sha256 }}'
+          want="$EXPECTED_SHA256"
           if [ -n "$want" ]; then
+            [[ "$want" =~ ^[a-fA-F0-9]{64}$ ]] || { echo "Invalid expected digest"; exit 1; }
+            want=$(printf "%s" "$want" | tr A-F a-f)
             if [ "$want" = "$sum" ]; then echo "- matches the expected sha256" >> "$GITHUB_STEP_SUMMARY";
             else echo "- **differs** from the expected $want" >> "$GITHUB_STEP_SUMMARY"; echo "::warning::sha256 $sum differs from $want"; fi
           fi
