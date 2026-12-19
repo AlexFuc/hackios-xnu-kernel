@@ -707,20 +707,18 @@ waffle_modem_run_preflight(void)
 	waffle_modem_probe_servreg_jsn();
 	unsigned ok_parts = waffle_rmtfs_probe_all_parts();
 
-	/* Read-only SMEM / SMP2P / GLINK / TCSR / IPCC snapshot (zero writes). */
-	bool mapped_smem = false, mapped_ipcc = false, mapped_tcsr = false;
+	/* Read-only SMEM / SMP2P / GLINK / TCSR / IPCC snapshot (zero writes).
+	 * Keep ml_io_map() regions mapped once (matching annibale_modem.c) — ml_io_unmap()
+	 * requires PAGE_SIZE-aligned ml_io_map_unmappable() mappings. */
 	if (smem_base == NULL) {
 		smem_base = (volatile uint32_t *)ml_io_map_unmappable(
 		    WAFFLE_MPSS_SMEM_PHYS, WAFFLE_MPSS_SMEM_SIZE, VM_WIMG_WCOMB);
-		mapped_smem = (smem_base != NULL);
 	}
 	if (ipcc_base == 0) {
 		ipcc_base = ml_io_map(WAFFLE_MPSS_IPCC_PHYS, WAFFLE_MPSS_IPCC_SIZE);
-		mapped_ipcc = (ipcc_base != 0);
 	}
 	if (tcsr_lock_base == 0) {
 		tcsr_lock_base = ml_io_map(WAFFLE_MPSS_TCSR_LOCK_PHYS, 0x1000u);
-		mapped_tcsr = (tcsr_lock_base != 0);
 	}
 
 	uint32_t part_sz = 0, part_cl = 0;
@@ -785,19 +783,6 @@ waffle_modem_run_preflight(void)
 	    "cmd_db=(cx=%#x mss=%#x ce0=%#x sh0=%#x mc0=%#x)\n",
 	    (long long)rc_dtb, (unsigned long long)sup_dtb, (long long)rc_fw, (unsigned long long)sup_fw,
 	    a_cx, a_mss, a_ce0, a_sh0, a_mc0);
-
-	if (mapped_smem && smem_base != NULL) {
-		ml_io_unmap((vm_offset_t)smem_base, WAFFLE_MPSS_SMEM_SIZE);
-		smem_base = NULL;
-	}
-	if (mapped_ipcc && ipcc_base != 0) {
-		ml_io_unmap(ipcc_base, WAFFLE_MPSS_IPCC_SIZE);
-		ipcc_base = 0;
-	}
-	if (mapped_tcsr && tcsr_lock_base != 0) {
-		ml_io_unmap(tcsr_lock_base, 0x1000u);
-		tcsr_lock_base = 0;
-	}
 
 	g_waffle_modem.preflight_done = true;
 	g_waffle_modem.preflight_ok = mem_ok && g_waffle_modem.lowdma_ok && dtb_ok && fw_ok &&

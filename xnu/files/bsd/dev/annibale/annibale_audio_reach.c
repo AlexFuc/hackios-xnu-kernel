@@ -607,20 +607,9 @@ static uint32_t
 reach_desired_sink_bits(void)
 {
 	uint32_t sink_bits = 32u;
-#if defined(KERNEL)
-	if (annibale_platform_is_waffle()) {
-		/* ColorOS resourcemanager.xml (PAL_DEVICE_OUT_SPEAKER) + acdb_cal.acdb IID 0x42c8:
-		 * 24-bit S24_LE in 32-bit slot ("some module in ADSP does not support Q31 format"). */
-		sink_bits = 24u;
-	}
-#endif
 	(void)PE_parse_boot_argn("reach_bits", &sink_bits, sizeof(sink_bits));
 	if (sink_bits != 16u && sink_bits != 24u && sink_bits != 32u) {
-#if defined(KERNEL)
-		sink_bits = annibale_platform_is_waffle() ? 24u : 32u;
-#else
 		sink_bits = 32u;
-#endif
 	}
 	return sink_bits;
 }
@@ -721,7 +710,7 @@ build_audioreach_graphs(void)
 	if (!gpr_send_command(&p, "SET_CFG I2S SINK")) return false;
 #if defined(KERNEL)
 	if (annibale_platform_is_waffle()) {
-		uint32_t acdb_extra = 1u;
+		uint32_t acdb_extra = 0u;
 		(void)PE_parse_boot_argn("reach_acdb_extra", &acdb_extra, sizeof(acdb_extra));
 		if (acdb_extra != 0u) {
 			/* ColorOS acdb_cal.acdb IID 0x42c8 extra params (non-fatal if rejected by minimal graph). */

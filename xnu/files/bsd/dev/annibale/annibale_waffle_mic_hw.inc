@@ -75,8 +75,8 @@
 #define WSWRM_MCP_STATUS                0x104cu
 #define WSWRM_MCP_SLV_STATUS            0x1090u
 #define WSWRM_DP_PORT_CTRL_BANK(p, b)   (0x1024u + 0x100u * (p) + 0x40u * (b))
-#define WSWRM_DP_BLOCK_CTRL_1_BANK(p, b) (0x1028u + 0x100u * (p) + 0x40u * (b))
 #define WSWRM_DP_HCTRL_BANK(p, b)       (0x1034u + 0x100u * (p) + 0x40u * (b))
+#define WSWRM_DP_LANE_CTRL_BANK(p, b)   (0x1038u + 0x100u * (p) + 0x40u * (b))
 #define WSWRM_DP_SAMPLECTRL2_BANK(p, b) (0x103cu + 0x100u * (p) + 0x40u * (b))
 #define WSWRM_V2_IRQ_CPU_EN             0x5004u
 #define WSWRM_V2_IRQ_CLEAR              0x5008u
@@ -951,8 +951,8 @@ wmic_swr_port_program(uint8_t bank, bool send_div2, uint16_t si)
 	    ((uint32_t)rt->offset1 << 8) | (uint32_t)(si & 0xffu);
 	wmic_wr32(wmic_swrm_va, WSWRM_DP_PORT_CTRL_BANK(mp, bank), port_ctrl);
 	wmic_wr32(wmic_swrm_va, WSWRM_DP_SAMPLECTRL2_BANK(mp, bank), (uint32_t)((si >> 8) & 0xffu));
-	wmic_wr32(wmic_swrm_va, WSWRM_DP_BLOCK_CTRL_1_BANK(mp, bank), rt->lane_ctrl);
 	wmic_wr32(wmic_swrm_va, WSWRM_DP_HCTRL_BANK(mp, bank), 0xf0u);
+	wmic_wr32(wmic_swrm_va, WSWRM_DP_LANE_CTRL_BANK(mp, bank), rt->lane_ctrl);
 	return true;
 }
 
