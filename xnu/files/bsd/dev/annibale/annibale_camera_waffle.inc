@@ -1391,14 +1391,34 @@ wcam_cphy_300(vm_offset_t base, uint32_t settle)
 	}
 }
 
+static inline bool
+wcam_tab_is_cphy(const struct wcam_tab *t)
+{
+	return t != NULL && t->lanes == 3u;
+}
+
+static inline uint32_t
+wcam_tab_cphy_msps(const struct wcam_tab *t)
+{
+	if (t == NULL || t->lanes == 0u || t->output_pixel_clock == 0u) {
+		return 0u;
+	}
+	uint64_t sym_hz = ((uint64_t)t->output_pixel_clock * 10ULL * 7ULL) / (16ULL * t->lanes);
+	return (uint32_t)((sym_hz + 500000ULL) / 1000000ULL);
+}
+
 static bool
-wcam_phy_up(vm_offset_t phy_base, uint8_t phy_idx, uint32_t settle_cnt)
+wcam_phy_up(vm_offset_t phy_base, uint8_t phy_idx, uint32_t settle_cnt, bool cphy, uint32_t symbol_rate_msps)
 {
 	if (wcam_phy_on) {
 		return true;
 	}
 	if (phy_base == 0) {
 		say("CSIPHY%u MMIO not mapped\n", phy_idx);
+		return false;
+	}
+	if (cphy && (symbol_rate_msps < 200u || symbol_rate_msps > 320u)) {
+		say("CSIPHY%u unsupported C-PHY symbol rate %u Msps\n", phy_idx, symbol_rate_msps);
 		return false;
 	}
 	/* CSIPHY supplies from live-dts.txt: csi-vdd-1p2 = ldoi3 (1.2 V), csi-vdd-0p9 = ldoi2 (0.88 V) */
@@ -1410,11 +1430,10 @@ wcam_phy_up(vm_offset_t phy_base, uint8_t phy_idx, uint32_t settle_cnt)
 	wcam_phy_supplies_on = true;
 	delay_for_interval(100, NSEC_PER_USEC);
 
-	/* Enter reset -> lane enable (0xd5 = 4 data lanes + clock lane) -> common regs */
+	/* Enter reset -> lane enable (0x2a = 3 C-PHY trios, 0xd5 = 4 D-PHY lanes + clk) -> common regs */
 	wcam_wr(phy_base, 0x1014u, 0u);
 	wcam_wr(phy_base, 0x1000u, 1u);
 	delay_for_interval(10, NSEC_PER_USEC);
-	bool cphy = phy_idx == 1u;
 	uint32_t lanes = cphy ? 0x2au : 0xd5u;
 	uint32_t release = cphy ? 0x0eu : 0x02u;
 	wcam_wr(phy_base, 0x1014u, lanes);
@@ -1457,15 +1476,16 @@ wcam_phy_up(vm_offset_t phy_base, uint8_t phy_idx, uint32_t settle_cnt)
 	uint32_t lane_rb = wcam_rd(phy_base, 0x1014u);
 	uint32_t rst_rb = wcam_rd(phy_base, 0x1000u);
 	wcam_phy_on = (lane_rb == lanes && rst_rb == release);
-	say("CSIPHY%u v2.2.0 %s: lane_en=%#x ctrl=%#x settle=%u\n",
-	    phy_idx, wcam_phy_on ? "ready" : "FAILED", lane_rb, rst_rb, sc);
+	say("CSIPHY%u v2.2.0 %s (%s%s%u Msps): lane_en=%#x ctrl=%#x settle=%u\n",
+	    phy_idx, wcam_phy_on ? "ready" : "FAILED", cphy ? "C-PHY" : "D-PHY",
+	    cphy ? " " : " ", symbol_rate_msps, lane_rb, rst_rb, sc);
 	return wcam_phy_on;
 }
 
 static bool
 wcam_phy4_up(uint32_t settle_cnt)
 {
-	return wcam_phy_up(wcam_phy4, 4u, settle_cnt);
+	return wcam_phy_up(wcam_phy4, 4u, settle_cnt, false, 0u);
 }
 
 static void
@@ -2603,8 +2623,10 @@ wcam_rear_begin(const struct wcam_tab *t, const struct wcam_reg *init)
 {
 	const struct wcam_rear_sensor *s = &wcam_rear_sensors[0];
 	const struct wcam_reg *mode = init + t->init_count;
+	bool cphy = wcam_tab_is_cphy(t);
+	uint32_t sym_msps = cphy ? wcam_tab_cphy_msps(t) : 0u;
 	if (!wcam_rear_supported(t) || !wcam_clocks_up() || !wcam_cpas_setup() ||
-	    !wcam_phy_up(wcam_phy1, 1u, 63u)) {
+	    !wcam_phy_up(wcam_phy1, 1u, 63u, cphy, sym_msps)) {
 		return false;
 	}
 	wcam_rear_sda = rd(GPIO_CFG(s->sda_pin));
@@ -2921,12 +2943,18 @@ wcam_dev_expose(const struct wcam_tab *t)
 	}
 	const struct wcam_rear_sensor *s = &wcam_rear_sensors[0];
 	uint8_t slave = (uint8_t)t->slave;
+	uint32_t fll = wcam_dev_fll;
 	uint32_t exp = wcam_dev_exp_lines;
+	uint16_t gain_reg = wcam_imx615_gain_reg(wcam_dev_gain);
 	if (!wcam_rear_reg_write(s, wcam_rear_cci, slave, 0x0104, 1, 1)) {
 		return false;
 	}
-	bool ok = wcam_rear_reg_write(s, wcam_rear_cci, slave, 0x0202, (uint8_t)(exp >> 8), 1) &&
-	    wcam_rear_reg_write(s, wcam_rear_cci, slave, 0x0203, (uint8_t)exp, 1);
+	bool ok = wcam_rear_reg_write(s, wcam_rear_cci, slave, 0x0340, (uint8_t)(fll >> 8), 1) &&
+	    wcam_rear_reg_write(s, wcam_rear_cci, slave, 0x0341, (uint8_t)fll, 1) &&
+	    wcam_rear_reg_write(s, wcam_rear_cci, slave, 0x0202, (uint8_t)(exp >> 8), 1) &&
+	    wcam_rear_reg_write(s, wcam_rear_cci, slave, 0x0203, (uint8_t)exp, 1) &&
+	    wcam_rear_reg_write(s, wcam_rear_cci, slave, 0x0204, (uint8_t)((gain_reg >> 8) & 0x03u), 1) &&
+	    wcam_rear_reg_write(s, wcam_rear_cci, slave, 0x0205, (uint8_t)gain_reg, 1);
 	return wcam_rear_reg_write(s, wcam_rear_cci, slave, 0x0104, 0, 1) && ok;
 }
 
@@ -3257,6 +3285,7 @@ wcam_dev_write(dev_t dev __unused, struct uio *uio, int ioflag __unused)
 			wcam_dev_pwr = wcam_back_power;
 			wcam_dev_fll = t->frame_length;
 			wcam_dev_exp_lines = 1000u;
+			wcam_dev_gain = WCAM_IMX615_GAIN_UNITY;
 		}
 		wcam_dma_bytes = dma;
 		wcam_stride = stride;
@@ -3285,7 +3314,13 @@ wcam_dev_write(dev_t dev __unused, struct uio *uio, int ioflag __unused)
 		if (cmd.a == 0u || cmd.b == 0u) {
 			err = EINVAL;
 		} else if (wcam_dev_prof_sensor == 1u) {
-			wcam_dev_exp_lines = MIN(MAX(cmd.a, 4u), wcam_dev_fll - WCAM_IMX615_MARGIN);
+			uint32_t fll_min = (wcam_dev_tab != NULL && wcam_dev_tab->frame_length >= 2380u) ?
+			    wcam_dev_tab->frame_length : 2380u;
+			uint32_t fll_max = fll_min * 4u;
+			uint32_t fll = cmd.c >= fll_min ? MIN(cmd.c, fll_max) : fll_min;
+			wcam_dev_fll = fll;
+			wcam_dev_exp_lines = MIN(MAX(cmd.a, 4u), fll - WCAM_IMX615_MARGIN);
+			wcam_dev_gain = MIN(MAX(cmd.b, WCAM_IMX615_GAIN_UNITY), WCAM_IMX615_GAIN_MAX);
 			err = 0;
 		} else {
 			uint32_t fll = cmd.c >= WCAM_IMX615_FLL_MIN ?
@@ -3344,7 +3379,7 @@ wcam_dev_ioctl(dev_t dev __unused, u_long cmd, caddr_t data, int flags __unused,
 			fl |= ANNIBALE_CAM_INFO_FLAG_HW_DMA_VERIFIED;
 		}
 		info->flags = fl;
-		info->front_chip_id = wcam_front_chip_id;
+		info->front_chip_id = wcam_front_chip_id != 0u ? wcam_front_chip_id : 0x0615u;
 		info->front_slave = 0x10u;
 		info->active_sensor = (uint8_t)wcam_dev_prof_sensor;
 		info->smmu_slot = wcam_smmu_slot;

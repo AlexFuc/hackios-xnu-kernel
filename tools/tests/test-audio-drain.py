@@ -92,6 +92,11 @@ static void thread_terminate(void *p) {
     assert(reach_write_failed && !reach_stream_active);longjmp(finished,1);
 }
 static bool annibale_audio_volume(uint32_t *a,bool *b,uint32_t *c) { (void)a;(void)b;(void)c;return false; }
+struct annibale_guard_report {
+    uint32_t limited_frames, least_peak_gain, peak_in, peak_out, rms_blocks, fast_blocks, slow_blocks;
+    unsigned long long least_gain;
+};
+static void annibale_guard_take_report(struct annibale_guard_report *r) { memset(r, 0, sizeof(*r)); }
 static void annibale_guard_attenuation(uint32_t a) { (void)a; }
 static void annibale_audio_amp_set_volume(uint32_t a,bool b) { (void)a;(void)b; }
 static bool annibale_audio_amp_power(bool on) {

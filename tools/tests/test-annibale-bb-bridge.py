@@ -44,7 +44,7 @@ static uint32_t ctl_request(uint8_t *f, uint32_t txn, uint32_t id, const uint8_t
     uint32_t n = BBQ_HDR + BBQ_CTL_HDR + tlen;
     f[0] = 1; bbq_wr16(f + 1, n - 1); f[3] = 0; f[4] = 0; f[5] = 0;
     f[6] = 0; f[7] = (uint8_t)txn; bbq_wr16(f + 8, id); bbq_wr16(f + 10, tlen);
-    memcpy(f + 12, tlvs, tlen);
+    if (tlen) memcpy(f + 12, tlvs, tlen);
     return n;
 }
 static uint32_t get_client(uint8_t *f, uint32_t txn, uint8_t service) {
@@ -55,7 +55,7 @@ static uint32_t qmi_request(uint8_t *f, uint8_t service, uint8_t cid, uint32_t t
     uint32_t n = BBQ_HDR + BBQ_SDU_HDR + tlen;
     f[0] = 1; bbq_wr16(f + 1, n - 1); f[3] = 0; f[4] = service; f[5] = cid;
     f[6] = 0; bbq_wr16(f + 7, txn); bbq_wr16(f + 9, msg); bbq_wr16(f + 11, tlen);
-    memcpy(f + 13, tlvs, tlen);
+    if (tlen) memcpy(f + 13, tlvs, tlen);
     return n;
 }
 /* the result TLV of a CTL response in out[] */

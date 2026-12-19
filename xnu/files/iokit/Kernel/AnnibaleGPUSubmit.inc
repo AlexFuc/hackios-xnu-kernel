@@ -124,7 +124,7 @@ AnnibaleGPUUserClient::submit(struct msm_gem_submit * request, struct gpu_io_sta
 	 * depth wait, the validation, the cache maintenance, the backend's own submit, the "tl: Q"
 	 * line's making, the per-buffer fence bookkeeping, reap(), and the statistics. The tail of
 	 * a submit -- everything after "tl: Q" -- reached 16 ms in batch 8 (tlL-strict-comparison
-	 * 搂7) without any line saying which part of it that was; these say it.
+	 * §7) without any line saying which part of it that was; these say it.
 	 */
 	uint64_t seg_room, seg_val, seg_flush, seg_sub, seg_qlog, seg_book, seg_reap, seg_end;
 	struct gpu_garbage garbage = {};
@@ -245,10 +245,20 @@ AnnibaleGPUUserClient::submit(struct msm_gem_submit * request, struct gpu_io_sta
 			if (xprocSyncMode == 0) {
 				break;
 			}
-			if (!waited || !ok) {
+			if (gGPUReported || !annibale_gpu_ready()) {
 				ioUnlock(io, acq);
-				ret = waited ? kIOReturnTimeout : kIOReturnNotReady;
+				ret = kIOReturnNotReady;
 				goto out;
+			}
+			if (waited && !ok) {
+				ioUnlock(io, acq);
+				ret = kIOReturnTimeout;
+				goto out;
+			}
+			if (!waited) {
+				/* Producer kept advancing drawn across 4 completed waits; proceed
+				 * rather than spuriously aborting the consumer submission. */
+				break;
 			}
 		}
 	}

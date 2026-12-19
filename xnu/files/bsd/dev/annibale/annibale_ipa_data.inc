@@ -1,6 +1,5 @@
 #ifndef _ANNIBALE_IPA_DATA_INC_
 #define _ANNIBALE_IPA_DATA_INC_
-
 #include "annibale_apps_smmu_private.h"
 
 /*
@@ -26,7 +25,6 @@
 #define IPA_TX_BUF_COUNT        16u
 #define IPA_TX_BUF_CAP          (IPA_FRAME_MAX + QMAP_HDR_LEN + 4u)
 #define IPA_TX_BUF_STRIDE       0x840u
-
 /* Temporary APPS_CMD_PROD ring and table-image scratch inside the unused 0xd200..0xffff gap. */
 #define IPA_GSI_CMD_RING_OFF    0xd400u
 #define IPA_GSI_CMD_RING_LEN    0x0100u
@@ -34,7 +32,6 @@
 #define IPA_GSI_CMD_PYLD_CAP    0x0100u
 #define IPA_GSI_CMD_IMG_OFF     0xd600u
 #define IPA_GSI_CMD_IMG_CAP     0x2800u
-
 #define IPA_SMEM_PHYS_PRIMARY   0x81d00000ULL
 #define IPA_SMEM_SIZE           0x00200000ULL
 #define IPA_TCSR_MUTEX3_PHYS    0x01f43000ULL
@@ -69,7 +66,6 @@ static unsigned ipa_smmu_last_slot, ipa_smmu_last_bank, ipa_smmu_uc_slot, ipa_sm
 static vm_offset_t ipa_reg_vbase, ipa_gsi_ring_va, ipa_smem_vbase, ipa_tcsr_mutex3_vbase;
 static struct annibale_qrtr_port *ipa_diag_port;
 static uint64_t ipa_gsi_ring_pa;
-
 /* WAN receive framing state and the GSI receive/transmit rings (storage lives in the contiguous region). */
 static struct ipa_wan_rx ipa_wan_rx;
 static uint8_t ipa_wan_rx_frame[IPA_FRAME_MAX];
@@ -79,7 +75,6 @@ static bool ipa_rx_buf_busy[IPA_RX_BUF_COUNT];
 static struct ipa_tx_ring ipa_tx_ring;
 static uint16_t ipa_tx_slot_buf[IPA_GSI_XFER_RING_LEN / IPA_TX_ELEM];
 static bool ipa_tx_buf_busy[IPA_TX_BUF_COUNT];
-
 /* Loader return can run after the other CPUs stop, including during power-up or a panic. */
 static bool ipa_power_started;
 static bool ipa_gsi_dma_active;
@@ -131,7 +126,6 @@ ipa_data_power_acquire(void)
  * skip camera-retained banks. Preflight runs a read-only probe under the same lock before power.
  */
 static const struct ipa_smmu_ops *ipa_smmu_ops;
-
 static void
 annibale_ipa_smmu_set_ops(const struct ipa_smmu_ops *ops)
 {
@@ -142,7 +136,6 @@ static int
 ipa_data_smmu_map(void)
 {
 	struct ipa_smmu_map m, m_uc;
-
 	if (ipa_smmu_ops == NULL) {
 		return EIO;
 	}
@@ -166,7 +159,6 @@ ipa_data_smmu_map(void)
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 static vm_offset_t ipa_smmu_vbase;
-
 static uint32_t
 ipa_smmu_rd(uint32_t off)
 {
@@ -270,7 +262,6 @@ ipa_data_ep_validate(void)
 {
 	uint32_t configured = 0, enabled = 0;
 	const uint32_t wan = (1u << IPA_EP_WAN_TX) | (1u << IPA_EP_WAN_RX);
-
 	if (ipa_ep_ops == NULL || ipa_ep_ops->wr == NULL) {
 		return ENOTSUP;
 	}
@@ -317,7 +308,6 @@ ipa_data_pas_load(void)
 	uint32_t initialized = 0;
 	uint64_t res1 = 0;
 	bool terminal = false;
-
 	if (ipa_pas15_authed) {
 		return 0;
 	}
@@ -342,7 +332,6 @@ static int
 ipa_data_mmio_verify(void)
 {
 	uint32_t gsi_ver = 0;
-
 	printf("annibale-ipa: step MMIO starting (ipa=%#llx gsi=%#llx)\n",
 	    (unsigned long long)IPA_REG_PHYS, (unsigned long long)IPA_GSI_PHYS);
 	if (ipa_reg_vbase == 0) {
@@ -369,7 +358,6 @@ ipa_data_mmio_verify(void)
 	printf("annibale-ipa: IPA_VERSION=%#x SRAM sz=%#x restr=%#x (need >=%#x)\n",
 	    ipa_sram_cfg.ipa_version, ipa_sram_cfg.smem_sz, ipa_sram_cfg.smem_restr_bytes,
 	    mp->end_ofst);
-
 	rc = annibale_gsi_ee0_preflight(&gsi_ver);
 	if (rc != 0) {
 		printf("annibale-ipa: GSI EE0 preflight failed rc=%d status=%#x hw2=%#x hw4=%#x intset=%#x\n",
@@ -388,12 +376,10 @@ static uint8_t ipa_wan_dl_hdr_len = 4u;
 static bool ipa_wan_ul_deaggr = false;
 static uint8_t ipa_wan_dl_agg_kb = 0u;
 static uint8_t ipa_wan_dl_agg_pkts = 0u;
-
 static void
 annibale_ipa_ep_register_default(void)
 {
 	struct ipa_ep_cfg cfgs[2];
-
 	if (ipa_ep_ops != NULL && ipa_ep_ops != &ipa_device_ep_ops) {
 		return;
 	}
@@ -431,10 +417,8 @@ annibale_ipa_data_ready(void)
 {
 	return __atomic_load_n(&ipa_data_is_ready, __ATOMIC_ACQUIRE);
 }
-
 /* WAN receive framing: a completed RX buffer is fed to the IPA 5.5 status + QMAP parser. */
 static uint64_t ipa_tx_cmpl_cnt, ipa_rx_evt_cnt, ipa_rx_err_cnt;
-
 static int
 ipa_data_rx_feed(const uint8_t *data, size_t len)
 {
@@ -445,7 +429,6 @@ ipa_data_rx_feed(const uint8_t *data, size_t len)
 	}
 	return rc;
 }
-
 /* GSI transmit callback: copy the borrowed QMAP frame into transport DMA storage and post it. */
 static int
 ipa_gsi_tx_submit(const uint8_t *frame, size_t len)
@@ -456,7 +439,6 @@ ipa_gsi_tx_submit(const uint8_t *frame, size_t len)
 	lck_mtx_unlock(&ipa_lock);
 	return rc;
 }
-
 /* Shared event-ring dispatch: a TX completion recycles its transport buffer. */
 static void
 ipa_data_tx_complete(void *ctx, uint64_t xfer_ptr)
@@ -482,7 +464,6 @@ ipa_data_gsi_teardown(bool free_ring_if_stopped)
 {
 	__atomic_store_n(&ipa_data_is_ready, false, __ATOMIC_RELEASE);
 	annibale_ipa_set_tx_handler(NULL, 0);
-
 	unsigned left = ipa_tx_ring.xfer_va != NULL ? ipa_tx_stop(&ipa_tx_ring) : 0u;
 	if (ipa_rx_ring.evt_va != NULL && ipa_gsi_vbase != 0) {
 		for (unsigned i = 0; i < 2000u && left != 0; i++) {
@@ -502,7 +483,6 @@ ipa_data_gsi_teardown(bool free_ring_if_stopped)
 	if (ipa_wan_rx_finish(&ipa_wan_rx) != 0) {
 		printf("annibale-ipa: rx stop discarded a retained fragment\n");
 	}
-
 	bool stopped = left == 0;
 	if (ipa_gsi_vbase != 0) {
 		int rc_tx = annibale_gsi_channel_teardown(IPA_GSI_WAN_TX_CH);
@@ -527,7 +507,6 @@ ipa_data_gsi_teardown(bool free_ring_if_stopped)
 		ipa_ep_hold(&ipa_device_ep_ops, IPA_EP_WAN_RX);
 		ipa_ep_hold(&ipa_device_ep_ops, IPA_EP_CMD_TX);
 	}
-
 	if (!stopped) {
 		return;
 	}
@@ -554,12 +533,10 @@ static LCK_MTX_DECLARE(ipa_dpm_lock, &ipa_lck_grp);
 static struct ipa_dpm_client ipa_dpm_client;
 static struct annibale_qrtr_port *ipa_dpm_qrtr_port;
 static uint64_t ipa_dpm_deadline;
-
 static LCK_MTX_DECLARE(ipa_qmi_lock, &ipa_lck_grp);
 static struct ipa_qmi_state ipa_qmi_ctx;
 static struct annibale_qrtr_port *ipa_qmi_srv_port, *ipa_qmi_clnt_port;
 static uint64_t ipa_qmi_deadline;
-
 static void
 ipa_dpm_qrtr_server(void *context, bool arrived, uint32_t service, uint32_t svc_version,
     uint32_t instance, uint32_t node, uint32_t port)

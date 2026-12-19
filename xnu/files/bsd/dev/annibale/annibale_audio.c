@@ -344,6 +344,10 @@ audio_recording_init(void)
 	uint64_t size;
 
 	if (!PE_parse_boot_argn("rec_sound", &seconds, sizeof(seconds)) || seconds == 0) {
+		if ((PE_parse_boot_argn("rec_sound_fed", &fed, sizeof(fed)) && fed != 0) ||
+		    (PE_parse_boot_argn("rec_sound_mic", &fed, sizeof(fed)) && fed != 0)) {
+			printf("annibale-audio: rec_sound_fed/rec_sound_mic ignored without rec_sound=<sec>\n");
+		}
 		return;
 	}
 	if (seconds > REC_MAX_SECONDS) {

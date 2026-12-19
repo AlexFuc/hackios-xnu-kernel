@@ -57,7 +57,6 @@ extern const uint8_t *annibale_image_file(const char *dir, const char *name, uin
 #define IPA_GSI_MEM_PHYS        0x9b090000ULL
 #define IPA_GSI_MEM_SIZE        0x0000a000ULL
 #define IPA_PAS_ID              15u
-
 #define IPA_DEFAULT_MTU         1500u
 #define IPA_FRAME_MAX           2048u
 #define QMAP_HDR_LEN            4u
@@ -75,12 +74,10 @@ struct qmap_hdr {
 
 static LCK_GRP_DECLARE(ipa_lck_grp, "annibale-ipa");
 static LCK_MTX_DECLARE(ipa_lock, &ipa_lck_grp);
-
 static ifnet_t ipa_ifp;
 static bool ipa_inited;
 static bool ipa_link_up;
 static uint8_t ipa_mux_id = QMAP_DEFAULT_MUX_ID;
-
 static struct {
 	uint64_t tx_pkts, tx_bytes, rx_pkts, rx_bytes, tx_drops, rx_drops;
 	uint32_t ipv4_addr, ipv4_gw, ipv4_mask, ipv4_dns1, ipv4_dns2, mtu;
@@ -102,11 +99,9 @@ struct ipa_pdp_ctx {
  * annibale_bb_pdp_is_blocked(), declared at the inject path below.
  */
 static struct ipa_pdp_ctx ipa_pdp[IPA_PDP_COUNT];
-
 static int (*ipa_modem_tx_fn)(const uint8_t *qmap_frame, size_t len);
 static unsigned ipa_tx_inflight;
 static bool ipa_tx_changing;
-
 static bool
 ipa_link_ready(void)
 {
@@ -117,7 +112,6 @@ static struct ipa_pdp_ctx *
 ipa_pdp_from_ifp(ifnet_t ifp)
 {
 	unsigned i;
-
 	if (ifp == NULL) {
 		return NULL;
 	}
@@ -133,7 +127,6 @@ static struct ipa_pdp_ctx *
 ipa_pdp_from_mux(uint8_t mux_id)
 {
 	unsigned i;
-
 	for (i = 0; i < IPA_PDP_COUNT; i++) {
 		if (ipa_pdp[i].ifp != NULL && ipa_pdp[i].mux_id == mux_id) {
 			return &ipa_pdp[i];
@@ -161,7 +154,6 @@ SYSCTL_STRING(_kern_annibale, OID_AUTO, cellular_gw, CTLFLAG_RD | CTLFLAG_LOCKED
     sysctl_cellular_gw, sizeof(sysctl_cellular_gw), "Cellular pdp_ip0 IPv4 gateway");
 SYSCTL_STRING(_kern_annibale, OID_AUTO, cellular_dns, CTLFLAG_RD | CTLFLAG_LOCKED,
     sysctl_cellular_dns, sizeof(sysctl_cellular_dns), "Cellular pdp_ip0 IPv4 DNS servers");
-
 /* Defined in annibale_ipa_data.inc, included after the PAS staging at the end of this file. */
 void annibale_ipa_modem_step(void);
 void annibale_ipa_modem_stop(void);
@@ -183,7 +175,6 @@ ipa_link_event(ifnet_t ifp, uint32_t code)
 	_Alignas(struct kern_event_msg) char msg[sizeof(struct kern_event_msg) + sizeof(struct net_event_data)] = { 0 };
 	struct kern_event_msg *hdr = (struct kern_event_msg *)msg;
 	struct net_event_data *ev = (struct net_event_data *)(hdr + 1);
-
 	if (ifp == NULL) {
 		return;
 	}
@@ -197,7 +188,6 @@ ipa_link_event(ifnet_t ifp, uint32_t code)
 	strlcpy(ev->if_name, ifnet_name(ifp), IFNAMSIZ);
 	ifnet_event(ifp, hdr);
 }
-
 /* Inject an Ethernet-framed packet into the given PDP's BSD receive path. */
 extern bool annibale_bb_pdp_is_blocked(uint32_t pdp_idx);
 extern void annibale_bb_notify_ipv6_dad(uint8_t mux_id, const uint8_t ipv6[16], uint8_t prefix_len) __attribute__((weak));
@@ -207,7 +197,6 @@ ipa_pdp_is_blocked(const struct ipa_pdp_ctx *ctx)
 {
 	return ctx != NULL && annibale_bb_pdp_is_blocked((uint32_t)(ctx - ipa_pdp));
 }
-
 /* Native IFNET_FAMILY_CELLULAR raw-IP protocol plumbing (PF_INET / PF_INET6, 0-byte L2 header). */
 static errno_t
 ipa_demux(ifnet_t ifp, mbuf_t data, char *frame_header, protocol_family_t *protocol)
@@ -297,14 +286,12 @@ static errno_t
 ipa_attach_proto(ifnet_t ifp, protocol_family_t protocol)
 {
 	struct ifnet_attach_proto_param proto;
-
 	bzero(&proto, sizeof(proto));
 	proto.input = ipa_proto_input;
 	proto.pre_output = ipa_proto_pre_output;
 	errno_t err = ifnet_attach_protocol(ifp, protocol, &proto);
 	return err == EEXIST ? 0 : err;
 }
-
 /* Receive a raw IPv4/IPv6 packet from MPSS/IPA and deliver it to the given PDP. */
 static void
 ipa_rx_ip_to(struct ipa_pdp_ctx *ctx, const uint8_t *ip_pkt, size_t ip_len)
@@ -313,7 +300,6 @@ ipa_rx_ip_to(struct ipa_pdp_ctx *ctx, const uint8_t *ip_pkt, size_t ip_len)
 	unsigned int chunks = 1;
 	mbuf_t packet = NULL;
 	uint8_t ver;
-
 	if (ctx == NULL || ctx->ifp == NULL || ip_pkt == NULL || ip_len < 20 || ip_len > IPA_FRAME_MAX) {
 		ipa_state.rx_drops++;
 		return;
@@ -345,7 +331,6 @@ annibale_ipa_rx_ip(const uint8_t *ip_pkt, size_t ip_len)
 {
 	ipa_rx_ip_to(&ipa_pdp[0], ip_pkt, ip_len);
 }
-
 /* Decapsulate one or more aggregated QMAP frames from MPSS/IPA and pass each IP packet to its PDP by mux_id. */
 void
 annibale_ipa_rx_qmap(const uint8_t *data, size_t len)
@@ -357,7 +342,6 @@ annibale_ipa_rx_qmap(const uint8_t *data, size_t len)
 	} route[IPA_PDP_COUNT];
 	size_t off = 0;
 	unsigned i;
-
 	for (i = 0; i < IPA_PDP_COUNT; i++) {
 		route[i].mux_id = ipa_pdp[i].mux_id;
 		route[i].ctx = ipa_pdp[i].ifp != NULL ? &ipa_pdp[i] : NULL;
@@ -367,7 +351,6 @@ annibale_ipa_rx_qmap(const uint8_t *data, size_t len)
 		uint16_t pkt_len = (uint16_t)(qh->pkt_len_be >> 8 | qh->pkt_len_be << 8);
 		uint8_t pad = qh->pad_cd & 0x3f;
 		bool control = (qh->pad_cd & QMAP_CONTROL) != 0;
-
 		off += QMAP_HDR_LEN;
 		if ((qh->pad_cd & QMAP_NEXT_HEADER) != 0) {
 			/* pkt_len excludes the extension. An unsupported header has no known boundary here. */
@@ -382,7 +365,6 @@ annibale_ipa_rx_qmap(const uint8_t *data, size_t len)
 		}
 		if (!control && pkt_len > pad) {
 			struct ipa_pdp_ctx *ctx = NULL;
-
 			for (i = 0; i < IPA_PDP_COUNT; i++) {
 				if (route[i].ctx != NULL && route[i].mux_id == qh->mux_id) {
 					ctx = route[i].ctx;
@@ -398,7 +380,6 @@ annibale_ipa_rx_qmap(const uint8_t *data, size_t len)
 		off += pkt_len;
 	}
 }
-
 /* Encapsulate an outgoing raw IPv4/IPv6 packet into QMAP and transmit via MPSS/IPA. */
 static void
 ipa_send_mbuf(ifnet_t ifp, mbuf_t packet)
@@ -410,7 +391,6 @@ ipa_send_mbuf(ifnet_t ifp, mbuf_t packet)
 	int (*tx_fn)(const uint8_t *, size_t);
 	bool sent = false;
 	struct ipa_pdp_ctx *ctx = ipa_pdp_from_ifp(ifp);
-
 	if (ctx == NULL || ip_len < 20u || ip_len > IPA_FRAME_MAX || ipa_pdp_is_blocked(ctx)) {
 		ipa_state.tx_drops++;
 		ifnet_stat_increment_out(ifp, 0, 0, 1);
@@ -432,7 +412,6 @@ ipa_send_mbuf(ifnet_t ifp, mbuf_t packet)
 		return;
 	}
 	mbuf_freem(packet);
-
 	pad = (4 - (ip_len & 3)) & 3;
 	if (pad > 0) {
 		bzero(ip_ptr + ip_len, pad);
@@ -442,11 +421,9 @@ ipa_send_mbuf(ifnet_t ifp, mbuf_t packet)
 		uint8_t *qmap_pkt = buf;
 		uint16_t plen = (uint16_t)(ip_len + pad);
 		uint8_t mux = 0;
-
 		qmap_pkt[0] = (uint8_t)(pad & 0x3f);
 		qmap_pkt[2] = (uint8_t)(plen >> 8);
 		qmap_pkt[3] = (uint8_t)(plen & 0xff);
-
 		lck_mtx_lock(&ipa_lock);
 		mux = ctx->mux_id;
 		qmap_pkt[1] = mux;
@@ -491,18 +468,15 @@ static void
 ipa_start(ifnet_t ifp)
 {
 	mbuf_t packet = NULL;
-
 	while (ifnet_dequeue(ifp, &packet) == 0 && packet != NULL) {
 		ipa_send_mbuf(ifp, packet);
 	}
 }
-
 /* Caller holds ipa_lock. Complete each notification before publishing another. */
 static void
 ipa_pdp_publish(struct ipa_pdp_ctx *ctx)
 {
 	ifnet_t ifp;
-
 	if (ctx == NULL || (ifp = ctx->ifp) == NULL || ctx->publishing) {
 		return;
 	}
@@ -546,7 +520,6 @@ ipa_ioctl(ifnet_t ifp, u_long command, void *data)
 	struct ipa_pdp_ctx *ctx = ipa_pdp_from_ifp(ifp);
 	user_addr_t list;
 	errno_t error = 0;
-
 	switch (command) {
 	case SIOCSIFADDR:
 	case SIOCSIFFLAGS: {
@@ -634,7 +607,6 @@ annibale_ipa_configure_v4(uint32_t ipv4_addr, uint32_t ipv4_gw, uint32_t ipv4_ma
 	uint32_t log_mtu;
 	bool log_link_up;
 	bool update_mtu = mtu >= IF_MINMTU && mtu <= IPA_DEFAULT_MTU;
-
 	/* QRTR serializes WDS runtime updates. Set MTU and administrative UP before publishing carrier. */
 	ifnet_t ifp = ipa_ifp;
 	if (ifp != NULL) {
@@ -684,7 +656,6 @@ annibale_ipa_set_pdp_family_up(uint8_t mux_id, uint8_t ip_ver, bool up, uint32_t
 	struct ipa_pdp_ctx *ctx = ipa_pdp_from_mux(mux_id);
 	uint32_t eff_mtu = 0;
 	bool eff_up;
-
 	if (ctx == NULL || (ip_ver != 4 && ip_ver != 6)) {
 		return;
 	}
@@ -718,7 +689,6 @@ annibale_ipa_configure_pdp(uint8_t mux_id, uint32_t ipv4_addr, uint32_t ipv4_gw,
 	struct ipa_pdp_ctx *ctx;
 	bool update_mtu = mtu >= IF_MINMTU && mtu <= IPA_DEFAULT_MTU;
 	uint32_t eff_mtu = 0;
-
 	if (mux_id == ipa_pdp[0].mux_id) {
 		annibale_ipa_configure_v4(ipv4_addr, ipv4_gw, ipv4_mask, dns1, dns2, mtu);
 		return;
@@ -743,7 +713,6 @@ annibale_ipa_configure_pdp(uint8_t mux_id, uint32_t ipv4_addr, uint32_t ipv4_gw,
 	lck_mtx_unlock(&ipa_lock);
 	if (ctx->ifp != NULL) {
 		bool log_up;
-
 		if (update_mtu) {
 			(void)ifnet_set_mtu(ctx->ifp, eff_mtu);
 		}
@@ -764,7 +733,6 @@ annibale_ipa_init(void);
 
 #include "annibale_ipa_route.inc"
 /* ---- Shared SM8750 TrustZone PAS .mdt + .bNN firmware loader (for IPA & MPSS) ---------------------- */
-
 #define SCM_64                  (1ULL << 30)
 #define SCM_SIP                 (2ULL << 24)
 #define SCM_CALL(svc, cmd)      ((uint64_t)(svc) << 8 | (cmd))
@@ -789,7 +757,6 @@ annibale_tz_smc(uint64_t fn, uint64_t arginfo, uint64_t a0, uint64_t a1, uint64_
 	uint64_t x0 = fn | SCM_SIP | SCM_64;
 	uint64_t x1 = arginfo, x2 = a0, x3 = a1, x4 = a2, x5 = a3, x6 = 0;
 	unsigned ebusy_tries = 0;
-
 	for (unsigned tries = 0; tries < 2000; tries++) {
 		register uint64_t rx0 __asm__("x0") = x0;
 		register uint64_t rx1 __asm__("x1") = x1;
@@ -799,7 +766,6 @@ annibale_tz_smc(uint64_t fn, uint64_t arginfo, uint64_t a0, uint64_t a1, uint64_
 		register uint64_t rx5 __asm__("x5") = x5;
 		register uint64_t rx6 __asm__("x6") = x6;
 		register uint64_t rx7 __asm__("x7") = 0;
-
 		__asm__ volatile("smc #0"
 		    : "+r"(rx0), "+r"(rx1), "+r"(rx2), "+r"(rx3), "+r"(rx4), "+r"(rx5), "+r"(rx6), "+r"(rx7)
 		    :
@@ -887,7 +853,6 @@ annibale_read_fw_override(const char *name, uint64_t *size_out, bool *needs_free
 	static const char *const fw_dirs[] = { "/fw", "/annibale/fw", "/System/Volumes/iOS/fw" };
 	const uint8_t *img_data;
 	vfs_context_t ctx;
-
 	*size_out = 0;
 	*needs_free_out = false;
 	img_data = annibale_image_file("fw", name, size_out, NULL);
@@ -902,7 +867,6 @@ annibale_read_fw_override(const char *name, uint64_t *size_out, bool *needs_free
 			struct vnode_attr va;
 			uint8_t *buf;
 			int resid = 0, err;
-
 			snprintf(path, sizeof(path), "%s/%s", fw_dirs[d], name);
 			if (vnode_lookup(path, 0, &vp, ctx) != 0) {
 				continue;
@@ -938,7 +902,6 @@ annibale_read_fw_file(const char *name, uint64_t *size_out, uint64_t *alloc_sz_o
 	bool needs_free;
 	uint8_t *buf = annibale_read_fw_override(name, size_out, &needs_free);
 	uint64_t capacity = 0;
-
 	*alloc_sz_out = needs_free ? *size_out : 0;
 	if (buf != NULL) {
 		return buf;

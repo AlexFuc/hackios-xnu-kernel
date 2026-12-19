@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import os
 import pathlib
 import struct
 import subprocess
@@ -21,46 +22,68 @@ RESIDENT_LIMIT = 0x5000000
 RESIDENT_SAFE_MAX = 0x4FC0000
 CMDLINE_MAX_LEN = 849
 
-DEFAULT_MKPAYLOAD = pathlib.Path(r"D:\IOS-OnePlus12\p1-loader\waffle\xnuloader\mkpayload.py")
-DEFAULT_OUTDIR = pathlib.Path(r"D:\IOS-OnePlus12\stageB\payload")
+WORKSPACE_ROOT = pathlib.Path(__file__).resolve().parents[4]
+DEFAULT_MKPAYLOAD = WORKSPACE_ROOT / "p1-loader" / "waffle" / "xnuloader" / "mkpayload.py"
+DEFAULT_OUTDIR = WORKSPACE_ROOT / "stageB" / "payload"
+DEFAULT_BT_ADDR = os.environ.get("WAFFLE_BT_ADDR", "")
 
 COMMON_ARGS = (
     "cpus=8 bootcpu=7 cpufreq=1 boot_defaults=0 fb_dcs=4 root_apfs=ufs_darwin "
     "launchd_unsecure_cache=1 ufs=2 ufs_native=1 dl_max=1 buttons=1 touchscreen=1 "
     "trikey=3 qbg=2 grip=1 fb_flip=2 fb_hz=120 fb_ca_hz=120 fb_vrr=2 adreno8=23 "
     "adreno8_keep=1 adreno8_secure_preflight=4 fbwidth=1206 fbheight=2622 fbpitch=460 "
-    "fb_threads=2 fb_idle_probe=3 metal=1 gpu_cached=1 gpu_coherent=1 adreno8_speed=12 adreno8_uv=1 "
-    "island_w=840 island_h=260 island_top=91 waffle_audio=1 waffle_sensors=1 "
+    "fb_threads=2 fb_idle_probe=3 metal=1 gpu_cached=1 gpu_coherent=1 adreno8_speed=12 "
+    "adreno8_uv=1 island_w=840 island_h=260 island_top=91 waffle_audio=1 waffle_sensors=1 "
     "surf_rowalign=512 waffle_battmgr=1"
 )
 
-WIFI_ARGS = (
+WIFI_ARGS_BASE = (
     "pcie=10 pcie_power=1 pcie_sleep_clock=board pcie_smps_hpm=1 pcie_bt_en=1 "
-    "pcie_aop_pdc=1 pcie_board=bdwlan.b0c wifi_mlo=1 wifi_station=1 "
-    "bt=4 bt_addr=BC:E8:FA:90:5D:A6"
+    "pcie_aop_pdc=1 pcie_board=bdwlan.b0c wifi_mlo=1 wifi_station=1 bt=4"
 )
 
-PROFILES: dict[str, str] = {
+PROFILE_SPECS: dict[str, str] = {
     "verify": (
-        f"{COMMON_ARGS} {WIFI_ARGS} waffle_mic=3 waffle_mic_secs=3 waffle_cam=5 "
-        "waffle_cam_frames=2 waffle_cam_rear=1 waffle_iris=1 waffle_periph=1 "
+        "waffle_mic=3 waffle_cam=5 waffle_cam_rear=1 waffle_iris=1 waffle_periph=1 "
         "waffle_modem=1 waffle_ipa=1 autounlock=1 loader_return_after=72"
     ),
     "full": (
-        f"{COMMON_ARGS} {WIFI_ARGS} waffle_mic=4 cam=5 waffle_cam=2 waffle_cam_dev=1 "
-        "waffle_iris=2 waffle_periph=1 waffle_modem=2 waffle_ipa=2 waffle_bb=1 "
+        "waffle_mic=4 cam=5 waffle_cam=2 waffle_cam_dev=1 waffle_iris=2 "
+        "waffle_periph=1 waffle_modem=2 waffle_ipa=2 waffle_bb=1 "
         "autounlock=1 loader_return_after=76"
     ),
     "live": (
-        f"{COMMON_ARGS} {WIFI_ARGS} waffle_mic=4 cam=5 waffle_cam=2 waffle_cam_dev=1 "
-        "waffle_iris=2 waffle_periph=1 waffle_modem=2 waffle_ipa=2 waffle_bb=1 "
+        "waffle_mic=4 cam=5 waffle_cam=2 waffle_cam_dev=1 waffle_iris=2 "
+        "waffle_periph=1 waffle_modem=2 waffle_ipa=2 waffle_bb=1 "
         "autounlock=1 loader_return_after=3600"
     ),
     "live_nomodem": (
-        f"{COMMON_ARGS} {WIFI_ARGS} waffle_mic=4 cam=5 waffle_cam=2 waffle_cam_dev=1 "
-        "waffle_iris=2 waffle_periph=1 autounlock=1 loader_return_after=3600"
+        "waffle_mic=4 cam=5 waffle_cam=2 waffle_cam_dev=1 waffle_iris=2 "
+        "waffle_periph=1 autounlock=1 loader_return_after=3600"
     ),
 }
+
+
+def build_cmdline(
+    profile: str,
+    *,
+    bt_addr: str = DEFAULT_BT_ADDR,
+    ifpc: bool = False,
+    wifi_idle_poll_ms: int | None = None,
+    extra_args: list[str] | None = None,
+) -> str:
+    """Assemble the boot cmdline for a profile while keeping verify within CMDLINE_MAX_LEN."""
+    parts = [COMMON_ARGS, WIFI_ARGS_BASE]
+    if bt_addr and profile != "verify":
+        parts.append(f"bt_addr={bt_addr}")
+    if ifpc:
+        parts.append("adreno8_ifpc=1")
+    if wifi_idle_poll_ms is not None:
+        parts.append(f"wifi_idle_poll_ms={wifi_idle_poll_ms}")
+    parts.append(PROFILE_SPECS[profile])
+    if extra_args:
+        parts.extend(a.strip() for a in extra_args if a.strip())
+    return " ".join(parts)
 
 
 def sha256_file(path: pathlib.Path) -> str:
@@ -149,6 +172,28 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help=f"Path to xnuloader mkpayload.py (default: {DEFAULT_MKPAYLOAD})",
     )
     parser.add_argument(
+        "--bt-addr",
+        default=DEFAULT_BT_ADDR,
+        help="Bluetooth MAC address for non-verify profiles (env: WAFFLE_BT_ADDR; pass '' to omit)",
+    )
+    parser.add_argument(
+        "--ifpc",
+        action="store_true",
+        help="Append adreno8_ifpc=1 for GPU idle power collapse",
+    )
+    parser.add_argument(
+        "--wifi-idle-poll-ms",
+        type=int,
+        default=None,
+        help="Append wifi_idle_poll_ms=<ms> (e.g. 10) to reduce idle Wi-Fi wakeups",
+    )
+    parser.add_argument(
+        "--extra-arg",
+        action="append",
+        default=[],
+        help="Extra boot-arg token to append (repeatable)",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Validate inputs, Mach-O headroom, cmdline limits, and SHA-256 without writing payload binaries",
@@ -174,12 +219,18 @@ def main(argv: list[str] | None = None) -> int:
     fsha = sha256_file(args.flashboot)
     print(f"sha256: kernel={ksha[:16]} root={rsha[:16]} flashboot={fsha[:16]}")
 
-    selected = list(PROFILES.keys()) if args.profile == "all" else [args.profile]
+    selected = list(PROFILE_SPECS.keys()) if args.profile == "all" else [args.profile]
     if not args.dry_run:
         args.outdir.mkdir(parents=True, exist_ok=True)
 
     for profile in selected:
-        cmd = PROFILES[profile]
+        cmd = build_cmdline(
+            profile,
+            bt_addr=args.bt_addr,
+            ifpc=args.ifpc,
+            wifi_idle_poll_ms=args.wifi_idle_poll_ms,
+            extra_args=args.extra_arg,
+        )
         validate_cmdline(profile, cmd)
         out_path = args.outdir / f"{args.prefix}_{profile}.bin"
         invoke = [

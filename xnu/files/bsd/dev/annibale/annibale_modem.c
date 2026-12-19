@@ -45,7 +45,6 @@ extern int annibale_ufs_part_read(const char *part_name, uint64_t offset, void *
 extern bool annibale_ufs_fat16_path_read(const char *path, uint64_t *size_out, volatile void *dst_buf, uint64_t dst_cap);
 extern kern_return_t thread_terminate(thread_t thread);
 extern lck_mtx_t annibale_smem_alloc_lock;
-
 /* Multi-node QRTR registration (bsd/dev/annibale_qrtr.c) and QMI codecs (bsd/dev/annibale_qmi.c) */
 extern void annibale_qrtr_attach_node(uint32_t peer_node, int (*send)(const void *data, uint32_t length));
 extern int annibale_qrtr_publish(struct annibale_qrtr_port *port, uint32_t service, uint32_t version, uint32_t instance);
@@ -61,7 +60,6 @@ extern bool annibale_qmi_nas_parse_signal(const uint8_t *tlvs, size_t tlvs_len, 
     uint8_t *bars_out);
 extern bool annibale_qmi_wds_parse_runtime(const uint8_t *tlvs, size_t tlvs_len, uint32_t *ipv4_out,
     uint32_t *gw_out, uint32_t *mask_out, uint32_t *dns1_out, uint32_t *dns2_out, uint32_t *mtu_out);
-
 /* IPA interface & PAS MDT loader callbacks (bsd/dev/annibale_ipa.c) */
 extern void annibale_ipa_configure_v4(uint32_t ipv4_addr, uint32_t ipv4_gw, uint32_t ipv4_mask,
     uint32_t dns1, uint32_t dns2, uint32_t mtu);
@@ -78,16 +76,13 @@ extern int64_t annibale_tz_pas_is_supported(uint32_t pas_id, uint64_t *res1_out)
 extern int64_t annibale_tz_assign_mem(uint64_t region_pa, uint64_t region_sz,
     uint32_t peer_vmid, bool shared, uint64_t *res1_out);
 extern bool annibale_aoss_send_msg(const char *msg);
-
 /* ---- SM8750 MPSS hardware addresses & constants (from annibale.dtb & SM8750 map) ------------------ */
-
 #define SM8750_SMEM_PHYS                0x81d00000ULL
 #define SM8750_SMEM_ALT_PHYS            0x86000000ULL
 #define SM8750_SMEM_SIZE                0x00200000ULL
 #define SM8750_TCSR_SPINLOCK_PHYS       0x01f43000ULL
 #define SM8750_IPCC_MPROC_PHYS          0x00406000ULL
 #define SM8750_IPCC_MPROC_SIZE          0x00001000ULL
-
 #define MPSS_DSM1_MEM_PHYS              0x84a00000ULL
 #define MPSS_DSM1_MEM_SIZE              0x04900000ULL
 #define MPSS_DSM2_MEM_PHYS              0x89300000ULL
@@ -101,7 +96,6 @@ extern bool annibale_aoss_send_msg(const char *msg);
 #define MPSS_FW_MEM_PHYS                0x8ba00000ULL
 #define MPSS_FW_MEM_SIZE                0x0f600000ULL
 #define MPSS_FW_PAS_ID                  4u
-
 #define SMEM_HOST_APPS                  0u
 #define SMEM_HOST_MPSS                  1u
 #define SMEM_HOST_GLOBAL                0xfffeu
@@ -119,12 +113,10 @@ extern bool annibale_aoss_send_msg(const char *msg);
 #define SMP2P_MPSS_FATAL                (1u << 0)
 #define SMP2P_MPSS_READY                (1u << 1)
 #define SMP2P_MPSS_HANDOVER             (1u << 2)
-
 #define IPCC_REG_SEND                   0x0c
 #define IPCC_CLIENT_MPSS                2u
 #define IPCC_SIG_GLINK                  0u
 #define IPCC_SIG_SMP2P                  2u
-
 #define GLINK_CMD_VERSION               0u
 #define GLINK_CMD_VERSION_ACK           1u
 #define GLINK_CMD_OPEN                  2u
@@ -145,9 +137,7 @@ extern bool annibale_aoss_send_msg(const char *msg);
 #define GLINK_OUR_CID                   1u
 #define MPSS_GLINK_MAX_INTENTS          64u
 #define MPSS_GLINK_REASM_MAX            8192u
-
 #define QRTR_NODE_MPSS                  0u
-
 #define QMI_SVC_WDS                     0x01u
 #define QMI_SVC_DMS                     0x02u
 #define QMI_SVC_NAS                     0x03u
@@ -155,14 +145,12 @@ extern bool annibale_aoss_send_msg(const char *msg);
 #define QMI_SVC_VOICE                   0x09u
 #define QMI_SVC_UIM                     0x0bu
 #define QMI_SVC_LOC                     0x10u
-
 #define QMI_LOC_GET_SUPPORTED_MSGS      0x001eu
 #define QMI_LOC_GET_SUPPORTED_FIELDS    0x001fu
 #define QMI_LOC_INFORM_CLIENT_REV       0x0020u
 #define QMI_LOC_REG_EVENTS              0x0021u
 #define QMI_LOC_START                   0x0022u
 #define QMI_LOC_STOP                    0x0023u
-
 #define QMI_WDS_START_NET_IF            0x0020u
 #define QMI_WDS_STOP_NET_IF             0x0021u
 #define QMI_WDS_GET_RUNTIME_SETTINGS    0x002du
@@ -185,9 +173,7 @@ extern bool annibale_aoss_send_msg(const char *msg);
 #define QMI_UIM_GET_CARD_STATUS         0x002fu
 #define QMI_UIM_GET_CONFIGURATION       0x003au
 #define QMI_UIM_GET_SLOTS_STATUS        0x0047u
-
 /* ---- Public ioctl / character device structures for /dev/annibale-modem ----------------------------- */
-
 enum annibale_modem_state_enum {
 	MODEM_STATE_OFF = 0, MODEM_STATE_STANDBY = 1, MODEM_STATE_BOOTING = 2,
 	MODEM_STATE_GLINK_UP = 3, MODEM_STATE_QMI_READY = 4, MODEM_STATE_REGISTERED = 5,
@@ -222,22 +208,17 @@ struct annibale_modem_sms_cmd {
 #define ANNIBALE_MODEM_IOC_DATA_CALL     _IOW('M', 3, uint32_t)
 #define ANNIBALE_MODEM_IOC_VOICE_CMD     _IOW('M', 4, struct annibale_modem_voice_cmd)
 #define ANNIBALE_MODEM_IOC_SMS_SEND      _IOW('M', 5, struct annibale_modem_sms_cmd)
-
 #include <sys/annibale_modem_pin.h>
 #include <sys/annibale_modem_route_test.h>
-
 /* ---- Sysctls under kern.annibale.* ------------------------------------------------------------------ */
-
 SYSCTL_DECL(_kern_annibale);
 
 extern int annibale_bb_sahara_status(char *text, unsigned size);
 
-static int
-modem_sahara_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+static int modem_sahara_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
 {
 	char text[512];
 	int length = annibale_bb_sahara_status(text, sizeof(text));
-
 	return length < 0 ? ENXIO : SYSCTL_OUT(req, text, MIN((size_t)length + 1, sizeof(text)));
 }
 
@@ -267,13 +248,10 @@ SYSCTL_STRING(_kern_annibale, OID_AUTO, cellular_operator, CTLFLAG_RD | CTLFLAG_
     sysctl_cellular_operator, sizeof(sysctl_cellular_operator), "Cellular operator name");
 SYSCTL_STRING(_kern_annibale, OID_AUTO, modem_loc_status, CTLFLAG_RD | CTLFLAG_LOCKED,
     sysctl_modem_loc_status, sizeof(sysctl_modem_loc_status), "MPSS DMS/UIM/QMI_LOC status (privacy-safe)");
-
 /* ---- Driver state ---------------------------------------------------------------------------------- */
-
 static LCK_GRP_DECLARE(modem_lck_grp, "annibale-modem");
 static LCK_MTX_DECLARE(modem_lock, &modem_lck_grp);
 static LCK_MTX_DECLARE(mpss_glink_lock, &modem_lck_grp);
-
 static bool modem_inited;
 static uint32_t modem_boot_arg, modem_no_wds_arg, modem_uim_config_arg;
 static bool modem_uim_config_attempted;
@@ -357,7 +335,6 @@ struct modem_wds_pdp {
 	bool bound;
 	bool failed;  /* A rejected Start or Bind requires an explicit re-arm. */
 };
-
 /* One outstanding request at a time on the single WDS client; wds_pending_mux routes its reply. */
 static struct modem_wds_pdp wds_pdp[MODEM_WDS_PDP_COUNT] = {
 	[0] = { .wanted = true },
@@ -373,9 +350,7 @@ static bool loc_rev_done, loc_reg_sent, loc_reg_ok, loc_min_retried, loc_probe_s
 static const uint8_t loc_start_tlvs[] = { 0x01, 0x01, 0x00, 0x01, 0x10, 0x04, 0x00, 0x01, 0, 0, 0,
     0x12, 0x04, 0x00, 0x01, 0, 0, 0, 0x13, 0x04, 0x00, 0xe8, 0x03, 0, 0 };
 static const uint8_t loc_stop_tlvs[] = { 0x01, 0x01, 0x00, 0x01 };
-
 /* ---- Low-level MMIO & SMEM helpers ----------------------------------------------------------------- */
-
 static inline void modem_sleep_ms(uint32_t ms) { delay_for_interval(ms, NSEC_PER_MSEC); }
 static inline void mmio_wr(vm_offset_t addr, uint32_t v) { __builtin_arm_dsb(0xf); *(volatile uint32_t *)addr = v; __builtin_arm_dsb(0xf); }
 static inline uint32_t smem_rd(uint32_t byte_off) { uint32_t v = smem_base[byte_off / 4]; __builtin_arm_dsb(0xf); return v; }
@@ -398,8 +373,7 @@ static void waffle_modem_ssr_post_release(bool will_restart);
 static void waffle_modem_init(void);
 #endif
 
-static void
-modem_sync_sysctls(void)
+static void modem_sync_sysctls(void)
 {
 	sysctl_modem_state = (int)modem_status.state;
 	sysctl_cellular_bars = (int)modem_status.signal_bars;
@@ -430,16 +404,12 @@ static void modem_wds_route_remove(void);
 #include "annibale_modem_wds_diag.inc"
 static void modem_uim_events_reset(void);
 #include "annibale_modem_ssr.inc"
-
 /* ---- SMEM GLINK IPCRTR transport with MPSS (partition 0 <-> 1) ------------------------------------- */
-
-static int
-mpss_qrtr_send(const void *data, uint32_t length)
+static int mpss_qrtr_send(const void *data, uint32_t length)
 {
 	uint32_t iid = 0;
 	uint8_t *frame;
 	bool sent;
-
 	lck_mtx_lock(&mpss_glink_lock);
 	if (!mpss_glink.ipcrtr_open) {
 		lck_mtx_unlock(&mpss_glink_lock);
@@ -468,14 +438,11 @@ mpss_qrtr_send(const void *data, uint32_t length)
 	lck_mtx_unlock(&mpss_glink_lock);
 	return sent ? 0 : EIO;
 }
-
 /* The modem worker alone polls and resets RX. QRTR borrows the reassembly buffer until it returns. */
-static void
-mpss_glink_poll_rx(void)
+static void mpss_glink_poll_rx(void)
 {
 	uint32_t tail, head;
 	bool stop_loop = false;
-
 	lck_mtx_lock(&mpss_glink_lock);
 	if (!mpss_glink.ready && !mpss_glink_locate_queues()) {
 		lck_mtx_unlock(&mpss_glink_lock);
@@ -498,7 +465,6 @@ mpss_glink_poll_rx(void)
 		uint16_t cmd = (uint16_t)(w0 & 0xffffu);
 		uint16_t p1 = (uint16_t)(w0 >> 16);
 		uint32_t p2 = w1;
-
 		tail = (tail + 8u) % mpss_glink.their_q_sz;
 		mpss_glink.rx_count++;
 		if (mpss_glink.rx_log_count < 32u) {
@@ -506,7 +472,6 @@ mpss_glink_poll_rx(void)
 			printf("annibale-modem: GLINK rx #%u cmd=%u p1=%u p2=%#x\n",
 			    mpss_glink.rx_count, cmd, p1, p2);
 		}
-
 		switch (cmd) {
 		case GLINK_CMD_VERSION:
 			mpss_glink_write_raw(GLINK_CMD_VERSION_ACK, p1, p2 & mpss_glink.our_features, NULL, 0);
@@ -531,7 +496,6 @@ mpss_glink_poll_rx(void)
 			char cname[32] = { 0 };
 			uint32_t nlen = p2 & 0xffffu;
 			uint32_t aligned_len = (nlen + 7u) & ~7u;
-
 			if (nlen == 0 || aligned_len > mpss_glink.their_q_sz) {
 				tail = head;
 				stop_loop = true;
@@ -629,7 +593,6 @@ mpss_glink_poll_rx(void)
 			uint32_t frag_sz = smem_rd(mpss_glink.their_q_off + tail);
 			uint32_t left_sz = smem_rd(mpss_glink.their_q_off + ((tail + 4u) % mpss_glink.their_q_sz));
 			uint32_t aligned_frag = (frag_sz + 7u) & ~7u;
-
 			tail = (tail + 8u) % mpss_glink.their_q_sz;
 			if (aligned_frag > mpss_glink.their_q_sz) {
 				annibale_mpss_discovery_add(MPSS_DISCOVERY_RX_LENGTH, 1);
@@ -664,7 +627,6 @@ mpss_glink_poll_rx(void)
 				if (left_sz == 0) {
 					uint32_t pkt_len = (!mpss_glink.reasm_drop && mpss_glink.reasm_active &&
 					    mpss_glink.reasm_len == mpss_glink.reasm_total) ? mpss_glink.reasm_len : 0u;
-
 					if (pkt_len != 0) {
 						annibale_mpss_discovery_add(MPSS_DISCOVERY_RX_FRAMES, 1);
 						annibale_mpss_discovery_add(MPSS_DISCOVERY_RX_BYTES, pkt_len);
@@ -709,9 +671,7 @@ mpss_glink_poll_rx(void)
 	}
 	lck_mtx_unlock(&mpss_glink_lock);
 }
-
 /* ---- QMI Client State Machine (UIM, DMS, NAS, WDS, Voice, WMS) ------------------------------------- */
-
 #include "annibale_modem_send.inc"
 #include "annibale_modem_nas.inc"
 #include "annibale_modem_wds_route.inc"
@@ -720,15 +680,13 @@ mpss_glink_poll_rx(void)
 #include "annibale_modem_pdc.inc"
 #include "annibale_modem_uim_config.inc"
 
-static void
-modem_qmi_rx_cb(void *context, uint32_t from_node, uint32_t from_port, const void *data, size_t size)
+static void modem_qmi_rx_cb(void *context, uint32_t from_node, uint32_t from_port, const void *data, size_t size)
 {
 	unsigned slot_idx = (unsigned)(uintptr_t)context;
 	const uint8_t *buf = data;
 	uint8_t qmi_flags;
 	uint16_t txn_id, msg_id, tlv_len;
 	const uint8_t *tlvs;
-
 	if (slot_idx >= SLOT_COUNT || size < 7) {
 		return;
 	}
@@ -740,7 +698,6 @@ modem_qmi_rx_cb(void *context, uint32_t from_node, uint32_t from_port, const voi
 		return;
 	}
 	tlvs = buf + 7;
-
 	lck_mtx_lock(&modem_lock);
 	bool had_ipv4 = modem_status.ipv4_addr != 0;
 	switch (slot_idx) {
@@ -882,12 +839,10 @@ modem_qmi_rx_cb(void *context, uint32_t from_node, uint32_t from_port, const voi
 	}
 }
 
-static void
-modem_qmi_server_cb(void *context, bool arrived, uint32_t service, uint32_t svc_version,
+static void modem_qmi_server_cb(void *context, bool arrived, uint32_t service, uint32_t svc_version,
     uint32_t instance, uint32_t node, uint32_t port)
 {
 	unsigned slot_idx = (unsigned)(uintptr_t)context;
-
 	(void)svc_version;
 	(void)instance;
 	if (slot_idx >= SLOT_COUNT ||
@@ -942,7 +897,6 @@ modem_qmi_server_cb(void *context, bool arrived, uint32_t service, uint32_t svc_
 			/* A lost endpoint's handles cannot be stopped through another endpoint. */
 			bool any_handle = false;
 			unsigned i;
-
 			/* Handles die with the endpoint; queried/failed survive until an explicit re-arm. */
 			for (i = 0; i < MODEM_WDS_PDP_COUNT; i++) {
 				any_handle |= wds_pdp[i].pkt_handle != 0;
@@ -1004,8 +958,7 @@ modem_qmi_server_cb(void *context, bool arrived, uint32_t service, uint32_t svc_
 	}
 }
 
-static void
-modem_open_qmi_clients(void)
+static void modem_open_qmi_clients(void)
 {
 	for (unsigned i = 0; i < SLOT_COUNT; i++) {
 		if (qmi_slots[i].qrtr_port == NULL) {
@@ -1016,15 +969,11 @@ modem_open_qmi_clients(void)
 		}
 	}
 }
-
 /* ---- SMS action helper -------------------------------------------------------------------- */
-
-static int
-modem_sms_send(const struct annibale_modem_sms_cmd *sms)
+static int modem_sms_send(const struct annibale_modem_sms_cmd *sms)
 {
 	uint8_t tlv[192];
 	uint16_t plen;
-
 	if (sms == NULL || sms->pdu_len == 0 || sms->pdu_len > sizeof(sms->pdu)) {
 		return EINVAL;
 	}
@@ -1039,16 +988,12 @@ modem_sms_send(const struct annibale_modem_sms_cmd *sms)
 	printf("annibale-modem: sending QMI WMS PDU (%u bytes, recipient=***)\n", sms->pdu_len);
 	return modem_qmi_send(SLOT_WMS, QMI_WMS_RAW_SEND, tlv, (uint16_t)(3 + plen));
 }
-
 /* ---- Background bringup & polling thread ----------------------------------------------------------- */
-
-static void
-modem_worker_thread(__unused void *arg, __unused wait_result_t wres)
+static void modem_worker_thread(__unused void *arg, __unused wait_result_t wres)
 {
 	for (unsigned w = 0; w < 75 && rootvnode == NULLVP; w++) {
 		modem_sleep_ms(200);
 	}
-
 	smem_base = (volatile uint32_t *)ml_io_map_unmappable(SM8750_SMEM_PHYS, SM8750_SMEM_SIZE, VM_WIMG_WCOMB);
 	ipcc_base = ml_io_map(SM8750_IPCC_MPROC_PHYS, SM8750_IPCC_MPROC_SIZE);
 	tcsr_lock_base = ml_io_map(SM8750_TCSR_SPINLOCK_PHYS, 0x1000);
@@ -1066,11 +1011,9 @@ modem_worker_thread(__unused void *arg, __unused wait_result_t wres)
 	for (unsigned tick = 0; !mpss_stopping; tick++) {
 		bool newly_open = false, retry_hello = false, is_open = false;
 		uint32_t rcid_snap = 0, intent_snap = 0;
-
 		modem_worker_glink_tick(tick, &smp2p_seen, &smp2p_last_val, &smp2p_last_flags,
 		    &newly_open, &retry_hello, &is_open, &rcid_snap, &intent_snap);
 		modem_ssr_tick(&smp2p_last_val);
-
 		if (newly_open) {
 			lck_mtx_lock(&modem_lock);
 			if (modem_status.state < MODEM_STATE_GLINK_UP) {
@@ -1084,7 +1027,6 @@ modem_worker_thread(__unused void *arg, __unused wait_result_t wres)
 		} else if (retry_hello) {
 			annibale_qrtr_attach_node(QRTR_NODE_MPSS, mpss_qrtr_send);
 		}
-
 		lck_mtx_lock(&modem_lock);
 		modem_tick = tick;
 		if (is_open && (tick % 20 == 0)) {
@@ -1101,7 +1043,6 @@ modem_worker_thread(__unused void *arg, __unused wait_result_t wres)
 			printf("annibale-modem: QMI LOC probe auto-STOP\n");
 		}
 		lck_mtx_unlock(&modem_lock);
-
 		modem_nas_subscription_close(false);
 		modem_pdc_close(false);
 		if (is_open) {
@@ -1131,9 +1072,7 @@ modem_worker_thread(__unused void *arg, __unused wait_result_t wres)
 	lck_mtx_unlock(&mpss_glink_lock);
 	mpss_qrtr_stop();
 }
-
 /* ---- /dev/annibale-modem character device ----------------------------------------------------------- */
-
 #include "annibale_modem_dev.inc"
 #if defined(KERNEL) || defined(ANNIBALE_MODEM_WAFFLE_TEST)
 #include "annibale_waffle_modem.inc"
@@ -1175,13 +1114,11 @@ annibale_modem_init(void)
 		}
 		wds_refresh = WDS_REFRESH_UIM;
 	}
-
 	major = cdevsw_add(-1, &modem_cdevsw);
 	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "annibale-modem") == NULL) {
 		printf("annibale-modem: failed to create /dev/annibale-modem\n");
 	}
 	modem_sync_sysctls();
-
 	/* Publish before process 1 so launchd can choose the cellular job. The Settings
 	 * entry needs the device tree node even when the physical modem stays off. */
 	if (modem_bb_arg != 0) {

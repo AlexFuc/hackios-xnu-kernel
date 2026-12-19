@@ -1,35 +1,16 @@
 /*
- * AnnibaleGPU: the phone's Adreno for programs to draw with.
+ * AnnibaleGPU: Adreno GPU IOUserClient (Linux msm DRM interface for Mesa/freedreno).
  *
- * bsd/dev/annibale_adreno.c wakes the GPU and, with boot-arg adreno_keep=1, keeps it on and
- * starts this service. A program that opens it speaks the interface of Linux's msm DRM driver,
- * the one Mesa's freedreno knows: every request of that interface is a call of the user client
- * with the request's number as the selector and the request's structure passed in and back
- * (userland: tools/mesa/annibale-drm, which stands in for libdrm inside Mesa). What Linux does
- * with mmap() on the device is the client memory of the type that is the buffer's handle.
+ * bsd/dev/annibale_adreno.c brings up the GPU (adreno_keep=1) and starts this service.
+ * Userland (tools/mesa/annibale-drm) issues msm DRM ioctls via externalMethod; mmap()
+ * maps buffer handles via clientMemoryForType().
  *
- * What there is of the interface is what freedreno uses to draw: parameters, buffers (made,
- * told their address in the GPU's address space, mapped, given back), submission of command
- * buffers, and waiting for one to be done. A buffer is wired memory that no address space maps
- * until a program maps it (gemNew()), entered into the 3D core's SMMU context by physical page;
- * it is zero when made, and write-combined: what the program writes goes to
- * memory, where the GPU reads it, and not into this processor's cache (as Linux maps them for
- * freedreno; boot-arg gpu_cached=1 makes them ordinary memory, pushed out of the cache whenever
- * the GPU is given something to do: see submit()).
+ * Buffers are wired write-combined memory entered into the 3D SMMU context (gemNew();
+ * gpu_cached=1 uses cached memory flushed on submit()). Extra requests wrap IOSurface
+ * memory (surfaceBuffer()) and no-copy client memory (memoryBuffer()).
  *
- * One request is not Linux's: a buffer that is the memory of an IOSurface (surfaceBuffer()), for
- * drawing into what the display shows and for reading pictures where other programs have drawn
- * them. Linux hands such memory around as file descriptors; here it has a name already. That
- * memory is ordinary, cached memory, which everybody else reads and writes as such. Another is a
- * buffer that is the calling program's own memory (memoryBuffer()), for Metal's no-copy buffers.
- *
- * Not here yet: interrupts (waiting is asking again five times a millisecond), more than one
- * program's worth of care (every client's buffers are in the one address space; a client that
- * goes takes its own away), fences and buffers as file descriptors. A GPU that has stopped
- * answering is reported (annibale_gpu_report()) and, with boot-arg gpu_recover=1, reset and
- * started again, so that the submission that hung is all that is lost: what that does and
- * which source says so is at annibale_gpu_recover() in bsd/dev/annibale_adreno.c. Without the
- * boot-arg it stays stopped and nothing is waited for again.
+ * Hang recovery: annibale_gpu_report() reports a wedged GPU; with gpu_recover=1,
+ * annibale_gpu_recover() resets and restarts it.
  */
 
 #include <IOKit/IOLib.h>
@@ -397,10 +378,17 @@ MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds)
 		if (surface->drawn != fence) {
 			continue;
 		}
-		if (surface->cpuSyncedFence != fence) {
+		if (__atomic_load_n(&surface->cpuSyncedFence, __ATOMIC_ACQUIRE) != fence) {
 			if (!gGPUCoherent && surface->client == NULL && surface->kbase != NULL &&
 			    surface->info.allocSize != 0) {
-				annibale_gpu_to_memory(surface->kbase + PAGE_SIZE, round_page_64(surface->info.allocSize));
+				uint8_t * kbase = surface->kbase;
+				uint64_t allocSize = surface->info.allocSize;
+				IOLockUnlock(gGPULock);
+				annibale_gpu_to_memory(kbase + PAGE_SIZE, round_page_64(allocSize));
+				IOLockLock(gGPULock);
+				if (surface->drawn != fence) {
+					continue;
+				}
 			}
 			__atomic_store_n(&surface->cpuSyncedFence, fence, __ATOMIC_RELEASE);
 		}
@@ -1166,15 +1154,7 @@ AnnibaleGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArgumen
 			ret = kIOReturnUnsupported;
 			break;
 		}
-		/*
-		 * Under gGPULock because annibale_gpu_worked() calls gpu_times(), which reads the
-		 * scratch page and advances the same counters the submit path advances -- and
-		 * submit() holds this lock while it does exactly that. The output goes back
-		 * through the common copy at the end of this method, so a caller that passes a
-		 * struct of this size in gets it filled on the way out; one that passes fewer
-		 * bytes gets as many as it asked for, and the rest of the numbers are lost with
-		 * the reset, which is the one way to misuse this request.
-		 */
+		/* Under gGPULock: annibale_gpu_worked() advances the same scratch-page counters as submit(). */
 		gpuLockIoctl(kAnnibaleGPUWorked);
 		annibale_gpu_worked(&r.worked.microseconds, &r.worked.submissions, r.worked.by);
 		IOLockUnlock(gGPULock);

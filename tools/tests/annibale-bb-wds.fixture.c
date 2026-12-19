@@ -136,6 +136,30 @@ static void test_wds_takeover(void) {
     r = bbq_modem(&b, (unsigned)slot_a, 0, 40, rsp, rn, out, sizeof out);
     assert((r.wds_event & BBQ_WDS_EVT_IPFAM_OK) != 0 && b.client[slot_a].wds_ip_ver == 6u && r.wds_ip_ver == 6u);
 
+    /* Recover a family-bound, already-connected client, not a stale response. */
+    fn_ = qmi_request(f, 1, cid_a, 77, BBQ_WDS_GET_STATUS, NULL, 0);
+    r = bbq_host(&b, 0, f, fn_, out, sizeof out);
+    assert(r.action == BBQ_FORWARD);
+    uint8_t active[] = { 1,1,0,2 };
+    rn = wds_rsp(rsp, 78, BBQ_WDS_GET_STATUS, 0, 0, active, sizeof active);
+    r = bbq_modem(&b, slot_a, 0, 40, rsp, rn, out, sizeof out);
+    assert(!b.client[slot_a].wds_up);
+    rn = wds_rsp(rsp, 77, BBQ_WDS_GET_STATUS, 0, 0, active, sizeof active);
+    r = bbq_modem(&b, slot_a, 0, 40, rsp, rn, out, sizeof out);
+    assert(!r.wds_event && b.client[slot_a].wds_up && !b.client[slot_a].wds_pkt_handle);
+    fn_ = qmi_request(f, 1, cid_a, 79, BBQ_WDS_GET_SETTINGS, NULL, 0);
+    r = bbq_host(&b, 0, f, fn_, out, sizeof out);
+    assert(b.client[slot_a].wds_runtime_pending);
+    uint8_t disc[] = { BBQ_INDICATION,0,0,0x22,0,9,0, 1,2,0,1,0, 0x12,1,0,4 };
+    r = bbq_modem(&b, slot_a, 0, 40, disc, sizeof disc, out, sizeof out);
+    assert(!r.wds_event && b.client[slot_a].wds_up);
+    disc[15] = 6;
+    r = bbq_modem(&b, slot_a, 0, 40, disc, sizeof disc, out, sizeof out);
+    assert(r.wds_event == BBQ_WDS_EVT_DOWN && r.wds_ip_ver == 6 && r.wds_mux == 2);
+    assert(!b.client[slot_a].wds_up && !b.client[slot_a].wds_runtime_pending);
+    rn = wds_rsp(rsp, 79, BBQ_WDS_GET_SETTINGS, 0, 0, NULL, 0);
+    r = bbq_modem(&b, slot_a, 0, 40, rsp, rn, out, sizeof out);
+    assert(!r.wds_event);
     /* final-check6: CommCenter chose profile 6 on a client bound to a different mux. */
     static const uint8_t start[] = { 0x31,1,0,6, 0x35,1,0,1, 0x3e,8,0,1,0,0,0,0,0,0,0 };
     fn_ = qmi_request(f, 0x01, cid_a, 0x0103, 0x0020, start, sizeof start);

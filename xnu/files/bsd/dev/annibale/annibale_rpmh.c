@@ -729,7 +729,7 @@ enum annibale_rpmh_ipa_icc_result
 annibale_rpmh_ipa_icc_active(bool acquire)
 {
 	enum { mc0_index = 0 };
-	static const struct {
+	const struct {
 		const char *name;
 		enum rpmh_ipa_vote_kind kind;
 		uint8_t vcd;
@@ -740,7 +740,7 @@ annibale_rpmh_ipa_icc_active(bool acquire)
 		{ "SN0", RPMH_IPA_BANDWIDTH_FLOOR, 3 },
 		{ "SN3", RPMH_IPA_NONE, 3 },
 		{ "CN0", RPMH_IPA_MASK_FLOOR, 5 },
-		{ "ACV", RPMH_IPA_NONE, 13 },
+		{ "ACV", RPMH_IPA_NONE, (uint8_t)(annibale_platform_is_waffle() ? 12 : 13) },
 	};
 	enum { count_bcms = sizeof(bcms) / sizeof(bcms[0]) };
 	_Static_assert(count_bcms <= RSC_MAX_COMMANDS, "IPA ICC fits in one active TCS");
