@@ -18,7 +18,8 @@ IOMobileFramebufferUserClient::start(IOService * provider)
 		return false;
 	}
 	fLock = IOLockAlloc();
-	fVSyncCall = thread_call_allocate(&IOMobileFramebufferUserClient::vsyncFired, this);
+	fVSyncCall = thread_call_allocate_with_priority(&IOMobileFramebufferUserClient::vsyncFired, this,
+	    THREAD_CALL_PRIORITY_HIGH);
 	return fLock != NULL && fVSyncCall != NULL;
 }
 

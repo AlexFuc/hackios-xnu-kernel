@@ -175,11 +175,14 @@ static TUNABLE(uint32_t, gOnTheBeat, "fb_beat", 1);
 static TUNABLE(uint32_t, gThreads, "fb_threads", 3);
 static TUNABLE(uint32_t, gRows, "fb_rows", 1);           /* draw only the rows that changed: see dirtyBand() */
 #define SWAP_QUEUE              2                       /* frames that may wait for the panel at most (fb_queue) */
-static TUNABLE(uint32_t, gQueue, "fb_queue", 1);
+static TUNABLE(uint32_t, gQueue, "fb_queue", 0);
 static inline unsigned
 swapQueue(void)
 {
-	return gQueue >= 1 && gQueue <= SWAP_QUEUE ? gQueue : 1;
+	if (gQueue >= 1 && gQueue <= SWAP_QUEUE) {
+		return gQueue;
+	}
+	return annibale_platform_is_waffle() ? 2 : 1;
 }
 /* tl: s/v give swap times in microseconds; tl: l gives the observed CTL_FLUSH and frame count. */
 static TUNABLE(uint32_t, gTouchLat, "touch_lat", 0);

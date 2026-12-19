@@ -57,8 +57,12 @@ extern "C" kern_return_t kernel_thread_start_priority(thread_continue_t continua
 static kern_return_t
 panel_thread_start(thread_continue_t continuation, void * parameter, thread_t * thread)
 {
-	if (gThreadPriority >= 1 && gThreadPriority <= 95) {
-		return kernel_thread_start_priority(continuation, parameter, (integer_t) gThreadPriority, thread);
+	uint32_t pri = gThreadPriority;
+	if (pri == 0 && annibale_platform_is_waffle()) {
+		pri = 92; /* BASEPRI_PREEMPT: keep presenter/helpers ahead of background & normal UI threads */
+	}
+	if (pri >= 1 && pri <= 95) {
+		return kernel_thread_start_priority(continuation, parameter, (integer_t) pri, thread);
 	}
 	return kernel_thread_start(continuation, parameter, thread);
 }

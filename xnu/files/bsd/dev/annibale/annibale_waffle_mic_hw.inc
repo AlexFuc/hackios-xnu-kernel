@@ -157,13 +157,13 @@
 struct wmic_route_cfg {
 	const char *name;
 	uint8_t     adc_idx;            /* 0 = ADC1 (AMIC1), 3 = ADC4 (AMIC5) */
-	uint8_t     slave_dp;           /* 0 = DP1, 2 = DP3 */
+	uint8_t     slave_dp;           /* 0 = DP1, 1 = DP2 (from qcom,tx_swr_ch_map) */
 	uint8_t     slave_ch_mask;      /* 0x01 = CH1, 0x02 = CH2 */
-	uint8_t     master_port;        /* 2 = TX2, 3 = TX3 (1-based) */
-	uint8_t     master_ch_mask;     /* 0x01 = CH1, 0x02 = CH2 */
-	uint8_t     offset1;            /* qcom,swr-tx-port-params: 0 (DP1), 1 (DP3) */
-	uint8_t     lane_ctrl;          /* qcom,swr-tx-port-params: 1 (DP1), 0 (DP3) */
-	uint8_t     smic_sel;           /* TX SMIC MUX: 5 = SWR_MIC4, 10 = SWR_MIC9 */
+	uint8_t     master_port;        /* 2 = SWRM_TX1 (1-based; port 1 is 0x2d SWRM_PCM_OUT) */
+	uint8_t     master_ch_mask;     /* 0x01 = TX1_CH1 (0x2e), 0x08 = TX1_CH4 (0x31) */
+	uint8_t     offset1;            /* qcom,swr-tx-port-params (4.8M): 0 (DP1), 1 (DP2) */
+	uint8_t     lane_ctrl;          /* qcom,swr-tx-port-params (4.8M): 1 (DP1), 0 (DP2) */
+	uint8_t     smic_sel;           /* TX SMIC MUX: 1 = SWR_MIC0 (TX1_CH1), 4 = SWR_MIC3 (TX1_CH4) */
 	uint8_t     default_dec;        /* mixer_paths.xml: 2 (amic1), 3 (amic5) */
 	uint16_t    micbias_reg;        /* WCD9395_ANA_MICB1 or WCD9395_ANA_MICB3 */
 	uint16_t    mux_reg;            /* WCD9395_ANA_TX_CH1_2_MUX or CH3_4_MUX */
@@ -188,7 +188,7 @@ static const struct wmic_route_cfg wmic_routes[2] = {
 		.master_ch_mask = 0x01u,
 		.offset1 = 0u,
 		.lane_ctrl = 1u,
-		.smic_sel = 5u,         /* SWR_MIC4 */
+		.smic_sel = 1u,         /* SWR_MIC0 (SWRM_TX1_CH1 = Master Port 2, ch_mask 0x01) */
 		.default_dec = 2u,      /* main-mic-test -> TX DEC2 -> ch_mask 0x4 */
 		.micbias_reg = WCD9395_ANA_MICB1,
 		.mux_reg = WCD9395_ANA_TX_CH1_2_MUX,
@@ -205,13 +205,13 @@ static const struct wmic_route_cfg wmic_routes[2] = {
 	{
 		.name = "AMIC5/ADC4 (top secondary)",
 		.adc_idx = 3u,
-		.slave_dp = 2u,
+		.slave_dp = 1u,         /* DP2 (qcom,tx_swr_ch_map: 1 21 2 0 31) */
 		.slave_ch_mask = 0x02u,
-		.master_port = 3u,
-		.master_ch_mask = 0x02u,
+		.master_port = 2u,      /* SWRM_TX1 (qcom,swr-port-mapping: 2 31 8) */
+		.master_ch_mask = 0x08u,
 		.offset1 = 1u,
 		.lane_ctrl = 0u,
-		.smic_sel = 10u,        /* SWR_MIC9 */
+		.smic_sel = 4u,         /* SWR_MIC3 (SWRM_TX1_CH4 = Master Port 2, ch_mask 0x08) */
 		.default_dec = 3u,      /* sec-mic-test -> TX DEC3 -> ch_mask 0x8 */
 		.micbias_reg = WCD9395_ANA_MICB3,
 		.mux_reg = WCD9395_ANA_TX_CH3_4_MUX,

@@ -701,6 +701,23 @@ waffle_iris_hfi_get_image_version(char *out_buf, size_t out_cap)
 	return false;
 }
 
+static void
+waffle_iris_log_boot_fault(const char *reason, uint32_t ctrl_status)
+{
+	uint32_t intr = g_iris.mmio != 0 ? mmio_r32(g_iris.mmio, VPU_WRAPPER_INTR_STATUS) : 0u;
+	uint32_t fsr = 0u;
+	uint64_t far = 0ULL;
+	if (g_iris.smmu != 0 && g_iris.smmu_ready) {
+		uint32_t cb_off = (g_iris.smmu_pages + g_iris.smmu_cb) * g_iris.smmu_page;
+		fsr = mmio_r32(g_iris.smmu, cb_off + IRIS_CB_FSR);
+		uint32_t far_lo = mmio_r32(g_iris.smmu, cb_off + IRIS_CB_FAR_LO);
+		uint32_t far_hi = mmio_r32(g_iris.smmu, cb_off + IRIS_CB_FAR_HI);
+		far = ((uint64_t)far_hi << 32) | far_lo;
+	}
+	iris_say("waffle %s: ctrl_status=%#x intr=%#x smmu_fsr=%#x smmu_far=%#llx\n",
+	    reason, ctrl_status, intr, fsr, (unsigned long long)far);
+}
+
 static bool
 waffle_iris_boot_controller(void)
 {
@@ -779,7 +796,7 @@ waffle_iris_boot_controller(void)
 	for (uint32_t i = 0; i < 2000u; i++) {
 		uint32_t st = mmio_r32(g_iris.mmio, VPU_CPU_CS_SCIACMDARG0);
 		if (st == UINT32_MAX || (st & 0xeu) != 0u) {
-			iris_say("waffle CTRL_STATUS error %#x\n", st);
+			waffle_iris_log_boot_fault("CTRL_STATUS error", st);
 			return false;
 		}
 		if ((st & 1u) != 0u) {
@@ -794,7 +811,7 @@ waffle_iris_boot_controller(void)
 		}
 		iris_sleep_us(250);
 	}
-	iris_say("waffle CTRL_STATUS ready timeout (%#x)\n",
+	waffle_iris_log_boot_fault("CTRL_STATUS ready timeout",
 	    mmio_r32(g_iris.mmio, VPU_CPU_CS_SCIACMDARG0));
 	return false;
 }
@@ -955,6 +972,9 @@ waffle_iris_hw_ensure_ready(void)
 	iris_say("waffle PAS 9 begin (video_region@0x9bb00000)\n");
 	if (!waffle_iris_pas_authenticate()) {
 		iris_say("waffle PAS 9 failed\n");
+		if (!g_iris.pas_shutdown_required) {
+			waffle_iris_clocks_teardown_basic();
+		}
 		return false;
 	}
 	iris_say("waffle HFI Gen2 begin\n");

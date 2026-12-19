@@ -364,7 +364,7 @@ void
 annibale_epss_init(void)
 {
 	const ml_topology_info_t *topology = ml_get_topology_info();
-	uint32_t ceiling_mhz = 0, with_boost = 0;
+	uint32_t ceiling_mhz = 0, with_boost = 1;
 	thread_t thread;
 
 	if (!annibale_platform_is_waffle() || !PE_parse_boot_argn("cpufreq", &mode, sizeof(mode)) || mode < 1 || mode > 3) {

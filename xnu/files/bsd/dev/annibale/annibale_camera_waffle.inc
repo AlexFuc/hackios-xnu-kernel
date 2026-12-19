@@ -41,6 +41,7 @@ extern boolean_t ml_set_interrupts_enabled(boolean_t enable);
 #define WCAM_CAMNOC_SIZE                0x0000b000UL
 #define WCAM_CSID_LITE0_PHYS            0x0accb000UL    /* csid-lite880 (0xa00) + vfe-lite880 (0x2800) */
 #define WCAM_CSID_LITE0_SIZE            0x00002800UL
+#define WCAM_CSIPHY1_PHYS               0x0ace6000UL    /* CSIPHY1 v2.2.0 (rear main LYT-808) */
 #define WCAM_CSIPHY4_PHYS               0x0acec000UL    /* CSIPHY4 v2.2.0 (front IMX615) */
 #define WCAM_CSIPHY_SIZE                0x00002000UL
 #define WCAM_CRM_PHYS                   0x0add7000UL    /* CAM_CRM v1 (0x5000: base + crm_v + crm_b + crm_c) */
@@ -114,6 +115,9 @@ extern boolean_t ml_set_interrupts_enabled(boolean_t enable);
 #define WCAM_CC_MCLK2_CBCR              0x15050u
 #define WCAM_CC_MCLK3_CMD               0x15054u
 #define WCAM_CC_MCLK3_CBCR              0x1506cu
+#define WCAM_CC_CSI1PHYTIMER_CMD        0x15104u
+#define WCAM_CC_CSI1PHYTIMER_CBCR       0x1511cu
+#define WCAM_CC_CSIPHY1_CBCR            0x15120u
 #define WCAM_CC_CSI4PHYTIMER_CMD        0x15164u
 #define WCAM_CC_CSI4PHYTIMER_CBCR       0x1517cu
 #define WCAM_CC_CSIPHY4_CBCR            0x15180u
@@ -314,7 +318,7 @@ bool annibale_waffle_camera_return_quiesce(void);
 
 /* ---- Pipeline state --------------------------------------------------------------------------------- */
 
-static vm_offset_t wcam_cpas, wcam_camnoc, wcam_csid, wcam_phy4, wcam_crm, wcam_smmu;
+static vm_offset_t wcam_cpas, wcam_camnoc, wcam_csid, wcam_phy1, wcam_phy4, wcam_crm, wcam_smmu;
 static vm_offset_t wcam_cci0, wcam_cci1;
 static vm_offset_t wcam_buf_vbase;
 static uint64_t wcam_buf_pbase[2];
@@ -365,12 +369,13 @@ struct wcam_rcg_cfg {
 	uint32_t cmd, cfg, saved_cfg, saved_cmd;
 };
 
-/* Non-CRM RCGs for SM8650 IFE-lite0 + CSIPHY4 (parent_map_0: 1=PLL0_MAIN 1200M, 2=PLL0_EVEN 600M, 3=PLL0_ODD 400M) */
+/* Non-CRM RCGs for SM8650 IFE-lite0 + CSIPHY1/4 (parent_map_0: 1=PLL0_MAIN 1200M, 2=PLL0_EVEN 600M, 3=PLL0_ODD 400M) */
 static struct wcam_rcg_cfg wcam_rcgs[] = {
 	{ WCAM_CC_FAST_AHB_CMD,      (1u << 20) | (2u << 8) | 3u,  0, 0 }, /* 300 MHz: PLL0_EVEN / 2 */
 	{ WCAM_CC_SLOW_AHB_CMD,      (1u << 20) | (2u << 8) | 14u, 0, 0 }, /*  80 MHz: PLL0_EVEN / 7.5 */
 	{ WCAM_CC_IFE_LITE_CMD,      (1u << 20) | (1u << 8) | 5u,  0, 0 }, /* 400 MHz: PLL0_MAIN / 3 */
 	{ WCAM_CC_IFE_LITE_CSID_CMD, (1u << 20) | (1u << 8) | 5u,  0, 0 }, /* 400 MHz: PLL0_MAIN / 3 */
+	{ WCAM_CC_CSI1PHYTIMER_CMD,  (1u << 20) | (1u << 8) | 5u,  0, 0 }, /* 400 MHz: PLL0_MAIN / 3 */
 	{ WCAM_CC_CSI4PHYTIMER_CMD,  (1u << 20) | (1u << 8) | 5u,  0, 0 }, /* 400 MHz: PLL0_MAIN / 3 */
 };
 static uint32_t wcam_rcg_changes;
@@ -388,6 +393,7 @@ static const uint32_t wcam_branches[] = {
 	WCAM_CC_IFE_LITE_CBCR,
 	WCAM_CC_CPAS_IFE_LITE_CBCR,
 	WCAM_CC_IFE_LITE_CSID_CBCR,
+	WCAM_CC_CSI1PHYTIMER_CBCR,
 	WCAM_CC_CSI4PHYTIMER_CBCR,
 };
 static uint32_t wcam_branches_saved[sizeof(wcam_branches) / sizeof(wcam_branches[0])];
@@ -580,6 +586,9 @@ wcam_map_pipeline(void)
 	}
 	if (wcam_csid == 0) {
 		wcam_csid = ml_io_map(WCAM_CSID_LITE0_PHYS, WCAM_CSID_LITE0_SIZE);
+	}
+	if (wcam_phy1 == 0) {
+		wcam_phy1 = ml_io_map(WCAM_CSIPHY1_PHYS, WCAM_CSIPHY_SIZE);
 	}
 	if (wcam_phy4 == 0) {
 		wcam_phy4 = ml_io_map(WCAM_CSIPHY4_PHYS, WCAM_CSIPHY_SIZE);
@@ -1172,6 +1181,7 @@ wcam_clocks_up(void)
 	}
 	(void)wcam_cbcr_enable(camcc, WCAM_CC_CAMNOC_AXI_RT_CBCR, false);
 	(void)wcam_cbcr_enable(camcc, WCAM_CC_IFE_LITE_CPHY_RX_CBCR, false);
+	(void)wcam_cbcr_enable(camcc, WCAM_CC_CSIPHY1_CBCR, false);
 	(void)wcam_cbcr_enable(camcc, WCAM_CC_CSIPHY4_CBCR, false);
 	wcam_csid_clks_on = true;
 	return true;
@@ -1337,71 +1347,81 @@ static const struct wcam_phy_reg wcam_csiphy_2_2_0_2ph[] = {
 };
 
 static bool
-wcam_phy4_up(uint32_t settle_cnt)
+wcam_phy_up(vm_offset_t phy_base, uint8_t phy_idx, uint32_t settle_cnt)
 {
 	if (wcam_phy_on) {
 		return true;
 	}
-	/* CSIPHY4 supplies from live-dts.txt: csi-vdd-1p2 = ldoi3 (1.2 V), csi-vdd-0p9 = ldoi2 (0.88 V) */
+	if (phy_base == 0) {
+		say("CSIPHY%u MMIO not mapped\n", phy_idx);
+		return false;
+	}
+	/* CSIPHY supplies from live-dts.txt: csi-vdd-1p2 = ldoi3 (1.2 V), csi-vdd-0p9 = ldoi2 (0.88 V) */
 	if (!annibale_rpmh_regulator("ldoi3", 1200u, true, ANNIBALE_RPMH_MODE_HPM) ||
 	    !annibale_rpmh_regulator("ldoi2", 880u, true, ANNIBALE_RPMH_MODE_HPM)) {
-		say("CSIPHY4 regulator vote (ldoi3/ldoi2) failed\n");
+		say("CSIPHY%u regulator vote (ldoi3/ldoi2) failed\n", phy_idx);
 		return false;
 	}
 	wcam_phy_supplies_on = true;
 	delay_for_interval(100, NSEC_PER_USEC);
 
 	/* Enter reset -> lane enable (0xd5 = 4 data lanes + clock lane) -> common regs */
-	wcam_wr(wcam_phy4, 0x1014u, 0u);
-	wcam_wr(wcam_phy4, 0x1000u, 1u);
+	wcam_wr(phy_base, 0x1014u, 0u);
+	wcam_wr(phy_base, 0x1000u, 1u);
 	delay_for_interval(10, NSEC_PER_USEC);
-	wcam_wr(wcam_phy4, 0x1014u, 0xd5u);
-	wcam_wr(wcam_phy4, 0x1084u, 0x00u);
-	wcam_wr(wcam_phy4, 0x108cu, 0x00u);
+	wcam_wr(phy_base, 0x1014u, 0xd5u);
+	wcam_wr(phy_base, 0x1084u, 0x00u);
+	wcam_wr(phy_base, 0x108cu, 0x00u);
 	delay_for_interval(5, NSEC_PER_USEC);
-	wcam_wr(wcam_phy4, 0x101cu, 0x7au);
-	wcam_wr(wcam_phy4, 0x1018u, 0x01u);
+	wcam_wr(phy_base, 0x101cu, 0x7au);
+	wcam_wr(phy_base, 0x1018u, 0x01u);
 
 	uint32_t sc = settle_cnt & 0xffu;
 	for (size_t i = 0; i < sizeof(wcam_csiphy_2_2_0_2ph) / sizeof(wcam_csiphy_2_2_0_2ph[0]); i++) {
 		const struct wcam_phy_reg *r = &wcam_csiphy_2_2_0_2ph[i];
 		uint32_t v = r->param == 4u ? sc : (r->param == 64u ? 0u : r->val);
-		wcam_wr(wcam_phy4, r->off, v);
+		wcam_wr(phy_base, r->off, v);
 		if (r->delay_us != 0u) {
 			delay_for_interval(r->delay_us, NSEC_PER_USEC);
 		}
 	}
 
 	/* CSIPHY v2.2.0 IRQ enable table (csiphy_irq_reg_2_2_0) */
-	wcam_wr(wcam_phy4, 0x102cu, 0xffu);
-	wcam_wr(wcam_phy4, 0x1030u, 0xffu);
-	wcam_wr(wcam_phy4, 0x1034u, 0xfbu);
-	wcam_wr(wcam_phy4, 0x1038u, 0xffu);
-	wcam_wr(wcam_phy4, 0x103cu, 0x7fu);
-	wcam_wr(wcam_phy4, 0x1040u, 0xffu);
-	wcam_wr(wcam_phy4, 0x1044u, 0xffu);
-	wcam_wr(wcam_phy4, 0x1048u, 0xefu);
-	wcam_wr(wcam_phy4, 0x104cu, 0xffu);
-	wcam_wr(wcam_phy4, 0x1050u, 0xffu);
-	wcam_wr(wcam_phy4, 0x1054u, 0xffu);
+	wcam_wr(phy_base, 0x102cu, 0xffu);
+	wcam_wr(phy_base, 0x1030u, 0xffu);
+	wcam_wr(phy_base, 0x1034u, 0xfbu);
+	wcam_wr(phy_base, 0x1038u, 0xffu);
+	wcam_wr(phy_base, 0x103cu, 0x7fu);
+	wcam_wr(phy_base, 0x1040u, 0xffu);
+	wcam_wr(phy_base, 0x1044u, 0xffu);
+	wcam_wr(phy_base, 0x1048u, 0xefu);
+	wcam_wr(phy_base, 0x104cu, 0xffu);
+	wcam_wr(phy_base, 0x1050u, 0xffu);
+	wcam_wr(phy_base, 0x1054u, 0xffu);
 	delay_for_interval(100, NSEC_PER_USEC);
 
 	/* Release reset into 2-phase D-PHY mode (0x1000 = 0x02) */
-	wcam_wr(wcam_phy4, 0x1000u, 0x02u);
-	uint32_t lane_rb = wcam_rd(wcam_phy4, 0x1014u);
-	uint32_t rst_rb = wcam_rd(wcam_phy4, 0x1000u);
+	wcam_wr(phy_base, 0x1000u, 0x02u);
+	uint32_t lane_rb = wcam_rd(phy_base, 0x1014u);
+	uint32_t rst_rb = wcam_rd(phy_base, 0x1000u);
 	wcam_phy_on = (lane_rb == 0xd5u && rst_rb == 0x02u);
-	say("CSIPHY4 v2.2.0 %s: lane_en=%#x ctrl=%#x settle=%u\n",
-	    wcam_phy_on ? "ready" : "FAILED", lane_rb, rst_rb, sc);
+	say("CSIPHY%u v2.2.0 %s: lane_en=%#x ctrl=%#x settle=%u\n",
+	    phy_idx, wcam_phy_on ? "ready" : "FAILED", lane_rb, rst_rb, sc);
 	return wcam_phy_on;
 }
 
-static void
-wcam_phy4_down(void)
+static bool
+wcam_phy4_up(uint32_t settle_cnt)
 {
-	if (wcam_phy4 != 0 && (wcam_phy_on || wcam_phy_supplies_on)) {
-		wcam_wr(wcam_phy4, 0x1014u, 0u);
-		wcam_wr(wcam_phy4, 0x1000u, 1u);
+	return wcam_phy_up(wcam_phy4, 4u, settle_cnt);
+}
+
+static void
+wcam_phy_down(vm_offset_t phy_base)
+{
+	if (phy_base != 0 && (wcam_phy_on || wcam_phy_supplies_on)) {
+		wcam_wr(phy_base, 0x1014u, 0u);
+		wcam_wr(phy_base, 0x1000u, 1u);
 		delay_for_interval(5, NSEC_PER_USEC);
 	}
 	wcam_phy_on = false;
@@ -1410,6 +1430,12 @@ wcam_phy4_down(void)
 		(void)annibale_rpmh_regulator("ldoi3", 1200u, false, ANNIBALE_RPMH_MODE_NONE);
 		wcam_phy_supplies_on = false;
 	}
+}
+
+static void
+wcam_phy4_down(void)
+{
+	wcam_phy_down(wcam_phy4);
 }
 
 /* ---- SM8650 CSID-lite880 + VFE-lite880 RDI0/WM0 (0x1400) -------------------------------------------- */
@@ -1466,13 +1492,13 @@ wcam_csid_reset(bool global)
 }
 
 static bool
-wcam_csid_configure(const struct wcam_tab *t, uint64_t first_pa)
+wcam_csid_configure_phy(const struct wcam_tab *t, uint64_t first_pa, uint32_t phy_sel)
 {
 	wcam_cached_csid_ver = wcam_rd(wcam_csid, WCAM_CSID_HW_VERSION);
 	wcam_cached_vfe_ver = wcam_rd(wcam_csid, WCAM_VFE_HW_VERSION);
 	uint32_t bus_ver = wcam_rd(wcam_csid, WCAM_VFE_BUS_HW_VERSION);
-	say("CSID-lite0 ver=%#x VFE-lite0 ver=%#x bus_ver=%#x\n",
-	    wcam_cached_csid_ver, wcam_cached_vfe_ver, bus_ver);
+	say("CSID-lite0 ver=%#x VFE-lite0 ver=%#x bus_ver=%#x phy_sel=%u\n",
+	    wcam_cached_csid_ver, wcam_cached_vfe_ver, bus_ver, phy_sel);
 	if (wcam_cached_csid_ver == 0u || wcam_cached_csid_ver == UINT32_MAX ||
 	    wcam_cached_vfe_ver == 0u || wcam_cached_vfe_ver == UINT32_MAX) {
 		return false;
@@ -1501,9 +1527,9 @@ wcam_csid_configure(const struct wcam_tab *t, uint64_t first_pa)
 	wcam_wr(wcam_csid, WCAM_VFE_BUS_IRQ_CLEAR, UINT32_MAX);
 	wcam_wr(wcam_csid, WCAM_VFE_BUS_IRQ_CMD, 1u);
 
-	/* RX_CFG0: 4 lanes (lanes-1), lane_assign=0x3210, phy_sel=5 (CSIPHY4 + base_idx 1), D-PHY (bit 24=0) */
+	/* RX_CFG0: 4 lanes (lanes-1), lane_assign=0x3210, phy_sel=(csiphy_idx + 1), D-PHY (bit 24=0) */
 	uint32_t lanes = (t->lanes >= 1u && t->lanes <= 4u) ? t->lanes : 4u;
-	uint32_t rx0 = (lanes - 1u) | (0x3210u << 4) | (5u << 20);
+	uint32_t rx0 = (lanes - 1u) | (0x3210u << 4) | ((phy_sel & 0xfu) << 20);
 	wcam_wr(wcam_csid, WCAM_CSID_RX_CFG0, rx0);
 	wcam_wr(wcam_csid, WCAM_CSID_RX_CFG1, (1u << 6) | 1u);
 
@@ -1546,6 +1572,12 @@ wcam_csid_configure(const struct wcam_tab *t, uint64_t first_pa)
 	return wcam_rd(wcam_csid, WCAM_CSID_PATH_CFG0) == (path0 | (1u << 31)) &&
 	       wcam_rd(wcam_csid, WCAM_WM0_IMAGE_CFG0) == wm_img0 &&
 	       wcam_rd(wcam_csid, WCAM_WM0_IMAGE_CFG2) == wcam_stride;
+}
+
+static bool
+wcam_csid_configure(const struct wcam_tab *t, uint64_t first_pa)
+{
+	return wcam_csid_configure_phy(t, first_pa, 5u);
 }
 
 /* ---- Integer-only MIPI RAW10 pixel statistics (ZERO floating point!) -------------------------------- */
@@ -2125,6 +2157,22 @@ wcam_od_rx(uint16_t sda, uint16_t scl, bool ack, uint8_t *out)
 }
 
 static bool
+wcam_od_write(uint16_t sda, uint16_t scl, uint8_t slave7, uint16_t reg, uint16_t value, uint8_t bytes)
+{
+	if (!wcam_od_start(sda, scl)) {
+		return false;
+	}
+	bool ok = wcam_od_tx(sda, scl, (uint8_t)(slave7 << 1)) &&
+	    wcam_od_tx(sda, scl, (uint8_t)(reg >> 8)) &&
+	    wcam_od_tx(sda, scl, (uint8_t)reg);
+	if (ok && bytes == 2u) {
+		ok = wcam_od_tx(sda, scl, (uint8_t)(value >> 8));
+	}
+	ok = ok && wcam_od_tx(sda, scl, (uint8_t)value);
+	return wcam_od_stop(sda, scl) && ok;
+}
+
+static bool
 wcam_od_read16(uint16_t sda, uint16_t scl, uint8_t slave7, uint16_t reg, uint16_t *out)
 {
 	uint8_t hi = 0, lo = 0;
@@ -2172,6 +2220,56 @@ wcam_cci_init(vm_offset_t base, uint8_t master)
 	wcam_wr(base, WCAM_CCI_M_SDA_CTL2(master), 14u);
 	wcam_wr(base, WCAM_CCI_M_MISC_CTL(master), 1u);
 	return true;
+}
+
+static bool
+wcam_cci_write(vm_offset_t base, uint8_t master, uint8_t slave7, uint16_t reg, uint16_t value, uint8_t bytes)
+{
+	if (base == 0 || master > 1u || (bytes != 1u && bytes != 2u)) {
+		return false;
+	}
+	wcam_wr(base, WCAM_CCI_IRQ_CLEAR0, UINT32_MAX);
+	wcam_wr(base, WCAM_CCI_IRQ_GLOBAL_CLEAR, 1u);
+
+	uint32_t set_param = 0x01u | ((uint32_t)(slave7 & 0x7fu) << 4) | (1u << 16);
+	uint32_t len = 2u + (uint32_t)bytes;
+	uint32_t wr0 = 0x00u | (len << 4) | (((uint32_t)(reg >> 8) & 0xffu) << 8) |
+	    (((uint32_t)reg & 0xffu) << 16);
+	uint32_t wr1 = 0u;
+	uint32_t exec_cnt;
+	if (bytes == 1u) {
+		wr0 |= ((uint32_t)value & 0xffu) << 24;
+		exec_cnt = 3u;
+	} else {
+		wr0 |= (((uint32_t)(value >> 8) & 0xffu) << 24);
+		wr1 = (uint32_t)value & 0xffu;
+		exec_cnt = 4u;
+	}
+	uint32_t rep_cmd = 0x108u;
+
+	wcam_wr(base, WCAM_CCI_M_Q0_EXEC_CNT(master), exec_cnt);
+	wcam_wr(base, WCAM_CCI_M_Q0_LOAD_DATA(master), set_param);
+	wcam_wr(base, WCAM_CCI_M_Q0_LOAD_DATA(master), wr0);
+	if (bytes == 2u) {
+		wcam_wr(base, WCAM_CCI_M_Q0_LOAD_DATA(master), wr1);
+	}
+	wcam_wr(base, WCAM_CCI_M_Q0_LOAD_DATA(master), rep_cmd);
+	wcam_wr(base, WCAM_CCI_M_Q0_CTRL(master), 0u);
+	wcam_wr(base, WCAM_CCI_QUEUE_START, WCAM_CCI_M_Q0_START(master));
+
+	uint32_t done_mask = WCAM_CCI_M_Q0_REPORT(master);
+	uint32_t err_mask = WCAM_CCI_M_ERROR(master);
+	for (uint32_t i = 0; i < 250u; i++) {
+		uint32_t irq = wcam_rd(base, WCAM_CCI_IRQ_STATUS0);
+		if (irq == UINT32_MAX || (irq & err_mask) != 0u) {
+			return false;
+		}
+		if ((irq & done_mask) == done_mask) {
+			return true;
+		}
+		delay_for_interval(10, NSEC_PER_USEC);
+	}
+	return false;
 }
 
 static bool
@@ -2349,6 +2447,251 @@ wcam_probe_rear_sensors(void)
 	}
 	say("rear probe summary: %u/%zu rear sensors matched\n",
 	    matched, sizeof(wcam_rear_sensors) / sizeof(wcam_rear_sensors[0]));
+}
+
+/* ---- Rear main LYT-808 streaming self-test (waffle_cam_rear=2, fw/lyt808.tab) ----------------------- */
+
+static const struct wcam_tab *
+wcam_tab_load_named(const char *name, const struct wcam_power **pwr, const struct wcam_reg **regs)
+{
+	const struct wcam_tab *t;
+	uint64_t size = 0, need;
+	int disk = -1;
+	uint32_t nregs;
+
+	t = (const struct wcam_tab *)annibale_image_file("fw", name, &size, &disk);
+	if (t == NULL) {
+		say("fw/%s is not on the RAM disk (extract from /odm/lib64/camera/*.bin via imx615_tab.py)\n", name);
+		return NULL;
+	}
+	if (size < sizeof(*t) || memcmp(t->magic, TAB_MAGIC, 8) != 0 || t->bytes != size ||
+	    t->pwrup_count > 16u || t->init_count > 1024u || t->mode_count > 512u ||
+	    t->on_count > 16u || t->off_count > 16u) {
+		say("fw/%s (%llu bytes) is not a valid WCAMTAB1 table\n", name, (unsigned long long)size);
+		return NULL;
+	}
+	nregs = t->init_count + t->mode_count + t->on_count + t->off_count;
+	need = sizeof(*t) + (uint64_t)t->pwrup_count * sizeof(struct wcam_power) +
+	    (uint64_t)nregs * sizeof(struct wcam_reg);
+	if (need != size || t->slave > 0x7fu) {
+		say("fw/%s: size mismatch (%llu vs %llu)\n", name, (unsigned long long)size,
+		    (unsigned long long)need);
+		return NULL;
+	}
+	*pwr = (const struct wcam_power *)(t + 1);
+	*regs = (const struct wcam_reg *)(*pwr + t->pwrup_count);
+	for (uint32_t i = 0; i < nregs; i++) {
+		if ((*regs)[i].bytes < 1u || (*regs)[i].bytes > 2u || (*regs)[i].delay_us > 100000u) {
+			say("fw/%s: invalid register entry %u\n", name, i);
+			return NULL;
+		}
+	}
+	say("fw/%s (disk %d): mode %u %ux%u at %u.%03u fps, %u lanes, dt %#x, pclk %u; "
+	    "%u init, %u mode, %u on, %u off\n", name, disk, t->mode, t->width, t->height,
+	    t->fps_milli / 1000u, t->fps_milli % 1000u, t->lanes, t->data_type,
+	    t->output_pixel_clock, t->init_count, t->mode_count, t->on_count, t->off_count);
+	return t;
+}
+
+static bool
+wcam_rear_reg_write(const struct wcam_rear_sensor *s, bool use_cci, uint8_t slave7,
+    uint16_t reg, uint16_t value, uint8_t bytes)
+{
+	vm_offset_t cci_base = (s->cci_idx == 0u) ? wcam_cci0 : wcam_cci1;
+	if (use_cci && cci_base != 0) {
+		if (wcam_cci_write(cci_base, s->cci_master, slave7, reg, value, bytes)) {
+			return true;
+		}
+		return wcam_cci_write(cci_base, s->cci_master, slave7, reg, value, bytes);
+	}
+	if (wcam_od_write(s->sda_pin, s->scl_pin, slave7, reg, value, bytes)) {
+		return true;
+	}
+	return wcam_od_write(s->sda_pin, s->scl_pin, slave7, reg, value, bytes);
+}
+
+static bool
+wcam_rear_tab_write(const struct wcam_rear_sensor *s, bool use_cci, uint8_t slave7,
+    const struct wcam_reg *r, uint32_t count, const char *what)
+{
+	for (uint32_t i = 0; i < count; i++) {
+		if (!wcam_rear_reg_write(s, use_cci, slave7, r[i].addr, r[i].value, r[i].bytes)) {
+			say("rear %s: reg %u/%u (%#06x = %#x) failed\n", what, i + 1u, count,
+			    r[i].addr, r[i].value);
+			return false;
+		}
+		if (r[i].delay_us != 0u) {
+			delay_for_interval(r[i].delay_us, NSEC_PER_USEC);
+		}
+	}
+	say("rear %s: %u registers written (%s)\n", what, count, use_cci ? "CCI" : "GPIO-OD");
+	return true;
+}
+
+static void
+wcam_rear_capture_selftest(void)
+{
+	const struct wcam_rear_sensor *s = &wcam_rear_sensors[0]; /* LYT-808 rear-main */
+	const struct wcam_power *pwr = NULL;
+	const struct wcam_reg *regs = NULL;
+	const struct wcam_tab *t = wcam_tab_load_named("lyt808.tab", &pwr, &regs);
+	if (t == NULL) {
+		return;
+	}
+	uint32_t dma_bytes = wcam_calc_dma_bytes(t->width, t->height, &wcam_stride);
+	if (dma_bytes == 0u || !wcam_buf_alloc(1u) || !wcam_map_pipeline()) {
+		say("rear capture selftest: buffer/MMIO setup failed\n");
+		return;
+	}
+	wcam_dma_bytes = dma_bytes;
+
+	const struct wcam_reg *init = regs;
+	const struct wcam_reg *mode = init + t->init_count;
+	const struct wcam_reg *on = mode + t->mode_count;
+	const struct wcam_reg *off = on + t->on_count;
+	uint32_t target_frames = wcam_boot_frames;
+	if (target_frames == 0u) {
+		target_frames = 3u;
+	} else if (target_frames > 16u) {
+		target_frames = 16u;
+	}
+
+	say("rear capture selftest (LYT-808, CSIPHY1): %ux%u stride=%u dma=%u frames=%u\n",
+	    t->width, t->height, wcam_stride, wcam_dma_bytes, target_frames);
+
+	uint32_t saved_sda = rd(GPIO_CFG(s->sda_pin));
+	uint32_t saved_scl = rd(GPIO_CFG(s->scl_pin));
+	bool rear_powered = false;
+	bool use_cci = false;
+
+	if (!wcam_clocks_up() || !wcam_cpas_setup() || !wcam_phy_up(wcam_phy1, 1u, wcam_boot_settle)) {
+		say("rear capture selftest: SoC clocks/CPAS/CSIPHY1 failed\n");
+		goto cleanup;
+	}
+	bool cci0_clk = wcam_rcg_write(camcc, WCAM_CC_CCI0_CMD, 1u, 2u) &&
+	    wcam_cbcr_enable(camcc, WCAM_CC_CCI0_CBCR, true);
+	if (wcam_cci0 == 0) {
+		wcam_cci0 = ml_io_map(WCAM_CCI0_PHYS, WCAM_CCI_SIZE);
+	}
+
+	wcam_pin_reset(s->reset_pin, false);
+	for (uint8_t r = 0; r < s->rail_count; r++) {
+		(void)annibale_rpmh_regulator(s->rails[r].name, s->rails[r].mv, true, ANNIBALE_RPMH_MODE_HPM);
+		ms(1);
+	}
+	(void)wcam_mclk_set(s->mclk_rcg, s->mclk_cbcr, s->mclk_pin, true);
+	ms(2);
+	wcam_pin_reset(s->reset_pin, true);
+	ms(10);
+	rear_powered = true;
+
+	uint16_t id = 0;
+	if (cci0_clk && wcam_cci0 != 0) {
+		wr(GPIO_CFG(s->sda_pin), (1u << 2) | 3u);
+		wr(GPIO_CFG(s->scl_pin), (1u << 2) | 3u);
+		delay_for_interval(50, NSEC_PER_USEC);
+		if (wcam_cci_init(wcam_cci0, s->cci_master) &&
+		    wcam_cci_read16(wcam_cci0, s->cci_master, (uint8_t)t->slave, (uint16_t)t->id_reg, &id) &&
+		    id == t->id) {
+			use_cci = true;
+		}
+	}
+	if (!use_cci) {
+		wcam_od_sda(s->sda_pin, true);
+		(void)wcam_od_scl_high(s->scl_pin);
+		delay_for_interval(50, NSEC_PER_USEC);
+		if (!wcam_od_read16(s->sda_pin, s->scl_pin, (uint8_t)t->slave, (uint16_t)t->id_reg, &id) ||
+		    id != t->id) {
+			say("rear capture selftest: LYT-808 ID mismatch (got %#06x want %#06x)\n", id, t->id);
+			goto cleanup;
+		}
+	}
+	say("rear capture selftest: LYT-808 ID %#06x OK via %s\n", id, use_cci ? "CCI0-M1" : "GPIO-OD");
+
+	if (!wcam_rear_tab_write(s, use_cci, (uint8_t)t->slave, init, t->init_count, "init") ||
+	    !wcam_rear_tab_write(s, use_cci, (uint8_t)t->slave, mode, t->mode_count, "mode")) {
+		goto cleanup;
+	}
+
+	bzero((void *)wcam_buf_vbase, wcam_dma_bytes);
+	FlushPoC_DcacheRegion(wcam_buf_vbase, wcam_dma_bytes);
+
+	/* CSIPHY1 -> phy_sel = 2 (csiphy_idx 1 + base_idx 1) */
+	if (!wcam_csid_configure_phy(t, wcam_buf_pbase[0], 2u) || !wcam_smmu_configure()) {
+		say("rear capture selftest: CSID/SMMU configure failed\n");
+		goto cleanup;
+	}
+
+	wcam_submitted = true;
+#ifdef KERNEL
+	boolean_t istate = ml_set_interrupts_enabled(FALSE);
+#endif
+	wcam_wr(wcam_csid, WCAM_WM0_ADDR, (uint32_t)(wcam_buf_pbase[0] >> 8));
+	wcam_wr(wcam_csid, WCAM_WM0_CFG, 1u);
+	wcam_wr(wcam_csid, WCAM_CSID_RUP_AUP, WCAM_RUP_AUP_RDI0);
+	wcam_wr(wcam_csid, WCAM_CSID_PATH_CTRL, 1u);
+#ifdef KERNEL
+	ml_set_interrupts_enabled(istate);
+#endif
+
+	if (!wcam_rear_tab_write(s, use_cci, (uint8_t)t->slave, on, t->on_count, "stream on")) {
+		goto cleanup;
+	}
+
+	uint32_t ok_frames = 0;
+	for (uint32_t f = 0; f < target_frames; f++) {
+		struct wcam_wait_result res;
+		wcam_wait_frame(wcam_buf_pbase[0], &res);
+		if (res.error != 0) {
+			say("rear frame %u/%u FAILED err=%d buf=%#x consumed=%#x(want %#x) top=%#x rx=%#x path=%#x\n",
+			    f + 1u, target_frames, res.error, res.buf_irq, res.consumed_addr,
+			    (uint32_t)(wcam_buf_pbase[0] >> 8), res.top_irq, res.rx_irq, res.path_irq);
+			break;
+		}
+		FlushPoC_DcacheRegion(wcam_buf_vbase, wcam_dma_bytes);
+		struct wcam_frame_stats st;
+		wcam_compute_raw10_stats((const uint8_t *)wcam_buf_vbase, t->width, t->height, wcam_stride, &st);
+		say("rear frame %u/%u OK buf=%#x consumed=%#x nz=%u.%u%% mean=%u min=%u max=%u row_var=%u distinct=%u\n",
+		    f + 1u, target_frames, res.buf_irq, res.consumed_addr,
+		    st.nonzero_permille / 10u, st.nonzero_permille % 10u,
+		    st.mean_px, st.min_px, st.max_px, st.row_var_mean, st.distinct_luma);
+		ok_frames++;
+		if (f + 1u < target_frames) {
+			wcam_wr(wcam_csid, WCAM_CSID_BUF_CLEAR, WCAM_RDI0_DONE);
+			wcam_wr(wcam_csid, WCAM_CSID_IRQ_CMD, 1u);
+			wcam_wr(wcam_csid, WCAM_WM0_ADDR, (uint32_t)(wcam_buf_pbase[0] >> 8));
+			wcam_wr(wcam_csid, WCAM_CSID_RUP_AUP, WCAM_RUP_AUP_RDI0);
+		}
+	}
+	say("rear capture selftest summary: %u/%u frames captured cleanly\n", ok_frames, target_frames);
+	(void)wcam_rear_tab_write(s, use_cci, (uint8_t)t->slave, off, t->off_count, "stream off");
+	ms(40);
+
+cleanup:
+	if (wcam_path_configured || wcam_submitted) {
+		(void)wcam_csid_reset(true);
+		wcam_wr(wcam_csid, WCAM_CSID_RX_CFG0, 0u);
+		wcam_wr(wcam_csid, WCAM_CSID_PATH_CFG0, 0u);
+		wcam_wr(wcam_csid, WCAM_WM0_CFG, 0u);
+		(void)wcam_poll(wcam_csid, WCAM_WM0_FIFO, UINT32_MAX, 0u, 100000u);
+		wcam_submitted = false;
+		wcam_path_configured = false;
+	}
+	uint32_t fsr = 0;
+	(void)wcam_smmu_release(&fsr);
+	if (rear_powered) {
+		wcam_pin_reset(s->reset_pin, false);
+		(void)wcam_mclk_set(s->mclk_rcg, s->mclk_cbcr, s->mclk_pin, false);
+		for (int r = (int)s->rail_count - 1; r >= 0; r--) {
+			(void)annibale_rpmh_regulator(s->rails[r].name, s->rails[r].mv,
+			    false, ANNIBALE_RPMH_MODE_NONE);
+		}
+		wr(GPIO_CFG(s->sda_pin), saved_sda);
+		wr(GPIO_CFG(s->scl_pin), saved_scl);
+	}
+	wcam_phy_down(wcam_phy1);
+	wcam_cpas_teardown();
+	(void)wcam_clocks_down();
 }
 
 /* ---- Optional /dev/annibale-camera bridge on waffle (gated by waffle_cam_dev=1) --------------------- */

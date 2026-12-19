@@ -691,8 +691,10 @@ camera_thread(void *arg __unused, wait_result_t wr_ __unused)
 			}
 		}
 	}
-	if (wcam_boot_rear != 0u) {
+	if (wcam_boot_rear == 1u) {
 		wcam_probe_rear_sensors();
+	} else if (wcam_boot_rear >= 2u) {
+		wcam_rear_capture_selftest();
 	}
 	say("done\n");
 	thread_terminate(current_thread());
