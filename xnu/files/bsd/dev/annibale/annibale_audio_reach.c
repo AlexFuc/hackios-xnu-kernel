@@ -844,10 +844,10 @@ build_audioreach_graphs(void)
 				gpr_put32(&p, nxp_amdb_mods[mi].mod_id);
 				gpr_put32(&p, 2u);                  /* interface_type = CAPI */
 				gpr_put32(&p, fn_len);
-				gpr_put(&p, fn, fn_len);
+				for (uint32_t fi = 0; fi < fn_len; fi++) gpr_put8(&p, (uint8_t)fn[fi]);
 				while ((p.len - amdb_body) & 3u) gpr_put8(&p, 0u);
 				gpr_put32(&p, tg_len);
-				gpr_put(&p, tg, tg_len);
+				for (uint32_t ti = 0; ti < tg_len; ti++) gpr_put8(&p, (uint8_t)tg[ti]);
 				while ((p.len - amdb_body) & 3u) gpr_put8(&p, 0u);
 				uint32_t amdb_sz = p.len - amdb_body;
 				memcpy(p.buf + amdb_sz_off, &amdb_sz, 4u);
