@@ -527,7 +527,7 @@ le_scan(void)
 }
 
 /* The FIFO may stop in the middle of an H4 startup event. Keep its header with its body. */
-static void
+static uint32_t
 discard_startup_rx(void)
 {
 	uint32_t have, used = 0;
@@ -545,18 +545,10 @@ discard_startup_rx(void)
 	}
 	if (have != 0) {
 		annibale_bt_hex("before ROM command", rx, have < 32 ? have : 32);
-		/*
-		 * R10 (OnePlus 12): 185 bytes there, starting with an event header whose length was more than
-		 * what followed, all kept -- and the thread said nothing again. A startup event split by the
-		 * FIFO is a few bytes; anything longer left over is what an earlier session left in the
-		 * controller, and goes.
-		 */
-		if (have - used > 32) {
-			used = have;
-		}
 		bt_say("bt: before ROM command: %u bytes buffered, %u retained for event reassembly\n", have, have - used);
 		annibale_bt_uart_take(used);
 	}
+	return have - used;
 }
 
 /* bt=2: the UART up and the ROM answering, at oversampling 16 (QUP 2.5 and later), else 32 */
@@ -574,7 +566,15 @@ rom_answers(void)
 		}
 		ms(50);
 		(void)annibale_bt_uart_poll();
-		discard_startup_rx();
+		if (discard_startup_rx() != 0) {
+			/* Give the tail of a startup event time to arrive before sending
+			 * a command. Stale bytes must never absorb the command reply. */
+			(void)hci_event(ev, sizeof(ev), hci_deadline(10));
+			(void)annibale_bt_uart_rx(&n);
+			if (n != 0) {
+				annibale_bt_uart_take(n);
+			}
+		}
 		if (rom_version("from ROM")) {
 			return true;
 		}

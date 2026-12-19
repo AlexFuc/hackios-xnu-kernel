@@ -339,13 +339,17 @@ IOMobileFramebuffer::drawYuvLayer(MiniIOSurface * s, const int32_t * src, const 
 
 	flip_dpu_scale_fallback();
 	fRowHashRows = 0;
-	if (clearBg && (px0 > 0 || py0 > 0 || px1 < (int32_t) fPanelWidth || py1 < (int32_t) fPanelHeight)) {
+	bool cleared = clearBg &&
+	    (px0 > 0 || py0 > 0 || px1 < (int32_t) fPanelWidth || py1 < (int32_t) fPanelHeight);
+	if (cleared) {
 		for (uint32_t y = 0; y < fPanelHeight; y++) {
 			bzero(fBase + (size_t) y * fRowBytes, (size_t) fPanelWidth * 4u);
 		}
 		fIslandFresh = true;
 	}
-	if (fbDrawYuv420Rect(fBase, fPanelWidth, fPanelHeight, fRowBytes, &view, sx, sy, sw, sh, px0, py0, px1, py1)) {
+	bool drawn = fbDrawYuv420Rect(fBase, fPanelWidth, fPanelHeight, fRowBytes, &view,
+	    sx, sy, sw, sh, px0, py0, px1, py1);
+	if (drawn || cleared) {
 		fIslandFresh = fIslandFresh || (clearBg && islandCovers(px0, py0, px1, py1));
 		flip_whole();
 		fAllChangedSeq = ++fRowSeq;

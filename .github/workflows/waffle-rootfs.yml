@@ -48,6 +48,11 @@ jobs:
           otool -hl root/sbin/launchd | grep -E 'cmd |filetype|platform|minos|sdk' | head -40
           codesign -dv root/sbin/launchd 2>&1 | head -5
 
+      - name: APFS rebuild regression
+        env:
+          WAFFLE_TEST_APFS_TOOLS: userland/tools/apfs
+        run: python3 -m unittest discover -v -s tools/waffle/tests -k rebuild_firmware
+
       - name: APFS image
         run: |
           python3 userland/tools/apfs/mkapfs.py -o waffle-root.apfs "Boot=root"

@@ -33,6 +33,13 @@ jobs:
           python3 -m unittest discover -v -s tools/waffle/tests
           python3 tools/tests/test-audio-stream-gaps.py
           python3 tools/tests/test-framebuffer-yuv-composite.py
+          python3 tools/tests/test-bt-startup-event.py
+      - name: Install EFI linker
+        run: |
+          if ! command -v lld-link; then
+            sudo apt-get update
+            sudo apt-get install -y lld
+          fi
       - name: Build AArch64 EFI loaders
         env:
           BUILD_ID: ${{ github.sha }}

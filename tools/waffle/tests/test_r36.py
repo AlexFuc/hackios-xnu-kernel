@@ -1,6 +1,7 @@
 """Host regressions for Waffle command lines, ramdisk and AudioReach."""
 import os
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -11,7 +12,8 @@ from pathlib import Path
 TOOLS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TOOLS))
 import pack_waffle as pack
-from waffle_root import inspect_root, volume
+from camera_profiles import HEADER, FRONT
+from waffle_root import DEFAULT_APFS, inspect_root, load_apfs_tools, rebuild, volume
 
 STAGE = pack.WORKSPACE_ROOT / 'stageB'
 NEW = STAGE / 'images/root-r36-fw.apfs'
@@ -27,6 +29,69 @@ class WaffleTests(unittest.TestCase):
             self.assertNotIn('adreno8_ifpc=1', cmd)
         cmd = pack.build_cmdline('live', extra_args=['bb_sim_activation=0'])
         self.assertNotIn('bb_sim_activation=1', cmd)
+        with self.assertRaises(ValueError):
+            pack.validate_cmdline('live', 'embedded\0argument')
+
+    def test_resident_segments(self):
+        segment = struct.pack('<II16sQQQQIIII', 0x19, 72, b'__TEXT',
+                              pack.RESIDENT_BASE, 0x1000, 0, 0, 5, 5, 0, 0)
+        header = struct.pack('<8I', 0xFEEDFACF, 0x0100000C, 0, 2, 1, len(segment), 0, 0)
+        with tempfile.TemporaryDirectory() as tmp:
+            root, kernel = Path(tmp) / 'root.apfs', Path(tmp) / 'kernel.bin'
+            root.write_bytes(bytes(4096))
+            kernel.write_bytes(header + segment)
+            self.assertEqual(pack.check_resident_fit(kernel, root)[:2], (4096, 4096))
+            for invalid in (header + segment[:-1], header + bytes(72)):
+                kernel.write_bytes(invalid)
+                with self.assertRaises(ValueError):
+                    pack.check_resident_fit(kernel, root)
+
+    def test_rebuild_firmware(self):
+        apfs_tools = Path(os.environ.get('WAFFLE_TEST_APFS_TOOLS', DEFAULT_APFS))
+        if not (apfs_tools / 'mkapfs.py').is_file():
+            self.skipTest('K90 APFS tools required')
+        load_apfs_tools(apfs_tools)
+        import mkapfs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            base, output = work / 'base.apfs', work / 'output.apfs'
+            tree = mkapfs.Node('', stat.S_IFDIR | 0o755)
+            original = work / 'original'
+            original.write_bytes(b'original data')
+            node = mkapfs.Node('original', stat.S_IFREG | 0o600, source=original)
+            node.uid, node.gid = 501, 20
+            tree.children['original'] = node
+            tree.children['fw'] = mkapfs.Node('fw', stat.S_IFDIR | 0o755)
+            container = mkapfs.Container([mkapfs.Volume(0, 'Boot', tree, False, 1)], 128, 'base')
+            container.layout()
+            container.write(str(base))
+
+            firmware = work / 'input-fw'
+            sensors = firmware / 'sns' / 'odm'
+            sensors.mkdir(parents=True)
+            manifest = sensors.parent / 'MANIFEST'
+            manifest.write_text('odm/test.json\n', encoding='utf-8')
+            (sensors / 'test.json').write_bytes(b'{}')
+            (firmware / 'imx615.tab').write_bytes(HEADER.pack(
+                b'WCAMTAB1', HEADER.size, 16, 22, 0x615, 1, 3280, 2464, 4, 43,
+                30000, 3768, 2512, 286520000, 0, 0, 0, 0, 0, b'\x01' * 32))
+            for name in ('bdwlan.b0c', 'amss20.bin', 'regdb.bin'):
+                (firmware / name).write_bytes(b'test fixture')
+
+            manifest.write_text('../original\n', encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, 'invalid sensor manifest path'):
+                rebuild(base, firmware, output, apfs_tools=apfs_tools)
+            self.assertFalse(output.exists())
+            manifest.write_text('odm/test.json\n', encoding='utf-8')
+            rebuild(base, firmware, output, apfs_tools=apfs_tools)
+            result = volume(output, apfs_tools=apfs_tools)
+            original_after = result.inode(result.lookup('/original')[0])
+            self.assertEqual((original_after.mode, original_after.owner, original_after.group),
+                             (stat.S_IFREG | 0o600, 501, 20))
+            self.assertEqual(original_after.contents(), original.read_bytes())
+            self.assertIsNotNone(result.lookup('/fw/' + FRONT))
+            self.assertIsNotNone(result.lookup('/fw/sns/odm/test.json'))
 
     @unittest.skipUnless(NEW.exists() and OLD.exists(), 'local images required')
     def test_images(self):

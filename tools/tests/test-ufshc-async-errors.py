@@ -352,7 +352,8 @@ source = (HARNESS
     .replace("@HC_ANSWER_OK@", extract_block(rw_inc, "static bool\nhc_answer_ok(", "\n}"))
     .replace("@UFSHC_STRATEGY_ASYNC@", extract_block(rw_inc, "int\nufshc_strategy_async(", "\n}"))
     .replace("@LOG_CAP_DECL@", intr_inc[cap_start:cap_end])
-    .replace("@PROCESS_COMPLETIONS@", extract_block(intr_inc, "static void\nufshc_process_completions(", "\n}")))
+    .replace("@PROCESS_COMPLETIONS@", extract_block(intr_inc, "static void\nufshc_process_completions(", "\n}")
+             .replace('__asm__ volatile ("dsb sy" ::: "memory")', '__atomic_thread_fence(__ATOMIC_SEQ_CST)')))
 
 with tempfile.TemporaryDirectory() as tmp:
     cfile = Path(tmp) / "test.c"

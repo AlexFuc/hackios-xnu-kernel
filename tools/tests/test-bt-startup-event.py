@@ -66,7 +66,7 @@ int main(void) {
                 }
                 memcpy(buffer + available, vendor, split);
                 available += split;
-                discard_startup_rx();
+                assert(discard_startup_rx() == (split == n ? 0 : split));
                 assert(available == (split == n ? 0 : split));
                 memcpy(later, vendor + split, n - split);
                 memcpy(later + n - split, reply, sizeof(reply));
@@ -93,7 +93,7 @@ def function(source, signature):
 source = SOURCE.read_text()
 parts = [STUBS, function(source, "static uint64_t\nhci_deadline("),
          function(source, "static uint32_t\nhci_event("),
-         function(source, "static void\ndiscard_startup_rx("), TEST]
+         function(source, "static uint32_t\ndiscard_startup_rx("), TEST]
 with tempfile.TemporaryDirectory() as directory:
     cfile = Path(directory) / "startup.c"
     binary = cfile.with_suffix("")
