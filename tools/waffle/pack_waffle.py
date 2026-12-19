@@ -32,8 +32,8 @@ COMMON_ARGS = (
     "launchd_unsecure_cache=1 ufs=2 ufs_native=1 dl_max=1 buttons=1 touchscreen=1 "
     "trikey=3 qbg=2 grip=1 fb_flip=2 fb_hz=120 fb_ca_hz=120 fb_vrr=2 adreno8=23 "
     "adreno8_keep=1 adreno8_secure_preflight=4 fbwidth=1206 fbheight=2622 fbpitch=460 "
-    "fb_threads=2 fb_idle_probe=3 metal=1 gpu_cached=1 gpu_coherent=1 adreno8_speed=12 "
-    "adreno8_uv=1 island_w=840 island_h=260 island_top=91 waffle_audio=1 waffle_sensors=1 "
+    "fb_threads=2 metal=1 gpu_cached=1 gpu_coherent=1 adreno8_speed=12 adreno8_uv=1 "
+    "island_w=840 island_h=260 island_top=91 waffle_audio=1 waffle_sensors=1 "
     "surf_rowalign=512 waffle_battmgr=1"
 )
 
@@ -49,17 +49,16 @@ PROFILE_SPECS: dict[str, str] = {
     ),
     "full": (
         "waffle_mic=4 cam=5 waffle_cam=2 waffle_cam_dev=1 waffle_iris=2 "
-        "waffle_periph=1 waffle_modem=2 waffle_ipa=2 waffle_bb=1 "
-        "autounlock=1 loader_return_after=76"
+        "waffle_modem=2 waffle_ipa=2 waffle_bb=1 autounlock=1 loader_return_after=76"
     ),
     "live": (
         "waffle_mic=4 cam=5 waffle_cam=2 waffle_cam_dev=1 waffle_iris=2 "
         "waffle_periph=1 waffle_modem=2 waffle_ipa=2 waffle_bb=1 "
-        "autounlock=1 loader_return_after=3600"
+        "autounlock=1"
     ),
     "live_nomodem": (
         "waffle_mic=4 cam=5 waffle_cam=2 waffle_cam_dev=1 waffle_iris=2 "
-        "waffle_periph=1 autounlock=1 loader_return_after=3600"
+        "waffle_periph=1 autounlock=1"
     ),
 }
 
@@ -70,16 +69,22 @@ def build_cmdline(
     bt_addr: str = DEFAULT_BT_ADDR,
     ifpc: bool = False,
     wifi_idle_poll_ms: int | None = None,
+    perf: bool = False,
     extra_args: list[str] | None = None,
 ) -> str:
-    """Assemble the boot cmdline for a profile while keeping verify within CMDLINE_MAX_LEN."""
+    """Assemble the boot cmdline for a profile while keeping all profiles within CMDLINE_MAX_LEN."""
     parts = [COMMON_ARGS, WIFI_ARGS_BASE]
     if bt_addr and profile != "verify":
         parts.append(f"bt_addr={bt_addr}")
-    if ifpc:
+    use_ifpc = ifpc or perf
+    poll_ms = 10 if (perf and wifi_idle_poll_ms is None) else wifi_idle_poll_ms
+    if use_ifpc:
         parts.append("adreno8_ifpc=1")
-    if wifi_idle_poll_ms is not None:
-        parts.append(f"wifi_idle_poll_ms={wifi_idle_poll_ms}")
+    if poll_ms is not None:
+        parts.append(f"wifi_idle_poll_ms={poll_ms}")
+    if perf:
+        parts.append("waffle_iris_lazy=1")
+        parts.append("waffle_iris_bcm=1")
     parts.append(PROFILE_SPECS[profile])
     if extra_args:
         parts.extend(a.strip() for a in extra_args if a.strip())
@@ -188,6 +193,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Append wifi_idle_poll_ms=<ms> (e.g. 10) to reduce idle Wi-Fi wakeups",
     )
     parser.add_argument(
+        "--perf",
+        action="store_true",
+        help="Enable verified peak-perf + efficiency args (adreno8_ifpc=1, wifi_idle_poll_ms=10, waffle_iris_lazy=1, waffle_iris_bcm=1)",
+    )
+    parser.add_argument(
         "--extra-arg",
         action="append",
         default=[],
@@ -229,6 +239,7 @@ def main(argv: list[str] | None = None) -> int:
             bt_addr=args.bt_addr,
             ifpc=args.ifpc,
             wifi_idle_poll_ms=args.wifi_idle_poll_ms,
+            perf=args.perf,
             extra_args=args.extra_arg,
         )
         validate_cmdline(profile, cmd)

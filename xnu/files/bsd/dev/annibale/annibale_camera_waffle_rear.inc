@@ -109,6 +109,9 @@ wcam_rear_vcm_set_focus(uint32_t pos)
 		/* Defer hardware write until rear sensor bus is powered */
 		return true;
 	}
+	if (wcam_rear_vcm_active && wcam_rear_vcm_pos == pos) {
+		return true;
+	}
 	const struct wcam_rear_sensor *s = &wcam_rear_sensors[WCAM_REAR_SLOT_MAIN_LYT808];
 	if (!wcam_rear_vcm_active && !wcam_rear_vcm_power_up(s)) {
 		return false;

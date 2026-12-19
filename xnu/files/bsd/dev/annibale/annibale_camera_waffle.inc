@@ -2949,15 +2949,28 @@ wcam_dev_expose(const struct wcam_tab *t)
 	uint32_t fll = wcam_dev_fll;
 	uint32_t exp = wcam_dev_exp_lines;
 	uint16_t gain_reg = wcam_imx615_gain_reg(wcam_dev_gain);
+	bool chg_fll = (wcam_dev_applied_fll != fll);
+	bool chg_exp = (wcam_dev_applied_exp != exp);
+	bool chg_gain = (wcam_dev_applied_gain != wcam_dev_gain);
+	if (!chg_fll && !chg_exp && !chg_gain) {
+		return true;
+	}
 	if (!wcam_rear_reg_write(s, wcam_rear_cci, slave, 0x0104, 1, 1)) {
 		return false;
 	}
-	bool ok = wcam_rear_reg_write(s, wcam_rear_cci, slave, 0x0340, (uint8_t)(fll >> 8), 1) &&
-	    wcam_rear_reg_write(s, wcam_rear_cci, slave, 0x0341, (uint8_t)fll, 1) &&
-	    wcam_rear_reg_write(s, wcam_rear_cci, slave, 0x0202, (uint8_t)(exp >> 8), 1) &&
-	    wcam_rear_reg_write(s, wcam_rear_cci, slave, 0x0203, (uint8_t)exp, 1) &&
-	    wcam_rear_reg_write(s, wcam_rear_cci, slave, 0x0204, (uint8_t)((gain_reg >> 8) & 0x03u), 1) &&
-	    wcam_rear_reg_write(s, wcam_rear_cci, slave, 0x0205, (uint8_t)gain_reg, 1);
+	bool ok = true;
+	if (chg_fll) {
+		ok = wcam_rear_reg_write(s, wcam_rear_cci, slave, 0x0340, (uint8_t)(fll >> 8), 1) &&
+		     wcam_rear_reg_write(s, wcam_rear_cci, slave, 0x0341, (uint8_t)fll, 1);
+	}
+	if (ok && chg_exp) {
+		ok = wcam_rear_reg_write(s, wcam_rear_cci, slave, 0x0202, (uint8_t)(exp >> 8), 1) &&
+		     wcam_rear_reg_write(s, wcam_rear_cci, slave, 0x0203, (uint8_t)exp, 1);
+	}
+	if (ok && chg_gain) {
+		ok = wcam_rear_reg_write(s, wcam_rear_cci, slave, 0x0204, (uint8_t)((gain_reg >> 8) & 0x03u), 1) &&
+		     wcam_rear_reg_write(s, wcam_rear_cci, slave, 0x0205, (uint8_t)gain_reg, 1);
+	}
 	return wcam_rear_reg_write(s, wcam_rear_cci, slave, 0x0104, 0, 1) && ok;
 }
 

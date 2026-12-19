@@ -89,27 +89,21 @@ ufshc_process_completions(void)
 		return;
 	}
 
-	for (uint32_t i = 0; i < SLOTS; i++) {
-		if ((done & (1u << i)) == 0) {
-			continue;
-		}
+	/* Claim all finished slots in one hc_lock acquisition to cut mutex contention under high IOPS. */
+	lck_mtx_lock(&hc_lock);
+	uint32_t finished_mask = done & ~hc_read(UFSHC_UTRLDBR);
+	if (finished_mask != 0) {
+		finished_mask &= os_atomic_and_orig(&hc_active_slots, ~finished_mask, acq_rel);
+	}
+	lck_mtx_unlock(&hc_lock);
+	if (finished_mask == 0) {
+		return;
+	}
 
-		/*
-		 * hc_ring() marks the slot active and then rings its doorbell, both under hc_lock.
-		 * Unlocked, a slot marked but not yet rung reads as done: it would complete with
-		 * OCS_INVALID and be given back while the controller still runs it (its DMA then
-		 * lands in freed pages).  Under hc_lock the slot is either rung or not marked.
-		 */
-		lck_mtx_lock(&hc_lock);
-		bool finished = (hc_read(UFSHC_UTRLDBR) & (1u << i)) == 0 &&
-		    (os_atomic_and_orig(&hc_active_slots, ~(1u << i), acq_rel) & (1u << i)) != 0;
-		lck_mtx_unlock(&hc_lock);
-		if (!finished) {
-			continue;
-		}
-
+	__asm__ volatile ("dsb sy" ::: "memory");
+	for (uint32_t mask = finished_mask; mask != 0; mask &= mask - 1u) {
+		uint32_t i = (uint32_t)__builtin_ctz(mask);
 		struct hc_slot *s = &hc_slots[i];
-		__asm__ volatile ("dsb sy" ::: "memory");
 
 		uint32_t ocs = s->utrd[2] & 0xff;
 

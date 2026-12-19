@@ -450,7 +450,8 @@ adreno8_hfi_send(uint32_t id, const uint32_t *payload, uint32_t count, const cha
 		}
 		if (!adreno8_hfi_pump(msg[0], &ack, &notices)) break;
 		if (ack) return true;
-		adreno8_sleep_us(100);
+		/* Fast-path short backoff during the first 1 ms so GMU HFI ACKs wake immediately. */
+		adreno8_sleep_us(elapsed < 1000000ULL ? 15 : 100);
 	}
 	adreno8_hfi_failed();
 	adreno8_gmu_post_mortem();

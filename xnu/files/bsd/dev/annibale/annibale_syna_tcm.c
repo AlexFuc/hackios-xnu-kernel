@@ -562,7 +562,7 @@ syna_thread(__unused void *parameter, __unused wait_result_t result)
 			waiting = true;
 		}
 		/* a message waits while the line is low; read until the chip has nothing more */
-		for (int i = 0; waiting && i < 8; i++) {
+		for (int i = 0; waiting && i < 16; i++) {
 			uint8_t code;
 			uint32_t length;
 

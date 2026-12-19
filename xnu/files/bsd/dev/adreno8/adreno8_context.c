@@ -450,7 +450,7 @@ context_wait_slot(uint32_t slot, uint32_t raw_ts)
 			adreno8_gpu_hang_dump();
 			return context_slot_fail(slot, "EOP timeout");
 		}
-		adreno8_sleep_us(100);
+		adreno8_sleep_us(elapsed < 1000000ULL ? 20 : 100);
 	}
 	return true;
 }
@@ -472,7 +472,7 @@ context_consumed(struct adreno8_context_slot *s, uint32_t slot)
 			    s->id, read, write, elapsed / 1000);
 			return false;
 		}
-		adreno8_sleep_us(100);
+		adreno8_sleep_us(elapsed < 1000000ULL ? 20 : 100);
 	}
 }
 

@@ -746,6 +746,16 @@ poll_gyro(IOHIDEventSystemClientRef client)
 	double gz = rz * opt_sign_z;
 	uint64_t ts = snap.received_at;
 
+	static double prev_gx, prev_gy, prev_gz;
+	bool gyro_changed = (gyro_dispatches == 0) ||
+	    fabs(gx - prev_gx) > 0.05 || fabs(gy - prev_gy) > 0.05 || fabs(gz - prev_gz) > 0.05;
+	if (!gyro_changed) {
+		return;
+	}
+	prev_gx = gx;
+	prev_gy = gy;
+	prev_gz = gz;
+
 	pthread_mutex_lock(&accel_state_lock);
 	last_gyro_ts = ts;
 	last_gx = gx;
@@ -826,6 +836,16 @@ poll_mag(IOHIDEventSystemClientRef client)
 	double my = ry * opt_sign_y;
 	double mz = rz * opt_sign_z;
 	uint64_t ts = snap.received_at;
+
+	static double prev_mx, prev_my, prev_mz;
+	bool mag_changed = (mag_dispatches == 0) ||
+	    fabs(mx - prev_mx) > 0.1 || fabs(my - prev_my) > 0.1 || fabs(mz - prev_mz) > 0.1;
+	if (!mag_changed) {
+		return;
+	}
+	prev_mx = mx;
+	prev_my = my;
+	prev_mz = mz;
 
 	pthread_mutex_lock(&accel_state_lock);
 	last_mag_ts = ts;

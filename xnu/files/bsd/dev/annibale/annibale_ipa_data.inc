@@ -881,8 +881,12 @@ annibale_ipa_modem_step(void)
 			return;
 		}
 		(void)ipa_qmi_flush_tx();
-		/* One consumer owns both the RX delivery cursor and the TX completion cursor. */
-		(void)ipa_gsi_evt_poll(&ipa_rx_ring, ipa_data_rx_feed, &ipa_data_dispatch);
+		/* Drain up to 4 GSI event batches per step to maximize 5G/4G throughput without starving. */
+		for (unsigned batch = 0; batch < 4u; batch++) {
+			if (ipa_gsi_evt_poll(&ipa_rx_ring, ipa_data_rx_feed, &ipa_data_dispatch) == 0u) {
+				break;
+			}
+		}
 		lck_mtx_unlock(&ipa_bringup_lock);
 		return;
 	}
@@ -1063,7 +1067,7 @@ ipa_attach_pdp_ifnets(void)
 		}
 		ifnet_set_capabilities_enabled(ifp, 0, -1);
 		ifnet_set_addrlen(ifp, 0);
-		ifnet_set_baudrate(ifp, 1000ULL * 1000ULL * 1000ULL);
+		ifnet_set_baudrate(ifp, 2500ULL * 1000ULL * 1000ULL);
 		ifnet_set_mtu(ifp, IPA_DEFAULT_MTU);
 		ifnet_set_flags(ifp, IFF_POINTOPOINT | IFF_MULTICAST | IFF_SIMPLEX, 0xffff);
 		ifnet_set_hdrlen(ifp, 0);

@@ -42,16 +42,16 @@ extern bool adreno8_gpu_gaming_hint(void);
 #define EPSS_DOM_PRIME          2u      /* core 7:    Cortex-X4 */
 #define EPSS_DOM_GOLD           3u      /* cores 2-4: Cortex-A720 */
 
-#define TICK_MS                 20
-#define DAILY_DOWN_MS           250
+#define TICK_MS                 15
+#define DAILY_DOWN_MS           200
 #define GAMING_DOWN_MS          400
 #define BOOST_MS                600
-#define BOOST_MHZ               2650
-#define DAILY_BUSY_LITTLE       650     /* A520 responsive to UI/background bursts */
-#define DAILY_BUSY_BIG          650     /* A720/X4 ramp smoothly on foreground/app-switch */
-#define GAMING_BUSY_TARGET      600     /* faster ramp-up for frame-pacing stability */
-#define GAMING_ENTER_TICKS      75      /* 1.5 s sustained GPU or CPU load -> Gaming */
-#define GAMING_EXIT_TICKS       150     /* 3.0 s low load -> back to Daily */
+#define BOOST_MHZ               2800
+#define DAILY_BUSY_LITTLE       600     /* A520 responsive to UI/background bursts */
+#define DAILY_BUSY_BIG          600     /* A720/X4 ramp smoothly on foreground/app-switch */
+#define GAMING_BUSY_TARGET      550     /* faster ramp-up for frame-pacing stability */
+#define GAMING_ENTER_TICKS      60      /* 0.9 s sustained GPU or CPU load -> Gaming */
+#define GAMING_EXIT_TICKS       200     /* 3.0 s low load -> back to Daily */
 #define GAMING_FLOOR_LITTLE_MHZ 900
 #define GAMING_FLOOR_GOLD_MHZ   1500
 #define GAMING_FLOOR_PRIME_MHZ  1700

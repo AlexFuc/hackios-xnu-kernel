@@ -229,13 +229,13 @@ struct annibale_worked {
 #define GPU_CLIENT_QUEUES       16              /* active submitqueues per client */
 #define GPU_BUFFER_MAX          (256u << 20)
 #define GPU_SUBMIT_CMDS         128
-#define GPU_A830_SUBMIT_CMDS    82
+#define GPU_A830_SUBMIT_CMDS    81              /* leaves 1 HFI IB slot for adreno8 context_tail cache sync */
 #define GPU_ADDRESS_END         0x400000000ull  /* ADRENO8_GPU_BO_END (bsd/dev/adreno8): no buffer reaches it */
 #define GPU_SUBMIT_BOS          8192
 #define GPU_PATIENCE_MS         5000            /* for a buffer or a submission that somebody waits for without a limit */
 #define GPU_STALL_MS            30000           /* no submission retired for this long with one waited for: the core has stopped */
-#define GPU_ASK_AGAIN_US        200             /* while waiting for the core: how long between two looks at how far it is */
-#define GPU_ASK_LONGEST_US      2000            /* ... and with its completion interrupt (gpu_irq): the longest sleep between two */
+#define GPU_ASK_AGAIN_US        50              /* while waiting for the core: low-latency poll interval */
+#define GPU_ASK_LONGEST_US      1000            /* ... and with its completion interrupt (gpu_irq): longest sleep between two */
 #define GPU_PUSH_AGAIN_MS       4               /* a surface is pushed out of the cache again for a submission this long after the last */
 
 static IOLock * gGPULock;                       /* around everything that is the GPU's (annibale_gpu_...) */
