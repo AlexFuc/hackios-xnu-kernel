@@ -1074,6 +1074,8 @@ static struct sched_perfcontrol_callbacks annibale_perfctl_cbs = {
 	.state_update = perfctl_state_update,
 };
 
+extern void annibale_epss_touch_wakeup(void);
+
 /* A touch (annibale_input.c's touch_post()): the governor raises the level now rather than at its next tick. */
 void
 annibale_cpufreq_touch(void)
@@ -1081,8 +1083,11 @@ annibale_cpufreq_touch(void)
 	uint64_t now = mach_absolute_time(), last = os_atomic_xchg(&touch_at, now, relaxed), boost_abs;
 
 	nanoseconds_to_absolutetime(BOOST_MS * NSEC_PER_MSEC, &boost_abs);
-	if (governing && (last == 0 || now - last >= boost_abs)) {
-		thread_wakeup((event_t)&touch_at);      /* (a touch in a boost already given needs nothing more) */
+	if (last == 0 || now - last >= boost_abs) {
+		if (governing) {
+			thread_wakeup((event_t)&touch_at);      /* (a touch in a boost already given needs nothing more) */
+		}
+		annibale_epss_touch_wakeup();
 	}
 }
 

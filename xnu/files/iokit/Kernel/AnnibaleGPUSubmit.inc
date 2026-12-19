@@ -205,23 +205,26 @@ AnnibaleGPUUserClient::submit(struct msm_gem_submit * request, struct gpu_io_sta
 			xprocSyncMode = annibale_platform_is_waffle() ? 1u : 0u;
 			(void)PE_parse_boot_argn("gpu_sync_surface", &xprocSyncMode, sizeof(xprocSyncMode));
 		}
-		uint32_t maxOtherFence = 0, maxOtherSid = 0, maxOtherPid = 0;
-		for (uint32_t i = 0; i < request->nr_bos; i++) {
-			struct gpu_buffer * b = buffer(bos[i].handle);
-			if (b == NULL || b->surface == NULL) {
-				continue;
-			}
-			uint32_t df = b->surface->drawn;
-			uint32_t dp = b->surface->drawnPid;
-			if (df != 0 && dp != 0 && dp != (uint32_t)fPid && !annibale_gpu_done(df)) {
-				if (df > maxOtherFence) {
-					maxOtherFence = df;
-					maxOtherSid = b->surface->sid;
-					maxOtherPid = dp;
+		for (uint32_t xprocPass = 0; xprocPass < 4; xprocPass++) {
+			uint32_t maxOtherFence = 0, maxOtherSid = 0, maxOtherPid = 0;
+			for (uint32_t i = 0; i < request->nr_bos; i++) {
+				struct gpu_buffer * b = buffer(bos[i].handle);
+				if (b == NULL || b->surface == NULL) {
+					continue;
+				}
+				uint32_t df = b->surface->drawn;
+				uint32_t dp = b->surface->drawnPid;
+				if (df != 0 && dp != 0 && dp != (uint32_t)fPid && !annibale_gpu_done(df)) {
+					if (maxOtherFence == 0 || (int32_t)(df - maxOtherFence) > 0) {
+						maxOtherFence = df;
+						maxOtherSid = b->surface->sid;
+						maxOtherPid = dp;
+					}
 				}
 			}
-		}
-		if (maxOtherFence != 0) {
+			if (maxOtherFence == 0) {
+				break;
+			}
 			uint64_t t0 = mach_absolute_time();
 			bool waited = false, ok = true;
 			if (xprocSyncMode != 0 && !gGPUReported && annibale_gpu_ready()) {
@@ -236,6 +239,9 @@ AnnibaleGPUUserClient::submit(struct msm_gem_submit * request, struct gpu_io_sta
 				IOLog("AnnibaleGPU: xproc surface sid %u pending fence %u (pid %u -> %s[%d], sync=%u waited=%u ok=%u %llu us)\n",
 				    maxOtherSid, maxOtherFence, maxOtherPid, who, (int)fPid, xprocSyncMode,
 				    waited ? 1u : 0u, ok ? 1u : 0u, (unsigned long long)(ns / 1000));
+			}
+			if (!waited || !ok) {
+				break;
 			}
 		}
 	}

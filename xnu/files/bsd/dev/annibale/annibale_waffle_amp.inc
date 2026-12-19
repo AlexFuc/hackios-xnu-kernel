@@ -62,7 +62,9 @@
 #define T74_REG_IRQ_CLEAR       0x44u
 #define T74_REG_IRQ_ENABLE      0x48u
 #define T74_PROFILE_SPEAKER     1u      /* the container's second profile */
-#define T74_TDMSPKG_DEFAULT     5u      /* vendor 'speaker' profile: +16 dB (INPLEV=0) */
+#define T74_TDMSPKG_DEFAULT     5u      /* vendor 'speaker' profile: +16 dB (INPLEV=0, requires NXP 0x1700b911 DSP) */
+#define T74_TDMSPKG_DEFAULT_TOP 11u     /* safe no-DSP default for 0x34 top earpiece: +10 dB (INPLEV=0) */
+#define T74_TDMSPKG_DEFAULT_BOT 8u      /* safe no-DSP default for 0x35 bottom speaker: +13 dB (INPLEV=0) */
 #define T74_TDMSPKG_MIN_GAIN    0xfu    /* maximum attenuation: +6 dB (INPLEV=0) / 0 dB (INPLEV=1) */
 
 /* tfa9874_specific(), revision 0x0c74 */
@@ -185,7 +187,7 @@ t74_ana_gain_for_channel(unsigned ch)
 	if (PE_parse_boot_argn("waffle_amp_anavol", &forced, sizeof(forced)) && forced <= 0xfu) {
 		return (uint16_t)forced;
 	}
-	return T74_TDMSPKG_DEFAULT;
+	return (ch == 0u) ? T74_TDMSPKG_DEFAULT_TOP : T74_TDMSPKG_DEFAULT_BOT;
 }
 
 /* tfaRunStartup_v6() up to INIT_CF: every write made with the device powered down */
@@ -194,7 +196,8 @@ t74_configure(unsigned ch)
 {
 	uint8_t addr = waffle_amp_addr[ch];
 	uint16_t audfs = 0, fractdel = 0;
-	uint32_t nodca = 0, inplev = 0, clkinv = 0, solo = 0;
+	/* Without NXP 0x1700b911 excursion DSP, default to nodca=1 (VBAT direct, DCA=0/TDMDCE=0) to avoid 9.5V boost pumping. */
+	uint32_t nodca = 1, inplev = 0, clkinv = 0, solo = 0;
 	uint32_t amp_bits = 0, reach_bits = 24u, fb = 0;
 	uint32_t fspol = 0xffu, tdmdel = 0xffu, tdmadj = 0xffu, ssize = 0xffu;
 

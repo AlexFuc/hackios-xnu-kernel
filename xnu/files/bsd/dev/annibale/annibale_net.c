@@ -614,6 +614,15 @@ net_ioctl(ifnet_t ifp, u_long command, void *data)
 	default:
 		/* what iOS's Wi-Fi side asks of a radio's interface: bsd/dev/annibale_apple80211.c */
 		error = net_link->wireless ? annibale_apple80211_ioctl(command, data, ifp != net_ifp) : EOPNOTSUPP;
+		if (net_link->wireless && error == EOPNOTSUPP && command != 0x802869c8u && command != 0xc02869c9u) {
+			static unsigned refused_said;
+			if (refused_said < 32) {
+				char who[32] = "?";
+				proc_selfname(who, sizeof(who));
+				refused_said++;
+				printf("net: %s0 refused %#lx from %s\n", ifnet_name(ifp), command, who);
+			}
+		}
 		break;
 	}
 	return error;

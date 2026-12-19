@@ -523,9 +523,9 @@ micros_now(void)
 	return ns / 1000;
 }
 
-#define SYNA_ACTIVE_US          2000u
-#define SYNA_IDLE_US            8000u
-#define SYNA_HOLD_US            200000u
+#define SYNA_ACTIVE_US          1000u
+#define SYNA_IDLE_US            2000u
+#define SYNA_HOLD_US            500000u
 
 static void
 syna_thread(__unused void *parameter, __unused wait_result_t result)

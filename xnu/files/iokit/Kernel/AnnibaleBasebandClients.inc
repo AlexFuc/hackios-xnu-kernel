@@ -995,6 +995,9 @@ annibale_bb_start(void)
 	PE_parse_boot_argn("modem_no_wds", &no_wds, sizeof(no_wds));
 	bb_qmux.no_wds = no_wds == 1;
 	PE_parse_boot_argn("bb_sim_activation", &sim_activation, sizeof(sim_activation));
+	if (annibale_platform_is_waffle()) {
+		bb_usage_arg = 2u; /* data-centric by default on SM8650 so 5G NR / LTE stay attached without IMS voice */
+	}
 	PE_parse_boot_argn("modem_nas_usage", &bb_usage_arg, sizeof(bb_usage_arg));
 	PE_parse_boot_argn("bb_wds_selftest", &bb_wds_selftest_arg, sizeof(bb_wds_selftest_arg));
 	PE_parse_boot_argn("bb_radio_diag", &bb_radio_diag_arg, sizeof(bb_radio_diag_arg));

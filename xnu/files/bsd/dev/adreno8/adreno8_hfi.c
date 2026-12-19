@@ -736,11 +736,11 @@ adreno8_step_gx_power(void)
  *    (release < 40 C) and >= 45 C caps at speed 1 (release < 43 C). The limit goes under the floor.
  * A vote the GMU does not acknowledge ends the changes for the run.
  */
-#define SPEED_TICK_NS           100000000ull
-#define SPEED_UP_PERMILLE       200
-#define SPEED_TARGET_PERMILLE   350
+#define SPEED_TICK_NS           33000000ull
+#define SPEED_UP_PERMILLE       150
+#define SPEED_TARGET_PERMILLE   300
 #define SPEED_DOWN_PERMILLE     100
-#define SPEED_DOWN_NS           500000000ull
+#define SPEED_DOWN_NS           600000000ull
 #define SPEED_HOT_TENTHS        900
 #define SPEED_COOL_TENTHS       850
 #define SPEED_CUT_TENTHS        950
@@ -748,10 +748,10 @@ adreno8_step_gx_power(void)
 #define SPEED_BATT_WARM_REL_C   40
 #define SPEED_BATT_HOT_C        45
 #define SPEED_BATT_HOT_REL_C    43
-#define SPEED_RISE_TICKS        2
+#define SPEED_RISE_TICKS        6
 #define SPEED_DRAIN_US          20000
 
-uint32_t adreno8_speed_floor = 1, adreno8_touch_ms = 300;
+uint32_t adreno8_speed_floor = 1, adreno8_touch_ms = 600;
 static uint32_t adreno8_speed_now = 1, adreno8_speed_changes, adreno8_speed_limit, adreno8_speed_cool_ticks;
 static uint8_t adreno8_speed_batt_state;
 static uint64_t adreno8_speed_ticked, adreno8_speed_busy_seen, adreno8_speed_light_since;
@@ -819,7 +819,8 @@ adreno8_speed_tick(void)
 	interactive_boost = touch_boost || annibale_perfctl_gpu_interactive_active(now) || annibale_gpu_focal_active(now);
 	absolutetime_to_nanoseconds(now - adreno8_speed_ticked, &since);
 	if (adreno8_speed_ticked != 0 && since < SPEED_TICK_NS) {
-		if (!interactive_boost || adreno8_speed_now > 1 || adreno8_speed_limit == 1) {
+		uint32_t target_now = touch_boost ? adreno8_speed_asked : (adreno8_speed_floor > 3u ? adreno8_speed_floor : 3u);
+		if (!interactive_boost || adreno8_speed_now >= target_now || adreno8_speed_now >= adreno8_speed_limit) {
 			speed_why[1]++;
 			return;
 		}

@@ -2367,6 +2367,42 @@ static uint32_t wcam_dev_exp_lines = WCAM_IMX615_FLL_MIN - WCAM_IMX615_MARGIN;
 static uint32_t wcam_dev_gain = WCAM_IMX615_GAIN_UNITY;
 static uint32_t wcam_dev_fll = WCAM_IMX615_FLL_MIN;
 static uint32_t wcam_dev_applied_exp, wcam_dev_applied_gain, wcam_dev_applied_fll;
+static bool wcam_dev_prof_active;
+static uint32_t wcam_dev_prof_width, wcam_dev_prof_height, wcam_dev_prof_stride;
+static uint32_t wcam_dev_prof_bayer = WCAM_IMX615_BAYER_GRBG;
+static uint32_t wcam_dev_prof_sensor = 2u;
+
+static uint32_t
+wcam_dev_out_width(void)
+{
+	return wcam_dev_prof_active ? wcam_dev_prof_width :
+	    (wcam_dev_tab != NULL ? wcam_dev_tab->width : 0u);
+}
+
+static uint32_t
+wcam_dev_out_height(void)
+{
+	return wcam_dev_prof_active ? wcam_dev_prof_height :
+	    (wcam_dev_tab != NULL ? wcam_dev_tab->height : 0u);
+}
+
+static uint32_t
+wcam_dev_out_stride(void)
+{
+	return wcam_dev_prof_active ? wcam_dev_prof_stride : wcam_stride;
+}
+
+static uint32_t
+wcam_dev_out_bayer(void)
+{
+	return wcam_dev_prof_active ? wcam_dev_prof_bayer : WCAM_IMX615_BAYER_GRBG;
+}
+
+static uint32_t
+wcam_dev_out_sensor(void)
+{
+	return wcam_dev_prof_active ? wcam_dev_prof_sensor : 2u;
+}
 
 static bool
 wcam_dev_held(void)
@@ -2396,6 +2432,12 @@ wcam_dev_open(dev_t dev __unused, int flags __unused, int devtype __unused, stru
 	wcam_dma_bytes = dma_bytes;
 	wcam_dev_open_flag = true;
 	wcam_dev_dma_verified = false;
+	wcam_dev_prof_active = false;
+	wcam_dev_prof_width = wcam_dev_tab->width;
+	wcam_dev_prof_height = wcam_dev_tab->height;
+	wcam_dev_prof_stride = wcam_stride;
+	wcam_dev_prof_bayer = WCAM_IMX615_BAYER_GRBG;
+	wcam_dev_prof_sensor = 2u;
 	bzero(&wcam_dev_cap, sizeof(wcam_dev_cap));
 	wcam_dev_cap.state = ANNIBALE_CAM_CAPTURE_READY;
 	wcam_dev_cap.width = wcam_dev_tab->width;
@@ -2407,6 +2449,8 @@ wcam_dev_open(dev_t dev __unused, int flags __unused, int devtype __unused, stru
 	wcam_dev_exp_lines = wcam_dev_fll - WCAM_IMX615_MARGIN;
 	wcam_dev_gain = WCAM_IMX615_GAIN_UNITY;
 	wcam_dev_applied_exp = wcam_dev_applied_gain = wcam_dev_applied_fll = 0;
+	say("dev open: IMX615 %ux%u stride=%u ready\n",
+	    wcam_dev_tab->width, wcam_dev_tab->height, wcam_stride);
 	lck_mtx_unlock(wcam_dev_lock);
 	return 0;
 }
@@ -2417,6 +2461,7 @@ wcam_dev_close(dev_t dev __unused, int flags __unused, int devtype __unused, str
 	lck_mtx_lock(wcam_dev_lock);
 	if (wcam_dev_open_flag) {
 		wcam_dev_open_flag = false;
+		wcam_dev_prof_active = false;
 		if (!wcam_dev_held()) {
 			const struct wcam_reg *off = (wcam_dev_tab != NULL && wcam_dev_regs != NULL) ?
 			    (wcam_dev_regs + wcam_dev_tab->init_count + wcam_dev_tab->mode_count +
@@ -2494,12 +2539,15 @@ wcam_dev_capture_locked(void)
 	}
 
 	uint64_t seq = wcam_dev_cap.sequence;
+	uint32_t out_w = wcam_dev_out_width();
+	uint32_t out_h = wcam_dev_out_height();
+	uint32_t out_s = wcam_dev_out_stride();
 	bzero(&wcam_dev_cap, sizeof(wcam_dev_cap));
 	wcam_dev_cap.state = ANNIBALE_CAM_CAPTURE_RUNNING;
-	wcam_dev_cap.width = t->width;
-	wcam_dev_cap.height = t->height;
-	wcam_dev_cap.stride = wcam_stride;
-	wcam_dev_cap.bytes = wcam_stride * t->height;
+	wcam_dev_cap.width = out_w;
+	wcam_dev_cap.height = out_h;
+	wcam_dev_cap.stride = out_s;
+	wcam_dev_cap.bytes = out_s * out_h;
 	wcam_dev_cap.sequence = seq;
 	wcam_dev_dma_verified = false;
 
@@ -2631,7 +2679,7 @@ wcam_dev_read(dev_t dev __unused, struct uio *uio, int ioflag __unused)
 	frame.height = wcam_dev_cap.height;
 	frame.stride = wcam_dev_cap.stride;
 	frame.format = 1u;
-	frame.bayer = WCAM_IMX615_BAYER_GRBG;
+	frame.bayer = wcam_dev_out_bayer();
 	frame.black = WCAM_IMX615_BLACK_10BIT;
 	frame.sequence = wcam_dev_cap.sequence;
 	frame.time = wcam_dev_cap.time;
@@ -2644,14 +2692,49 @@ wcam_dev_read(dev_t dev __unused, struct uio *uio, int ioflag __unused)
 	frame.frame_lines_min = WCAM_IMX615_FLL_MIN;
 	frame.frame_lines_max = WCAM_IMX615_FLL_MAX;
 	frame.margin = WCAM_IMX615_MARGIN;
-	frame.sensor = 2u;  /* front camera */
+	frame.sensor = wcam_dev_out_sensor();
 	frame.focus = ANNIBALE_CAMERA_NO_FOCUS;
 
 	int err = uiomove((caddr_t)&frame, (int)sizeof(frame), uio);
 	if (err == 0 && uio_resid(uio) > 0) {
-		user_ssize_t copy = MIN(uio_resid(uio), (user_ssize_t)wcam_dev_cap.bytes);
 		vm_offset_t src = wcam_buf_vbase + (vm_offset_t)wcam_dev_ready * WCAM_SLOT_SIZE;
-		err = uiomove((caddr_t)src, (int)copy, uio);
+		uint32_t out_w = wcam_dev_cap.width;
+		uint32_t out_h = wcam_dev_cap.height;
+		uint32_t out_s = wcam_dev_cap.stride;
+		if (out_w == wcam_dev_tab->width && out_h == wcam_dev_tab->height &&
+		    out_s == wcam_stride) {
+			user_ssize_t copy = MIN(uio_resid(uio), (user_ssize_t)wcam_dev_cap.bytes);
+			err = uiomove((caddr_t)src, (int)copy, uio);
+		} else {
+			/* Center-crop IMX615 RAW10 (4px = 5B) to match userland RWCTAB03 profile geometry. */
+			uint32_t src_w = wcam_dev_tab->width;
+			uint32_t src_h = wcam_dev_tab->height;
+			uint32_t x0 = src_w > out_w ? (((src_w - out_w) / 2u) & ~3u) : 0u;
+			uint32_t y0 = src_h > out_h ? (((src_h - out_h) / 2u) & ~1u) : 0u;
+			if (frame.bayer == 3u && y0 + out_h < src_h) {
+				y0 |= 1u; /* GRBG shifted by 1 row -> BGGR */
+			}
+			uint32_t x_off = (x0 * 5u) / 4u;
+			uint32_t row_raw = (MIN(out_w, src_w) * 5u) / 4u;
+			uint32_t row_copy = MIN(row_raw, out_s);
+			uint8_t zero_pad[64];
+			bzero(zero_pad, sizeof(zero_pad));
+			for (uint32_t r = 0; r < out_h && err == 0 && uio_resid(uio) > 0; r++) {
+				uint32_t sy = y0 + r;
+				if (sy < src_h) {
+					user_ssize_t n = MIN(uio_resid(uio), (user_ssize_t)row_copy);
+					err = uiomove((caddr_t)(src + (vm_offset_t)sy * wcam_stride + x_off),
+					    (int)n, uio);
+				}
+				uint32_t pad = sy < src_h ? (out_s - row_copy) : out_s;
+				while (pad > 0u && err == 0 && uio_resid(uio) > 0) {
+					uint32_t chunk = MIN(pad, (uint32_t)sizeof(zero_pad));
+					user_ssize_t n = MIN(uio_resid(uio), (user_ssize_t)chunk);
+					err = uiomove((caddr_t)zero_pad, (int)n, uio);
+					pad -= (uint32_t)n;
+				}
+			}
+		}
 	}
 	lck_mtx_unlock(wcam_dev_lock);
 	return err;
@@ -2661,14 +2744,58 @@ static int
 wcam_dev_write(dev_t dev __unused, struct uio *uio, int ioflag __unused)
 {
 	struct annibale_camera_command cmd;
-	if (uio_resid(uio) != (user_ssize_t)sizeof(cmd)) {
+	if (uio_resid(uio) < (user_ssize_t)sizeof(cmd)) {
 		return EINVAL;
 	}
 	int err = uiomove((caddr_t)&cmd, (int)sizeof(cmd), uio);
 	if (err != 0) {
 		return err;
 	}
-	if (cmd.bytes != 0u) {
+	if (cmd.command == ANNIBALE_CAMERA_PROFILE) {
+		struct annibale_camera_profile prof;
+		if (cmd.bytes < sizeof(prof) || cmd.a != 0u || cmd.b != 0u || cmd.c != 0u || cmd.d != 0u ||
+		    uio_resid(uio) != (user_ssize_t)cmd.bytes) {
+			return EINVAL;
+		}
+		err = uiomove((caddr_t)&prof, (int)sizeof(prof), uio);
+		if (err != 0) {
+			return err;
+		}
+		uint8_t sink[256];
+		while (uio_resid(uio) > 0) {
+			user_ssize_t chunk = MIN(uio_resid(uio), (user_ssize_t)sizeof(sink));
+			err = uiomove((caddr_t)sink, (int)chunk, uio);
+			if (err != 0) {
+				return err;
+			}
+		}
+		if (memcmp(prof.magic, ANNIBALE_CAMERA_PROFILE_MAGIC, sizeof(prof.magic)) != 0 ||
+		    prof.bytes != cmd.bytes || prof.sensor != 2u ||
+		    prof.width == 0u || prof.height == 0u ||
+		    prof.stride < (prof.width * 5u + 3u) / 4u) {
+			return EINVAL;
+		}
+		lck_mtx_lock(wcam_dev_lock);
+		if (wcam_dev_held()) {
+			lck_mtx_unlock(wcam_dev_lock);
+			return EBUSY;
+		}
+		wcam_dev_prof_active = true;
+		wcam_dev_prof_width = prof.width;
+		wcam_dev_prof_height = prof.height;
+		wcam_dev_prof_stride = prof.stride;
+		wcam_dev_prof_bayer = prof.bayer;
+		wcam_dev_prof_sensor = prof.sensor;
+		wcam_dev_cap.width = prof.width;
+		wcam_dev_cap.height = prof.height;
+		wcam_dev_cap.stride = prof.stride;
+		wcam_dev_cap.bytes = prof.stride * prof.height;
+		say("dev profile installed: sensor=%u mode=%u %ux%u stride=%u bayer=%u (IMX615 crop bridge)\n",
+		    prof.sensor, prof.mode, prof.width, prof.height, prof.stride, prof.bayer);
+		lck_mtx_unlock(wcam_dev_lock);
+		return 0;
+	}
+	if (cmd.bytes != 0u || uio_resid(uio) != 0) {
 		return EINVAL;
 	}
 	lck_mtx_lock(wcam_dev_lock);
@@ -2685,6 +2812,10 @@ wcam_dev_write(dev_t dev __unused, struct uio *uio, int ioflag __unused)
 			wcam_dev_gain = MIN(MAX(cmd.b, WCAM_IMX615_GAIN_UNITY), WCAM_IMX615_GAIN_MAX);
 			err = 0;
 		}
+	} else if (cmd.command == ANNIBALE_CAMERA_FOCUS) {
+		err = 0; /* IMX615 front camera is fixed-focus */
+	} else if (cmd.command == ANNIBALE_CAMERA_SENSOR) {
+		err = (cmd.a == 2u) ? 0 : ENOTSUP;
 	} else {
 		err = ENOTSUP;
 	}
@@ -2709,7 +2840,8 @@ wcam_dev_ioctl(dev_t dev __unused, u_long cmd, caddr_t data, int flags __unused,
 		struct annibale_camera_info *info = (struct annibale_camera_info *)data;
 		lck_mtx_lock(wcam_dev_lock);
 		bzero(info, sizeof(*info));
-		uint32_t fl = ANNIBALE_CAM_INFO_FLAG_NATIVE_PROFILE;
+		uint32_t fl = ANNIBALE_CAM_INFO_FLAG_NATIVE_PROFILE |
+		    ANNIBALE_CAM_INFO_FLAG_FRONT_MODE4;
 		if (wcam_smmu_ready) {
 			fl |= ANNIBALE_CAM_INFO_FLAG_SMMU_BYPASS;
 		}

@@ -42,27 +42,27 @@ extern bool adreno8_gpu_gaming_hint(void);
 #define EPSS_DOM_PRIME          2u      /* core 7:    Cortex-X4 */
 #define EPSS_DOM_GOLD           3u      /* cores 2-4: Cortex-A720 */
 
-#define TICK_MS                 50
-#define DAILY_DOWN_MS           150
+#define TICK_MS                 20
+#define DAILY_DOWN_MS           250
 #define GAMING_DOWN_MS          400
-#define BOOST_MS                250
-#define BOOST_MHZ               2300
-#define DAILY_BUSY_LITTLE       800     /* A520 handles light background load */
-#define DAILY_BUSY_BIG          850     /* A720/X4 stay low unless real foreground demand */
-#define GAMING_BUSY_TARGET      650     /* faster ramp-up for frame-pacing stability */
-#define GAMING_ENTER_TICKS      30      /* 1.5 s sustained GPU or CPU load -> Gaming */
-#define GAMING_EXIT_TICKS       60      /* 3.0 s low load -> back to Daily */
+#define BOOST_MS                600
+#define BOOST_MHZ               2650
+#define DAILY_BUSY_LITTLE       650     /* A520 responsive to UI/background bursts */
+#define DAILY_BUSY_BIG          650     /* A720/X4 ramp smoothly on foreground/app-switch */
+#define GAMING_BUSY_TARGET      600     /* faster ramp-up for frame-pacing stability */
+#define GAMING_ENTER_TICKS      75      /* 1.5 s sustained GPU or CPU load -> Gaming */
+#define GAMING_EXIT_TICKS       150     /* 3.0 s low load -> back to Daily */
 #define GAMING_FLOOR_LITTLE_MHZ 900
 #define GAMING_FLOOR_GOLD_MHZ   1500
 #define GAMING_FLOOR_PRIME_MHZ  1700
 #define REPORT_MS               30000
 #define PRIME_HOT_TENTHS        820     /* progressive Stage 1: trim X4 peak first at 82 C */
 #define PRIME_RELEASE_TENTHS    780
-#define PRIME_STEP_TICKS        2       /* 100 ms per gentle step down on X4 */
+#define PRIME_STEP_TICKS        5       /* 100 ms per gentle step down on X4 */
 #define HOT_TENTHS              900     /* progressive Stage 2: step down all domains at 90 C */
 #define RELEASE_TENTHS          820
 #define CUT_TENTHS              950     /* progressive Stage 3: critical cut at 95 C */
-#define RISE_TICKS              4
+#define RISE_TICKS              10
 #define TSENS_STALE_MS          200
 #define BATT_WARM_C             42
 #define BATT_HOT_C              45
@@ -82,7 +82,18 @@ static const struct {
 #define GPU_TSENS_LAST          8
 
 static uint32_t mode, profile_override;         /* cpufreq_profile: 0=auto, 1=daily, 2=gaming */
-static bool gaming_mode;
+static bool gaming_mode, epss_governing;
+static uint32_t epss_touch_event;
+
+void annibale_epss_touch_wakeup(void);
+
+void
+annibale_epss_touch_wakeup(void)
+{
+	if (epss_governing) {
+		thread_wakeup((event_t)&epss_touch_event);
+	}
+}
 static vm_offset_t tsens[SENSOR_GROUPS], gpu_tsens;
 static struct {
 	vm_offset_t base;
@@ -220,13 +231,15 @@ governor_thread(__unused void *arg, __unused wait_result_t wr)
 	for (unsigned int i = 0; i < topology->num_cpus && i < EPSS_CORES; i++) {
 		ml_cpu_idle_time((int)i, &idle_before[i]);
 	}
+	epss_governing = true;
 	for (;;) {
 		uint32_t busy[EPSS_DOMAINS] = { 0 }, active_domains = 0;
 		uint64_t now, span, ns, touched, down_abs;
 		int32_t tenths, battery_c = annibale_battery_temperature();
 		bool valid, high_demand;
 
-		delay_for_interval(TICK_MS, NSEC_PER_MSEC);
+		assert_wait_timeout((event_t)&epss_touch_event, THREAD_UNINT, TICK_MS, NSEC_PER_MSEC);
+		thread_block(THREAD_CONTINUE_NULL);
 		now = mach_absolute_time();
 		span = now - then;
 		then = now;

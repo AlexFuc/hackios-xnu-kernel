@@ -260,8 +260,8 @@ ufshc_intr_init(void)
 	}
 	thread_deallocate(hc_completion_thread_ref);
 
-	/* Configure UTRIACR: threshold 4 completions, 80 us timeout (2 * 40 us ticks) */
-	uint32_t iacr = UTRIACR_IAEN | UTRIACR_IAPWEN | UTRIACR_CTR | UTRIACR_IACTH(4) | UTRIACR_IATOVAL(2);
+	/* Configure UTRIACR: threshold 1 completion (immediate IRQ for lowest APFS random-read latency), 40 us fallback */
+	uint32_t iacr = UTRIACR_IAEN | UTRIACR_IAPWEN | UTRIACR_CTR | UTRIACR_IACTH(1) | UTRIACR_IATOVAL(1);
 	hc_write(UFSHC_UTRIACR, iacr);
 
 	/* Enable interrupts: UTRCE | UE | UTPMS */
@@ -274,7 +274,7 @@ ufshc_intr_init(void)
 		return false;
 	}
 
-	hc_say("ufs: native: attached GICv3 SPI %u, IE %08x, UTRIACR %08x (4 completions / 80 us)\n",
+	hc_say("ufs: native: attached GICv3 SPI %u, IE %08x, UTRIACR %08x (1 completion / 40 us low-latency)\n",
 	    UFSHC_SPI_INTID, ie, iacr);
 	return true;
 }

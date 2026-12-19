@@ -63,11 +63,15 @@ extern void IOHIDEventSetFloatValue(IOHIDEventRef event, uint32_t field, double 
 #define ANNIBALE_SENSORS_DEVICE                 "/dev/annibale-sensors"
 #define HID_PAGE_APPLE_VENDOR                   0xff00
 #define HID_USAGE_APPLE_ACCELEROMETER           0x0003
+#define HID_USAGE_APPLE_GYRO                    0x0009
+#define HID_USAGE_APPLE_COMPASS                 0x000a
 #define HID_PAGE_SENSOR                         0x0020
 #define HID_USAGE_SENSOR_ORIENTATION            0x008a
 
 #define HID_EVENT_TYPE_ORIENTATION              10u
 #define HID_EVENT_TYPE_ACCELEROMETER            13u
+#define HID_EVENT_TYPE_GYRO                     20u
+#define HID_EVENT_TYPE_COMPASS                  21u
 #define FIELD_IS_BUILT_IN                       0x4u
 #define FIELD_ORIENT_TYPE                       0x000a0003u
 #define FIELD_ORIENT_DEVICE_USAGE               0x000a0004u
@@ -82,18 +86,27 @@ struct waffle_accel_snapshot_v1 {
 };
 _Static_assert(sizeof(struct waffle_accel_snapshot_v1) == 32, "annibale accel snapshot v1 ABI");
 #define ANNIBALE_SENSORS_GET_ACCEL_V1           _IOR('S', 4, struct waffle_accel_snapshot_v1)
+#define ANNIBALE_SENSORS_GET_GYRO_V1            _IOR('S', 5, struct waffle_accel_snapshot_v1)
+#define ANNIBALE_SENSORS_GET_MAG_V1             _IOR('S', 7, struct waffle_accel_snapshot_v1)
 
 struct waffle_accel_service {
+	const char *name;
 	CFMutableDictionaryRef properties;
 	_Atomic bool opened;
 };
 
 static IOHIDEventRef (*fn_hid_event_create)(CFAllocatorRef, uint32_t, uint64_t, uint32_t);
 static IOHIDEventRef (*fn_hid_accel_create)(CFAllocatorRef, uint64_t, double, double, double, uint32_t);
+static IOHIDEventRef (*fn_hid_gyro_create)(CFAllocatorRef, uint64_t, double, double, double, uint32_t);
+static IOHIDEventRef (*fn_hid_compass_create)(CFAllocatorRef, uint64_t, double, double, double, uint32_t);
 
 static pthread_mutex_t accel_state_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t last_sample_ts;
 static double last_ax, last_ay, last_az;
+static uint64_t last_gyro_ts;
+static double last_gx, last_gy, last_gz;
+static uint64_t last_mag_ts;
+static double last_mx, last_my, last_mz;
 static uint32_t current_orient;        /* 0=unknown, 1..6=UIDeviceOrientation */
 static uint32_t candidate_orient;
 static unsigned candidate_streak;
@@ -137,8 +150,13 @@ accel_resolve_symbols(void)
 	    dlsym(RTLD_DEFAULT, "IOHIDEventCreate");
 	fn_hid_accel_create = (IOHIDEventRef (*)(CFAllocatorRef, uint64_t, double, double, double, uint32_t))
 	    dlsym(RTLD_DEFAULT, "IOHIDEventCreateAccelerometerEvent");
-	accel_say("input26: waffle_accel: IOHIDEventCreate=%p IOHIDEventCreateAccelerometerEvent=%p\n",
-	    (void *)fn_hid_event_create, (void *)fn_hid_accel_create);
+	fn_hid_gyro_create = (IOHIDEventRef (*)(CFAllocatorRef, uint64_t, double, double, double, uint32_t))
+	    dlsym(RTLD_DEFAULT, "IOHIDEventCreateGyroEvent");
+	fn_hid_compass_create = (IOHIDEventRef (*)(CFAllocatorRef, uint64_t, double, double, double, uint32_t))
+	    dlsym(RTLD_DEFAULT, "IOHIDEventCreateCompassEvent");
+	accel_say("input26: waffle_accel: EventCreate=%p Accel=%p Gyro=%p Compass=%p\n",
+	    (void *)fn_hid_event_create, (void *)fn_hid_accel_create,
+	    (void *)fn_hid_gyro_create, (void *)fn_hid_compass_create);
 }
 
 static IOHIDEventRef
@@ -172,6 +190,50 @@ make_accel_event(uint64_t ts, double ax, double ay, double az)
 	return ev;
 }
 
+static IOHIDEventRef
+make_gyro_event(uint64_t ts, double gx, double gy, double gz)
+{
+	uint64_t t = ts ? ts : mach_absolute_time();
+	IOHIDEventRef ev = NULL;
+
+	if (fn_hid_gyro_create) {
+		ev = fn_hid_gyro_create(NULL, t, gx, gy, gz, 0);
+	} else if (fn_hid_event_create) {
+		ev = fn_hid_event_create(NULL, HID_EVENT_TYPE_GYRO, t, 0);
+		if (ev) {
+			IOHIDEventSetFloatValue(ev, (HID_EVENT_TYPE_GYRO << 16) | 0u, gx);
+			IOHIDEventSetFloatValue(ev, (HID_EVENT_TYPE_GYRO << 16) | 1u, gy);
+			IOHIDEventSetFloatValue(ev, (HID_EVENT_TYPE_GYRO << 16) | 2u, gz);
+		}
+	}
+	if (ev) {
+		IOHIDEventSetIntegerValue(ev, FIELD_IS_BUILT_IN, 1);
+	}
+	return ev;
+}
+
+static IOHIDEventRef
+make_compass_event(uint64_t ts, double mx, double my, double mz)
+{
+	uint64_t t = ts ? ts : mach_absolute_time();
+	IOHIDEventRef ev = NULL;
+
+	if (fn_hid_compass_create) {
+		ev = fn_hid_compass_create(NULL, t, mx, my, mz, 0);
+	} else if (fn_hid_event_create) {
+		ev = fn_hid_event_create(NULL, HID_EVENT_TYPE_COMPASS, t, 0);
+		if (ev) {
+			IOHIDEventSetFloatValue(ev, (HID_EVENT_TYPE_COMPASS << 16) | 0u, mx);
+			IOHIDEventSetFloatValue(ev, (HID_EVENT_TYPE_COMPASS << 16) | 1u, my);
+			IOHIDEventSetFloatValue(ev, (HID_EVENT_TYPE_COMPASS << 16) | 2u, mz);
+		}
+	}
+	if (ev) {
+		IOHIDEventSetIntegerValue(ev, FIELD_IS_BUILT_IN, 1);
+	}
+	return ev;
+}
+
 static CFTypeRef
 accel_copy_property(__unused void *target, void *refcon, __unused IOHIDServiceClientRef service, CFStringRef key)
 {
@@ -190,19 +252,20 @@ accel_set_property(__unused void *target, void *refcon, IOHIDServiceClientRef se
 	if (key && value && srv && srv->properties) {
 		CFDictionarySetValue(srv->properties, key, value);
 	}
-	if (key && prop_logs < 24) {
+	if (key && prop_logs < 48) {
 		char kbuf[96] = "?";
+		const char *sname = (srv && srv->name) ? srv->name : "sensor";
 		CFStringGetCString(key, kbuf, sizeof(kbuf), kCFStringEncodingUTF8);
 		prop_logs++;
 		if (value && CFGetTypeID(value) == CFNumberGetTypeID()) {
 			long long nv = 0;
 			CFNumberGetValue(value, kCFNumberLongLongType, &nv);
-			accel_say("input26: waffle_accel: setProperty %s=%lld (service=%p)\n", kbuf, nv, (void *)service);
+			accel_say("input26: waffle_%s: setProperty %s=%lld (service=%p)\n", sname, kbuf, nv, (void *)service);
 		} else if (value && CFGetTypeID(value) == CFBooleanGetTypeID()) {
-			accel_say("input26: waffle_accel: setProperty %s=%s (service=%p)\n", kbuf,
+			accel_say("input26: waffle_%s: setProperty %s=%s (service=%p)\n", sname, kbuf,
 			    CFBooleanGetValue(value) ? "true" : "false", (void *)service);
 		} else {
-			accel_say("input26: waffle_accel: setProperty %s (service=%p)\n", kbuf, (void *)service);
+			accel_say("input26: waffle_%s: setProperty %s (service=%p)\n", sname, kbuf, (void *)service);
 		}
 	}
 	if (key && value && CFEqual(key, CFSTR("DeviceOpenedByEventSystem")) &&
@@ -216,8 +279,8 @@ static IOHIDEventRef
 accel_copy_event(__unused void *target, __unused void *refcon, __unused IOHIDServiceClientRef service,
     uint32_t type, __unused IOHIDEventRef matching, __unused uint32_t options)
 {
-	uint64_t ts;
-	double ax, ay, az;
+	uint64_t ts, gts, mts;
+	double ax, ay, az, gx, gy, gz, mx, my, mz;
 	uint32_t orient;
 
 	pthread_mutex_lock(&accel_state_lock);
@@ -225,6 +288,14 @@ accel_copy_event(__unused void *target, __unused void *refcon, __unused IOHIDSer
 	ax = last_ax;
 	ay = last_ay;
 	az = last_az;
+	gts = last_gyro_ts;
+	gx = last_gx;
+	gy = last_gy;
+	gz = last_gz;
+	mts = last_mag_ts;
+	mx = last_mx;
+	my = last_my;
+	mz = last_mz;
 	orient = current_orient;
 	pthread_mutex_unlock(&accel_state_lock);
 
@@ -233,6 +304,12 @@ accel_copy_event(__unused void *target, __unused void *refcon, __unused IOHIDSer
 	}
 	if (type == HID_EVENT_TYPE_ACCELEROMETER && ts != 0) {
 		return make_accel_event(ts, ax, ay, az);
+	}
+	if (type == HID_EVENT_TYPE_GYRO && gts != 0) {
+		return make_gyro_event(gts, gx, gy, gz);
+	}
+	if (type == HID_EVENT_TYPE_COMPASS && mts != 0) {
+		return make_compass_event(mts, mx, my, mz);
 	}
 	return NULL;
 }
@@ -300,6 +377,7 @@ register_accel_service(IOHIDEventSystemClientRef client)
 	CFDictionarySetValue(props, CFSTR("VendorID"), zero);
 	CFDictionarySetValue(props, CFSTR("ProductID"), zero);
 	CFDictionarySetValue(props, CFSTR("ReportInterval"), interval);
+	srv->name = "accel";
 	srv->properties = props;
 
 	service = IOHIDVirtualServiceClientCreateWithCallbacks(client, props, &accel_callbacks, NULL, srv);
@@ -326,6 +404,73 @@ fail:
 	if (u_accel) CFRelease(u_accel);
 	if (p_sensor) CFRelease(p_sensor);
 	if (u_orient) CFRelease(u_orient);
+	if (zero) CFRelease(zero);
+	if (interval) CFRelease(interval);
+	if (props) CFRelease(props);
+	free(srv);
+	return NULL;
+}
+
+static IOHIDServiceClientRef
+register_simple_sensor_service(IOHIDEventSystemClientRef client, const char *name, CFStringRef product,
+    int usage_page, int usage, int report_interval_us)
+{
+	struct waffle_accel_service *srv = calloc(1, sizeof(*srv));
+	CFMutableDictionaryRef props = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks,
+	    &kCFTypeDictionaryValueCallBacks);
+	CFMutableDictionaryRef pair0 = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks,
+	    &kCFTypeDictionaryValueCallBacks);
+	CFNumberRef p_page = accel_cfnum(usage_page);
+	CFNumberRef u_id = accel_cfnum(usage);
+	CFNumberRef zero = accel_cfnum(0);
+	CFNumberRef interval = accel_cfnum(report_interval_us);
+	CFArrayRef pairs = NULL;
+	IOHIDServiceClientRef service = NULL;
+
+	if (!srv || !props || !pair0 || !p_page || !u_id || !zero || !interval) {
+		goto fail;
+	}
+	CFDictionarySetValue(pair0, CFSTR("DeviceUsagePage"), p_page);
+	CFDictionarySetValue(pair0, CFSTR("DeviceUsage"), u_id);
+	const void *pair_items[1] = { pair0 };
+	pairs = CFArrayCreate(NULL, pair_items, 1, &kCFTypeArrayCallBacks);
+	if (!pairs) {
+		goto fail;
+	}
+
+	CFDictionarySetValue(props, CFSTR("PrimaryUsagePage"), p_page);
+	CFDictionarySetValue(props, CFSTR("PrimaryUsage"), u_id);
+	CFDictionarySetValue(props, CFSTR("DeviceUsagePage"), p_page);
+	CFDictionarySetValue(props, CFSTR("DeviceUsage"), u_id);
+	CFDictionarySetValue(props, CFSTR("DeviceUsagePairs"), pairs);
+	CFDictionarySetValue(props, CFSTR("Built-In"), kCFBooleanTrue);
+	CFDictionarySetValue(props, CFSTR("Transport"), CFSTR("SPI"));
+	CFDictionarySetValue(props, CFSTR("Manufacturer"), CFSTR("annibale"));
+	CFDictionarySetValue(props, CFSTR("Product"), product);
+	CFDictionarySetValue(props, CFSTR("VendorID"), zero);
+	CFDictionarySetValue(props, CFSTR("ProductID"), zero);
+	CFDictionarySetValue(props, CFSTR("ReportInterval"), interval);
+	srv->name = name;
+	srv->properties = props;
+
+	service = IOHIDVirtualServiceClientCreateWithCallbacks(client, props, &accel_callbacks, NULL, srv);
+	if (!service) {
+		accel_say("input26: waffle_%s: virtual service registration failed\n", name);
+		goto fail;
+	}
+	CFRelease(pair0);
+	CFRelease(pairs);
+	CFRelease(p_page);
+	CFRelease(u_id);
+	CFRelease(zero);
+	CFRelease(interval);
+	return service;
+
+fail:
+	if (pairs) CFRelease(pairs);
+	if (pair0) CFRelease(pair0);
+	if (p_page) CFRelease(p_page);
+	if (u_id) CFRelease(u_id);
 	if (zero) CFRelease(zero);
 	if (interval) CFRelease(interval);
 	if (props) CFRelease(props);
@@ -538,6 +683,169 @@ poll_accel(IOHIDEventSystemClientRef client)
 	}
 }
 
+static void
+poll_gyro(IOHIDEventSystemClientRef client)
+{
+	static int fd = -1;
+	static bool disabled;
+	static uint32_t last_seq;
+	static IOHIDServiceClientRef gyro_service;
+	static unsigned gyro_dispatches;
+
+	if (disabled) {
+		return;
+	}
+	if (fd < 0) {
+		fd = open(ANNIBALE_SENSORS_DEVICE, O_RDONLY | O_NONBLOCK);
+		if (fd < 0) {
+			return;
+		}
+	}
+	struct waffle_accel_snapshot_v1 snap;
+	memset(&snap, 0, sizeof(snap));
+	if (ioctl(fd, ANNIBALE_SENSORS_GET_GYRO_V1, &snap) != 0) {
+		if (errno == ENOTTY) {
+			accel_say("input26: waffle_gyro: GET_GYRO_V1 returned ENOTTY; disabled\n");
+			disabled = true;
+		} else if (errno == ENXIO || errno == EBADF) {
+			close(fd);
+			fd = -1;
+		}
+		return;
+	}
+	if (snap.received_at == 0 || snap.sequence == last_seq) {
+		return;
+	}
+	last_seq = snap.sequence;
+
+	if (!gyro_service) {
+		gyro_service = register_simple_sensor_service(client, "gyro", CFSTR("Annibale gyroscope"),
+		    HID_PAGE_APPLE_VENDOR, HID_USAGE_APPLE_GYRO, 25000);
+		if (gyro_service) {
+			accel_say("input26: waffle_gyro: service registered (%p), first sample seq=%u xyz=(%d,%d,%d) mrad/s\n",
+			    (void *)gyro_service, snap.sequence,
+			    snap.sensor_xyz_milli[0], snap.sensor_xyz_milli[1], snap.sensor_xyz_milli[2]);
+		}
+	}
+	if (!gyro_service) {
+		return;
+	}
+
+	/* Kernel provides mrad/s; IOHIDEventCreateGyroEvent expects deg/s. */
+	double scale = (180.0 / M_PI) / 1000.0;
+	double rx = (double)snap.sensor_xyz_milli[0] * scale;
+	double ry = (double)snap.sensor_xyz_milli[1] * scale;
+	double rz = (double)snap.sensor_xyz_milli[2] * scale;
+	if (opt_swap_xy) {
+		double t = rx;
+		rx = ry;
+		ry = t;
+	}
+	double gx = rx * opt_sign_x;
+	double gy = ry * opt_sign_y;
+	double gz = rz * opt_sign_z;
+	uint64_t ts = snap.received_at;
+
+	pthread_mutex_lock(&accel_state_lock);
+	last_gyro_ts = ts;
+	last_gx = gx;
+	last_gy = gy;
+	last_gz = gz;
+	pthread_mutex_unlock(&accel_state_lock);
+
+	IOHIDEventRef gev = make_gyro_event(ts, gx, gy, gz);
+	if (gev) {
+		Boolean ok = IOHIDVirtualServiceClientDispatchEvent(gyro_service, gev);
+		if (gyro_dispatches < 3 || !ok) {
+			accel_say("input26: waffle_gyro: gyro dispatch #%u ok=%u dps=(%.2f,%.2f,%.2f)\n",
+			    gyro_dispatches + 1, ok, gx, gy, gz);
+		}
+		gyro_dispatches++;
+		CFRelease(gev);
+	}
+}
+
+static void
+poll_mag(IOHIDEventSystemClientRef client)
+{
+	static int fd = -1;
+	static bool disabled;
+	static uint32_t last_seq;
+	static IOHIDServiceClientRef mag_service;
+	static unsigned mag_dispatches;
+
+	if (disabled) {
+		return;
+	}
+	if (fd < 0) {
+		fd = open(ANNIBALE_SENSORS_DEVICE, O_RDONLY | O_NONBLOCK);
+		if (fd < 0) {
+			return;
+		}
+	}
+	struct waffle_accel_snapshot_v1 snap;
+	memset(&snap, 0, sizeof(snap));
+	if (ioctl(fd, ANNIBALE_SENSORS_GET_MAG_V1, &snap) != 0) {
+		if (errno == ENOTTY) {
+			accel_say("input26: waffle_compass: GET_MAG_V1 returned ENOTTY; disabled\n");
+			disabled = true;
+		} else if (errno == ENXIO || errno == EBADF) {
+			close(fd);
+			fd = -1;
+		}
+		return;
+	}
+	if (snap.received_at == 0 || snap.sequence == last_seq) {
+		return;
+	}
+	last_seq = snap.sequence;
+
+	if (!mag_service) {
+		mag_service = register_simple_sensor_service(client, "compass", CFSTR("Annibale compass"),
+		    HID_PAGE_APPLE_VENDOR, HID_USAGE_APPLE_COMPASS, 100000);
+		if (mag_service) {
+			accel_say("input26: waffle_compass: service registered (%p), first sample seq=%u xyz=(%d,%d,%d) mUT\n",
+			    (void *)mag_service, snap.sequence,
+			    snap.sensor_xyz_milli[0], snap.sensor_xyz_milli[1], snap.sensor_xyz_milli[2]);
+		}
+	}
+	if (!mag_service) {
+		return;
+	}
+
+	/* Kernel provides milli-uT (nT); IOHIDEventCreateCompassEvent expects uT. */
+	double rx = (double)snap.sensor_xyz_milli[0] / 1000.0;
+	double ry = (double)snap.sensor_xyz_milli[1] / 1000.0;
+	double rz = (double)snap.sensor_xyz_milli[2] / 1000.0;
+	if (opt_swap_xy) {
+		double t = rx;
+		rx = ry;
+		ry = t;
+	}
+	double mx = rx * opt_sign_x;
+	double my = ry * opt_sign_y;
+	double mz = rz * opt_sign_z;
+	uint64_t ts = snap.received_at;
+
+	pthread_mutex_lock(&accel_state_lock);
+	last_mag_ts = ts;
+	last_mx = mx;
+	last_my = my;
+	last_mz = mz;
+	pthread_mutex_unlock(&accel_state_lock);
+
+	IOHIDEventRef mev = make_compass_event(ts, mx, my, mz);
+	if (mev) {
+		Boolean ok = IOHIDVirtualServiceClientDispatchEvent(mag_service, mev);
+		if (mag_dispatches < 3 || !ok) {
+			accel_say("input26: waffle_compass: compass dispatch #%u ok=%u uT=(%.2f,%.2f,%.2f)\n",
+			    mag_dispatches + 1, ok, mx, my, mz);
+		}
+		mag_dispatches++;
+		CFRelease(mev);
+	}
+}
+
 void
 waffle_accel_start(IOHIDEventSystemClientRef client, dispatch_queue_t sensor_queue)
 {
@@ -554,8 +862,10 @@ waffle_accel_start(IOHIDEventSystemClientRef client, dispatch_queue_t sensor_que
 	    25 * NSEC_PER_MSEC, 5 * NSEC_PER_MSEC);
 	dispatch_source_set_event_handler(timer, ^{
 		poll_accel(client);
+		poll_gyro(client);
+		poll_mag(client);
 	});
 	dispatch_resume(timer);
-	accel_say("input26: waffle_accel: poller started (25 ms, notify_fallback=%u, swap=%u)\n",
+	accel_say("input26: waffle_accel: poller started (25 ms, accel+gyro+compass, notify_fallback=%u, swap=%u)\n",
 	    opt_notify_fallback, opt_swap_xy);
 }

@@ -936,9 +936,9 @@ set(const struct apple80211req *request, char *said, size_t said_size)
 		}
 		return 0;
 	}
-	case 25: case 51: case 87: case 365: case 383: case 389: case 450: case 470: case 471: case 473: case 481:
-	case 482: case 483: case 485: case 511: case 512: case 531: case 539: case 542: case 543: case 544: case 545:
-	case 547: case 548: case 566: case 571: case 572: case 582:
+	case 25: case 51: case 87: case 365: case 383: case 389: case 450: case 470: case 471: case 473: case 479:
+	case 480: case 481: case 482: case 483: case 485: case 489: case 510: case 511: case 512: case 531: case 539:
+	case 540: case 542: case 543: case 544: case 545: case 547: case 548: case 566: case 571: case 572: case 582:
 		return 0;
 	default:
 		return EOPNOTSUPP;
@@ -1175,8 +1175,8 @@ annibale_apple80211_ioctl(u_long command, void *data, bool awdl)
 		error = is_set ? set(request, what, sizeof(what)) : get(request);
 		note(request, is_set, error);
 	}
-	/* (a request that is repeated for ever is said a few hundred times) */
-	if (said < 800) {
+	/* Keep logging non-wifid callers (configd/captiveagent/nehelper) and refusals after the first 800 wifid calls. */
+	if (said < 800 || (said < 1200 && ((error != 0 && error != ENXIO) || strcmp(who, "wifid") != 0))) {
 		said++;
 		printf("apple80211: %s %s %d (%s), value %d, %u bytes%s: %s", who, is_set ? "sets" : "gets", request->req_type,
 		    type_name(request->req_type), request->req_val, request->req_len, what, error == 0 ? "answered\n" : error ==

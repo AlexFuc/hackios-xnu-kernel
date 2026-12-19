@@ -118,7 +118,7 @@ static TUNABLE(uint32_t, gFBPitch, "fbpitch", 0);
 #define kFBDefaultScale         3
 static TUNABLE(uint32_t, gFBScale, "fbscale", 0);
 /* Boot-arg fb_corner_radius=N: override /product/display-corner-radius in points
- * (default 0 uses 40 pt on waffle / OnePlus 12, or leaves the device tree value untouched). */
+ * (default 0 uses 28 pt on waffle / OnePlus 12, or leaves the device tree value untouched). */
 static TUNABLE(uint32_t, gFBCornerRadius, "fb_corner_radius", 0);
 /* waffle: the island's size and top gap in tenths of a point (MiniFramebufferRows.inc islandMask) */
 static TUNABLE(uint32_t, gIslandW, "island_w", 0);
@@ -555,7 +555,7 @@ IOMobileFramebuffer::start(IOService * provider)
 	}
 	uint32_t cornerRadius = gFBCornerRadius;
 	if (cornerRadius == 0 && annibale_platform_is_waffle()) {
-		cornerRadius = 40;
+		cornerRadius = 28;
 	}
 	if (cornerRadius != 0) {
 		IORegistryEntry * product = IORegistryEntry::fromPath("/product", gIODTPlane);
