@@ -78,7 +78,7 @@ def validate_boot_image(img_path: pathlib.Path) -> dict[str, object]:
         )
 
     with img_path.open("rb") as f:
-        hdr = f.read(64)
+        hdr = f.read(1584)
     if len(hdr) < 64 or hdr[:8] != ANDROID_BOOT_MAGIC:
         raise ValueError(
             f"Invalid Android boot image magic in {img_path}: expected {ANDROID_BOOT_MAGIC!r}, got {hdr[:8]!r}"
@@ -88,6 +88,27 @@ def validate_boot_image(img_path: pathlib.Path) -> dict[str, object]:
     header_version = struct.unpack_from("<I", hdr, 40)[0]
     if header_version > 4:
         raise ValueError(f"Unsupported Android boot header version {header_version} in {img_path}")
+    if header_version >= 3:
+        page_size = 4096
+        ramdisk_size, _, header_size = struct.unpack_from("<III", hdr, 12)
+        expected_header = 1580 if header_version == 3 else 1584
+        if header_size != expected_header:
+            raise ValueError(f"Invalid v{header_version} header size {header_size} in {img_path}")
+    else:
+        page_size = struct.unpack_from("<I", hdr, 36)[0]
+        ramdisk_size = struct.unpack_from("<I", hdr, 16)[0]
+        if page_size < 2048 or page_size > 65536 or page_size & (page_size - 1):
+            raise ValueError(f"Invalid boot page size {page_size} in {img_path}")
+    ramdisk_start = page_size + ((kernel_size + page_size - 1) // page_size) * page_size
+    if kernel_size == 0 or page_size + kernel_size > size or (
+        ramdisk_size != 0 and ramdisk_start + ramdisk_size > size
+    ):
+        raise ValueError(f"Missing or truncated boot image payload in {img_path}")
+    if header_version == 4:
+        signature_size = struct.unpack_from("<I", hdr, 1580)[0]
+        signature_start = ramdisk_start + ((ramdisk_size + page_size - 1) // page_size) * page_size
+        if signature_size != 0 and signature_start + signature_size > size:
+            raise ValueError(f"Truncated boot image signature in {img_path}")
 
     digest = sha256_file(img_path)
     return {
@@ -163,8 +184,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--active-slot",
         choices=["a", "b"],
-        default="a",
-        help="Current active ColorOS slot reported by `fastboot getvar current-slot` (default: a)",
+        help="Current ColorOS slot reported by `fastboot getvar current-slot` (dry-run preview defaults to a)",
     )
     parser.add_argument(
         "--target-slot",
@@ -193,6 +213,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    emit_plan = not args.dry_run and args.i_understand_flash_risk
+    if emit_plan and args.active_slot is None:
+        print("ERROR: pass the current ColorOS slot explicitly with --active-slot.", file=sys.stderr)
+        return 2
+    if args.active_slot is None:
+        args.active_slot = "a"
+
 
     target_part = check_target_slot_guard(args.active_slot, args.target_slot)
     manifest = build_backup_manifest(args.backup_dir, args.active_slot)
@@ -217,24 +244,31 @@ def main(argv: list[str] | None = None) -> int:
             f"kernel={img_info['kernel_size']} B, sha256={str(img_info['sha256'])[:16]})"
         )
 
-    if args.dry_run or not args.i_understand_flash_risk:
+    if not emit_plan:
         print("[L5 prep] DRY-RUN / SAFE MODE: zero flash commands emitted or executed.")
         print(
-            f"[L5 prep] Rollback plan: fastboot --set-active={args.active_slot} && "
-            f"fastboot flash {target_part} {args.backup_dir / (target_part + '.orig.img')}"
+            f"[L5 prep] Rollback would restore the active slot {args.active_slot} and use "
+            f"the original {target_part} backup in {args.backup_dir}."
         )
         return 0
 
     if img_info is None:
         print("ERROR: --verify-image is required when emitting guarded flash commands.", file=sys.stderr)
         return 2
-    if present_count < 2:
+    present = {entry["partition"] for entry in manifest["partitions"] if entry["present"]}
+    if not {"boot_a", "boot_b"} <= present:
         print(
             "ERROR: Refusing to emit flash commands until boot_a.orig.img and boot_b.orig.img "
             f"backups are present in {args.backup_dir}.",
             file=sys.stderr,
         )
         return 2
+    for slot in ("a", "b"):
+        try:
+            validate_boot_image(args.backup_dir / f"boot_{slot}.orig.img")
+        except (OSError, ValueError) as error:
+            print(f"ERROR: Invalid boot_{slot} backup: {error}", file=sys.stderr)
+            return 2
 
     print("[L5 prep] GUARDED FLASH COMMANDS (manual execution only after final on-device sign-off):")
     print(f"  fastboot getvar current-slot   # MUST return '{args.active_slot}'")

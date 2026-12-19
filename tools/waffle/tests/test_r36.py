@@ -13,6 +13,7 @@ TOOLS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TOOLS))
 import pack_waffle as pack
 from camera_profiles import HEADER, FRONT
+from uefi_dualboot_prep import main as plan_dualboot, validate_boot_image
 from waffle_root import DEFAULT_APFS, inspect_root, load_apfs_tools, rebuild, volume
 
 STAGE = pack.WORKSPACE_ROOT / 'stageB'
@@ -45,6 +46,24 @@ class WaffleTests(unittest.TestCase):
                 kernel.write_bytes(invalid)
                 with self.assertRaises(ValueError):
                     pack.check_resident_fit(kernel, root)
+
+    def test_dualboot_preflight(self):
+        header = bytearray(4096)
+        struct.pack_into('<8s4I', header, 0, b'ANDROID!', 4096, 0, 0, 1584)
+        struct.pack_into('<I', header, 40, 4)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'candidate.img'
+            path.write_bytes(header)
+            with self.assertRaisesRegex(ValueError, 'truncated'):
+                validate_boot_image(path)
+            path.write_bytes(header + bytes(4096))
+            self.assertEqual(validate_boot_image(path)['header_version'], 4)
+            for name in ('dtbo_a', 'dtbo_b'):
+                (Path(tmp) / f'{name}.orig.img').write_bytes(b'backup')
+            args = ['--verify-image', str(path), '--backup-dir', tmp,
+                    '--no-dry-run', '--i-understand-flash-risk']
+            self.assertEqual(plan_dualboot(args), 2)
+            self.assertEqual(plan_dualboot(args + ['--active-slot', 'a']), 2)
 
     def test_rebuild_firmware(self):
         apfs_tools = Path(os.environ.get('WAFFLE_TEST_APFS_TOOLS', DEFAULT_APFS))
