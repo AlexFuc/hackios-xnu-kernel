@@ -271,7 +271,7 @@ register_accel_service(IOHIDEventSystemClientRef client)
 	CFNumberRef p_sensor = accel_cfnum(HID_PAGE_SENSOR);
 	CFNumberRef u_orient = accel_cfnum(HID_USAGE_SENSOR_ORIENTATION);
 	CFNumberRef zero = accel_cfnum(0);
-	CFNumberRef interval = accel_cfnum(100000);
+	CFNumberRef interval = accel_cfnum(25000);
 	CFArrayRef pairs = NULL;
 	IOHIDServiceClientRef service = NULL;
 
@@ -341,16 +341,28 @@ classify_orientation(double gx, double gy, double gz, uint32_t prev)
 	if (norm2 < 0.25 || norm2 > 2.56) {
 		return prev;    /* ignore free-fall or strong shake */
 	}
-	double ax = fabs(gx), ay = fabs(gy), az = fabs(gz);
+	double norm = sqrt(norm2);
+	double az = fabs(gz) / norm;
 	if (az > 0.85) {
 		return gz >= 0.0 ? 5u : 6u;    /* FaceUp / FaceDown */
 	}
-	/* Require hysteresis when switching between portrait and landscape. */
-	double margin = (prev >= 1 && prev <= 4) ? 0.15 : 0.08;
-	if (ay > 0.60 && ay > ax + margin) {
+	if (az >= 0.80) {
+		return prev;    /* hysteresis band between flat and upright */
+	}
+	double xy = sqrt(gx * gx + gy * gy);
+	if (xy < 0.15) {
+		return prev;
+	}
+	/* Angle in XY plane: 0 = pure portrait, pi/2 = pure landscape.
+	 * Use ~20 deg hysteresis (35/55 deg) when switching between portrait and landscape,
+	 * and a narrower 40/50 deg band when emerging from flat/unknown. */
+	double angle = atan2(fabs(gx), fabs(gy));
+	double port_max = (prev >= 1 && prev <= 4) ? (35.0 * (M_PI / 180.0)) : (40.0 * (M_PI / 180.0));
+	double land_min = (prev >= 1 && prev <= 4) ? (55.0 * (M_PI / 180.0)) : (50.0 * (M_PI / 180.0));
+	if (angle < port_max) {
 		return gy >= 0.0 ? 1u : 2u;    /* Portrait / PortraitUpsideDown */
 	}
-	if (ax > 0.60 && ax > ay + margin) {
+	if (angle > land_min) {
 		return gx >= 0.0 ? 3u : 4u;    /* LandscapeLeft / LandscapeRight */
 	}
 	return prev;
@@ -468,7 +480,7 @@ poll_accel(IOHIDEventSystemClientRef client)
 	uint32_t prev = current_orient;
 	pthread_mutex_unlock(&accel_state_lock);
 
-	/* Dispatch accelerometer sample (10 Hz via timer). */
+	/* Dispatch accelerometer sample (40 Hz via timer). */
 	IOHIDEventRef aev = make_accel_event(ts, ax, ay, az);
 	if (aev) {
 		Boolean ok = IOHIDVirtualServiceClientDispatchEvent(accel_service, aev);
@@ -538,12 +550,12 @@ waffle_accel_start(IOHIDEventSystemClientRef client, dispatch_queue_t sensor_que
 	if (!timer) {
 		return;
 	}
-	dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC),
-	    100 * NSEC_PER_MSEC, 20 * NSEC_PER_MSEC);
+	dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 25 * NSEC_PER_MSEC),
+	    25 * NSEC_PER_MSEC, 5 * NSEC_PER_MSEC);
 	dispatch_source_set_event_handler(timer, ^{
 		poll_accel(client);
 	});
 	dispatch_resume(timer);
-	accel_say("input26: waffle_accel: poller started (100 ms, notify_fallback=%u, swap=%u)\n",
+	accel_say("input26: waffle_accel: poller started (25 ms, notify_fallback=%u, swap=%u)\n",
 	    opt_notify_fallback, opt_swap_xy);
 }

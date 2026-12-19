@@ -166,6 +166,16 @@ bb_nas_sub_local(uint32_t channel, struct bbq_result &r, const uint8_t *sdu)
 	    BBQ_SDU_HDR + bbq_rd16(sdu + 5) > r.len) {
 		return false;
 	}
+	/* Apple proprietary NAS 0x55xx NR5G/VoWifi queries (e.g. 0x5562): SM8650 MPSS returns NOT_SUPPORTED (0x5e).
+	 * Answer locally with NOT_SUPPORTED so they don't contend on the shared NAS QRTR port. */
+	if ((message & 0xff00u) == 0x5500u) {
+		n = bbq_service_message(BBQ_RESPONSE, bbq_rd16(sdu + 1), message, r.service, r.cid, BBQ_ERR_NOT_SUPPORTED,
+		    NULL, 0, bb_out, sizeof(bb_out));
+		if (n != 0) {
+			bb_push(channel, bb_out, n);
+		}
+		return true;
+	}
 	uint64_t generation = bb_qmux.client[r.slot].generation;
 	if (message == 0x45u && (v = bbq_tlv(sdu + BBQ_SDU_HDR, bbq_rd16(sdu + 5), 0x01, &vlen)) != NULL && vlen >= 1u) {
 		bb_nas_sub[r.slot].generation = generation;

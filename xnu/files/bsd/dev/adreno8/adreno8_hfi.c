@@ -921,6 +921,27 @@ adreno8_speed_tick(void)
 	adreno8_speed_changes++;
 }
 
+/*
+ * Exported GPU load/activity hint for annibale_epss.c's Daily vs Gaming CPU governor.
+ * Returns true when the GPU has had recent submissions (within 500 ms) AND is either
+ * running at a mid/high 3D OPP (>= speed 4, i.e. >= 422 MHz on A750) or sustaining
+ * >= 300 permille scaled load (30% of base clock), distinguishing 3D gaming from light UI.
+ */
+bool
+adreno8_gpu_gaming_hint(void)
+{
+	uint64_t now = mach_absolute_time(), ticked = adreno8_speed_ticked, age;
+
+	if (ticked == 0 || ticked > now) {
+		return false;
+	}
+	absolutetime_to_nanoseconds(now - ticked, &age);
+	if (age >= SPEED_DOWN_NS) {
+		return false;
+	}
+	return adreno8_speed_now >= 4 || speed_last_permille >= 300;
+}
+
 /* Only submissions call adreno8_speed_tick(); the processor governor's tick lowers an idle GPU's vote. */
 void
 adreno8_speed_idle_tick(void)

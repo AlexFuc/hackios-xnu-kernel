@@ -107,6 +107,8 @@ extern void adreno8_cx_gen7(void);
 uint32_t adreno8_skip_steps, adreno8_pause_ms = 2200, adreno8_fine, adreno8_watch_seconds = 20;
 
 uint32_t adreno8_speed_asked;                  /* adreno8_speed: the speed once drawing, 1 the slowest (adreno8_speed_tick) */
+bool adreno8_uv;                               /* adreno8_uv=1: conservative -1 gfx.lvl corner undervolt (A750) */
+bool adreno8_oc;                               /* adreno8_oc=1: unlock 948/1000 MHz upper OPP steps (A750) */
 
 uint32_t adreno8_inflight = 4;                 /* adreno8_inflight (adreno8_context_submit) */
 
@@ -425,6 +427,11 @@ adreno8_init(void)
 	PE_parse_boot_argn("adreno8_speed", &adreno8_speed_asked, sizeof(adreno8_speed_asked));
 	PE_parse_boot_argn("adreno8_floor", &adreno8_speed_floor, sizeof(adreno8_speed_floor));
 	PE_parse_boot_argn("adreno8_touch_ms", &adreno8_touch_ms, sizeof(adreno8_touch_ms));
+	one = 0;
+	adreno8_uv = PE_parse_boot_argn("adreno8_uv", &one, sizeof(one)) && one != 0;
+	one = 0;
+	adreno8_oc = PE_parse_boot_argn("adreno8_oc", &one, sizeof(one)) && one != 0;
+	one = 0;
 	PE_parse_boot_argn("adreno8_inflight", &adreno8_inflight, sizeof(adreno8_inflight));
 	PE_parse_boot_argn("adreno8_gmuclk", &adreno8_gmu_from_pll, sizeof(adreno8_gmu_from_pll));
 	adreno8_gpu8_keep = PE_parse_boot_argn("adreno8_keep", &one, sizeof(one)) && one != 0;

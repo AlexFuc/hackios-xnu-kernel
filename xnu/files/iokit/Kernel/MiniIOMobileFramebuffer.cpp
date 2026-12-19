@@ -117,6 +117,9 @@ static TUNABLE(uint32_t, gFBPitch, "fbpitch", 0);
 #define kFBPointsHigh           812
 #define kFBDefaultScale         3
 static TUNABLE(uint32_t, gFBScale, "fbscale", 0);
+/* Boot-arg fb_corner_radius=N: override /product/display-corner-radius in points
+ * (default 0 uses 40 pt on waffle / OnePlus 12, or leaves the device tree value untouched). */
+static TUNABLE(uint32_t, gFBCornerRadius, "fb_corner_radius", 0);
 /* waffle: the island's size and top gap in tenths of a point (MiniFramebufferRows.inc islandMask) */
 static TUNABLE(uint32_t, gIslandW, "island_w", 0);
 static TUNABLE(uint32_t, gIslandH, "island_h", 0);
@@ -548,6 +551,26 @@ IOMobileFramebuffer::start(IOService * provider)
 				node->setProperty(places[i][1], &scale, sizeof(scale));
 				node->release();
 			}
+		}
+	}
+	uint32_t cornerRadius = gFBCornerRadius;
+	if (cornerRadius == 0 && annibale_platform_is_waffle()) {
+		cornerRadius = 40;
+	}
+	if (cornerRadius != 0) {
+		IORegistryEntry * product = IORegistryEntry::fromPath("/product", gIODTPlane);
+
+		if (product != NULL) {
+			uint32_t radius[2] = { cornerRadius, 1 };
+			OSData * existing = OSDynamicCast(OSData, product->getProperty("display-corner-radius"));
+
+			if (existing != NULL && existing->getLength() == sizeof(radius)) {
+				memcpy(radius, existing->getBytesNoCopy(), sizeof(radius));
+				radius[0] = cornerRadius;
+			}
+			product->setProperty("display-corner-radius", radius, sizeof(radius));
+			product->release();
+			IOLog("MiniIOMobileFramebuffer: /product/display-corner-radius set to %u pt\n", cornerRadius);
 		}
 	}
 	fColumn = IONewZero(uint32_t, fPanelWidth);

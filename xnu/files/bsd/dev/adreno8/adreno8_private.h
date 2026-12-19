@@ -263,6 +263,8 @@ extern uint32_t adreno8_skip_steps;
 extern uint32_t adreno8_pause_ms;
 extern uint32_t adreno8_speed_asked;
 extern uint32_t adreno8_speed_floor, adreno8_touch_ms;  /* adreno8_speed_tick's floor and touch hold */
+extern bool adreno8_uv;                         /* adreno8_uv=1: conservative -1 gfx.lvl corner undervolt (A750) */
+extern bool adreno8_oc;                         /* adreno8_oc=1: unlock 948/1000 MHz upper OPP steps (A750) */
 extern uint32_t adreno8_inflight;
 extern uint32_t adreno8_gmu_from_pll;
 extern bool adreno8_gpu_stall;
@@ -457,6 +459,8 @@ adreno8_speed_idle_tick(void);
 extern uint64_t adreno8_retired_total;
 void
 adreno8_speed_state(uint32_t *mhz, uint32_t *changes);
+bool
+adreno8_gpu_gaming_hint(void);
 bool
 adreno8_step_last_look(void);
 bool adreno8_context_test(void);

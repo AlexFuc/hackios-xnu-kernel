@@ -32,19 +32,36 @@
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern bool ml_cpu_idle_time(int cpu_id, uint64_t *idle);
+extern bool adreno8_gpu_gaming_hint(void);
 
 #include "annibale_epss_proto.h"
 
 #define EPSS_PHYS(d)            (0x17d91000UL + 0x1000UL * (d))
+#define EPSS_DOM_LITTLE         0u      /* cores 0-1: Cortex-A520 */
+#define EPSS_DOM_GOLD_PLUS      1u      /* cores 5-6: Cortex-A720+ */
+#define EPSS_DOM_PRIME          2u      /* core 7:    Cortex-X4 */
+#define EPSS_DOM_GOLD           3u      /* cores 2-4: Cortex-A720 */
+
 #define TICK_MS                 50
-#define DOWN_MS                 200
-#define BOOST_MS                300
-#define BOOST_MHZ               2400
-#define BUSY_TARGET             800
+#define DAILY_DOWN_MS           150
+#define GAMING_DOWN_MS          400
+#define BOOST_MS                250
+#define BOOST_MHZ               2300
+#define DAILY_BUSY_LITTLE       800     /* A520 handles light background load */
+#define DAILY_BUSY_BIG          850     /* A720/X4 stay low unless real foreground demand */
+#define GAMING_BUSY_TARGET      650     /* faster ramp-up for frame-pacing stability */
+#define GAMING_ENTER_TICKS      30      /* 1.5 s sustained GPU or CPU load -> Gaming */
+#define GAMING_EXIT_TICKS       60      /* 3.0 s low load -> back to Daily */
+#define GAMING_FLOOR_LITTLE_MHZ 900
+#define GAMING_FLOOR_GOLD_MHZ   1500
+#define GAMING_FLOOR_PRIME_MHZ  1700
 #define REPORT_MS               30000
-#define HOT_TENTHS              900
+#define PRIME_HOT_TENTHS        820     /* progressive Stage 1: trim X4 peak first at 82 C */
+#define PRIME_RELEASE_TENTHS    780
+#define PRIME_STEP_TICKS        2       /* 100 ms per gentle step down on X4 */
+#define HOT_TENTHS              900     /* progressive Stage 2: step down all domains at 90 C */
 #define RELEASE_TENTHS          820
-#define CUT_TENTHS              950
+#define CUT_TENTHS              950     /* progressive Stage 3: critical cut at 95 C */
 #define RISE_TICKS              4
 #define TSENS_STALE_MS          200
 #define BATT_WARM_C             42
@@ -64,12 +81,13 @@ static const struct {
 #define GPU_TSENS_FIRST         1
 #define GPU_TSENS_LAST          8
 
-static uint32_t mode;
+static uint32_t mode, profile_override;         /* cpufreq_profile: 0=auto, 1=daily, 2=gaming */
+static bool gaming_mode;
 static vm_offset_t tsens[SENSOR_GROUPS], gpu_tsens;
 static struct {
 	vm_offset_t base;
 	bool usable, ours, per_core;
-	uint32_t count, cores, now, limit, ceiling, boost, cool_ticks, changes;
+	uint32_t count, cores, now, limit, ceiling, boost, gaming_floor, cool_ticks, warm_ticks, changes;
 	uint64_t low_since;
 	struct epss_level level[EPSS_LUT_ROWS];
 } dom[EPSS_DOMAINS];
@@ -171,7 +189,8 @@ go(uint32_t d, uint32_t i)
 static void
 report(int32_t tenths, bool valid)
 {
-	printf("cpufreq: hottest CPU sensor %d.%d C%s, battery %d C;", tenths / 10, (tenths < 0 ? -tenths : tenths) % 10,
+	printf("cpufreq: [%s] hottest CPU sensor %d.%d C%s, battery %d C;", gaming_mode ? "Gaming" : "Daily",
+	    tenths / 10, (tenths < 0 ? -tenths : tenths) % 10,
 	    valid ? "" : " (no valid reading)", annibale_battery_temperature());
 	for (uint32_t d = 0; d < EPSS_DOMAINS; d++) {
 		if (!dom[d].usable) {
@@ -191,18 +210,21 @@ static void
 governor_thread(__unused void *arg, __unused wait_result_t wr)
 {
 	const ml_topology_info_t *topology = ml_get_topology_info();
-	uint64_t idle_before[EPSS_CORES] = { 0 }, then = mach_absolute_time(), boost_abs, down_abs, report_at = 0;
+	uint64_t idle_before[EPSS_CORES] = { 0 }, then = mach_absolute_time();
+	uint64_t boost_abs, daily_down_abs, gaming_down_abs, report_at = 0;
+	uint32_t gaming_hi_ticks = 0, gaming_lo_ticks = 0;
 
 	nanoseconds_to_absolutetime(BOOST_MS * NSEC_PER_MSEC, &boost_abs);
-	nanoseconds_to_absolutetime(DOWN_MS * NSEC_PER_MSEC, &down_abs);
+	nanoseconds_to_absolutetime(DAILY_DOWN_MS * NSEC_PER_MSEC, &daily_down_abs);
+	nanoseconds_to_absolutetime(GAMING_DOWN_MS * NSEC_PER_MSEC, &gaming_down_abs);
 	for (unsigned int i = 0; i < topology->num_cpus && i < EPSS_CORES; i++) {
 		ml_cpu_idle_time((int)i, &idle_before[i]);
 	}
 	for (;;) {
-		uint32_t busy[EPSS_DOMAINS] = { 0 };
-		uint64_t now, span, ns, touched;
+		uint32_t busy[EPSS_DOMAINS] = { 0 }, active_domains = 0;
+		uint64_t now, span, ns, touched, down_abs;
 		int32_t tenths, battery_c = annibale_battery_temperature();
-		bool valid;
+		bool valid, high_demand;
 
 		delay_for_interval(TICK_MS, NSEC_PER_MSEC);
 		now = mach_absolute_time();
@@ -225,16 +247,65 @@ governor_thread(__unused void *arg, __unused wait_result_t wr)
 
 			busy[d] = b > busy[d] ? b : busy[d];
 		}
+		for (uint32_t d = 0; d < EPSS_DOMAINS; d++) {
+			if (busy[d] >= 650) {
+				active_domains++;
+			}
+		}
+		/* Adaptive Daily vs Gaming mode detector with hysteresis */
+		if (profile_override == 1) {
+			gaming_mode = false;
+		} else if (profile_override == 2) {
+			gaming_mode = true;
+		} else {
+			high_demand = adreno8_gpu_gaming_hint() ||
+			    busy[EPSS_DOM_PRIME] >= 750 || busy[EPSS_DOM_GOLD_PLUS] >= 750 ||
+			    busy[EPSS_DOM_GOLD] >= 750 || active_domains >= 2;
+			if (high_demand) {
+				gaming_lo_ticks = 0;
+				if (!gaming_mode && ++gaming_hi_ticks >= GAMING_ENTER_TICKS) {
+					gaming_mode = true;
+					gaming_hi_ticks = 0;
+					printf("cpufreq: adaptive profile Daily -> Gaming\n");
+				}
+			} else {
+				gaming_hi_ticks = 0;
+				if (gaming_mode && ++gaming_lo_ticks >= GAMING_EXIT_TICKS) {
+					gaming_mode = false;
+					gaming_lo_ticks = 0;
+					printf("cpufreq: adaptive profile Gaming -> Daily\n");
+				}
+			}
+		}
+		down_abs = gaming_mode ? gaming_down_abs : daily_down_abs;
 		valid = hottest(&tenths);
 		touched = annibale_cpufreq_touched();
 		for (uint32_t d = 0; d < EPSS_DOMAINS; d++) {
-			uint32_t want, floor = 0, cap;
+			uint32_t want, floor = 0, cap, target;
 
 			if (!dom[d].usable || !dom[d].ours) {
 				continue;
 			}
-			dom[d].limit = epss_thermal_step(dom[d].limit, dom[d].count, tenths, valid, HOT_TENTHS, RELEASE_TENTHS,
-			    CUT_TENTHS, RISE_TICKS, &dom[d].cool_ticks);
+			/*
+			 * Progressive thermal throttling:
+			 *  - Stage 1 (82..89 C): gently trim X4 Prime (domain 2) peak first every 100 ms
+			 *    so heat is shed smoothly without cliff-dropping A720/GPU frame pacing.
+			 *  - Stage 2 (>= 90 C) & Stage 3 (>= 95 C / invalid): standard step_wise / cut on all domains.
+			 */
+			if (d == EPSS_DOM_PRIME && valid && tenths >= PRIME_HOT_TENTHS && tenths < HOT_TENTHS) {
+				dom[d].cool_ticks = 0;
+				if (++dom[d].warm_ticks >= PRIME_STEP_TICKS) {
+					dom[d].warm_ticks = 0;
+					if (dom[d].limit > dom[d].gaming_floor) {
+						dom[d].limit--;
+					}
+				}
+			} else {
+				dom[d].warm_ticks = 0;
+				int32_t rel = (d == EPSS_DOM_PRIME) ? PRIME_RELEASE_TENTHS : RELEASE_TENTHS;
+				dom[d].limit = epss_thermal_step(dom[d].limit, dom[d].count, tenths, valid, HOT_TENTHS, rel,
+				    CUT_TENTHS, RISE_TICKS, &dom[d].cool_ticks);
+			}
 			cap = dom[d].limit < dom[d].ceiling ? dom[d].limit : dom[d].ceiling;
 			if (battery_c >= BATT_HOT_C && battery_c < 120) {
 				cap = 0;
@@ -244,10 +315,16 @@ governor_thread(__unused void *arg, __unused wait_result_t wr)
 			if (mode == 2) {
 				continue;
 			}
-			if (touched != 0 && now - touched < boost_abs) {
+			if (gaming_mode) {
+				floor = dom[d].gaming_floor;
+				target = GAMING_BUSY_TARGET;
+			} else {
+				target = (d == EPSS_DOM_LITTLE) ? DAILY_BUSY_LITTLE : DAILY_BUSY_BIG;
+			}
+			if (touched != 0 && now - touched < boost_abs && dom[d].boost > floor) {
 				floor = dom[d].boost;
 			}
-			want = mode == 3 ? cap : epss_want(dom[d].level, dom[d].count, dom[d].now, busy[d], BUSY_TARGET, floor, cap);
+			want = mode == 3 ? cap : epss_want(dom[d].level, dom[d].count, dom[d].now, busy[d], target, floor, cap);
 			if (want > cap) {
 				want = cap;
 			}
@@ -282,6 +359,7 @@ annibale_epss_init(void)
 	}
 	PE_parse_boot_argn("cpufreq_mhz", &ceiling_mhz, sizeof(ceiling_mhz));
 	PE_parse_boot_argn("cpufreq_boost", &with_boost, sizeof(with_boost));
+	PE_parse_boot_argn("cpufreq_profile", &profile_override, sizeof(profile_override));
 	for (uint32_t g = 0; g < SENSOR_GROUPS; g++) {
 		tsens[g] = ml_io_map(cpu_sensors[g].phys, 0x200);
 	}
@@ -328,10 +406,19 @@ annibale_epss_init(void)
 		if (dom[d].boost > dom[d].ceiling) {
 			dom[d].boost = dom[d].ceiling;
 		}
-		printf("cpufreq: domain %u%s%s: %u levels, %u..%u MHz, at %u MHz (row %u), boost %u MHz, ceiling %u MHz\n", d,
+		{
+			uint32_t gfloor_mhz = (d == EPSS_DOM_LITTLE) ? GAMING_FLOOR_LITTLE_MHZ :
+			    (d == EPSS_DOM_PRIME) ? GAMING_FLOOR_PRIME_MHZ : GAMING_FLOOR_GOLD_MHZ;
+			dom[d].gaming_floor = epss_level_at_least(dom[d].level, dom[d].count, gfloor_mhz * 1000);
+			if (dom[d].gaming_floor > dom[d].ceiling) {
+				dom[d].gaming_floor = dom[d].ceiling;
+			}
+		}
+		printf("cpufreq: domain %u%s%s: %u levels, %u..%u MHz, at %u MHz (row %u), boost %u MHz, gfloor %u MHz, ceiling %u MHz\n", d,
 		    dom[d].ours ? "" : " (no core of ours)", dom[d].per_core ? ", per-core requests" : "", dom[d].count,
 		    dom[d].level[0].khz / 1000, dom[d].level[dom[d].count - 1].khz / 1000, dom[d].level[dom[d].now].khz / 1000,
-		    row, dom[d].level[dom[d].boost].khz / 1000, dom[d].level[dom[d].ceiling].khz / 1000);
+		    row, dom[d].level[dom[d].boost].khz / 1000, dom[d].level[dom[d].gaming_floor].khz / 1000,
+		    dom[d].level[dom[d].ceiling].khz / 1000);
 	}
 	if (kernel_thread_start(governor_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);

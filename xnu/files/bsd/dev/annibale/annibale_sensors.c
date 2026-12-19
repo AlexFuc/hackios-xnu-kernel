@@ -613,6 +613,11 @@ sensors_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, _
 		if (gyro_diag_enabled != 1) return ENOTTY;
 		if (suser(kauth_cred_get(), NULL) != 0) return EPERM;
 		return ssc_motion_snapshot(&ssc_gyro, data, cmd == ANNIBALE_SENSORS_GET_GYRO_V2);
+	case ANNIBALE_SENSORS_GET_MAG_V1:
+	case ANNIBALE_SENSORS_GET_MAG_V2:
+		if (!waffle || waffle_sensors_ext == 0) return ENOTTY;
+		if (suser(kauth_cred_get(), NULL) != 0) return EPERM;
+		return ssc_motion_snapshot(&ssc_mag, data, cmd == ANNIBALE_SENSORS_GET_MAG_V2);
 	case ANNIBALE_SENSORS_GET_ENVIRONMENT_V1: {
 		struct annibale_environment_snapshot_v1 *out = (struct annibale_environment_snapshot_v1 *)data;
 		lck_mtx_lock(&sensors_lck);
@@ -805,6 +810,9 @@ annibale_sensors_init(void)
 		/* INJECTED stays clear: it covers ALS data only (annibale_sensors.h). */
 	}
 	lck_mtx_unlock(&sensors_lck);
+	if (waffle) {
+		gyro_diag_enabled = 1;
+	}
 	PE_parse_boot_argn("sensors_gyro_diag", &gyro_diag_enabled, sizeof(gyro_diag_enabled));
 	PE_parse_boot_argn("sensors_accel_diag", &accel_diag_enabled, sizeof(accel_diag_enabled));
 	PE_parse_boot_argn("sensors_hw_i2c", &hw_i2c_mode, sizeof(hw_i2c_mode));

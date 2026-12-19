@@ -68,12 +68,13 @@ struct annibale_accel_snapshot_v1 {
 	uint64_t received_at;           /* AP mach_absolute_time(), not the SSC sample clock */
 	uint64_t ssc_status;            /* raw SSC status; missing protobuf field decodes as 0 */
 	uint32_t sequence;              /* accepted finite SSC samples since boot, modulo 2^32 */
-	int32_t sensor_xyz_milli[3];    /* SSC axes: mm/s² for acceleration, mrad/s for angular velocity */
+	int32_t sensor_xyz_milli[3];    /* SSC axes: mm/s² for accel, mrad/s for gyro, milli-uT (nT) for mag */
 };
 #define ANNIBALE_SENSORS_GET_ACCEL_V1    _IOR('S', 4, struct annibale_accel_snapshot_v1)
 
 typedef struct annibale_accel_snapshot_v1 annibale_motion_snapshot_v1;
 #define ANNIBALE_SENSORS_GET_GYRO_V1     _IOR('S', 5, annibale_motion_snapshot_v1)
+#define ANNIBALE_SENSORS_GET_MAG_V1      _IOR('S', 7, annibale_motion_snapshot_v1)
 
 /* Per-channel AP receive times are zero until that channel has a valid sample. */
 struct annibale_environment_snapshot_v1 {
@@ -92,6 +93,7 @@ struct annibale_motion_snapshot_v2 {
 #define ANNIBALE_MOTION_HAS_SSC_TICKS  (1ULL << 0)
 #define ANNIBALE_SENSORS_GET_ACCEL_V2  _IOR('S', 4, struct annibale_motion_snapshot_v2)
 #define ANNIBALE_SENSORS_GET_GYRO_V2   _IOR('S', 5, struct annibale_motion_snapshot_v2)
+#define ANNIBALE_SENSORS_GET_MAG_V2    _IOR('S', 7, struct annibale_motion_snapshot_v2)
 
 #ifdef KERNEL
 void annibale_sensors_init(void);

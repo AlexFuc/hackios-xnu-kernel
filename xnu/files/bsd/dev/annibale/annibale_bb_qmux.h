@@ -77,6 +77,14 @@
 #define BBQ_WDS_BIND_MUX        0x00a2u
 #define BBQ_WDS_ERR_INVALID_OPERATION 0x0046u /* mux outside the supported PDP range */
 #define BBQ_WDS_DELETE_ALL_PROFILES 0x00cdu /* Apple extension: bridge answers NOT_SUPPORTED so CC enables profile creation without waiting for an indication */
+#define BBQ_WDS_GET_DEFAULT_PROFILE_NUM 0x0049u
+#define BBQ_WDS_SET_DEFAULT_PROFILE_NUM 0x004au
+#define BBQ_WDS_CREATE_PROFILE  0x0027u
+#define BBQ_WDS_MODIFY_PROFILE  0x0028u
+#define BBQ_WDS_GET_PROFILE_SETTINGS 0x002bu
+#define BBQ_WDS_GET_DEFAULT_SETTINGS 0x002cu
+#define BBQ_WDS_GET_AUTOCONNECT_SETTING 0x0034u
+#define BBQ_WDS_SET_AUTOCONNECT_SETTING 0x0051u
 #define BBQ_WDS_PDP_MAX         4u
 #define BBQ_SERVICE_UIM         0x0bu
 #define BBQ_UIM_CHANGE_PROVISIONING_SESSION 0x0038u
@@ -615,7 +623,14 @@ bbq_host(struct bbq_bridge *b, uint32_t channel, const uint8_t *f, uint32_t n, u
 		const uint8_t *tlvs = s + BBQ_SDU_HDR;
 		uint32_t tlen = bbq_rd16(s + 5), vlen = 0;
 		const uint8_t *v;
-		if (r.message == BBQ_WDS_BIND_MUX || r.message == 0x0089u) {
+		/* Strip Apple proprietary TLVs (0x90..0xdd) from WDS profile/attach requests that SM8650 MPSS rejects. */
+		if (r.message == 0x0030u || r.message == 0x003eu) {
+			uint32_t new_len = bbq_wds_strip_apple_tlvs(f, n, out, room);
+			if (new_len != 0 && new_len != n - BBQ_HDR) {
+				r.rewritten = 1;
+				r.len = new_len;
+			}
+		} else if (r.message == BBQ_WDS_BIND_MUX || r.message == 0x0089u) {
 			uint32_t mux = 0, new_len;
 			const uint8_t *mv = bbq_tlv(tlvs, tlen, 0x11, &vlen);
 

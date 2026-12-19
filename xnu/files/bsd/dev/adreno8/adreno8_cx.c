@@ -143,7 +143,7 @@ static const struct adreno8_gpu_level adreno8_boot_speeds[] = {
  * waffle: the Adreno 750's speeds, the OnePlus 12's own device tree (kgsl-3d0 qcom,gpu-pwrlevels-0 and -2,
  * the same twelve points: speed bin 4 / SKU code 3, and the default): gpu-freq, level (gfx.lvl), bus-freq
  * (a row of qcom,bus-table-ddr), slowest first. gpu-pwrlevels-1 (SKU codes 0x100f1 and others) adds 948
- * and 1000 MHz on top; those are left out until the SKU is read.
+ * and 1000 MHz on top; those are gated behind boot-arg adreno8_oc=1.
  */
 static const struct adreno8_gpu_level adreno8_a750_speeds[] = {
 	{ 231000000, 0x34, 1 },
@@ -159,6 +159,49 @@ static const struct adreno8_gpu_level adreno8_a750_speeds[] = {
 	{ 834000000, 0x140, 8 },
 	{ 903000000, 0x180, 9 },
 };
+
+/*
+ * Optional A750 overclock table (adreno8_oc=1): appends the two stock gpu-pwrlevels-1 upper OPPs
+ * (948 MHz @ gfx.lvl 0x1a0/416, 1000 MHz @ gfx.lvl 0x1b0/432). Both corners are present in the
+ * OnePlus 12 RPMh gfx.lvl table (0 52 56 60 64 80 128 144 192 224 256 320 384 416 432).
+ */
+static const struct adreno8_gpu_level adreno8_a750_speeds_oc[] = {
+	{ 231000000, 0x34, 1 },
+	{ 310000000, 0x38, 1 },
+	{ 366000000, 0x3c, 3 },
+	{ 422000000, 0x40, 5 },
+	{ 500000000, 0x50, 5 },
+	{ 578000000, 0x80, 5 },
+	{ 629000000, 0x90, 6 },
+	{ 680000000, 0xc0, 7 },
+	{ 720000000, 0xe0, 7 },
+	{ 770000000, 0x100, 7 },
+	{ 834000000, 0x140, 8 },
+	{ 903000000, 0x180, 9 },
+	{ 948000000, 0x1a0, 9 },
+	{ 1000000000, 0x1b0, 9 },
+};
+
+/*
+ * Conservative KonaBess-style GPU undervolt (adreno8_uv=1): shift each OPP's gfx.lvl down by 1
+ * valid RPMh corner step within the OnePlus 12 Speed Bin 5 corner table, keeping 0x34 (52) as
+ * the minimum active floor so no active OPP ever votes 0.
+ */
+static uint32_t
+adreno8_a750_uv_corner(uint32_t level)
+{
+	static const uint32_t corners[] = {
+		0x34, 0x38, 0x3c, 0x40, 0x50, 0x80, 0x90,
+		0xc0, 0xe0, 0x100, 0x140, 0x180, 0x1a0, 0x1b0,
+	};
+
+	for (unsigned i = 1; i < sizeof(corners) / sizeof(corners[0]); i++) {
+		if (corners[i] == level) {
+			return corners[i - 1];
+		}
+	}
+	return level;
+}
 
 uint32_t adreno8_speed_bin;
 
@@ -379,9 +422,17 @@ adreno8_step_outside(void)
 		adreno8_announce("read the A750's speed bin at qfprom 0x221c2098, bits 30:28");
 		bin = adreno8_get(&adreno8_qfprom, "speed bin word", 0x98);
 		adreno8_speed_bin = bin = (bin >> 28) & 7;
-		adreno8_speeds = adreno8_a750_speeds;
-		adreno8_speeds_count = sizeof(adreno8_a750_speeds) / sizeof(adreno8_a750_speeds[0]);
-		printf("adreno8: %u: A750 speed bin %u; the twelve points this phone's tables 0 and 2 share\n", adreno8_step, bin);
+		if (adreno8_oc) {
+			adreno8_speeds = adreno8_a750_speeds_oc;
+			adreno8_speeds_count = sizeof(adreno8_a750_speeds_oc) / sizeof(adreno8_a750_speeds_oc[0]);
+			printf("adreno8: %u: A750 speed bin %u; adreno8_oc=1: unlocked 14 speeds to 1000 MHz%s\n",
+			    adreno8_step, bin, adreno8_uv ? " (with -1 corner UV)" : "");
+		} else {
+			adreno8_speeds = adreno8_a750_speeds;
+			adreno8_speeds_count = sizeof(adreno8_a750_speeds) / sizeof(adreno8_a750_speeds[0]);
+			printf("adreno8: %u: A750 speed bin %u; the twelve points this phone's tables 0 and 2 share%s\n",
+			    adreno8_step, bin, adreno8_uv ? " (with -1 corner UV)" : "");
+		}
 	} else {
 	adreno8_announce("read the GPU speed bin at qfprom 0x221c8138, bits 8:0");
 	/* SM8450 and later require word-aligned 32-bit QFPROM reads; see Linux qfprom.c. */
@@ -396,12 +447,16 @@ adreno8_step_outside(void)
 	adreno8_gx_hz[0] = 0;
 	adreno8_gx_level[0] = 0;                        /* the idling speed the message tables start with (Linux prepends the 0 Hz operating point) */
 	for (unsigned i = 0; i < adreno8_speeds_count; i++) {
+		uint32_t level = adreno8_speeds[i].level;
+		if (adreno8_gen7 && adreno8_uv) {
+			level = adreno8_a750_uv_corner(level);
+		}
 		adreno8_gx_hz[adreno8_gx_count] = adreno8_speeds[i].hz;
-		adreno8_gx_level[adreno8_gx_count] = adreno8_speeds[i].level;
+		adreno8_gx_level[adreno8_gx_count] = level;
 		adreno8_gx_count++;
 	}
 	printf("adreno8: %u: bin %u: the 3D core has %u speeds, to %u Hz; levels %#x..%#x\n", adreno8_step, bin, adreno8_speeds_count,
-	    adreno8_speeds[adreno8_speeds_count - 1].hz, adreno8_speeds[0].level, adreno8_speeds[adreno8_speeds_count - 1].level);
+	    adreno8_gx_hz[adreno8_gx_count - 1], adreno8_gx_level[1], adreno8_gx_level[adreno8_gx_count - 1]);
 	if (adreno8_speed_asked > adreno8_speeds_count) {
 		/* (a speed this bin does not have would stop the bring-up at step 15) */
 		printf("adreno8: %u: adreno8_speed=%u is past this bin's %u speeds: %u it is\n", adreno8_step, adreno8_speed_asked,

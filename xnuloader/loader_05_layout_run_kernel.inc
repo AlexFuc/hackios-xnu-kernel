@@ -498,6 +498,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		    (c[9] == 0 || c[9] == ' ');
 		torch_requested |= starts_with(c, "torch=") && (c == pi.cmdline || c[-1] == ' ') && c[6] >= '1' && c[6] <= '9';
 		camera_requested |= starts_with(c, "cam=5") && (c == pi.cmdline || c[-1] == ' ') && (c[5] == 0 || c[5] == ' ');
+		camera_requested |= starts_with(c, "waffle_cam_dev=1") && (c == pi.cmdline || c[-1] == ' ') && (c[16] == 0 || c[16] == ' ');
 		gamut_p3 |= starts_with(c, "gamut=p3") && (c == pi.cmdline || c[-1] == ' ');
 		if (starts_with(c, "frontcamrot=") && (c == pi.cmdline || c[-1] == ' ')) {
 			const char *p = c + sizeof("frontcamrot=") - 1;
