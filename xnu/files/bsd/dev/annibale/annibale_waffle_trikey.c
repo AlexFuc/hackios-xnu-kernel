@@ -71,7 +71,8 @@ void annibale_waffle_trikey_init(void);
 
 static vm_offset_t tlmm;
 static uint32_t trikey_step;
-static int32_t trikey_center[3] = { 109, 8, -87 };
+/* Real-device verified on OnePlus 12 (R33): physical bottom (ring) reads up=154 down=52 (diff=+102). */
+static int32_t trikey_center[3] = { -87, 8, 109 };
 static int trikey_state;                        /* sysctl: 0 not known, 1 top, 2 middle, 3 bottom */
 static const char *const trikey_names[4] = { "not known", "top (silent)", "middle (vibrate)", "bottom (ring)" };
 

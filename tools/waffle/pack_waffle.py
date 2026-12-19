@@ -1,0 +1,229 @@
+#!/usr/bin/env python3
+"""Unified OnePlus 12 (waffle / SM8650 / iOS 26 23G90) payload packer CLI.
+
+Packs verified xnuloader payloads with built-in safety assertions:
+  1. Mach-O resident headroom check: kern_hi + ramdisk <= 0x4fc0000 (limit 0x5000000)
+  2. Boot cmdline length check: len(cmdline) <= 849 bytes (ASCII)
+  3. Input SHA-256 pinning (--require) and post-pack verbatim cmdline verification
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import pathlib
+import struct
+import subprocess
+import sys
+
+RESIDENT_BASE = 0xFFFFFFF007000000
+RESIDENT_LIMIT = 0x5000000
+RESIDENT_SAFE_MAX = 0x4FC0000
+CMDLINE_MAX_LEN = 849
+
+DEFAULT_MKPAYLOAD = pathlib.Path(r"D:\IOS-OnePlus12\p1-loader\waffle\xnuloader\mkpayload.py")
+DEFAULT_OUTDIR = pathlib.Path(r"D:\IOS-OnePlus12\stageB\payload")
+
+COMMON_ARGS = (
+    "cpus=8 bootcpu=7 cpufreq=1 boot_defaults=0 fb_dcs=4 root_apfs=ufs_darwin "
+    "launchd_unsecure_cache=1 ufs=2 ufs_native=1 dl_max=1 buttons=1 touchscreen=1 "
+    "trikey=3 qbg=2 grip=1 fb_flip=2 fb_hz=120 fb_ca_hz=120 fb_vrr=2 adreno8=23 "
+    "adreno8_keep=1 adreno8_secure_preflight=4 fbwidth=1206 fbheight=2622 fbpitch=460 "
+    "fb_threads=2 fb_idle_probe=3 metal=1 gpu_cached=1 gpu_coherent=1 adreno8_speed=12 adreno8_uv=1 "
+    "island_w=840 island_h=260 island_top=91 waffle_audio=1 waffle_sensors=1 "
+    "surf_rowalign=512 waffle_battmgr=1"
+)
+
+WIFI_ARGS = (
+    "pcie=10 pcie_power=1 pcie_sleep_clock=board pcie_smps_hpm=1 pcie_bt_en=1 "
+    "pcie_aop_pdc=1 pcie_board=bdwlan.b0c wifi_mlo=1 wifi_station=1 "
+    "bt=4 bt_addr=BC:E8:FA:90:5D:A6"
+)
+
+PROFILES: dict[str, str] = {
+    "verify": (
+        f"{COMMON_ARGS} {WIFI_ARGS} waffle_mic=3 waffle_mic_secs=3 waffle_cam=5 "
+        "waffle_cam_frames=2 waffle_cam_rear=1 waffle_iris=1 waffle_periph=1 "
+        "waffle_modem=1 waffle_ipa=1 autounlock=1 loader_return_after=72"
+    ),
+    "full": (
+        f"{COMMON_ARGS} {WIFI_ARGS} waffle_mic=4 cam=5 waffle_cam=2 waffle_cam_dev=1 "
+        "waffle_iris=2 waffle_periph=1 waffle_modem=2 waffle_ipa=2 waffle_bb=1 "
+        "autounlock=1 loader_return_after=76"
+    ),
+    "live": (
+        f"{COMMON_ARGS} {WIFI_ARGS} waffle_mic=4 cam=5 waffle_cam=2 waffle_cam_dev=1 "
+        "waffle_iris=2 waffle_periph=1 waffle_modem=2 waffle_ipa=2 waffle_bb=1 "
+        "autounlock=1 loader_return_after=3600"
+    ),
+    "live_nomodem": (
+        f"{COMMON_ARGS} {WIFI_ARGS} waffle_mic=4 cam=5 waffle_cam=2 waffle_cam_dev=1 "
+        "waffle_iris=2 waffle_periph=1 autounlock=1 loader_return_after=3600"
+    ),
+}
+
+
+def sha256_file(path: pathlib.Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def check_resident_fit(kernel_path: pathlib.Path, ramdisk_path: pathlib.Path) -> tuple[int, int, int]:
+    """Assert Mach-O kernel high VA + ramdisk size <= RESIDENT_SAFE_MAX (0x4fc0000)."""
+    with kernel_path.open("rb") as f:
+        header = f.read(32)
+        if len(header) < 32:
+            raise ValueError(f"Kernel too small to be a 64-bit Mach-O: {kernel_path}")
+        magic, _, _, _, ncmds, sizeofcmds, _, _ = struct.unpack("<IIIIIIII", header)
+        if magic != 0xFEEDFACF:
+            raise ValueError(f"Unexpected Mach-O magic {magic:#x} in {kernel_path} (expected 0xfeedfacf)")
+        cmds = f.read(sizeofcmds)
+
+    off = 0
+    vmax = 0
+    for _ in range(ncmds):
+        cmd, cmdsize = struct.unpack_from("<II", cmds, off)
+        if cmd == 0x19:  # LC_SEGMENT_64
+            _, vmaddr, vmsize = struct.unpack_from("<16sQQ", cmds, off + 8)
+            if vmsize > 0 and vmaddr + vmsize > vmax:
+                vmax = vmaddr + vmsize
+        off += cmdsize
+
+    rel_hi = vmax - RESIDENT_BASE
+    rd_size = ramdisk_path.stat().st_size
+    total = rel_hi + rd_size
+    headroom = RESIDENT_LIMIT - total
+    print(
+        f"layout check: kern_hi={rel_hi:#x} + ramdisk={rd_size:#x} = {total:#x} "
+        f"(limit {RESIDENT_LIMIT:#x}, safe_max {RESIDENT_SAFE_MAX:#x}, "
+        f"headroom={headroom:#x} = {headroom // 1024} KiB)"
+    )
+    if total > RESIDENT_SAFE_MAX:
+        raise AssertionError(
+            f"OVERLAP RISK: kern_hi + ramdisk = {total:#x} exceeds safe max {RESIDENT_SAFE_MAX:#x}"
+        )
+    return rel_hi, rd_size, headroom
+
+
+def validate_cmdline(profile: str, cmd: str) -> None:
+    try:
+        raw = cmd.encode("ascii")
+    except UnicodeEncodeError as exc:
+        raise AssertionError(f"[{profile}] cmdline contains non-ASCII characters") from exc
+    print(f"[{profile}] cmd len={len(raw)} (limit {CMDLINE_MAX_LEN})")
+    if len(raw) > CMDLINE_MAX_LEN:
+        raise AssertionError(f"[{profile}] cmdline too long: {len(raw)} > {CMDLINE_MAX_LEN}")
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Unified OnePlus 12 (waffle) xnuloader payload packer with Mach-O headroom, cmdline, and SHA-256 checks."
+    )
+    parser.add_argument("--kernel", type=pathlib.Path, required=True, help="Path to Mach-O kernel.bin")
+    parser.add_argument("--root", type=pathlib.Path, required=True, help="Path to root APFS ramdisk (e.g. root-r27.apfs)")
+    parser.add_argument("--flashboot", type=pathlib.Path, required=True, help="Path to flashboot.apfs rdimage")
+    parser.add_argument(
+        "--outdir",
+        type=pathlib.Path,
+        default=DEFAULT_OUTDIR,
+        help=f"Output directory for packed payloads (default: {DEFAULT_OUTDIR})",
+    )
+    parser.add_argument(
+        "--profile",
+        choices=["verify", "full", "live", "live_nomodem", "all"],
+        default="all",
+        help="Payload profile to build (default: all)",
+    )
+    parser.add_argument(
+        "--prefix",
+        default="stageWaffle",
+        help="Output filename prefix (default: stageWaffle -> stageWaffle_<profile>.bin)",
+    )
+    parser.add_argument(
+        "--mkpayload",
+        type=pathlib.Path,
+        default=DEFAULT_MKPAYLOAD,
+        help=f"Path to xnuloader mkpayload.py (default: {DEFAULT_MKPAYLOAD})",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Validate inputs, Mach-O headroom, cmdline limits, and SHA-256 without writing payload binaries",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+
+    for label, path in [("kernel", args.kernel), ("root", args.root), ("flashboot", args.flashboot)]:
+        if not path.is_file():
+            print(f"ERROR: {label} file not found: {path}", file=sys.stderr)
+            return 2
+
+    if not args.dry_run and not args.mkpayload.is_file():
+        print(f"ERROR: mkpayload.py not found: {args.mkpayload}", file=sys.stderr)
+        return 2
+
+    check_resident_fit(args.kernel, args.root)
+    ksha = sha256_file(args.kernel)
+    rsha = sha256_file(args.root)
+    fsha = sha256_file(args.flashboot)
+    print(f"sha256: kernel={ksha[:16]} root={rsha[:16]} flashboot={fsha[:16]}")
+
+    selected = list(PROFILES.keys()) if args.profile == "all" else [args.profile]
+    if not args.dry_run:
+        args.outdir.mkdir(parents=True, exist_ok=True)
+
+    for profile in selected:
+        cmd = PROFILES[profile]
+        validate_cmdline(profile, cmd)
+        out_path = args.outdir / f"{args.prefix}_{profile}.bin"
+        invoke = [
+            sys.executable,
+            "-I",
+            str(args.mkpayload),
+            "-o",
+            str(out_path),
+            "--usb",
+            "--identity",
+            "v57",
+            "--memsize",
+            "340000000",
+            "--cmdline",
+            cmd,
+            "--exact-cmd",
+            cmd,
+            "--require",
+            f"kernel={ksha}",
+            "--require",
+            f"ramdisk={rsha}",
+            "--require",
+            f"rdimage={fsha}",
+            "--forbid-entry",
+            "rdfile",
+            "--forbid-entry",
+            "rdres",
+            f"kernel={args.kernel}",
+            f"ramdisk={args.root}",
+            f"rdimage={args.flashboot}",
+        ]
+        if args.dry_run:
+            print(f"  -> [DRY-RUN] would pack {out_path} via {args.mkpayload.name}")
+            continue
+
+        subprocess.run(invoke, check=True)
+        blob = out_path.read_bytes()
+        if cmd.encode("ascii") not in blob:
+            raise AssertionError(f"cmdline not found verbatim in {out_path}")
+        out_sha = hashlib.sha256(blob).hexdigest()
+        print(f"  -> OK {out_path} ({len(blob)} bytes, sha256={out_sha[:16]})")
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

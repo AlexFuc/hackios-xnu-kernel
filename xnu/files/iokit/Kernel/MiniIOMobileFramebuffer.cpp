@@ -182,7 +182,7 @@ swapQueue(void)
 	if (gQueue >= 1 && gQueue <= SWAP_QUEUE) {
 		return gQueue;
 	}
-	return annibale_platform_is_waffle() ? 2 : 1;
+	return 1;
 }
 /* tl: s/v give swap times in microseconds; tl: l gives the observed CTL_FLUSH and frame count. */
 static TUNABLE(uint32_t, gTouchLat, "touch_lat", 0);
