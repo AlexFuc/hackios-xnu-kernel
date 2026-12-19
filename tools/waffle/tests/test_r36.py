@@ -1,4 +1,5 @@
 """Host regressions for Waffle command lines, ramdisk and AudioReach."""
+import hashlib
 import os
 import shutil
 import stat
@@ -14,7 +15,7 @@ sys.path.insert(0, str(TOOLS))
 import pack_waffle as pack
 from camera_profiles import HEADER, FRONT
 from uefi_dualboot_prep import main as plan_dualboot, validate_boot_image
-from waffle_root import DEFAULT_APFS, inspect_root, load_apfs_tools, rebuild, volume
+from waffle_root import DEFAULT_APFS, INPUT26_TARGETS, inspect_root, load_apfs_tools, rebuild, volume
 
 STAGE = pack.WORKSPACE_ROOT / 'stageB'
 NEW = STAGE / 'images/root-r36-fw.apfs'
@@ -82,6 +83,19 @@ class WaffleTests(unittest.TestCase):
             node.uid, node.gid = 501, 20
             tree.children['original'] = node
             tree.children['fw'] = mkapfs.Node('fw', stat.S_IFDIR | 0o755)
+            artifacts = work / 'input26'
+            artifacts.mkdir()
+            for path in INPUT26_TARGETS:
+                directory = tree
+                parts = path.split('/')
+                for part in parts[:-1]:
+                    directory = directory.children.setdefault(part, mkapfs.Node(part, stat.S_IFDIR | 0o755))
+                name = parts[-1]
+                directory.children[name] = mkapfs.Node(name, stat.S_IFREG | 0o755, source=original)
+                payload = name.encode('ascii')
+                (artifacts / name).write_bytes(payload)
+                (artifacts / (name + '.sha256')).write_text(
+                    f'{hashlib.sha256(payload).hexdigest()}  {name}\n', encoding='ascii')
             container = mkapfs.Container([mkapfs.Volume(0, 'Boot', tree, False, 1)], 128, 'base')
             container.layout()
             container.write(str(base))
@@ -103,7 +117,14 @@ class WaffleTests(unittest.TestCase):
                 rebuild(base, firmware, output, apfs_tools=apfs_tools)
             self.assertFalse(output.exists())
             manifest.write_text('odm/test.json\n', encoding='utf-8')
-            rebuild(base, firmware, output, apfs_tools=apfs_tools)
+            digest = artifacts / 'input26-service.sha256'
+            good_digest = digest.read_bytes()
+            digest.write_bytes(b'0' * 64)
+            with self.assertRaisesRegex(ValueError, 'invalid input26 artifact digest'):
+                rebuild(base, firmware, output, apfs_tools=apfs_tools, input26_artifacts=artifacts)
+            self.assertFalse(output.exists())
+            digest.write_bytes(good_digest)
+            rebuild(base, firmware, output, apfs_tools=apfs_tools, input26_artifacts=artifacts)
             result = volume(output, apfs_tools=apfs_tools)
             original_after = result.inode(result.lookup('/original')[0])
             self.assertEqual((original_after.mode, original_after.owner, original_after.group),
@@ -111,6 +132,10 @@ class WaffleTests(unittest.TestCase):
             self.assertEqual(original_after.contents(), original.read_bytes())
             self.assertIsNotNone(result.lookup('/fw/' + FRONT))
             self.assertIsNotNone(result.lookup('/fw/sns/odm/test.json'))
+            for path in INPUT26_TARGETS:
+                built = result.inode(result.lookup('/' + path)[0])
+                self.assertEqual(built.contents(), (artifacts / Path(path).name).read_bytes())
+                self.assertEqual(built.mode, stat.S_IFREG | 0o755)
 
     @unittest.skipUnless(NEW.exists() and OLD.exists(), 'local images required')
     def test_images(self):

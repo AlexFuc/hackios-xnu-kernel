@@ -1,5 +1,6 @@
 """Inspect and rebuild mkapfs Waffle ramdisks, preserving modes and ownership."""
 import argparse
+import hashlib
 import os
 import stat
 import sys
@@ -10,6 +11,13 @@ from camera_profiles import descriptor, FRONT, BACK
 
 TOOLS_ROOT = Path(__file__).resolve()
 DEFAULT_APFS = TOOLS_ROOT.parents[4] / "ref/k90-userland-src/userland/tools/apfs"
+INPUT26_TARGETS = (
+    "bin/input26-service",
+    "lib/AnnibaleMetal.bundle/AnnibaleMetal",
+    "lib/libannibalemetal.dylib",
+    "lib/libannibale-sbmetal-experiment.dylib",
+    "lib/libannibale-statusbar.dylib",
+)
 
 
 class RawImage:
@@ -74,13 +82,33 @@ def inspect_root(path, *, apfs_tools=None):
     print(f'{path}: verified board, WLAN, {len(seeds)} sensor entries and {cameras}')
 
 
-def rebuild(base, firmware, output, *, apfs_tools=None):
+def install_input26(root, artifacts, scratch):
+    for path in INPUT26_TARGETS:
+        node = root
+        for part in path.split('/'):
+            node = node.children.get(part)
+            if node is None:
+                raise ValueError(f"base ramdisk is missing /{path}")
+        if not stat.S_ISREG(node.mode):
+            raise ValueError(f"expected regular userland file: /{path}")
+        artifact = artifacts / node.name
+        data = artifact.read_bytes()
+        fields = artifact.with_name(artifact.name + '.sha256').read_text(encoding='ascii').split()
+        if not data or not fields or hashlib.sha256(data).hexdigest() != fields[0].lower():
+            raise ValueError(f"invalid input26 artifact digest: {artifact}")
+        # The validated copy is the one mkapfs reads, even if the download is later replaced.
+        staged = scratch / ('input26-' + node.name)
+        staged.write_bytes(data)
+        node.source = staged
+
+
+def rebuild(base, firmware, output, *, apfs_tools=None, input26_artifacts=None):
     v = volume(base, apfs_tools=apfs_tools)
     import mkapfs
 
     if output.exists():
         raise FileExistsError(output)
-    if not firmware.is_dir() or firmware.is_symlink():
+    if firmware is not None and (not firmware.is_dir() or firmware.is_symlink()):
         raise ValueError(f"expected a firmware directory: {firmware}")
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp, tempfile.TemporaryFile() as spool:
         def clone(name, oid):
@@ -112,9 +140,12 @@ def rebuild(base, firmware, output, *, apfs_tools=None):
                 node.mode = stat.S_IFREG | 0o644
             else:
                 raise ValueError(f"unsupported firmware entry: {node.name}")
-        overlay = mkapfs.read_tree(firmware)
-        normalize(overlay)
-        fw.update(overlay.children)
+        if firmware is not None:
+            overlay = mkapfs.read_tree(firmware)
+            normalize(overlay)
+            fw.update(overlay.children)
+        if input26_artifacts is not None:
+            install_input26(root, input26_artifacts, Path(tmp))
         # Drop foreign board and GPU blobs only with complete Waffle replacements.
         if all(n in fw for n in ('bdwlan.b0c', 'gen70900_sqe.fw', 'gen70900_aqe.fw', 'gmu_gen70900.bin')):
             for old in ('bdwlan.e0c', 'gen80000_aqe.fw', 'gen80000_sqe.fw', 'gen80000_gmu.bin'):
@@ -137,18 +168,28 @@ def rebuild(base, firmware, output, *, apfs_tools=None):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog='To update userland only, pass ROOT NEW_ROOT --input26-artifacts DIRECTORY.',
+    )
     parser.add_argument('root', type=Path)
     parser.add_argument('firmware', nargs='?', type=Path)
     parser.add_argument('output', nargs='?', type=Path)
     parser.add_argument('--apfs-tools', type=Path)
+    parser.add_argument('--input26-artifacts', type=Path,
+                        help='Update userland binaries from an extracted waffle-input26 Actions artifact')
     args = parser.parse_args()
-    if args.firmware is None:
+    if args.firmware is None and args.input26_artifacts is None:
         inspect_root(args.root, apfs_tools=args.apfs_tools)
+    elif args.input26_artifacts is not None and args.output is None and args.firmware is not None:
+        # With no firmware overlay, the second positional argument is the new ramdisk.
+        rebuild(args.root, None, args.firmware, apfs_tools=args.apfs_tools,
+                input26_artifacts=args.input26_artifacts)
     elif args.output is None:
         parser.error('a firmware directory and output path are both required for a rebuild')
     else:
-        rebuild(args.root, args.firmware, args.output, apfs_tools=args.apfs_tools)
+        rebuild(args.root, args.firmware, args.output, apfs_tools=args.apfs_tools,
+                input26_artifacts=args.input26_artifacts)
 
 
 if __name__ == '__main__':
