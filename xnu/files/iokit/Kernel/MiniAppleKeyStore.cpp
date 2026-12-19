@@ -16,15 +16,19 @@
  * DER-encoded answers ("SET of SEQUENCE { UTF8String key, INTEGER value }").
  */
 
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOKitKeys.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <libkern/c++/OSData.h>
+#include <libkern/c++/OSString.h>
 #include <sys/systm.h>
 #include <sys/proc.h>
 
 #include "MiniDrivers.h"
+#include "MiniAppleKeyStoreAESKW.inc"
 
 enum {
 	kAKSOpenCheck           = 0x00,
@@ -62,6 +66,72 @@ enum {
 
 static uint64_t gAKSLogged[4];          /* selectors already reported */
 static bool     gAKSNotifyState;
+static uint8_t  gAKSDeviceKEK[16];
+static bool     gAKSDeviceKEKReady;
+
+/*
+ * Derive a deterministic 128-bit device KEK from IODT ECID (unique-chip-id) and/or
+ * root serial-number, with a deterministic waffle fallback so wrapped keys survive reboots.
+ */
+static void
+aksInitDeviceKEK(void)
+{
+	static const uint8_t kFallbackSeed[] = "waffle-sm8650-aks-kek-v2";
+	uint8_t seed[64];
+	size_t seed_len = 0;
+
+	if (gAKSDeviceKEKReady) {
+		return;
+	}
+
+	IORegistryEntry * chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
+	if (chosen != NULL) {
+		OSData * ecid = OSDynamicCast(OSData, chosen->getProperty("unique-chip-id"));
+		if (ecid != NULL && ecid->getLength() > 0) {
+			size_t n = ecid->getLength();
+			if (n > sizeof(seed) - seed_len) {
+				n = sizeof(seed) - seed_len;
+			}
+			memcpy(seed + seed_len, ecid->getBytesNoCopy(), n);
+			seed_len += n;
+		}
+		OSSafeReleaseNULL(chosen);
+	}
+
+	IORegistryEntry * dtRoot = IORegistryEntry::fromPath("/", gIODTPlane);
+	if (dtRoot != NULL) {
+		OSObject * serialObj = dtRoot->getProperty("serial-number");
+		OSData * serialData = OSDynamicCast(OSData, serialObj);
+		OSString * serialStr = OSDynamicCast(OSString, serialObj);
+		if (serialData != NULL && serialData->getLength() > 0 && seed_len < sizeof(seed)) {
+			size_t n = serialData->getLength();
+			if (n > sizeof(seed) - seed_len) {
+				n = sizeof(seed) - seed_len;
+			}
+			memcpy(seed + seed_len, serialData->getBytesNoCopy(), n);
+			seed_len += n;
+		} else if (serialStr != NULL && serialStr->getLength() > 0 && seed_len < sizeof(seed)) {
+			size_t n = serialStr->getLength();
+			if (n > sizeof(seed) - seed_len) {
+				n = sizeof(seed) - seed_len;
+			}
+			memcpy(seed + seed_len, serialStr->getCStringNoCopy(), n);
+			seed_len += n;
+		}
+		OSSafeReleaseNULL(dtRoot);
+	}
+
+	if (seed_len == 0) {
+		seed_len = sizeof(kFallbackSeed) - 1;
+		memcpy(seed, kFallbackSeed, seed_len);
+		IOLog("MiniAppleKeyStore: WARNING: DT unique-chip-id/serial-number unavailable; "
+		    "falling back to static KEK seed\n");
+	}
+
+	aks_derive_kek(seed, seed_len, gAKSDeviceKEK);
+	memset(seed, 0, sizeof(seed));
+	gAKSDeviceKEKReady = true;
+}
 
 /* Append SEQUENCE { UTF8String key, INTEGER value } for a value below 128; returns the new length. */
 static size_t
@@ -148,6 +218,7 @@ AppleKeyStore::start(IOService * provider)
 	if (!IOService::start(provider)) {
 		return false;
 	}
+	aksInitDeviceKEK();
 	setProperty(kIOUserClientClassKey, "AppleKeyStoreUserClient");
 	setName("AppleKeyStore");
 	registerService();
@@ -187,19 +258,14 @@ AppleKeyStoreUserClient::registerNotificationPort(mach_port_t port, UInt32 type,
 }
 
 /*
- * kAKSWrapKey and kAKSUnwrapKey. A wrapped key is 8 bytes longer than the key, as with AES key
- * wrap (RFC 3394), which is what callers size their buffers for: a mark, the class, and the key
- * mixed with a fixed pattern. Not encryption: there is no secret here to encrypt with.
+ * kAKSWrapKey and kAKSUnwrapKey (Layer 4 software Keybag):
+ *   - New keys are wrapped as HKw2: 8-byte header ('HKw2', class, flags, orig_len, ver=2)
+ *     + RFC 3394 AES-128 Key Wrap ciphertext with a header-bound KEK derived from the
+ *     device-unique KEK (ECID/serial from IODT, or deterministic fallback).
+ *   - Legacy HKwr blobs remain supported on unwrap for backward compatibility.
+ *   - Hardware SEP-only operations (kAKSOperation, kAKSBakGet, kAKSRemotePeerGetState)
+ *     remain honestly unsupported / not-ready.
  */
-static const uint8_t kWrapMark[4] = { 'H', 'K', 'w', 'r' };
-
-static void
-wrapMix(uint8_t * bytes, size_t length)
-{
-	for (size_t i = 0; i < length; i++) {
-		bytes[i] ^= (uint8_t)(0x5a + 37 * i);
-	}
-}
 
 /* A structure answer; a big buffer on the other side arrives as a memory descriptor. */
 IOReturn
@@ -304,35 +370,55 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		return kIOReturnSuccess;
 
 	case kAKSWrapKey: {
-		uint8_t wrapped[8 + 64];
+		uint8_t wrapped[AKS_HKW2_MAX_BLOB_LEN];
 		size_t length = args->structureInputSize;
+		size_t wrapped_len = 0;
 
-		if (args->structureInput == NULL || length == 0 || length > 64 || args->scalarInputCount < 2) {
+		if (args->structureInput == NULL || length == 0 || length > AKS_HKW_MAX_KEY_LEN ||
+		    args->scalarInputCount < 2) {
 			return kIOReturnBadArgument;
 		}
-		memcpy(wrapped, kWrapMark, sizeof(kWrapMark));
-		wrapped[4] = (uint8_t)args->scalarInput[1];
-		wrapped[5] = wrapped[6] = wrapped[7] = 0;
-		memcpy(wrapped + 8, args->structureInput, length);
-		wrapMix(wrapped + 8, length);
+		aksInitDeviceKEK();
+		if (aks_hkw2_wrap(gAKSDeviceKEK, (uint8_t)args->scalarInput[1],
+		    (const uint8_t *)args->structureInput, length, wrapped, &wrapped_len) != 0) {
+			return kIOReturnError;
+		}
 		if (args->scalarOutputCount >= 1) {
 			out[0] = args->scalarInput[1];
 			args->scalarOutputCount = 1;
 		}
-		return answer(args, wrapped, 8 + length);
+		return answer(args, wrapped, wrapped_len);
 	}
 
 	case kAKSUnwrapKey: {
-		uint8_t key[64];
+		uint8_t key[AKS_HKW_MAX_KEY_LEN];
 		const uint8_t * wrapped = (const uint8_t *)args->structureInput;
 		size_t length = args->structureInputSize;
+		size_t key_len = 0;
 
-		if (wrapped == NULL || length <= 8 || length > 8 + sizeof(key) || memcmp(wrapped, kWrapMark, sizeof(kWrapMark)) != 0) {
+		if (wrapped == NULL || length < 4) {
 			return kIOReturnBadArgument;
 		}
-		memcpy(key, wrapped + 8, length - 8);
-		wrapMix(key, length - 8);
-		return answer(args, key, length - 8);
+		if (memcmp(wrapped, kAKSWrapMarkV2, sizeof(kAKSWrapMarkV2)) == 0) {
+			aksInitDeviceKEK();
+			if (aks_hkw2_unwrap(gAKSDeviceKEK, wrapped, length, NULL, key, &key_len) != 0) {
+				memset(key, 0, sizeof(key));
+				return kIOReturnError;
+			}
+			IOReturn ret = answer(args, key, key_len);
+			memset(key, 0, sizeof(key));
+			return ret;
+		}
+		if (memcmp(wrapped, kAKSWrapMarkLegacy, sizeof(kAKSWrapMarkLegacy)) == 0) {
+			if (aks_legacy_hkwr_unwrap(wrapped, length, key, &key_len) != 0) {
+				memset(key, 0, sizeof(key));
+				return kIOReturnBadArgument;
+			}
+			IOReturn ret = answer(args, key, key_len);
+			memset(key, 0, sizeof(key));
+			return ret;
+		}
+		return kIOReturnBadArgument;
 	}
 
 	case kAKSNotifyStateIsSet:

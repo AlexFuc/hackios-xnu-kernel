@@ -668,8 +668,12 @@ adreno8_context_submit_slot(uint32_t slot, const uint64_t *addresses, const uint
 		return 0;
 
 	/* Validate before registration or queue publication. IB_PRIV stays clear;
-	 * the HFI descriptor encodes each IB length in bytes. */
-	if (!addresses || !words || !count || count > ADRENO8_CONTEXT_MAX_IBS) {
+	 * the HFI descriptor encodes each IB length in bytes.
+	 * When context_tail is active, reserve 1 IB slot in the HFI packet so the
+	 * cache-sync tail is never silently skipped on full batches. */
+	uint32_t max_ibs = (context_tail != NULL && context_tail_words != 0) ?
+	    (ADRENO8_CONTEXT_MAX_IBS - 1u) : ADRENO8_CONTEXT_MAX_IBS;
+	if (!addresses || !words || !count || count > max_ibs) {
 		context_slot_fail(slot, "IB count");
 		return 0;
 	}
@@ -685,14 +689,7 @@ adreno8_context_submit_slot(uint32_t slot, const uint64_t *addresses, const uint
 	depth = adreno8_context_depth();
 	if (!context_register_slot(slot) || (s->last >= depth && !context_wait_slot(slot, s->last - depth + 1)))
 		return 0;
-	tail = context_tail != NULL && context_tail_words != 0 && count < ADRENO8_CONTEXT_MAX_IBS;
-	if (context_tail != NULL && context_tail_words != 0 && !tail) {
-		static uint32_t tail_skip_logs;
-		if (tail_skip_logs++ < 8) {
-			printf("adreno8: submission has %u IBs (max %u); submission tail skipped\n",
-			    count, ADRENO8_CONTEXT_MAX_IBS);
-		}
-	}
+	tail = context_tail != NULL && context_tail_words != 0;
 	length = 8 + (count + (tail ? 1u : 0u)) * 3;
 	aligned = (length + 3) & ~3u;
 	if (!context_room(s, slot, aligned, &write)) return 0;

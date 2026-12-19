@@ -1,6 +1,8 @@
 #ifndef _ANNIBALE_WAFFLE_IPA_INC_
 #define _ANNIBALE_WAFFLE_IPA_INC_
 
+#include "annibale_waffle_lowdma.h"
+
 /*
  * OnePlus 12 (waffle, SM8650 / pineapple) IPA v5.5 / GSI v5.5 platform adaptation,
  * staged boot-arg gating (waffle_ipa=0/1/2), read-only hardware/firmware probe, and
@@ -319,6 +321,7 @@ static struct {
 	bool     probe_done;
 	bool     probe_ok;
 	bool     memmap_ok;
+	bool     warm_return_enabled;
 	bool     lowdma_ok;
 	uint64_t lowdma_pa;
 	uint32_t ip0_addr;
@@ -532,6 +535,28 @@ annibale_waffle_ipa_status_sysctl(__unused struct sysctl_oid *oidp, __unused voi
 SYSCTL_PROC(_kern_annibale, OID_AUTO, waffle_ipa_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, annibale_waffle_ipa_status_sysctl, "A", "OnePlus 12 (waffle) SM8650 IPA probe/bring-up status");
 
+static void
+waffle_ipa_power_release(void)
+{
+	if (!waffle_ipa_state.warm_return_enabled ||
+	    !__atomic_load_n(&ipa_power_started, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&ipa_gsi_dma_active, __ATOMIC_ACQUIRE)) {
+		return;
+	}
+	bool ip0_off = annibale_rpmh_bcm_request(ANNIBALE_RPMH_CLIENT_MODEM, "IP0", 0, 0, false);
+	static const char *const icc_bcms[] = { "CN0", "SN0", "SH1", "SH0", "MC0" };
+	for (unsigned i = 0; i < (unsigned)(sizeof(icc_bcms) / sizeof(icc_bcms[0])); i++) {
+		(void)annibale_rpmh_bcm_request(ANNIBALE_RPMH_CLIENT_MODEM, icc_bcms[i], 0, 0, false);
+	}
+	if (ip0_off && !__atomic_load_n(&ipa_gsi_dma_active, __ATOMIC_ACQUIRE)) {
+		__atomic_store_n(&ipa_power_started, false, __ATOMIC_RELEASE);
+		printf("annibale-ipa: waffle warm return teardown ok (GSI stopped, IP0/BCM votes dropped)\n");
+	} else {
+		printf("annibale-ipa: waffle warm return teardown incomplete (ip0_off=%d); retaining hold\n",
+		    ip0_off ? 1 : 0);
+	}
+}
+
 bool annibale_ipa_return_quiesce(void);
 
 bool
@@ -543,11 +568,13 @@ annibale_ipa_return_quiesce(void)
 static void
 waffle_ipa_init(void)
 {
-	uint32_t raw_mode = 0, ipa_hold_arg = 0, ipa_stage_arg = 0, mpss_diag = 0;
+	uint32_t raw_mode = 0, ipa_hold_arg = 0, ipa_stage_arg = 0, mpss_diag = 0, warm_ret = 0;
 	bool has_arg = PE_parse_boot_argn("waffle_ipa", &raw_mode, sizeof(raw_mode));
 	enum waffle_ipa_mode mode = waffle_ipa_parse_mode(has_arg, raw_mode);
 
 	waffle_ipa_state.mode = mode;
+	waffle_ipa_state.warm_return_enabled =
+	    PE_parse_boot_argn("waffle_ipa_warm_return", &warm_ret, sizeof(warm_ret)) && warm_ret == 1u;
 	if (mode == WAFFLE_IPA_MODE_OFF) {
 		printf("annibale-ipa: waffle SM8650 IPA disabled (pass waffle_ipa=1 probe or waffle_ipa=2 full)\n");
 		return;

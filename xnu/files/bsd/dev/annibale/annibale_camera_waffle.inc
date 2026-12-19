@@ -2607,6 +2607,8 @@ static uint32_t wcam_rear_sda, wcam_rear_scl;
 static uint8_t wcam_rear_rails;
 static bool wcam_rear_cci, wcam_rear_pins;
 
+#include "annibale_camera_waffle_rear.inc"
+
 static bool
 wcam_rear_supported(const struct wcam_tab *t)
 {
@@ -2710,6 +2712,7 @@ wcam_rear_end(const struct wcam_tab *t, const struct wcam_reg *off)
 	uint32_t fsr = 0;
 	ok = wcam_smmu_release(&fsr) && !(fsr & WCAM_SMMU_FSR_FAULT) && ok;
 	if (wcam_rear_pins) {
+		wcam_rear_vcm_power_down();
 		wcam_pin_reset(s->reset_pin, false);
 		(void)wcam_mclk_set(s->mclk_rcg, s->mclk_cbcr, s->mclk_pin, false);
 		while (wcam_rear_rails) {
@@ -3331,7 +3334,12 @@ wcam_dev_write(dev_t dev __unused, struct uio *uio, int ioflag __unused)
 			err = 0;
 		}
 	} else if (cmd.command == ANNIBALE_CAMERA_FOCUS) {
-		err = wcam_dev_prof_sensor == 1u ? ENOTSUP : 0; /* no rear VCM driver */
+		if (wcam_dev_prof_sensor == 1u) {
+			uint32_t pos = cmd.a > WCAM_REAR_VCM_DAC_MAX ? WCAM_REAR_VCM_DAC_MAX : cmd.a;
+			err = wcam_rear_vcm_set_focus(pos) ? 0 : EIO;
+		} else {
+			err = 0;
+		}
 	} else if (cmd.command == ANNIBALE_CAMERA_SENSOR) {
 		err = (cmd.a == wcam_dev_prof_sensor) ? 0 : ENOTSUP;
 	} else {

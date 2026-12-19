@@ -178,7 +178,7 @@ struct wmic_route_cfg {
 	uint8_t     dig_clk_bit;        /* 0x10 (TX0) or 0x80 (TX3) */
 };
 
-static const struct wmic_route_cfg wmic_routes[2] = {
+static const struct wmic_route_cfg wmic_routes[4] = {
 	{
 		.name = "AMIC1/ADC1 (bottom main)",
 		.adc_idx = 0u,
@@ -224,6 +224,52 @@ static const struct wmic_route_cfg wmic_routes[2] = {
 		.mode_mask = 0xf0u,
 		.mode_val = 0x50u,      /* ADC_LP */
 		.dig_clk_bit = 0x80u,
+	},
+	{
+		.name = "AMIC3/ADC3 (rear cam mic)",
+		.adc_idx = 2u,
+		.slave_dp = 1u,
+		.slave_ch_mask = 0x01u,
+		.master_port = 2u,
+		.master_ch_mask = 0x04u,
+		.offset1 = 1u,
+		.lane_ctrl = 0u,
+		.smic_sel = 3u,         /* SWR_MIC2 (SWRM_TX1_CH3 = Master Port 2, ch_mask 0x04) */
+		.default_dec = 4u,      /* rear-mic -> TX DEC4 */
+		.micbias_reg = WCD9395_ANA_MICB3,
+		.mux_reg = WCD9395_ANA_TX_CH3_4_MUX,
+		.mux_mask = 0x07u,
+		.mux_val = 0x03u,       /* CH3_AMIC3 */
+		.gain_reg = WCD9395_ANA_TX_CH3,
+		.hpf_reg = WCD9395_ANA_TX_CH4,
+		.hpf_bit = 0x40u,
+		.mode_reg = WCD9395_CDC_TX_ANA_MODE_2_3,
+		.mode_mask = 0x0fu,
+		.mode_val = 0x05u,      /* ADC_LP */
+		.dig_clk_bit = 0x40u,
+	},
+	{
+		.name = "AMIC2/ADC2 (headset mic)",
+		.adc_idx = 1u,
+		.slave_dp = 0u,
+		.slave_ch_mask = 0x02u,
+		.master_port = 2u,
+		.master_ch_mask = 0x02u,
+		.offset1 = 0u,
+		.lane_ctrl = 1u,
+		.smic_sel = 2u,         /* SWR_MIC1 (SWRM_TX1_CH2 = Master Port 2, ch_mask 0x02) */
+		.default_dec = 1u,      /* headset-mic -> TX DEC1 */
+		.micbias_reg = WCD9395_ANA_MICB2,
+		.mux_reg = WCD9395_ANA_TX_CH1_2_MUX,
+		.mux_mask = 0x38u,
+		.mux_val = 0x10u,       /* CH2_AMIC2 (2 << 3) */
+		.gain_reg = WCD9395_ANA_TX_CH2,
+		.hpf_reg = WCD9395_ANA_TX_CH2,
+		.hpf_bit = 0x20u,
+		.mode_reg = WCD9395_CDC_TX_ANA_MODE_0_1,
+		.mode_mask = 0xf0u,
+		.mode_val = 0x50u,      /* ADC_LP */
+		.dig_clk_bit = 0x20u,
 	}
 };
 
@@ -246,7 +292,7 @@ static lck_spin_t *wmic_ring_lock;
 
 /* Boot-arg knobs */
 static uint32_t wmic_mode;              /* waffle_mic=0..4 (0=disabled) */
-static uint32_t wmic_sel;               /* waffle_mic_sel=0|1 (0=AMIC1, 1=AMIC5) */
+static uint32_t wmic_sel;               /* waffle_mic_sel=0..3 (0=AMIC1, 1=AMIC5, 2=AMIC3, 3=AMIC2) */
 static uint32_t wmic_dec_override;      /* waffle_mic_dec=0..7 (0xffffffff=route default) */
 static uint32_t wmic_gain = 6u;         /* waffle_mic_gain=0..20 dB */
 static uint32_t wmic_clk_khz = 4800u;   /* waffle_mic_clk=4800|9600 */
@@ -874,7 +920,7 @@ wmic_probe_chip_id(void)
 static const struct wmic_route_cfg *
 wmic_cur_route(void)
 {
-	return &wmic_routes[wmic_sel != 0u ? 1u : 0u];
+	return &wmic_routes[wmic_sel < 4u ? wmic_sel : 0u];
 }
 
 static uint8_t

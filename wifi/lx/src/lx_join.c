@@ -303,13 +303,12 @@ protection_ie(const uint8_t *elements, unsigned elements_length, uint16_t capabi
 		return ("it ciphers frames to everybody with something other than CCMP (TKIP, for old stations), which is not done here");
 	if (!ccmp)
 		return ("it does not offer CCMP");
-	if (!passphrase)
-		return (has_sae ? "it is pure WPA3-SAE (no WPA2-PSK AKM 2), which is not built here" :
-		    has_eap ? "it is an 802.1X enterprise network, which is not built here" :
-		    has_psk256 ? "it requires WPA2-PSK-SHA256 (AKM 6), which is not built here" :
+	if (!passphrase && !has_psk256)
+		return (has_sae ? "it is pure WPA3-SAE (no WPA2-PSK AKM 2/6), which is not built here" :
+		    has_eap ? "it is an 802.1X enterprise network (requires eapolclient pass-through)" :
 		    "it does not take a passphrase's key of the WPA2 kind (WPA3 only, or an enterprise network)");
 	if (end - at >= 2 && (at[0] & 0x40))
-		return ("it requires protected management frames (MFPR=1), which are not done here");
+		return ("it requires protected management frames (MFPR=1; BIP-CMAC-128 IGTK install pending)");
 	return (NULL);
 }
 

@@ -37,6 +37,7 @@
 #define ADSP_FASTRPC_REV_ADSPMSGD   0x11u
 
 #define ADSP_FASTRPC_RMID_INIT_ATTACH        0u
+#define ADSP_FASTRPC_RMID_INIT_CREATE_STATIC 8u /* Linux FASTRPC_RMID_INIT_CREATE_STATIC("audiopd") */
 #define ADSP_FASTRPC_REMOTECTL_OPEN          0u
 #define ADSP_FASTRPC_LISTENER_REGISTER       2u
 #define ADSP_FASTRPC_LISTENER_INIT2          3u
@@ -68,12 +69,14 @@
  */
 #define ADSP_FASTRPC_CLIENT_ID      1
 #define ADSP_FASTRPC_SNS_CLIENT_ID  2
+#define ADSP_FASTRPC_AUDIO_CLIENT_ID 3
 #define ADSP_FASTRPC_ROOT_PD        0u
+#define ADSP_FASTRPC_AUDIO_PD       1u
 #define ADSP_FASTRPC_SENSORS_PD     2u
 
 #define ADSP_FASTRPC_HEAP_SIZE      0x00c00000u /* 12 MiB, annibale.dts adsp_mem_heap */
 #define ADSP_FASTRPC_INVOKE_BUF_SZ  0x00010000u /* 64 KiB invoke + reverse-RPC staging per session */
-#define ADSP_FASTRPC_STAGING_SZ     (2u * ADSP_FASTRPC_INVOKE_BUF_SZ) /* root, then sensors */
+#define ADSP_FASTRPC_STAGING_SZ     (3u * ADSP_FASTRPC_INVOKE_BUF_SZ) /* root, sensors, audio */
 #define ADSP_FASTRPC_IO_MAX_BYTES   (ADSP_FASTRPC_INVOKE_BUF_SZ / 2u)
 #define ADSP_FASTRPC_VMID_LPASS     0x16u
 #define ADSP_FASTRPC_VMID_ADSP_HEAP 0x25u

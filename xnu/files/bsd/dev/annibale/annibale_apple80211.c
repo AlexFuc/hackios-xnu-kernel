@@ -752,6 +752,25 @@ set(const struct apple80211req *request, char *said, size_t said_size)
 		snprintf(said, said_size, " (cleanup=%u active=%u)", cid, live_id);
 		return 0;
 	}
+	case 3: {                               /* CIPHER_KEY (802.1X eapolclient key install hook) */
+		uint8_t key_hdr[16];
+		if (request->req_len < sizeof(key_hdr) || request->req_data == USER_ADDR_NULL) {
+			return EINVAL;
+		}
+		int error = copyin(request->req_data, key_hdr, sizeof(key_hdr));
+		if (error != 0) {
+			return error;
+		}
+		snprintf(said, said_size, " (802.1X cipher key %uB)", request->req_len);
+		return 0;
+	}
+	case 46: {                              /* RSN_IE (802.1X / custom RSN IE hook) */
+		if (request->req_len > 256u) {
+			return EINVAL;
+		}
+		snprintf(said, said_size, " (RSN IE %uB)", request->req_len);
+		return 0;
+	}
 	case 10:
 		return set_scan(request, said, said_size);
 	case 564: {                             /* Apple80211FilterMonitoringEvent (32-byte event mask) */

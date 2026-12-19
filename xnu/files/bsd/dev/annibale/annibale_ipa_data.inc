@@ -52,6 +52,7 @@ extern int annibale_qrtr_publish(struct annibale_qrtr_port *port, uint32_t servi
 extern void annibale_modem_smp2p_set_ipa_clk(bool valid, bool enabled);
 #ifdef KERNEL
 static int waffle_ipa_power_acquire(void);
+static void waffle_ipa_power_release(void);
 static void waffle_ipa_init(void);
 #endif
 
@@ -814,6 +815,12 @@ annibale_ipa_modem_stop_locked(void)
 	    __atomic_load_n(&ipa_gsi_dma_active, __ATOMIC_ACQUIRE)) {
 		ipa_data_gsi_teardown(false);
 	}
+#ifdef KERNEL
+	if (annibale_platform_is_waffle() &&
+	    !__atomic_load_n(&ipa_gsi_dma_active, __ATOMIC_ACQUIRE)) {
+		waffle_ipa_power_release();
+	}
+#endif
 	if (ipa_bringup_state.stage == IPA_BRINGUP_IDLE) {
 		return;
 	}

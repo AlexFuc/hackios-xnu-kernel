@@ -28,6 +28,8 @@
 _Static_assert(WAFFLE_RMTFS_UFS_READONLY == 1u,
     "waffle RMTFS must unconditionally forbid UFS writes");
 
+#include "annibale_waffle_lowdma.h"
+
 /* ---- SM8650 (pineapple / waffle) MPSS hardware truth constants -------------------------------------- */
 
 #define WAFFLE_MPSS_FW_MEM_PHYS         0x8bc00000ULL
@@ -226,9 +228,9 @@ waffle_modem_check_memory_map(void)
 	if (PE_parse_boot_argn("lowdma", &low, sizeof(low)) && PE_parse_boot_argn("lowdma_mb", &mb, sizeof(mb)) &&
 	    low >= 0x80000000ULL && mb >= 64ULL && mb <= 1024ULL) {
 		uint64_t low_end = low + (mb << 20);
-		if (low_end <= 0x100000000ULL && low_end >= low + 0x0752c000ULL) {
-			uint64_t arena_top = (low_end - 0x0012c000ULL) & ~0xfffffULL;
-			uint64_t safe_floor = (low + 0x070c0000ULL + 0xfffffULL) & ~0xfffffULL;
+		if (low_end <= 0x100000000ULL && low_end >= low + WAFFLE_LOWDMA_MODEM_MIN_SPAN) {
+			uint64_t arena_top = (low_end - WAFFLE_LOWDMA_MODEM_TOP_RESERVE) & ~0xfffffULL;
+			uint64_t safe_floor = (low + WAFFLE_LOWDMA_MODEM_FLOOR_OFF + 0xfffffULL) & ~0xfffffULL;
 			if (arena_top > safe_floor + RMTFS_SHARED_SIZE) {
 				uint64_t rmtfs_pa = arena_top - RMTFS_SHARED_SIZE;
 				uint64_t avail = rmtfs_pa - safe_floor;

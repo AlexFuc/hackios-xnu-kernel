@@ -73,8 +73,10 @@ extern bool annibale_platform_is_waffle(void);
 #define GPR_DOMAIN_APPS         3u
 #define OUR_PORT                0x2001u
 #define APM_IID                 1u
+#define AMDB_IID                3u
 #define APM_CMD_GET_SPF_STATE   0x01001021u
 #define APM_CMD_RSP_GET_SPF_STATE 0x02001007u
+#define AMDB_CMD_REGISTER_MODULES 0x01001031u
 #define GPR_BASIC_RSP_RESULT    0x02001005u
 #define AR_ENOTEXIST            19u
 #define APM_SPF_STATE_NOT_READY 0u
@@ -96,6 +98,7 @@ extern bool annibale_platform_is_waffle(void);
 #define MOD_PCM_DEC             0x07001005u
 #define MOD_I2S_SINK            0x0700100au
 #define MOD_NXP_SPKR_PROT       0x1700b911u
+#define MOD_NXP_SPKR_PROT_TX    0x1700b912u
 
 #define SG_PLAY                 0x4001u
 #define SG_SPEAKER              0x4005u
@@ -815,6 +818,42 @@ build_audioreach_graphs(void)
 		uint32_t want_nxp = 0u;
 		(void)PE_parse_boot_argn("reach_nxp", &want_nxp, sizeof(want_nxp));
 		if (want_nxp != 0u) {
+			/* Register NXP SpeakerBoost v4 RX/TX dynamic CAPIv2 modules with SPF AMDB (best-effort). */
+			static const struct {
+				uint32_t mod_id;
+				const char *filename;
+				const char *tag;
+			} nxp_amdb_mods[] = {
+				{ MOD_NXP_SPKR_PROT, "libtfadsp_sb4_0_rx.so", "capi_tfadsp_rx" },
+				{ MOD_NXP_SPKR_PROT_TX, "libtfadsp_sb4_0_tx.so", "capi_tfadsp_tx" },
+			};
+			for (unsigned mi = 0; mi < sizeof(nxp_amdb_mods) / sizeof(nxp_amdb_mods[0]); mi++) {
+				const char *fn = nxp_amdb_mods[mi].filename;
+				const char *tg = nxp_amdb_mods[mi].tag;
+				uint32_t fn_len = (uint32_t)strlen(fn) + 1u;
+				uint32_t tg_len = (uint32_t)strlen(tg) + 1u;
+				gpr_begin(&p, OUR_PORT, AMDB_IID, AMDB_CMD_REGISTER_MODULES);
+				gpr_put32(&p, 0u);                  /* payload_address_lsw (in-band) */
+				gpr_put32(&p, 0u);                  /* payload_address_msw */
+				gpr_put32(&p, 0u);                  /* mem_map_handle */
+				uint32_t amdb_sz_off = p.len;
+				gpr_put32(&p, 0u);                  /* payload_size (patched below) */
+				uint32_t amdb_body = p.len;
+				gpr_put32(&p, 1u);                  /* num_modules */
+				gpr_put32(&p, 2u);                  /* module_type = AMDB_MODULE_TYPE_GENERIC */
+				gpr_put32(&p, nxp_amdb_mods[mi].mod_id);
+				gpr_put32(&p, 2u);                  /* interface_type = CAPI */
+				gpr_put32(&p, fn_len);
+				gpr_put(&p, fn, fn_len);
+				while ((p.len - amdb_body) & 3u) gpr_put8(&p, 0u);
+				gpr_put32(&p, tg_len);
+				gpr_put(&p, tg, tg_len);
+				while ((p.len - amdb_body) & 3u) gpr_put8(&p, 0u);
+				uint32_t amdb_sz = p.len - amdb_body;
+				memcpy(p.buf + amdb_sz_off, &amdb_sz, 4u);
+				gpr_finish(&p);
+				(void)gpr_send_command(&p, mi == 0 ? "AMDB_REG NXP 0x1700b911" : "AMDB_REG NXP 0x1700b912");
+			}
 			gpr_graph_open(&p, SG_PLAY, 2, play_mods_nxp, 4, play_links_nxp, 4);
 			if (gpr_send_command(&p, "OPEN SG_PLAY (0x4001 + NXP 0x1700b911)")) {
 				nxp_active = true;
