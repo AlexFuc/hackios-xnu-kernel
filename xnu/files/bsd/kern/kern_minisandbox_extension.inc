@@ -438,7 +438,9 @@ minisandbox_extension_issue(proc_t issuer, user_addr_t arg)
 	}
 	extension = kalloc_type(struct minisandbox_extension, Z_WAITOK | Z_ZERO);
 	if (extension == NULL) {
-		vnode_rele(vnode);
+		if (vnode != NULLVP) {
+			vnode_rele(vnode);
+		}
 		error = ENOMEM;
 		goto out_target;
 	}
@@ -539,12 +541,14 @@ minisandbox_extension_consume(proc_t owner, user_addr_t arg)
 	if (error) {
 		goto out_transition;
 	}
-	error = vnode_getwithref(extension->vnode);
-	if (error == 0) {
-		vnode_put(extension->vnode);
-	}
-	if (error) {
-		goto out_extension;
+	if (extension->vnode != NULLVP) {
+		error = vnode_getwithref(extension->vnode);
+		if (error == 0) {
+			vnode_put(extension->vnode);
+		}
+		if (error) {
+			goto out_extension;
+		}
 	}
 bind:
 	grant = kalloc_type(struct minisandbox_extension_grant, Z_WAITOK | Z_ZERO);
