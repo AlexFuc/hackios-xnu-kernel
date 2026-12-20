@@ -18,6 +18,7 @@ INPUT26_TARGETS = (
     "lib/libannibale-sbmetal-experiment.dylib",
     "lib/libannibale-statusbar.dylib",
 )
+INPUT26_MEDIA_TARGET = "lib/libannibale-media.dylib"
 
 
 class RawImage:
@@ -83,7 +84,12 @@ def inspect_root(path, *, apfs_tools=None):
 
 
 def install_input26(root, artifacts, scratch):
-    for path in INPUT26_TARGETS:
+    media = artifacts / Path(INPUT26_MEDIA_TARGET).name
+    # Earlier workflow artifacts did not include the camera library.
+    paths = INPUT26_TARGETS
+    if media.exists() or media.with_name(media.name + '.sha256').exists():
+        paths += (INPUT26_MEDIA_TARGET,)
+    for path in paths:
         node = root
         for part in path.split('/'):
             node = node.children.get(part)

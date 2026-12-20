@@ -280,6 +280,7 @@ extern boolean_t ml_set_interrupts_enabled(boolean_t enable);
 #define WCAM_IMX615_MARGIN              18u             /* IMX615 CIT <= FLL - 18 */
 #define WCAM_IMX615_FLL_MIN             2512u           /* mode 1 30 fps default */
 #define WCAM_IMX615_FLL_MAX             10048u          /* ~7.5 fps floor */
+#define WCAM_LYT808_FLL_FACTOR         4u
 #define WCAM_IMX615_LINE_NS             13151u          /* 3768 / 286.52 MHz */
 #define WCAM_IMX615_GAIN_UNITY          256u            /* linear 1x = 256 (Q8) */
 #define WCAM_IMX615_GAIN_MAX            16384u          /* 64x (IMX615 analog reg max 1008 = 64x) */
@@ -1811,6 +1812,9 @@ wcam_imx615_apply_exposure(uint8_t slave, uint32_t fll, uint32_t lines, uint32_t
 		if (!sensor_write(slave, ops[i].reg, ops[i].val, 1u) &&
 		    !sensor_write(slave, ops[i].reg, ops[i].val, 1u)) {
 			say("IMX615 exposure write %#06x=%#x failed\n", ops[i].reg, ops[i].val);
+			if (i != sizeof(ops) / sizeof(ops[0]) - 1u) {
+				(void)sensor_write(slave, 0x0104u, 0u, 1u);
+			}
 			return false;
 		}
 	}
@@ -3244,8 +3248,8 @@ wcam_dev_read(dev_t dev __unused, struct uio *uio, int ioflag __unused)
 	if (frame.sensor == 1u) {
 		frame.black = 64u;
 		frame.line_ns = 17507u; /* mode 7: 24 Hz, 2380 lines */
-		frame.frame_lines_min = frame.frame_lines_max = wcam_dev_tab->frame_length;
-		frame.gain_max = frame.gain_unity;
+		frame.frame_lines_min = wcam_dev_tab->frame_length;
+		frame.frame_lines_max = frame.frame_lines_min * WCAM_LYT808_FLL_FACTOR;
 	}
 
 	int err = uiomove((caddr_t)&frame, (int)sizeof(frame), uio);
@@ -3349,7 +3353,7 @@ wcam_dev_write(dev_t dev __unused, struct uio *uio, int ioflag __unused)
 		} else if (wcam_dev_prof_sensor == 1u) {
 			uint32_t fll_min = (wcam_dev_tab != NULL && wcam_dev_tab->frame_length >= 2380u) ?
 			    wcam_dev_tab->frame_length : 2380u;
-			uint32_t fll_max = fll_min * 4u;
+			uint32_t fll_max = fll_min * WCAM_LYT808_FLL_FACTOR;
 			uint32_t fll = cmd.c >= fll_min ? MIN(cmd.c, fll_max) : fll_min;
 			wcam_dev_fll = fll;
 			wcam_dev_exp_lines = MIN(MAX(cmd.a, 4u), fll - WCAM_IMX615_MARGIN);

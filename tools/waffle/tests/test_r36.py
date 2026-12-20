@@ -15,7 +15,8 @@ sys.path.insert(0, str(TOOLS))
 import pack_waffle as pack
 from camera_profiles import HEADER, FRONT
 from uefi_dualboot_prep import main as plan_dualboot, validate_boot_image
-from waffle_root import DEFAULT_APFS, INPUT26_TARGETS, inspect_root, load_apfs_tools, rebuild, volume
+from waffle_root import (DEFAULT_APFS, INPUT26_MEDIA_TARGET, INPUT26_TARGETS, inspect_root,
+                         load_apfs_tools, rebuild, volume)
 
 STAGE = pack.WORKSPACE_ROOT / 'stageB'
 NEW = STAGE / 'images/root-r36-fw.apfs'
@@ -85,7 +86,8 @@ class WaffleTests(unittest.TestCase):
             tree.children['fw'] = mkapfs.Node('fw', stat.S_IFDIR | 0o755)
             artifacts = work / 'input26'
             artifacts.mkdir()
-            for path in INPUT26_TARGETS:
+            targets = INPUT26_TARGETS + (INPUT26_MEDIA_TARGET,)
+            for path in targets:
                 directory = tree
                 parts = path.split('/')
                 for part in parts[:-1]:
@@ -132,7 +134,7 @@ class WaffleTests(unittest.TestCase):
             self.assertEqual(original_after.contents(), original.read_bytes())
             self.assertIsNotNone(result.lookup('/fw/' + FRONT))
             self.assertIsNotNone(result.lookup('/fw/sns/odm/test.json'))
-            for path in INPUT26_TARGETS:
+            for path in targets:
                 built = result.inode(result.lookup('/' + path)[0])
                 self.assertEqual(built.contents(), (artifacts / Path(path).name).read_bytes())
                 self.assertEqual(built.mode, stat.S_IFREG | 0o755)
