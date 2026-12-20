@@ -22,6 +22,6 @@
 	"waffle_audio=1 waffle_sensors=1 surf_rowalign=512 waffle_battmgr=1 " \
 	"pcie_power=1 pcie_sleep_clock=board pcie_smps_hpm=1 pcie_bt_en=1 " \
 	"pcie_aop_pdc=1 pcie_board=bdwlan.b0c wifi_mlo=1 wifi_station=1 bt=4 " \
-	"bb_radio_diag=1"
+	"bb_radio_diag=1 waffle_ipa_warm_return=1"
 
 #endif /* _WAFFLE_BOOT_DEFAULTS_H */

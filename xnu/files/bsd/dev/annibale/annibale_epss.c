@@ -326,11 +326,12 @@ governor_thread(__unused void *arg, __unused wait_result_t wr)
 			}
 			/*
 			 * Progressive thermal throttling:
-			 *  - Stage 1 (82..89 C): gently trim X4 Prime (domain 2) peak first every 100 ms
-			 *    so heat is shed smoothly without cliff-dropping A720/GPU frame pacing.
+			 *  - Stage 1 (82..89 C): gently trim big/prime domains (1=A720+, 2=X4, 3=A720) together
+			 *    every 100 ms. On SM8650, Domain 2 (Cortex-X4) shares the APC1 rail with Domains 1/3,
+			 *    so trimming Domain 2 alone leaves its hardware runs frequency pinned at max(Dom1, Dom3).
 			 *  - Stage 2 (>= 90 C) & Stage 3 (>= 95 C / invalid): standard step_wise / cut on all domains.
 			 */
-			if (d == EPSS_DOM_PRIME && valid && tenths >= PRIME_HOT_TENTHS && tenths < HOT_TENTHS) {
+			if (d != EPSS_DOM_LITTLE && valid && tenths >= PRIME_HOT_TENTHS && tenths < HOT_TENTHS) {
 				dom[d].cool_ticks = 0;
 				if (++dom[d].warm_ticks >= PRIME_STEP_TICKS) {
 					dom[d].warm_ticks = 0;
@@ -340,7 +341,7 @@ governor_thread(__unused void *arg, __unused wait_result_t wr)
 				}
 			} else {
 				dom[d].warm_ticks = 0;
-				int32_t rel = (d == EPSS_DOM_PRIME) ? PRIME_RELEASE_TENTHS : RELEASE_TENTHS;
+				int32_t rel = (d != EPSS_DOM_LITTLE) ? PRIME_RELEASE_TENTHS : RELEASE_TENTHS;
 				dom[d].limit = epss_thermal_step(dom[d].limit, dom[d].count, tenths, valid, HOT_TENTHS, rel,
 				    CUT_TENTHS, RISE_TICKS, &dom[d].cool_ticks);
 			}

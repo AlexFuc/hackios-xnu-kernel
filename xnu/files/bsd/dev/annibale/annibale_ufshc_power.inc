@@ -158,6 +158,23 @@ ufshc_power_resident(void)
 	hc_say("ufs: native: own votes: cx.lvl=%d mx.lvl=%d at level %u (axi %d, unipro %d, ice %d MHz; -1: not in the table)\n",
 	    cx ? 1 : 0, mx ? 1 : 0, level, hz[0] == UINT32_MAX ? -1 : (int)(hz[0] / UFS_MHZ),
 	    hz[1] == UINT32_MAX ? -1 : (int)(hz[1] / UFS_MHZ), hz[2] == UINT32_MAX ? -1 : (int)(hz[2] / UFS_MHZ));
+	if (page != 0 && (hz[0] == UINT32_MAX || hz[1] == UINT32_MAX || hz[2] == UINT32_MAX)) {
+		/* Read-only diagnostic of 0x77000..0x770dc (inside already-mapped UFS_GCC_PAGE_PHYS) to identify SoC RCG layout. */
+		char dbg[384];
+		size_t pos = 0;
+		for (uint32_t off = 0x77000u; off <= 0x770dcu && pos + 20u < sizeof(dbg); off += 4u) {
+			uint32_t v = *ufs_gcc_register(page, off);
+			if (v != 0u) {
+				int n = snprintf(dbg + pos, sizeof(dbg) - pos, " %02x=%x", off - 0x77000u, v);
+				if (n > 0) {
+					pos += (size_t)n;
+				}
+			}
+		}
+		if (pos > 0) {
+			hc_say("ufs: native: gcc+77000 nonzero:%s\n", dbg);
+		}
+	}
 }
 
 static bool

@@ -729,6 +729,7 @@ wmic_cdev_close(__unused dev_t dev, __unused int flags, __unused int devtype, st
 	wsay("close: pid=%d (%s) clients=%u rec=%d\n",
 	    proc_selfpid(), who, wmic_open_clients, annibale_audio_recording_mic() ? 1 : 0);
 	if (wmic_open_clients == 0u && !annibale_audio_recording_mic()) {
+		__atomic_store_n(&wmic_last_read_ns, 0ULL, __ATOMIC_RELEASE);
 		wmic_stop_pipeline(false);
 		wmic_cap_error = 0;
 	}

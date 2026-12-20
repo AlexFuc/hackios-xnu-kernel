@@ -66,6 +66,7 @@ extern void IOHIDEventSetFloatValue(IOHIDEventRef event, uint32_t field, double 
 #define HID_USAGE_APPLE_ACCELEROMETER           0x0003
 #define HID_USAGE_APPLE_GYRO                    0x0009
 #define HID_USAGE_APPLE_COMPASS                 0x0004
+#define HID_USAGE_APPLE_FUSION                  0x0005
 #define HID_PAGE_SENSOR                         0x0020
 #define HID_USAGE_SENSOR_ORIENTATION            0x008a
 
@@ -78,6 +79,37 @@ extern void IOHIDEventSetFloatValue(IOHIDEventRef event, uint32_t field, double 
 #define FIELD_ORIENT_DEVICE_USAGE               0x000a0004u
 #define ORIENT_TYPE_DEVICE_USAGE                1
 #define ORIENT_USAGE_BASE                       0x64u
+
+/*
+ * Exact 23G90 CoreMotion CLSensorFusionServiceSPU::populateDeviceMotion VendorDefined report
+ * for usage pair {0xFF0C, 0x0005}: type 3 = 52 B, scalar w LAST {qx, qy, qz, qw}.
+ */
+struct __attribute__((packed)) waffle_spu_fusion_report_v3 {
+	uint8_t  type;          /* +0x00: 3 (6-DoF SPU fusion, 52 B) */
+	uint16_t status;        /* +0x01: 0x0100 = initialized */
+	uint8_t  pad0;          /* +0x03: 0 */
+	uint64_t client_id;     /* +0x04: monotonic sample sequence */
+	float    qx;            /* +0x0c: unit quaternion x */
+	float    qy;            /* +0x10: unit quaternion y */
+	float    qz;            /* +0x14: unit quaternion z */
+	float    qw;            /* +0x18: unit quaternion w (scalar LAST) */
+	float    rx;            /* +0x1c: rotationRate.x (rad/s) */
+	float    ry;            /* +0x20: rotationRate.y (rad/s) */
+	float    rz;            /* +0x24: rotationRate.z (rad/s) */
+	float    ax;            /* +0x28: userAcceleration.x (g) */
+	float    ay;            /* +0x2c: userAcceleration.y (g) */
+	float    az;            /* +0x30: userAcceleration.z (g) */
+};
+_Static_assert(sizeof(struct waffle_spu_fusion_report_v3) == 52u, "23G90 SPU fusion report v3 ABI");
+
+struct waffle_fusion6_state {
+	float    qx, qy, qz, qw;
+	float    last_ax, last_ay, last_az;
+	uint64_t last_ts_abs;
+	uint64_t seq;
+	bool     initialized;
+	bool     has_accel;
+};
 
 struct waffle_accel_snapshot_v1 {
 	uint64_t received_at;
@@ -100,10 +132,18 @@ static IOHIDEventRef (*fn_hid_event_create)(CFAllocatorRef, uint32_t, uint64_t, 
 static IOHIDEventRef (*fn_hid_accel_create)(CFAllocatorRef, uint64_t, double, double, double, uint32_t);
 static IOHIDEventRef (*fn_hid_gyro_create)(CFAllocatorRef, uint64_t, double, double, double, uint32_t);
 static IOHIDEventRef (*fn_hid_compass_create)(CFAllocatorRef, uint64_t, double, double, double, uint32_t);
+static IOHIDEventRef (*fn_hid_vendor_create)(CFAllocatorRef, uint64_t, uint32_t, uint32_t, uint32_t,
+    const uint8_t *, CFIndex, uint32_t);
 
 static pthread_mutex_t property_lock = PTHREAD_MUTEX_INITIALIZER;
-static _Atomic unsigned poll_us[3] = {25000, 25000, 100000};
+static _Atomic unsigned poll_us[4] = {25000, 25000, 50000, 25000};
 static pthread_mutex_t accel_state_lock = PTHREAD_MUTEX_INITIALIZER;
+static IOHIDServiceClientRef g_accel_service;
+static IOHIDServiceClientRef g_gyro_service;
+static IOHIDServiceClientRef g_mag_service;
+static IOHIDServiceClientRef g_fusion_service;
+static struct waffle_fusion6_state g_fusion6;
+static mach_timebase_info_data_t g_timebase = {1u, 1u};
 static uint64_t last_sample_ts;
 static double last_ax, last_ay, last_az;
 static uint64_t last_gyro_ts;
@@ -157,9 +197,104 @@ accel_resolve_symbols(void)
 	    dlsym(RTLD_DEFAULT, "IOHIDEventCreateGyroEvent");
 	fn_hid_compass_create = (IOHIDEventRef (*)(CFAllocatorRef, uint64_t, double, double, double, uint32_t))
 	    dlsym(RTLD_DEFAULT, "IOHIDEventCreateCompassEvent");
-	accel_say("input26: waffle_accel: EventCreate=%p Accel=%p Gyro=%p Compass=%p\n",
+	fn_hid_vendor_create = (IOHIDEventRef (*)(CFAllocatorRef, uint64_t, uint32_t, uint32_t, uint32_t,
+	    const uint8_t *, CFIndex, uint32_t))
+	    dlsym(RTLD_DEFAULT, "IOHIDEventCreateVendorDefinedEvent");
+	accel_say("input26: waffle_accel: EventCreate=%p Accel=%p Gyro=%p Compass=%p Vendor=%p\n",
 	    (void *)fn_hid_event_create, (void *)fn_hid_accel_create,
-	    (void *)fn_hid_gyro_create, (void *)fn_hid_compass_create);
+	    (void *)fn_hid_gyro_create, (void *)fn_hid_compass_create, (void *)fn_hid_vendor_create);
+}
+
+static void
+waffle_fusion6_init(struct waffle_fusion6_state *st)
+{
+	memset(st, 0, sizeof(*st));
+	st->qw = 1.0f;
+	st->last_az = -1.0f;
+}
+
+static void
+waffle_fusion6_gravity(float qx, float qy, float qz, float qw, float *gx, float *gy, float *gz)
+{
+	*gx = 2.0f * (qy * qw - qx * qz);
+	*gy = -2.0f * (qx * qw + qy * qz);
+	*gz = 2.0f * (qx * qx + qy * qy) - 1.0f;
+}
+
+/* Takes Apple-convention gravity-direction acceleration (g): resting face-up ~= (0, 0, -1). */
+static void
+waffle_fusion6_feed_accel(struct waffle_fusion6_state *st, float ax, float ay, float az)
+{
+	float n2 = ax * ax + ay * ay + az * az;
+
+	if (!(n2 == n2) || n2 < 0.09f || n2 > 9.0f) {
+		return;
+	}
+	st->last_ax = ax;
+	st->last_ay = ay;
+	st->last_az = az;
+	st->has_accel = true;
+	if (!st->initialized) {
+		float inv = 1.0f / sqrtf(n2);
+		float ux = ax * inv, uy = ay * inv, uz = az * inv;
+		float w = 1.0f - uz;
+		if (w < 1e-4f) {
+			st->qx = 1.0f; st->qy = 0.0f; st->qz = 0.0f; st->qw = 0.0f;
+		} else {
+			float qx = -uy, qy = ux, qn = sqrtf(qx * qx + qy * qy + w * w);
+			st->qx = qx / qn; st->qy = qy / qn; st->qz = 0.0f; st->qw = w / qn;
+		}
+		st->initialized = true;
+	}
+}
+
+static void
+waffle_fusion6_step_gyro(struct waffle_fusion6_state *st, float rx, float ry, float rz, float dt_s,
+    struct waffle_spu_fusion_report_v3 *out)
+{
+	float wx = rx, wy = ry, wz = rz;
+	float gx, gy, gz, qx, qy, qz, qw, qn;
+
+	if (!(dt_s == dt_s) || dt_s <= 0.0f) {
+		dt_s = 0.025f;
+	} else if (dt_s < 0.0005f) {
+		dt_s = 0.0005f;
+	} else if (dt_s > 0.05f) {
+		dt_s = 0.05f;
+	}
+	if (st->has_accel) {
+		float a2 = st->last_ax * st->last_ax + st->last_ay * st->last_ay + st->last_az * st->last_az;
+		if (a2 >= 0.36f && a2 <= 1.96f) {
+			float inv = 1.0f / sqrtf(a2);
+			float mx = st->last_ax * inv, my = st->last_ay * inv, mz = st->last_az * inv;
+			waffle_fusion6_gravity(st->qx, st->qy, st->qz, st->qw, &gx, &gy, &gz);
+			wx += 1.5f * (my * gz - mz * gy);
+			wy += 1.5f * (mz * gx - mx * gz);
+			wz += 1.5f * (mx * gy - my * gx);
+		}
+	}
+	qx = st->qx + 0.5f * dt_s * ( st->qw * wx + st->qy * wz - st->qz * wy);
+	qy = st->qy + 0.5f * dt_s * ( st->qw * wy + st->qz * wx - st->qx * wz);
+	qz = st->qz + 0.5f * dt_s * ( st->qw * wz + st->qx * wy - st->qy * wx);
+	qw = st->qw + 0.5f * dt_s * (-st->qx * wx - st->qy * wy - st->qz * wz);
+	qn = sqrtf(qx * qx + qy * qy + qz * qz + qw * qw);
+	if (!(qn == qn) || qn < 1e-6f) {
+		st->qx = 0.0f; st->qy = 0.0f; st->qz = 0.0f; st->qw = 1.0f;
+	} else {
+		st->qx = qx / qn; st->qy = qy / qn; st->qz = qz / qn; st->qw = qw / qn;
+	}
+	waffle_fusion6_gravity(st->qx, st->qy, st->qz, st->qw, &gx, &gy, &gz);
+	memset(out, 0, sizeof(*out));
+	out->type = 3u;
+	out->status = 0x0100u;
+	out->client_id = ++st->seq;
+	out->qx = st->qx; out->qy = st->qy; out->qz = st->qz; out->qw = st->qw;
+	out->rx = rx; out->ry = ry; out->rz = rz;
+	if (st->has_accel) {
+		out->ax = st->last_ax - gx;
+		out->ay = st->last_ay - gy;
+		out->az = st->last_az - gz;
+	}
 }
 
 static IOHIDEventRef
@@ -265,7 +400,9 @@ accel_set_property(__unused void *target, void *refcon, IOHIDServiceClientRef se
 	    CFEqual(key, CFSTR("ReportIntervalUS")) ||
 	    CFEqual(key, CFSTR("SensorPropertyReportInterval"))) {
 		long long us = 0;
-		unsigned index = !strcmp(srv->name, "accel") ? 0 : !strcmp(srv->name, "gyro") ? 1 : 2;
+		unsigned index = !strcmp(srv->name, "accel") ? 0 :
+		    !strcmp(srv->name, "gyro") ? 1 :
+		    !strcmp(srv->name, "compass") ? 2 : 3;
 		if (value && CFGetTypeID(value) == CFNumberGetTypeID() &&
 		    !CFNumberGetValue(value, kCFNumberLongLongType, &us)) {
 			us = 0;
@@ -593,7 +730,6 @@ poll_accel(IOHIDEventSystemClientRef client)
 	static int fd = -1;
 	static bool disabled;
 	static uint32_t last_seq;
-	static IOHIDServiceClientRef accel_service;
 	static unsigned log_count;
 	static unsigned accel_dispatches;
 
@@ -623,15 +759,10 @@ poll_accel(IOHIDEventSystemClientRef client)
 	}
 	last_seq = snap.sequence;
 
-	if (!accel_service) {
-		accel_service = register_accel_service(client);
-		if (accel_service) {
-			accel_say("input26: waffle_accel: service registered (%p), first sample seq=%u xyz=(%d,%d,%d) mm/s^2\n",
-			    (void *)accel_service, snap.sequence,
-			    snap.sensor_xyz_milli[0], snap.sensor_xyz_milli[1], snap.sensor_xyz_milli[2]);
-		}
+	if (!g_accel_service) {
+		g_accel_service = register_accel_service(client);
 	}
-	if (!accel_service) {
+	if (!g_accel_service) {
 		return;
 	}
 
@@ -656,13 +787,14 @@ poll_accel(IOHIDEventSystemClientRef client)
 	last_ax = ax;
 	last_ay = ay;
 	last_az = az;
+	waffle_fusion6_feed_accel(&g_fusion6, (float)ax, (float)ay, (float)az);
 	uint32_t prev = current_orient;
 	pthread_mutex_unlock(&accel_state_lock);
 
 	/* Dispatch each fresh accelerometer sample. */
 	IOHIDEventRef aev = make_accel_event(ts, ax, ay, az);
 	if (aev) {
-		Boolean ok = IOHIDVirtualServiceClientDispatchEvent(accel_service, aev);
+		Boolean ok = IOHIDVirtualServiceClientDispatchEvent(g_accel_service, aev);
 		if (accel_dispatches < 3 || !ok) {
 			accel_say("input26: waffle_accel: accel dispatch #%u ok=%u g=(%.2f,%.2f,%.2f)\n",
 			    accel_dispatches + 1, ok, ax, ay, az);
@@ -695,7 +827,7 @@ poll_accel(IOHIDEventSystemClientRef client)
 	IOHIDEventRef oev = make_orientation_event(ts, want);
 	Boolean ok = false;
 	if (oev) {
-		ok = IOHIDVirtualServiceClientDispatchEvent(accel_service, oev);
+		ok = IOHIDVirtualServiceClientDispatchEvent(g_accel_service, oev);
 		CFRelease(oev);
 	}
 	if (waffle_orient_token >= 0) {
@@ -723,8 +855,8 @@ poll_gyro(IOHIDEventSystemClientRef client)
 	static int fd = -1;
 	static bool disabled;
 	static uint32_t last_seq;
-	static IOHIDServiceClientRef gyro_service;
 	static unsigned gyro_dispatches;
+	static unsigned fusion_dispatches;
 
 	if (disabled) {
 		return;
@@ -752,16 +884,11 @@ poll_gyro(IOHIDEventSystemClientRef client)
 	}
 	last_seq = snap.sequence;
 
-	if (!gyro_service) {
-		gyro_service = register_simple_sensor_service(client, "gyro", CFSTR("Annibale gyroscope"),
+	if (!g_gyro_service) {
+		g_gyro_service = register_simple_sensor_service(client, "gyro", CFSTR("Annibale gyroscope"),
 		    HID_PAGE_APPLE_VENDOR, HID_USAGE_APPLE_GYRO, 25000);
-		if (gyro_service) {
-			accel_say("input26: waffle_gyro: service registered (%p), first sample seq=%u xyz=(%d,%d,%d) mrad/s\n",
-			    (void *)gyro_service, snap.sequence,
-			    snap.sensor_xyz_milli[0], snap.sensor_xyz_milli[1], snap.sensor_xyz_milli[2]);
-		}
 	}
-	if (!gyro_service) {
+	if (!g_gyro_service) {
 		return;
 	}
 
@@ -779,6 +906,8 @@ poll_gyro(IOHIDEventSystemClientRef client)
 	double gy = ry * opt_sign_y;
 	double gz = rz * opt_sign_z;
 	uint64_t ts = snap.received_at;
+	struct waffle_spu_fusion_report_v3 frep;
+	bool emit_fusion = false;
 
 	/* Sequence already deduplicated. Fusion needs stationary samples too. */
 	pthread_mutex_lock(&accel_state_lock);
@@ -786,17 +915,41 @@ poll_gyro(IOHIDEventSystemClientRef client)
 	last_gx = gx;
 	last_gy = gy;
 	last_gz = gz;
+	if (g_fusion_service && fn_hid_vendor_create) {
+		float dt_s = 0.025f;
+		if (g_fusion6.last_ts_abs != 0 && ts > g_fusion6.last_ts_abs && g_timebase.denom != 0) {
+			uint64_t dt_ns = ((ts - g_fusion6.last_ts_abs) * g_timebase.numer) / g_timebase.denom;
+			dt_s = (float)((double)dt_ns * 1e-9);
+		}
+		g_fusion6.last_ts_abs = ts;
+		waffle_fusion6_step_gyro(&g_fusion6, (float)gx, (float)gy, (float)gz, dt_s, &frep);
+		emit_fusion = true;
+	}
 	pthread_mutex_unlock(&accel_state_lock);
 
 	IOHIDEventRef gev = make_gyro_event(ts, gx, gy, gz);
 	if (gev) {
-		Boolean ok = IOHIDVirtualServiceClientDispatchEvent(gyro_service, gev);
+		Boolean ok = IOHIDVirtualServiceClientDispatchEvent(g_gyro_service, gev);
 		if (gyro_dispatches < 3 || !ok) {
 			accel_say("input26: waffle_gyro: gyro dispatch #%u ok=%u rps=(%.4f,%.4f,%.4f)\n",
 			    gyro_dispatches + 1, ok, gx, gy, gz);
 		}
 		gyro_dispatches++;
 		CFRelease(gev);
+	}
+	if (emit_fusion) {
+		IOHIDEventRef fev = fn_hid_vendor_create(NULL, ts, HID_PAGE_APPLE_SENSOR, HID_USAGE_APPLE_FUSION,
+		    0u, (const uint8_t *)&frep, (CFIndex)sizeof(frep), 0u);
+		if (fev) {
+			IOHIDEventSetIntegerValue(fev, FIELD_IS_BUILT_IN, 1);
+			Boolean ok = IOHIDVirtualServiceClientDispatchEvent(g_fusion_service, fev);
+			if (fusion_dispatches < 3 || !ok) {
+				accel_say("input26: waffle_fusion: fusion6 dispatch #%u ok=%u q=(%.3f,%.3f,%.3f,%.3f)\n",
+				    fusion_dispatches + 1, ok, frep.qx, frep.qy, frep.qz, frep.qw);
+			}
+			fusion_dispatches++;
+			CFRelease(fev);
+		}
 	}
 }
 
@@ -806,7 +959,6 @@ poll_mag(IOHIDEventSystemClientRef client)
 	static int fd = -1;
 	static bool disabled;
 	static uint32_t last_seq;
-	static IOHIDServiceClientRef mag_service;
 	static unsigned mag_dispatches;
 
 	if (disabled) {
@@ -835,16 +987,11 @@ poll_mag(IOHIDEventSystemClientRef client)
 	}
 	last_seq = snap.sequence;
 
-	if (!mag_service) {
-		mag_service = register_simple_sensor_service(client, "compass", CFSTR("Annibale compass"),
+	if (!g_mag_service) {
+		g_mag_service = register_simple_sensor_service(client, "compass", CFSTR("Annibale compass"),
 		    HID_PAGE_APPLE_SENSOR, HID_USAGE_APPLE_COMPASS, 50000);
-		if (mag_service) {
-			accel_say("input26: waffle_compass: service registered (%p, 0xff0c/0x0004), first sample seq=%u xyz=(%d,%d,%d) mUT\n",
-			    (void *)mag_service, snap.sequence,
-			    snap.sensor_xyz_milli[0], snap.sensor_xyz_milli[1], snap.sensor_xyz_milli[2]);
-		}
 	}
-	if (!mag_service) {
+	if (!g_mag_service) {
 		return;
 	}
 
@@ -872,7 +1019,7 @@ poll_mag(IOHIDEventSystemClientRef client)
 
 	IOHIDEventRef mev = make_compass_event(ts, mx, my, mz);
 	if (mev) {
-		Boolean ok = IOHIDVirtualServiceClientDispatchEvent(mag_service, mev);
+		Boolean ok = IOHIDVirtualServiceClientDispatchEvent(g_mag_service, mev);
 		if (mag_dispatches < 3 || !ok) {
 			accel_say("input26: waffle_compass: compass dispatch #%u ok=%u uT=(%.2f,%.2f,%.2f)\n",
 			    mag_dispatches + 1, ok, mx, my, mz);
@@ -887,8 +1034,27 @@ waffle_accel_start(IOHIDEventSystemClientRef client, dispatch_queue_t sensor_que
 {
 	accel_resolve_symbols();
 	parse_accel_bootargs();
+	(void)mach_timebase_info(&g_timebase);
+	if (g_timebase.denom == 0u) {
+		g_timebase.numer = 1u;
+		g_timebase.denom = 1u;
+	}
+	waffle_fusion6_init(&g_fusion6);
 	(void)notify_register_check("com.apple.backboardd.rawOrientation", &raw_orient_token);
 	(void)notify_register_check("com.annibale.waffle.orientation", &waffle_orient_token);
+
+	/* Register all IMU virtual HID services eagerly so backboardd/CoreMotion find them at boot
+	 * instead of giving up while ADSP SSC is still loading registry files. */
+	g_accel_service = register_accel_service(client);
+	g_gyro_service = register_simple_sensor_service(client, "gyro", CFSTR("Annibale gyroscope"),
+	    HID_PAGE_APPLE_VENDOR, HID_USAGE_APPLE_GYRO, 25000);
+	g_mag_service = register_simple_sensor_service(client, "compass", CFSTR("Annibale compass"),
+	    HID_PAGE_APPLE_SENSOR, HID_USAGE_APPLE_COMPASS, 50000);
+	g_fusion_service = register_simple_sensor_service(client, "fusion", CFSTR("Annibale SPU fusion"),
+	    HID_PAGE_APPLE_SENSOR, HID_USAGE_APPLE_FUSION, 25000);
+	accel_say("input26: waffle_accel: eager HID registered accel=%p gyro=%p compass=%p fusion=%p\n",
+	    (void *)g_accel_service, (void *)g_gyro_service,
+	    (void *)g_mag_service, (void *)g_fusion_service);
 
 	dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, sensor_queue);
 	if (!timer) {
@@ -903,7 +1069,7 @@ waffle_accel_start(IOHIDEventSystemClientRef client, dispatch_queue_t sensor_que
 		poll_mag(client);
 		/* Keep orientation responsive, honor faster HID clients down to 5 ms. */
 		unsigned next = 25000;
-		for (unsigned i = 0; i < 3; i++) {
+		for (unsigned i = 0; i < 4; i++) {
 			unsigned requested = atomic_load(&poll_us[i]);
 			if (requested < next) next = requested;
 		}
@@ -915,6 +1081,6 @@ waffle_accel_start(IOHIDEventSystemClientRef client, dispatch_queue_t sensor_que
 		}
 	});
 	dispatch_resume(timer);
-	accel_say("input26: waffle_accel: poller started (adaptive 5-25 ms, accel+gyro+compass, notify_fallback=%u, swap=%u)\n",
+	accel_say("input26: waffle_accel: poller started (adaptive 5-25 ms, accel+gyro+compass+fusion6, notify_fallback=%u, swap=%u)\n",
 	    opt_notify_fallback, opt_swap_xy);
 }

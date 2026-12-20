@@ -1291,17 +1291,30 @@ annibale_waffle_battmgr_charge_tick(int32_t chgr_hw_state, bool external, int32_
 		return false;
 	}
 
+	const uint32_t msg_unsusp[6] = {
+		BATTMGR_OWNER, BATTMGR_TYPE_REQ, BATTMGR_OP_USB_SET, 0, BATTMGR_USB_ICL, 0xffffffffu
+	};
 	const uint32_t msg_icl[6] = {
 		BATTMGR_OWNER, BATTMGR_TYPE_REQ, BATTMGR_OP_USB_SET, 0, BATTMGR_USB_ICL, icl_ua
 	};
 	const uint32_t msg_ichg[6] = {
 		BATTMGR_OWNER, BATTMGR_TYPE_REQ, BATTMGR_OP_BATT_SET, 0, BATTMGR_BATT_CHG_LIMIT, ichg_ua
 	};
+	const uint32_t msg_dis[6] = {
+		BATTMGR_OWNER, BATTMGR_TYPE_REQ, BATTMGR_OP_BATT_SET, 0, BATTMGR_BATT_OPLUS_EN, 0u
+	};
 	const uint32_t msg_en[6] = {
 		BATTMGR_OWNER, BATTMGR_TYPE_REQ, BATTMGR_OP_BATT_SET, 0, BATTMGR_BATT_OPLUS_EN, enable ? 1u : 0u
 	};
 
-	bool sent = (tx_fn(msg_icl, sizeof(msg_icl)) == 0);
+	bool sent = true;
+	/* If hardware WDT latched CHGR_DISABLE before ADSP boot, pulse OPLUS_EN 0->1 + USB unsuspend (-1). */
+	if (chgr_hw_state == CHGR_DISABLE && enable && oplus_ok) {
+		(void)tx_fn(msg_dis, sizeof(msg_dis));
+		(void)tx_fn(msg_unsusp, sizeof(msg_unsusp));
+		delay_for_interval(50, NSEC_PER_MSEC);
+	}
+	sent = (tx_fn(msg_icl, sizeof(msg_icl)) == 0);
 	if (sent) {
 		sent = (tx_fn(msg_ichg, sizeof(msg_ichg)) == 0);
 	}
