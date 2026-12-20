@@ -687,6 +687,8 @@ bb_qrtr_receive(void *context, uint32_t node, uint32_t port, const void *data, s
  * or NR5G (0x0C) and MPSS reports non-zero IMS support with Voice cleared (e.g. SMS-only).
  * Prevents CommCenter SignalStrengthController from clamping bars to 0 on data-centric 5G SA.
  */
+extern "C" bool annibale_platform_is_waffle(void);
+
 static void
 bb_nas_patch_ims_voice_pref(uint8_t *sdu, uint32_t len, bool log_once)
 {

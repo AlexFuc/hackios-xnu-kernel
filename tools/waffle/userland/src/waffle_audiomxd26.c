@@ -403,7 +403,9 @@ rw_audiomxd_decode_create_with_block_call(uint64_t tail_pc, const uint32_t insns
 #include <stdatomic.h>
 #include <unistd.h>
 
-#if __has_include(<xpc/xpc.h>)
+/* iPhoneOS SDK <xpc/connection.h> marks xpc_connection_create_mach_service unavailable on iOS
+ * even though the symbol is exported by libSystem.B.tbd; use the ABI-exact extern declarations below. */
+#if 0
 #include <xpc/xpc.h>
 /* Minimal SDK header may omit anonymous listener/endpoint & error-constant declarations (all in libSystem.B.tbd). */
 #ifndef XPC_ERROR_CONNECTION_INVALID
