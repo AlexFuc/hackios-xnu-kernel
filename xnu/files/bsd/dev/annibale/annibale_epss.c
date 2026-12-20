@@ -115,12 +115,35 @@ wr32(vm_offset_t a, uint32_t v)
 	*(volatile uint32_t *)a = v;
 }
 
+/* Atomic TSENS reading cache: packs (timestamp_48b << 16) | (uint16_t)(tenths + 2000) to avoid races. */
+static inline bool
+epss_tsens_sample_atomic(uint64_t *slot, vm_offset_t reg_addr, uint64_t now, uint64_t stale, int32_t *out)
+{
+	int32_t t;
+	if (epss_tsens_reading(rd32(reg_addr), &t) && t > -400 && t < 1500) {
+		uint64_t packed = ((now & 0xffffffffffffULL) << 16) | (uint64_t)(uint16_t)(t + 2000);
+		__atomic_store_n(slot, packed, __ATOMIC_RELEASE);
+		*out = t;
+		return true;
+	}
+	uint64_t prev = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+	if (prev == 0) {
+		return false;
+	}
+	uint64_t prev_t = prev >> 16;
+	uint64_t age = (now - prev_t) & 0xffffffffffffULL;
+	if (age > stale) {
+		return false;
+	}
+	*out = (int32_t)(uint16_t)(prev & 0xffffu) - 2000;
+	return true;
+}
+
 /* the hottest CPU sensor in tenths of a degree; false when none has a valid reading */
 static bool
 hottest(int32_t *tenths)
 {
-	static int32_t last[SENSOR_GROUPS][16];
-	static uint64_t seen[SENSOR_GROUPS][16];
+	static uint64_t cache[SENSOR_GROUPS][16];
 	uint64_t now = mach_absolute_time(), stale;
 	int32_t best = -10000;
 	bool any = false;
@@ -132,14 +155,9 @@ hottest(int32_t *tenths)
 		}
 		for (uint32_t s = cpu_sensors[g].first; s <= cpu_sensors[g].last; s++) {
 			int32_t t;
-
-			if (epss_tsens_reading(rd32(tsens[g] + 0xa0 + 4 * s), &t) && t > -400 && t < 1500) {
-				last[g][s] = t;
-				seen[g][s] = now;
-			} else if (seen[g][s] == 0 || now - seen[g][s] > stale) {
-				continue;       /* a valid bit clear for a moment follows the sensor's cycle, not its health */
+			if (!epss_tsens_sample_atomic(&cache[g][s], tsens[g] + 0xa0 + 4 * s, now, stale, &t)) {
+				continue;
 			}
-			t = last[g][s];
 			any = true;
 			best = t > best ? t : best;
 		}
@@ -156,8 +174,7 @@ hottest(int32_t *tenths)
 bool
 annibale_epss_gpu_temperature(int32_t *tenths)
 {
-	static int32_t last[16];
-	static uint64_t seen[16];
+	static uint64_t cache[16];
 	uint64_t now = mach_absolute_time(), stale;
 	int32_t best = -10000;
 	bool any = false;
@@ -166,15 +183,11 @@ annibale_epss_gpu_temperature(int32_t *tenths)
 		nanoseconds_to_absolutetime(TSENS_STALE_MS * NSEC_PER_MSEC, &stale);
 		for (uint32_t s = GPU_TSENS_FIRST; s <= GPU_TSENS_LAST; s++) {
 			int32_t t;
-
-			if (epss_tsens_reading(rd32(gpu_tsens + 0xa0 + 4 * s), &t) && t > -400 && t < 1500) {
-				last[s] = t;
-				seen[s] = now;
-			} else if (seen[s] == 0 || now - seen[s] > stale) {
+			if (!epss_tsens_sample_atomic(&cache[s], gpu_tsens + 0xa0 + 4 * s, now, stale, &t)) {
 				continue;
 			}
 			any = true;
-			best = last[s] > best ? last[s] : best;
+			best = t > best ? t : best;
 		}
 	}
 	if (any) {
@@ -293,6 +306,18 @@ governor_thread(__unused void *arg, __unused wait_result_t wr)
 		down_abs = gaming_mode ? gaming_down_abs : daily_down_abs;
 		valid = hottest(&tenths);
 		touched = annibale_cpufreq_touched();
+		/* Battery thermal hysteresis: hot cut >=45 C (release <43 C); warm cap >=42 C (release <40 C). */
+		static bool batt_hot, batt_warm;
+		if (battery_c >= BATT_HOT_C && battery_c < 120) {
+			batt_hot = true;
+		} else if (battery_c < BATT_HOT_C - 2) {
+			batt_hot = false;
+		}
+		if (battery_c >= BATT_WARM_C && battery_c < 120) {
+			batt_warm = true;
+		} else if (battery_c < BATT_WARM_C - 2) {
+			batt_warm = false;
+		}
 		for (uint32_t d = 0; d < EPSS_DOMAINS; d++) {
 			uint32_t want, floor = 0, cap, target;
 
@@ -320,10 +345,10 @@ governor_thread(__unused void *arg, __unused wait_result_t wr)
 				    CUT_TENTHS, RISE_TICKS, &dom[d].cool_ticks);
 			}
 			cap = dom[d].limit < dom[d].ceiling ? dom[d].limit : dom[d].ceiling;
-			if (battery_c >= BATT_HOT_C && battery_c < 120) {
+			if (batt_hot) {
 				cap = 0;
-			} else if (battery_c >= BATT_WARM_C && battery_c < 120 && cap > dom[d].boost) {
-				cap = dom[d].boost;
+			} else if (batt_warm && cap > dom[d].gaming_floor) {
+				cap = dom[d].gaming_floor;
 			}
 			if (mode == 2) {
 				continue;

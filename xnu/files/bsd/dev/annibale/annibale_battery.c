@@ -1215,14 +1215,15 @@ annibale_waffle_battmgr_build_state(int32_t chgr_hw_state, int32_t curr_sign, ui
 
 static void
 waffle_battmgr_compute_limits(int32_t raw_usb_type, int32_t raw_temp_c100, int32_t volt_uv,
-    uint32_t *icl_ua_out, uint32_t *ichg_ua_out, bool *enable_out)
+    bool prev_en, uint32_t *icl_ua_out, uint32_t *ichg_ua_out, bool *enable_out)
 {
 	uint32_t icl_ua = (raw_usb_type >= 2) ? 1500000u : 900000u;
 	uint32_t ichg_ua = (raw_usb_type >= 2) ? 1500000u : 1200000u;
 	bool enable = true;
 
-	if (raw_temp_c100 < 0 || raw_temp_c100 >= 4500 || volt_uv >= 4460000) {
-		/* Thermal or cell-voltage safety envelope: never force charging above 45 C or 4.46 V. */
+	/* Hysteresis band: cut at >= 45.0 C / >= 4.46 V, resume only below 42.5 C and 4.40 V. */
+	if (raw_temp_c100 < 0 || raw_temp_c100 >= 4500 || volt_uv >= 4460000 ||
+	    (!prev_en && (raw_temp_c100 >= 4250 || volt_uv >= 4400000))) {
 		enable = false;
 		icl_ua = 500000u;
 		ichg_ua = 0u;
@@ -1280,7 +1281,7 @@ annibale_waffle_battmgr_charge_tick(int32_t chgr_hw_state, bool external, int32_
 
 	uint32_t icl_ua = 0, ichg_ua = 0;
 	bool enable = false;
-	waffle_battmgr_compute_limits(raw_usb_type, raw_temp_c100, volt_uv, &icl_ua, &ichg_ua, &enable);
+	waffle_battmgr_compute_limits(raw_usb_type, raw_temp_c100, volt_uv, last_at == 0 || prev_en, &icl_ua, &ichg_ua, &enable);
 
 	uint64_t elapsed = (last_at != 0 && now >= last_at) ? (now - last_at) : UINT64_MAX;
 	bool need_fast = (chgr_hw_state == CHGR_DISABLE) && (elapsed >= fast_ticks);
@@ -1395,11 +1396,15 @@ usb_host_link(uint32_t dctl, uint32_t dsts)
  * loader's record of the cable can be older than the run. *link gets DSTS.USBLNKST, or 0xff
  * when the controller is not mapped (battery=0): then nothing can be told, and true is answered.
  */
+extern bool annibale_platform_is_waffle(void);
 bool annibale_usb_host_attached(uint32_t *link);
 
 bool
 annibale_usb_host_attached(uint32_t *link)
 {
+	if (dwc3_dev == 0 && annibale_platform_is_waffle()) {
+		dwc3_dev = ml_io_map(0x0a60c000UL, 0x1000);
+	}
 	if (dwc3_dev == 0) {
 		*link = 0xff;
 		return true;

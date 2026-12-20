@@ -312,6 +312,11 @@ qtee_ext4_walk_extents(const struct qtee_ext4_sb *sb, const uint8_t *hdr, int de
 	if (magic != 0xf30au || depth_guard > 4) {
 		return -1;
 	}
+	uint16_t max_entries = (depth_guard == 0) ? 4u :
+	    (sb->block_size > 12u ? (uint16_t)((sb->block_size - 12u) / 12u) : 0u);
+	if (entries > max_entries) {
+		return -1;
+	}
 	if (depth == 0) {
 		for (uint16_t i = 0; i < entries; i++) {
 			const uint8_t *ex = hdr + 12u + (size_t)i * 12u;
@@ -748,11 +753,23 @@ qtee_listener_dispatch_fs(uint8_t *buf, size_t buf_len)
 		int idx = qtee_vfs_find(path);
 		int32_t ret = -1;
 		if (idx >= 0) {
-			if (qtee_vfs_nodes[idx].data != NULL) {
-				kfree_data(qtee_vfs_nodes[idx].data, qtee_vfs_nodes[idx].cap);
-				qtee_vfs_total_bytes -= qtee_vfs_nodes[idx].cap;
+			bool in_use = false;
+			for (uint32_t f = 0; f < QTEE_VFS_MAX_FDS; f++) {
+				if (qtee_vfs_fds[f].used && qtee_vfs_fds[f].node_idx == idx) {
+					in_use = true;
+					break;
+				}
 			}
-			bzero(&qtee_vfs_nodes[idx], sizeof(qtee_vfs_nodes[idx]));
+			if (in_use) {
+				/* Keep node data alive until last open fd closes; unlink path only. */
+				qtee_vfs_nodes[idx].path[0] = '\0';
+			} else {
+				if (qtee_vfs_nodes[idx].data != NULL) {
+					kfree_data(qtee_vfs_nodes[idx].data, qtee_vfs_nodes[idx].cap);
+					qtee_vfs_total_bytes -= qtee_vfs_nodes[idx].cap;
+				}
+				bzero(&qtee_vfs_nodes[idx], sizeof(qtee_vfs_nodes[idx]));
+			}
 			ret = 0;
 		} else {
 			qtee_fs_last_errno = ENOENT;

@@ -50,11 +50,13 @@ ufshc_add_write_range(uint8_t lun, uint64_t start_lba, uint64_t end_lba)
 static bool
 hc_write_inside(uint8_t lun, uint64_t lba, uint64_t blocks)
 {
-	if (lun != hc_write_lun) {
+	if (lun != hc_write_lun || blocks == 0) {
 		return false;
 	}
 	for (unsigned i = 0; i < hc_write_ranges; i++) {
-		if (lba >= hc_write_range[i].start && lba + blocks <= hc_write_range[i].end) {
+		if (lba >= hc_write_range[i].start &&
+		    blocks <= hc_write_range[i].end - hc_write_range[i].start &&
+		    lba <= hc_write_range[i].end - blocks) {
 			return true;
 		}
 	}
@@ -1007,7 +1009,8 @@ ufshc_strategy_async(buf_t bp, uint8_t lun, uint64_t lun_offset, bool is_write)
 	if (is_write && !hc_write_enabled) {
 		return EROFS;
 	}
-	if (count == 0 || count % BLOCK != 0 || lun_offset % BLOCK != 0) {
+	if (count == 0 || count % BLOCK != 0 || lun_offset % BLOCK != 0 ||
+	    first_lba > UINT32_MAX || blocks == 0 || blocks > 0xffffu) {
 		return EINVAL;
 	}
 	if (is_write) {

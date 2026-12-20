@@ -28,19 +28,12 @@ DEFAULT_OUTDIR = WORKSPACE_ROOT / "stageB" / "payload"
 DEFAULT_BT_ADDR = os.environ.get("WAFFLE_BT_ADDR", "")
 
 COMMON_ARGS = (
-    "cpus=8 bootcpu=7 cpufreq=1 boot_defaults=0 fb_dcs=4 root_apfs=ufs_darwin "
-    "launchd_unsecure_cache=1 ufs=2 ufs_native=1 dl_max=1 buttons=1 touchscreen=1 "
-    "trikey=3 qbg=2 grip=1 fb_flip=2 fb_hz=120 fb_ca_hz=120 fb_vrr=2 adreno8=23 "
-    "adreno8_keep=1 adreno8_secure_preflight=4 fbwidth=1200 fbheight=2640 fbpitch=460 "
-    "fb_threads=4 fb_idle_probe=3 metal=1 gpu_cached=1 gpu_coherent=1 adreno8_speed=12 "
-    "adreno8_uv=1 island_w=840 island_h=260 island_top=91 waffle_audio=1 waffle_sensors=1 "
-    "surf_rowalign=512 waffle_battmgr=1"
+    "cpus=8 bootcpu=7 boot_defaults=2 root_apfs=ufs_darwin "
+    "launchd_unsecure_cache=1 ufs=2 ufs_native=1 dl_max=1 "
+    "island_w=840 island_h=260 island_top=91"
 )
 
-WIFI_ARGS_BASE = (
-    "pcie=10 pcie_power=1 pcie_sleep_clock=board pcie_smps_hpm=1 pcie_bt_en=1 "
-    "pcie_aop_pdc=1 pcie_board=bdwlan.b0c wifi_mlo=1 wifi_station=1 bt=4"
-)
+WIFI_ARGS_BASE = "pcie=10"
 
 PROFILE_SPECS: dict[str, str] = {
     "verify": (
@@ -48,16 +41,16 @@ PROFILE_SPECS: dict[str, str] = {
         "waffle_modem=1 waffle_ipa=1 autounlock=1 loader_return_after=72"
     ),
     "full": (
-        "waffle_mic=4 cam=5 waffle_cam=2 waffle_cam_dev=1 waffle_iris=2 "
-        "waffle_modem=2 waffle_ipa=2 waffle_bb=1 autounlock=1 loader_return_after=76"
+        "waffle_mic=4 cam=5 waffle_cam=2 waffle_cam_dev=1 torch=3 waffle_iris=2 "
+        "waffle_periph=1 waffle_modem=2 waffle_ipa=2 waffle_bb=1 autounlock=1 loader_return_after=85"
     ),
     "live": (
-        "waffle_mic=4 cam=5 waffle_cam=2 waffle_cam_dev=1 waffle_iris=2 "
+        "waffle_mic=4 cam=5 waffle_cam=2 waffle_cam_dev=1 torch=3 waffle_iris=2 "
         "waffle_periph=1 waffle_modem=2 waffle_ipa=2 waffle_bb=1 "
         "autounlock=1"
     ),
     "live_nomodem": (
-        "waffle_mic=4 cam=5 waffle_cam=2 waffle_cam_dev=1 waffle_iris=2 "
+        "waffle_mic=4 cam=5 waffle_cam=2 waffle_cam_dev=1 torch=3 waffle_iris=2 "
         "waffle_periph=1 autounlock=1"
     ),
 }
@@ -138,7 +131,8 @@ def check_resident_fit(kernel_path: pathlib.Path, ramdisk_path: pathlib.Path) ->
 
     rel_hi = vmax - RESIDENT_BASE
     rd_size = ramdisk_path.stat().st_size
-    total = rel_hi + rd_size
+    rd_aligned = (rd_size + 0x3FFF) & ~0x3FFF  # match loader_05_layout_run_kernel.inc 16 KiB PAGE_SIZE_MAX align
+    total = rel_hi + rd_aligned
     headroom = RESIDENT_LIMIT - total
     print(
         f"layout check: kern_hi={rel_hi:#x} + ramdisk={rd_size:#x} = {total:#x} "

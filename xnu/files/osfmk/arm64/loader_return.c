@@ -904,6 +904,20 @@ loader_return_test(void *as_panic)
 	loader_return();
 }
 
+void loader_prepare_orderly_return(void);
+
+void
+loader_prepare_orderly_return(void)
+{
+	extern void annibale_ipa_modem_stop(void);
+
+	annibale_var_save_on_return();   /* the data volume kept, while the system is still whole */
+	annibale_wifi_stop();            /* and the Wi-Fi DSP, if it runs, shut down */
+	annibale_modem_stop();
+	annibale_ipa_modem_stop();
+	annibale_adsp_stop();            /* the OnePlus 12's ADSP, if waffle_adsp=1 started it */
+}
+
 static void
 loader_return_timer(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 {
@@ -917,15 +931,10 @@ loader_return_timer(__unused thread_call_param_t p0, __unused thread_call_param_
 	if (as_panic) {
 		loader_panicked = true;
 		loader_panic_sync_ufs("return_panic_timer", 2);
+		annibale_adsp_stop();
+	} else {
+		loader_prepare_orderly_return();
 	}
-	if (!as_panic) {
-		annibale_var_save_on_return();   /* the data volume kept, while the system is still whole */
-		annibale_wifi_stop();            /* and the Wi-Fi DSP, if it runs, shut down */
-		annibale_modem_stop();
-		extern void annibale_ipa_modem_stop(void);
-		annibale_ipa_modem_stop();
-	}
-	annibale_adsp_stop();                    /* the OnePlus 12's ADSP, if waffle_adsp=1 started it */
 	if (PE_parse_boot_argn("return_cpu", &cpu, sizeof(cpu)) && cpu <= (uint32_t)ml_get_max_cpu_number() &&
 	    cpu_xcall((int)cpu, loader_return_test, (void *)(uintptr_t)(as_panic ? 2 : 1)) == KERN_SUCCESS) {
 		for (;;) {
@@ -967,11 +976,7 @@ loader_stop_poll(__unused thread_call_param_t p0, __unused thread_call_param_t p
 		for (const char *c = banner; *c; c++) {
 			loader_log_putc(*c);
 		}
-		annibale_var_save_on_return();
-		annibale_wifi_stop();
-		annibale_modem_stop();
-		extern void annibale_ipa_modem_stop(void);
-		annibale_ipa_modem_stop();
+		loader_prepare_orderly_return();
 		loader_return();
 	}
 	clock_interval_to_deadline(100, NSEC_PER_MSEC, &deadline);

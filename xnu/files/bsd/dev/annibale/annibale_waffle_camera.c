@@ -134,7 +134,7 @@ gpio_in(unsigned pin)
 static void
 i2c_delay(void)
 {
-	delay_for_interval(4, NSEC_PER_USEC);
+	delay_for_interval(1, NSEC_PER_USEC);
 }
 
 static bool

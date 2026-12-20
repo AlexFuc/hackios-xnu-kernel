@@ -993,7 +993,7 @@ serve(void)
 			    NSEC_PER_USEC);
 		}
 		lck_spin_lock(&stream_lock);
-		stop = stop_asked || (state == QUIET && queued == 0 && !burst && stream.burst);
+		stop = stop_asked || (state == QUIET && queued == 0 && !burst && (stream_queued(&stream) != 0 || stream.burst));
 		lck_spin_unlock(&stream_lock);
 		if (stop) {
 			clear_wait(current_thread(), THREAD_AWAKENED);

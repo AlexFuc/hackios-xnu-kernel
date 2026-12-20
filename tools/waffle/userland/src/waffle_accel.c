@@ -62,9 +62,10 @@ extern void IOHIDEventSetFloatValue(IOHIDEventRef event, uint32_t field, double 
 
 #define ANNIBALE_SENSORS_DEVICE                 "/dev/annibale-sensors"
 #define HID_PAGE_APPLE_VENDOR                   0xff00
+#define HID_PAGE_APPLE_SENSOR                   0xff0c
 #define HID_USAGE_APPLE_ACCELEROMETER           0x0003
 #define HID_USAGE_APPLE_GYRO                    0x0009
-#define HID_USAGE_APPLE_COMPASS                 0x000a
+#define HID_USAGE_APPLE_COMPASS                 0x0004
 #define HID_PAGE_SENSOR                         0x0020
 #define HID_USAGE_SENSOR_ORIENTATION            0x008a
 
@@ -260,14 +261,18 @@ accel_set_property(__unused void *target, void *refcon, IOHIDServiceClientRef se
 	else CFDictionaryRemoveValue(srv->properties, key);
 	bool log_property = prop_logs < 48;
 	if (log_property) prop_logs++;
-	if (CFEqual(key, CFSTR("ReportInterval"))) {
-		int us = 0;
+	if (CFEqual(key, CFSTR("ReportInterval")) ||
+	    CFEqual(key, CFSTR("ReportIntervalUS")) ||
+	    CFEqual(key, CFSTR("SensorPropertyReportInterval"))) {
+		long long us = 0;
 		unsigned index = !strcmp(srv->name, "accel") ? 0 : !strcmp(srv->name, "gyro") ? 1 : 2;
 		if (value && CFGetTypeID(value) == CFNumberGetTypeID() &&
-		    !CFNumberGetValue(value, kCFNumberIntType, &us)) {
+		    !CFNumberGetValue(value, kCFNumberLongLongType, &us)) {
 			us = 0;
 		}
-		atomic_store(&poll_us[index], us > 0 ? (unsigned)us : (index == 2 ? 100000u : 25000u));
+		/* Treat <=0 or huge disable sentinels (INT32_MAX / UINT32_MAX) as idle default rate. */
+		unsigned clamped = (us > 0 && us < 10000000LL) ? (unsigned)us : (index == 2 ? 50000u : 25000u);
+		atomic_store(&poll_us[index], clamped);
 	}
 	pthread_mutex_unlock(&property_lock);
 	if (log_property) {
@@ -559,7 +564,7 @@ orient_name(uint32_t o)
 static void
 parse_accel_bootargs(void)
 {
-	char args[1024] = "";
+	char args[2048] = "";
 	size_t sz = sizeof(args) - 1;
 
 	if (sysctlbyname("kern.bootargs", args, &sz, NULL, 0) != 0) {
@@ -760,8 +765,8 @@ poll_gyro(IOHIDEventSystemClientRef client)
 		return;
 	}
 
-	/* Kernel provides mrad/s; IOHIDEventCreateGyroEvent expects deg/s. */
-	double scale = (180.0 / M_PI) / 1000.0;
+	/* Kernel provides mrad/s; iOS 26 (23G90) CoreMotion/ARKit expects rad/s directly from Gyro HID events. */
+	double scale = 1.0 / 1000.0;
 	double rx = (double)snap.sensor_xyz_milli[0] * scale;
 	double ry = (double)snap.sensor_xyz_milli[1] * scale;
 	double rz = (double)snap.sensor_xyz_milli[2] * scale;
@@ -787,7 +792,7 @@ poll_gyro(IOHIDEventSystemClientRef client)
 	if (gev) {
 		Boolean ok = IOHIDVirtualServiceClientDispatchEvent(gyro_service, gev);
 		if (gyro_dispatches < 3 || !ok) {
-			accel_say("input26: waffle_gyro: gyro dispatch #%u ok=%u dps=(%.2f,%.2f,%.2f)\n",
+			accel_say("input26: waffle_gyro: gyro dispatch #%u ok=%u rps=(%.4f,%.4f,%.4f)\n",
 			    gyro_dispatches + 1, ok, gx, gy, gz);
 		}
 		gyro_dispatches++;
@@ -832,9 +837,9 @@ poll_mag(IOHIDEventSystemClientRef client)
 
 	if (!mag_service) {
 		mag_service = register_simple_sensor_service(client, "compass", CFSTR("Annibale compass"),
-		    HID_PAGE_APPLE_VENDOR, HID_USAGE_APPLE_COMPASS, 100000);
+		    HID_PAGE_APPLE_SENSOR, HID_USAGE_APPLE_COMPASS, 50000);
 		if (mag_service) {
-			accel_say("input26: waffle_compass: service registered (%p), first sample seq=%u xyz=(%d,%d,%d) mUT\n",
+			accel_say("input26: waffle_compass: service registered (%p, 0xff0c/0x0004), first sample seq=%u xyz=(%d,%d,%d) mUT\n",
 			    (void *)mag_service, snap.sequence,
 			    snap.sensor_xyz_milli[0], snap.sensor_xyz_milli[1], snap.sensor_xyz_milli[2]);
 		}

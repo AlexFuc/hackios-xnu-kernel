@@ -43,6 +43,7 @@ static wo_blocking_function wo_blocking0;
 static int wo_token = -1;
 
 static dispatch_queue_t wo_serial;      /* what follows is used on it alone */
+static id wo_owner;                     /* manager instance that owns the active handler */
 static NSOperationQueue *wo_queue;
 static wo_handler wo_block;
 
@@ -72,7 +73,9 @@ wo_now(void)
 static id
 wo_make(int orientation)
 {
-	return [[[wo_class alloc] initWithOrientation:orientation andTimestamp:CFAbsoluteTimeGetCurrent()] autorelease];
+	/* CoreMotion timestamps are boot-relative uptime seconds, not CFAbsoluteTimeGetCurrent (since 2001). */
+	NSTimeInterval uptime = [[NSProcessInfo processInfo] systemUptime];
+	return [[[wo_class alloc] initWithOrientation:orientation andTimestamp:uptime] autorelease];
 }
 
 /* On wo_serial: the orientation there is, to the block there is. */
@@ -108,6 +111,7 @@ wo_start(id self, SEL _cmd, NSOperationQueue *queue, wo_handler handler)
 {
 	wo_start0(self, _cmd, queue, handler);
 	dispatch_async(wo_serial, ^{
+		wo_owner = self;
 		if (wo_block != handler) {
 			[wo_block release];
 			wo_block = [handler copy];
@@ -127,6 +131,10 @@ wo_stop(id self, SEL _cmd)
 {
 	wo_stop0(self, _cmd);
 	dispatch_async(wo_serial, ^{
+		if (wo_owner != self) {
+			return;
+		}
+		wo_owner = nil;
 		[wo_block release];
 		wo_block = nil;
 		[wo_queue release];
@@ -160,7 +168,7 @@ wo_replace(Class class, SEL selector, IMP with)
 __attribute__((constructor)) static void
 wo_install(void)
 {
-	char args[1024] = "";
+	char args[2048] = "";
 	size_t size = sizeof(args) - 1;
 	Class manager;
 

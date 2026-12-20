@@ -637,7 +637,7 @@ surfaceCreate(OSDictionary * props, IOReturn * error, MiniIOSurface * parent = N
 			}
 			bpr = (uint32_t) row;
 		}
-	} else if (planeCount == 0 && bpr % 64 != 0 && bpe != 0 && ew == 1 && eh == 1 && offset == 0 && parent == NULL &&
+	} else if (planeCount == 0 && bpr % MINISURF_ROW_ALIGN != 0 && bpe != 0 && ew == 1 && eh == 1 && offset == 0 && parent == NULL &&
 	    wrapped == NULL && bpr == alignUp((uint64_t) width * bpe, 16) && props->getObject("IOSurfaceCacheMode") != NULL &&
 	    dictNumber(props, "IOSurfaceAllocSize", 0) == (uint64_t) bpr * height && (uint64_t) bpr * height >= SURFACE_WIDEN_FROM) {
 		/*
@@ -652,7 +652,7 @@ surfaceCreate(OSDictionary * props, IOReturn * error, MiniIOSurface * parent = N
 		static uint32_t said;
 		uint32_t asked = bpr;
 
-		bpr = (uint32_t) alignUp(bpr, 64);
+		bpr = (uint32_t) alignUp(bpr, MINISURF_ROW_ALIGN);
 		if (said++ < 8) {
 			IOLog("MiniIOSurface: %ux%u asked for with rows of %u bytes: made with %u\n", width, height, asked, bpr);
 		}

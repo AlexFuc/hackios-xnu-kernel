@@ -19,6 +19,7 @@ INPUT26_TARGETS = (
     "lib/libannibale-statusbar.dylib",
 )
 INPUT26_MEDIA_TARGET = "lib/libannibale-media.dylib"
+INPUT26_AUDIO_TARGET = "lib/AnnibaleAudio.driver/AnnibaleAudio"
 
 
 class RawImage:
@@ -85,10 +86,13 @@ def inspect_root(path, *, apfs_tools=None):
 
 def install_input26(root, artifacts, scratch):
     media = artifacts / Path(INPUT26_MEDIA_TARGET).name
-    # Earlier workflow artifacts did not include the camera library.
+    audio = artifacts / Path(INPUT26_AUDIO_TARGET).name
+    # Earlier workflow artifacts did not include the camera or audio HAL binaries.
     paths = INPUT26_TARGETS
     if media.exists() or media.with_name(media.name + '.sha256').exists():
         paths += (INPUT26_MEDIA_TARGET,)
+    if audio.exists() or audio.with_name(audio.name + '.sha256').exists():
+        paths += (INPUT26_AUDIO_TARGET,)
     for path in paths:
         node = root
         for part in path.split('/'):

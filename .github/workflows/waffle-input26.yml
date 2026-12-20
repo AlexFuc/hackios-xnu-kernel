@@ -140,6 +140,18 @@ jobs:
           codesign --verify --strict ../../out/libannibale-media.dylib
           shasum -a 256 ../../out/libannibale-media.dylib | tee ../../out/libannibale-media.dylib.sha256
 
+      - name: AnnibaleAudio HAL bundle
+        working-directory: userland/userland
+        run: |
+          set -x
+          xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 \
+            -Isrc/boot -Isrc/inject -Isrc/gfx -Isrc/services -Isrc/apps -Isrc/tests \
+            -bundle -O1 -framework CoreFoundation \
+            src/services/audio_plugin.c -o ../../out/AnnibaleAudio
+          codesign --force --sign - ../../out/AnnibaleAudio
+          codesign --verify --strict ../../out/AnnibaleAudio
+          shasum -a 256 ../../out/AnnibaleAudio | tee ../../out/AnnibaleAudio.sha256
+
       - uses: actions/upload-artifact@v4
         with:
           name: waffle-input26-${{ github.sha }}

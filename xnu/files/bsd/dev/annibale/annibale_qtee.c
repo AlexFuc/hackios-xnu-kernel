@@ -559,7 +559,7 @@ qtee_invoke(uint32_t obj, uint32_t op,
 		uint32_t ai = n_bi + i;
 		uint32_t roff = args[ai].b.offset;
 		uint32_t rlen = args[ai].b.size;
-		if (roff + rlen > qtee_in_shm.size) {
+		if ((uint64_t)roff > qtee_in_shm.size || (uint64_t)rlen > qtee_in_shm.size - (uint64_t)roff) {
 			return EPROTO;
 		}
 		size_t copy_len = MIN((size_t)rlen, bo[i].size);

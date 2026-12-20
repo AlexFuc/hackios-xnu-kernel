@@ -420,7 +420,7 @@ flip_start(uint64_t fb, uint8_t * fbBase, uint32_t bytes, uint32_t rows)
 		return;
 	}
 	flip_look(fb);
-	uint32_t slot_bytes = (gDpuScale != 0 && bytes < FLIP_DPU_SCALE_SLOT_BYTES) ? FLIP_DPU_SCALE_SLOT_BYTES : bytes;
+	uint32_t slot_bytes = (dpu_scale_enabled() && bytes < FLIP_DPU_SCALE_SLOT_BYTES) ? FLIP_DPU_SCALE_SLOT_BYTES : bytes;
 
 	b = (fb + slot_bytes + 0xfffff) & ~0xfffffULL;
 	if (gFlip < 2 || fb < FLIP_SPLASH_PHYS || b + slot_bytes > FLIP_SPLASH_PHYS + FLIP_SPLASH_SIZE) {
@@ -457,7 +457,7 @@ flip_start(uint64_t fb, uint8_t * fbBase, uint32_t bytes, uint32_t rows)
 	flip.flush |= FLIP_CTL_FLUSH_CTL;
 	flip.pa[0] = fb;
 	flip.pa[1] = b;
-	flip.va[0] = (gDpuScale != 0 && slot_bytes > bytes) ? (uint8_t *) ml_io_map_wcomb((vm_offset_t) fb, slot_bytes) : fbBase;
+	flip.va[0] = (dpu_scale_enabled() && slot_bytes > bytes) ? (uint8_t *) ml_io_map_wcomb((vm_offset_t) fb, slot_bytes) : fbBase;
 	if (flip.va[0] == NULL) {
 		flip.va[0] = fbBase;
 		slot_bytes = bytes;

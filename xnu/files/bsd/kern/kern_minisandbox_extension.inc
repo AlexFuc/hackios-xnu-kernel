@@ -270,7 +270,8 @@ minisandbox_extension_issue_untargeted(proc_t issuer, const struct minisandbox_e
 	size_t class_length, path_length = 0;
 	int64_t identifier;
 	if (args->type == MINISANDBOX_EXTENSION_TYPE_GENERIC ? args->resource != 0 :
-	    args->type != MINISANDBOX_EXTENSION_TYPE_FILE || args->resource == 0) {
+	    (args->type != MINISANDBOX_EXTENSION_TYPE_FILE && args->type != MINISANDBOX_EXTENSION_TYPE_MACH) ||
+	    args->resource == 0) {
 		return minisandbox_extension_unsupported(issuer, args);
 	}
 	if (!args->token) {
@@ -311,6 +312,16 @@ minisandbox_extension_issue_untargeted(proc_t issuer, const struct minisandbox_e
 			return error;
 		}
 		class_in_token[class_length - 1] = ';';
+	} else if (args->type == MINISANDBOX_EXTENSION_TYPE_MACH) {
+		path = class_in_token + class_length;
+		error = copyinstr(args->resource, path, MAXPATHLEN, &path_length);
+		if (error) {
+			return error;
+		}
+		if (path_length < 2 || strchr(path, ';') != NULL) {
+			return EINVAL;
+		}
+		class_in_token[class_length - 1] = ';';
 	}
 	error = minisandbox_extension_next_identifier(&identifier);
 	if (error) {
@@ -337,7 +348,7 @@ minisandbox_extension_untargeted_open(const char *token, proc_t owner, struct mi
 	}
 	memcpy(class_name, class_start, class_length);
 	class_name[class_length] = '\0';
-	if (path != NULL && path[1] != '/') {
+	if (path != NULL && path[1] == '\0') {
 		return EINVAL;
 	}
 	path = path != NULL ? path + 1 : "";
@@ -380,7 +391,9 @@ minisandbox_extension_issue(proc_t issuer, user_addr_t arg)
 	if ((modifiers & ~MINISANDBOX_EXTENSION_MODIFIERS) != 0 ||
 	    (target_bits == 0 ? args.pid != 0 || args.pidversion != 0 :
 	    target_bits != MINISANDBOX_EXTENSION_TARGET_AUDIT ||
-	    (args.type != MINISANDBOX_EXTENSION_TYPE_FILE && args.type != MINISANDBOX_EXTENSION_TYPE_MACH))) {
+	    (args.type != MINISANDBOX_EXTENSION_TYPE_FILE &&
+	     args.type != MINISANDBOX_EXTENSION_TYPE_MACH &&
+	     args.type != MINISANDBOX_EXTENSION_TYPE_GENERIC))) {
 		return minisandbox_extension_unsupported(issuer, &args);
 	}
 	int lookup_flags = (modifiers & MINISANDBOX_EXTENSION_NOFOLLOW) != 0 ? VNODE_LOOKUP_NOFOLLOW : 0;
@@ -397,12 +410,16 @@ minisandbox_extension_issue(proc_t issuer, user_addr_t arg)
 	if (error) {
 		return error;
 	}
-	error = copyinstr(args.resource, path, sizeof(path), &length);
-	if (error) {
-		return error;
-	}
-	if (length < 2 || (args.type == MINISANDBOX_EXTENSION_TYPE_FILE && path[0] != '/')) {
-		return EINVAL;
+	if (args.type != MINISANDBOX_EXTENSION_TYPE_GENERIC) {
+		error = copyinstr(args.resource, path, sizeof(path), &length);
+		if (error) {
+			return error;
+		}
+		if (length < 2 || (args.type == MINISANDBOX_EXTENSION_TYPE_FILE && path[0] != '/')) {
+			return EINVAL;
+		}
+	} else {
+		path[0] = '\0';
 	}
 	target = proc_find((pid_t)args.pid);
 	if (target == PROC_NULL) {

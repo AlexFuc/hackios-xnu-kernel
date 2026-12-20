@@ -280,7 +280,7 @@ extern boolean_t ml_set_interrupts_enabled(boolean_t enable);
 #define WCAM_IMX615_MARGIN              18u             /* IMX615 CIT <= FLL - 18 */
 #define WCAM_IMX615_FLL_MIN             2512u           /* mode 1 30 fps default */
 #define WCAM_IMX615_FLL_MAX             10048u          /* ~7.5 fps floor */
-#define WCAM_LYT808_FLL_FACTOR         4u
+#define WCAM_LYT808_FLL_FACTOR         2u
 #define WCAM_IMX615_LINE_NS             13151u          /* 3768 / 286.52 MHz */
 #define WCAM_IMX615_GAIN_UNITY          256u            /* linear 1x = 256 (Q8) */
 #define WCAM_IMX615_GAIN_MAX            16384u          /* 64x (IMX615 analog reg max 1008 = 64x) */
@@ -2268,6 +2268,21 @@ wcam_od_write(uint16_t sda, uint16_t scl, uint8_t slave7, uint16_t reg, uint16_t
 }
 
 static bool
+wcam_od_write_reg8(uint16_t sda, uint16_t scl, uint8_t slave7, uint8_t reg, uint16_t value, uint8_t bytes)
+{
+	if ((bytes != 1u && bytes != 2u) || !wcam_od_start(sda, scl)) {
+		return false;
+	}
+	bool ok = wcam_od_tx(sda, scl, (uint8_t)(slave7 << 1)) &&
+	    wcam_od_tx(sda, scl, reg);
+	if (ok && bytes == 2u) {
+		ok = wcam_od_tx(sda, scl, (uint8_t)(value >> 8));
+	}
+	ok = ok && wcam_od_tx(sda, scl, (uint8_t)value);
+	return wcam_od_stop(sda, scl) && ok;
+}
+
+static bool
 wcam_od_read16(uint16_t sda, uint16_t scl, uint8_t slave7, uint16_t reg, uint16_t *out)
 {
 	uint8_t hi = 0, lo = 0;
@@ -2356,6 +2371,97 @@ wcam_cci_write(vm_offset_t base, uint8_t master, uint8_t slave7, uint16_t reg, u
 	uint32_t done_mask = WCAM_CCI_M_Q0_REPORT(master);
 	uint32_t err_mask = WCAM_CCI_M_ERROR(master);
 	for (uint32_t i = 0; i < 250u; i++) {
+		uint32_t irq = wcam_rd(base, WCAM_CCI_IRQ_STATUS0);
+		if (irq == UINT32_MAX || (irq & err_mask) != 0u) {
+			return false;
+		}
+		if ((irq & done_mask) == done_mask) {
+			return true;
+		}
+		delay_for_interval(10, NSEC_PER_USEC);
+	}
+	return false;
+}
+
+static bool
+wcam_cci_write_reg8(vm_offset_t base, uint8_t master, uint8_t slave7, uint8_t reg, uint16_t value, uint8_t bytes)
+{
+	if (base == 0 || master > 1u || (bytes != 1u && bytes != 2u)) {
+		return false;
+	}
+	wcam_wr(base, WCAM_CCI_IRQ_CLEAR0, UINT32_MAX);
+	wcam_wr(base, WCAM_CCI_IRQ_GLOBAL_CLEAR, 1u);
+
+	uint32_t set_param = 0x01u | ((uint32_t)(slave7 & 0x7fu) << 4) | (1u << 16);
+	uint32_t len = 1u + (uint32_t)bytes;
+	uint32_t wr0 = 0x09u | (len << 4) | ((uint32_t)reg << 8);
+	if (bytes == 1u) {
+		wr0 |= ((uint32_t)value & 0xffu) << 16;
+	} else {
+		wr0 |= (((uint32_t)(value >> 8) & 0xffu) << 16) | (((uint32_t)value & 0xffu) << 24);
+	}
+	uint32_t rep_cmd = 0x108u;
+
+	wcam_wr(base, WCAM_CCI_M_Q0_EXEC_CNT(master), 3u);
+	wcam_wr(base, WCAM_CCI_M_Q0_LOAD_DATA(master), set_param);
+	wcam_wr(base, WCAM_CCI_M_Q0_LOAD_DATA(master), wr0);
+	wcam_wr(base, WCAM_CCI_M_Q0_LOAD_DATA(master), rep_cmd);
+	wcam_wr(base, WCAM_CCI_M_Q0_CTRL(master), 0u);
+	wcam_wr(base, WCAM_CCI_QUEUE_START, WCAM_CCI_M_Q0_START(master));
+
+	uint32_t done_mask = WCAM_CCI_M_Q0_REPORT(master);
+	uint32_t err_mask = WCAM_CCI_M_ERROR(master);
+	for (uint32_t i = 0; i < 250u; i++) {
+		uint32_t irq = wcam_rd(base, WCAM_CCI_IRQ_STATUS0);
+		if (irq == UINT32_MAX || (irq & err_mask) != 0u) {
+			return false;
+		}
+		if ((irq & done_mask) == done_mask) {
+			return true;
+		}
+		delay_for_interval(10, NSEC_PER_USEC);
+	}
+	return false;
+}
+
+static bool
+wcam_cci_write_batch(vm_offset_t base, uint8_t master, uint8_t slave7,
+    const struct wcam_reg *r, uint32_t count)
+{
+	if (base == 0 || master > 1u || count == 0u) {
+		return false;
+	}
+	uint32_t words[62];
+	uint32_t nw = 0u;
+	words[nw++] = 0x01u | ((uint32_t)(slave7 & 0x7fu) << 4) | (1u << 16);
+	for (uint32_t i = 0; i < count; i++) {
+		uint32_t bytes = r[i].bytes;
+		uint32_t len = 2u + bytes;
+		uint32_t wr0 = 0x09u | (len << 4) | (((uint32_t)(r[i].addr >> 8) & 0xffu) << 8) |
+		    (((uint32_t)r[i].addr & 0xffu) << 16);
+		if (bytes == 1u) {
+			wr0 |= ((uint32_t)r[i].value & 0xffu) << 24;
+			words[nw++] = wr0;
+		} else {
+			wr0 |= ((uint32_t)(r[i].value >> 8) & 0xffu) << 24;
+			words[nw++] = wr0;
+			words[nw++] = (uint32_t)r[i].value & 0xffu;
+		}
+	}
+	words[nw++] = 0x108u;
+
+	wcam_wr(base, WCAM_CCI_IRQ_CLEAR0, UINT32_MAX);
+	wcam_wr(base, WCAM_CCI_IRQ_GLOBAL_CLEAR, 1u);
+	wcam_wr(base, WCAM_CCI_M_Q0_EXEC_CNT(master), nw);
+	for (uint32_t i = 0; i < nw; i++) {
+		wcam_wr(base, WCAM_CCI_M_Q0_LOAD_DATA(master), words[i]);
+	}
+	wcam_wr(base, WCAM_CCI_M_Q0_CTRL(master), 0u);
+	wcam_wr(base, WCAM_CCI_QUEUE_START, WCAM_CCI_M_Q0_START(master));
+
+	uint32_t done_mask = WCAM_CCI_M_Q0_REPORT(master);
+	uint32_t err_mask = WCAM_CCI_M_ERROR(master);
+	for (uint32_t i = 0; i < 1000u; i++) {
 		uint32_t irq = wcam_rd(base, WCAM_CCI_IRQ_STATUS0);
 		if (irq == UINT32_MAX || (irq & err_mask) != 0u) {
 			return false;
@@ -2607,10 +2713,44 @@ wcam_rear_reg_write(const struct wcam_rear_sensor *s, bool use_cci, uint8_t slav
 }
 
 static bool
+wcam_rear_reg_write8(const struct wcam_rear_sensor *s, bool use_cci, uint8_t slave7,
+    uint8_t reg, uint16_t value, uint8_t bytes)
+{
+	vm_offset_t cci_base = (s->cci_idx == 0u) ? wcam_cci0 : wcam_cci1;
+	if (use_cci && cci_base != 0) {
+		if (wcam_cci_write_reg8(cci_base, s->cci_master, slave7, reg, value, bytes)) {
+			return true;
+		}
+		return wcam_cci_write_reg8(cci_base, s->cci_master, slave7, reg, value, bytes);
+	}
+	if (wcam_od_write_reg8(s->sda_pin, s->scl_pin, slave7, reg, value, bytes)) {
+		return true;
+	}
+	return wcam_od_write_reg8(s->sda_pin, s->scl_pin, slave7, reg, value, bytes);
+}
+
+static bool
 wcam_rear_tab_write(const struct wcam_rear_sensor *s, bool use_cci, uint8_t slave7,
     const struct wcam_reg *r, uint32_t count, const char *what)
 {
-	for (uint32_t i = 0; i < count; i++) {
+	vm_offset_t cci_base = (s->cci_idx == 0u) ? wcam_cci0 : wcam_cci1;
+	uint32_t i = 0;
+	while (i < count) {
+		if (use_cci && cci_base != 0 && r[i].delay_us == 0u) {
+			uint32_t bcnt = 0u, bwords = 2u; /* set_param + rep_cmd */
+			while (i + bcnt < count && r[i + bcnt].delay_us == 0u) {
+				uint32_t need = (r[i + bcnt].bytes == 2u) ? 2u : 1u;
+				if (bwords + need > 56u || bcnt >= 24u) {
+					break;
+				}
+				bwords += need;
+				bcnt++;
+			}
+			if (bcnt > 1u && wcam_cci_write_batch(cci_base, s->cci_master, slave7, &r[i], bcnt)) {
+				i += bcnt;
+				continue;
+			}
+		}
 		if (!wcam_rear_reg_write(s, use_cci, slave7, r[i].addr, r[i].value, r[i].bytes)) {
 			say("rear %s: reg %u/%u (%#06x = %#x) failed\n", what, i + 1u, count,
 			    r[i].addr, r[i].value);
@@ -2619,8 +2759,9 @@ wcam_rear_tab_write(const struct wcam_rear_sensor *s, bool use_cci, uint8_t slav
 		if (r[i].delay_us != 0u) {
 			delay_for_interval(r[i].delay_us, NSEC_PER_USEC);
 		}
+		i++;
 	}
-	say("rear %s: %u registers written (%s)\n", what, count, use_cci ? "CCI" : "GPIO-OD");
+	say("rear %s: %u registers written (%s)\n", what, count, use_cci ? "CCI-batch" : "GPIO-OD");
 	return true;
 }
 
@@ -2706,6 +2847,8 @@ wcam_rear_begin(const struct wcam_tab *t, const struct wcam_reg *init)
 	    !wcam_rear_tab_write(s, wcam_rear_cci, (uint8_t)t->slave, mode, t->mode_count, "mode")) {
 		return false;
 	}
+	/* Power up closed-loop AK7316 VCM (ldom5=3.0V) + DW9828 OIS rail (ldom7=3.0V) from frame 1. */
+	(void)wcam_rear_vcm_power_up(s);
 	return true;
 }
 
@@ -2859,6 +3002,7 @@ static uint32_t wcam_dev_exp_lines = WCAM_IMX615_FLL_MIN - WCAM_IMX615_MARGIN;
 static uint32_t wcam_dev_gain = WCAM_IMX615_GAIN_UNITY * 4u;
 static uint32_t wcam_dev_fll = WCAM_IMX615_FLL_MIN;
 static uint32_t wcam_dev_applied_exp, wcam_dev_applied_gain, wcam_dev_applied_fll;
+static uint32_t wcam_dev_shown[3][4]; /* [0]=written, [1]=focus-lag, [2]=exp/gain/fll-lag: {fll, exp, gain, focus} */
 static bool wcam_dev_prof_active;
 static uint32_t wcam_dev_prof_width, wcam_dev_prof_height, wcam_dev_prof_stride;
 static uint32_t wcam_dev_prof_bayer = WCAM_IMX615_BAYER_RGGB;
@@ -3050,6 +3194,19 @@ wcam_dev_capture_locked(void)
 				wcam_dev_applied_gain = wcam_dev_gain;
 			}
 		}
+		if (t == wcam_back_tab) {
+			(void)wcam_rear_vcm_apply_pending();
+		}
+		for (int s = 2; s > 0; s--) {
+			for (int k = 0; k < 4; k++) {
+				wcam_dev_shown[s][k] = wcam_dev_shown[s - 1][k];
+			}
+		}
+		wcam_dev_shown[0][0] = wcam_dev_applied_fll;
+		wcam_dev_shown[0][1] = wcam_dev_applied_exp;
+		wcam_dev_shown[0][2] = wcam_dev_applied_gain;
+		wcam_dev_shown[0][3] = (t == wcam_back_tab && wcam_rear_vcm_active) ?
+		    wcam_rear_vcm_pos : ANNIBALE_CAMERA_NO_FOCUS;
 		struct wcam_wait_result res;
 		wcam_wait_frame(wcam_buf_pbase[wcam_dev_writing], &res);
 		wcam_dev_cap.buf_done = res.buf_irq;
@@ -3159,6 +3316,13 @@ wcam_dev_capture_locked(void)
 	wcam_dev_applied_fll = wcam_dev_fll;
 	wcam_dev_applied_exp = wcam_dev_exp_lines;
 	wcam_dev_applied_gain = wcam_dev_gain;
+	uint32_t init_focus = (rear && wcam_rear_vcm_active) ? wcam_rear_vcm_pos : ANNIBALE_CAMERA_NO_FOCUS;
+	for (int s = 0; s < 3; s++) {
+		wcam_dev_shown[s][0] = wcam_dev_applied_fll;
+		wcam_dev_shown[s][1] = wcam_dev_applied_exp;
+		wcam_dev_shown[s][2] = wcam_dev_applied_gain;
+		wcam_dev_shown[s][3] = init_focus;
+	}
 
 	wcam_sensor_streaming = true;
 	struct wcam_wait_result res;
@@ -3237,17 +3401,17 @@ wcam_dev_read(dev_t dev __unused, struct uio *uio, int ioflag __unused)
 	frame.black = WCAM_IMX615_BLACK_10BIT;
 	frame.sequence = wcam_dev_cap.sequence;
 	frame.time = wcam_dev_cap.time;
-	frame.exposure_lines = wcam_dev_applied_exp;
+	frame.exposure_lines = wcam_dev_shown[2][1] ? wcam_dev_shown[2][1] : wcam_dev_applied_exp;
 	frame.line_ns = WCAM_IMX615_LINE_NS;
-	frame.gain = wcam_dev_applied_gain;
+	frame.gain = wcam_dev_shown[2][2] ? wcam_dev_shown[2][2] : wcam_dev_applied_gain;
 	frame.gain_unity = WCAM_IMX615_GAIN_UNITY;
 	frame.gain_max = WCAM_IMX615_GAIN_MAX;
-	frame.frame_lines = wcam_dev_applied_fll;
+	frame.frame_lines = wcam_dev_shown[2][0] ? wcam_dev_shown[2][0] : wcam_dev_applied_fll;
 	frame.frame_lines_min = WCAM_IMX615_FLL_MIN;
 	frame.frame_lines_max = WCAM_IMX615_FLL_MAX;
 	frame.margin = WCAM_IMX615_MARGIN;
 	frame.sensor = wcam_dev_out_sensor();
-	frame.focus = ANNIBALE_CAMERA_NO_FOCUS;
+	frame.focus = (frame.sensor == 1u && wcam_rear_vcm_active) ? wcam_dev_shown[1][3] : ANNIBALE_CAMERA_NO_FOCUS;
 	if (frame.sensor == 1u) {
 		frame.black = 64u;
 		frame.line_ns = 17507u; /* mode 7: 24 Hz, 2380 lines */
@@ -3371,7 +3535,8 @@ wcam_dev_write(dev_t dev __unused, struct uio *uio, int ioflag __unused)
 	} else if (cmd.command == ANNIBALE_CAMERA_FOCUS) {
 		if (wcam_dev_prof_sensor == 1u) {
 			uint32_t pos = cmd.a > WCAM_REAR_VCM_DAC_MAX ? WCAM_REAR_VCM_DAC_MAX : cmd.a;
-			err = wcam_rear_vcm_set_focus(pos) ? 0 : EIO;
+			wcam_rear_vcm_target = pos;
+			err = 0;
 		} else {
 			err = 0;
 		}

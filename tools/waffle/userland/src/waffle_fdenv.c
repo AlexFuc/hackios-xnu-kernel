@@ -16,7 +16,7 @@
 __attribute__((constructor)) static void
 wf_fdenv(void)
 {
-	char args[1024] = "", flags[128], line[256];
+	char args[2048] = "", flags[128], line[256];
 	size_t size = sizeof(args) - 1, n = 0;
 	const char *at;
 

@@ -2,31 +2,40 @@ diff --git a/pexpert/gen/bootargs.c b/pexpert/gen/bootargs.c
 index 1ef8caa7ecbc..9a5cc6036a46 100644
 --- a/pexpert/gen/bootargs.c
 +++ b/pexpert/gen/bootargs.c
-@@ -27,6 +27,7 @@
+@@ -27,6 +27,8 @@
   */
  #include <pexpert/pexpert.h>
  #include <pexpert/device_tree.h>
 +#include "annibale_boot_defaults.h"
++#include "waffle_boot_defaults.h"
  
  #if defined(CONFIG_XNUPOST)
  #include <tests/xnupost.h>
-@@ -188,13 +189,31 @@ gotit:
+@@ -188,13 +190,39 @@ gotit:
  	return arg_found;
  }
  
 +/*
 + * An argument the command line does not name comes from ANNIBALE_BOOT_DEFAULTS
-+ * (annibale_boot_defaults.h), unless the command line says boot_defaults=0.
++ * (annibale_boot_defaults.h) when boot_defaults=1 (or omitted), or from
++ * WAFFLE_BOOT_DEFAULTS (waffle_boot_defaults.h) when boot_defaults=2, unless
++ * the command line says boot_defaults=0.
 + */
 +static char annibale_boot_defaults[] = ANNIBALE_BOOT_DEFAULTS;
++static char waffle_boot_defaults[] = WAFFLE_BOOT_DEFAULTS;
 +
 +static boolean_t
 +PE_parse_boot_default(const char *arg_string, void *arg_ptr, int max_len, boolean_t force_string)
 +{
 +	uint32_t use = 1;
 +
-+	if (PE_parse_boot_argn_internal(PE_boot_args(), "boot_defaults", &use, sizeof(use), FALSE) && use == 0) {
-+		return FALSE;
++	if (PE_parse_boot_argn_internal(PE_boot_args(), "boot_defaults", &use, sizeof(use), FALSE)) {
++		if (use == 0) {
++			return FALSE;
++		}
++		if (use == 2) {
++			return PE_parse_boot_argn_internal(waffle_boot_defaults, arg_string, arg_ptr, max_len, force_string);
++		}
 +	}
 +	return PE_parse_boot_argn_internal(annibale_boot_defaults, arg_string, arg_ptr, max_len, force_string);
 +}
@@ -43,7 +52,7 @@ index 1ef8caa7ecbc..9a5cc6036a46 100644
  }
  
  boolean_t
-@@ -214,7 +233,8 @@ PE_parse_boot_arg_str(
+@@ -214,7 +242,8 @@ PE_parse_boot_arg_str(
  	char            *arg_ptr,
  	int                     strlen)
  {

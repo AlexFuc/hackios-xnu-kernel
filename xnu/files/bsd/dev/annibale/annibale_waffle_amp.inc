@@ -63,8 +63,8 @@
 #define T74_REG_IRQ_ENABLE      0x48u
 #define T74_PROFILE_SPEAKER     1u      /* the container's second profile */
 #define T74_TDMSPKG_DEFAULT     5u      /* vendor 'speaker' profile: +16 dB (INPLEV=0, requires NXP 0x1700b911 DSP) */
-#define T74_TDMSPKG_DEFAULT_TOP 14u     /* safe default for 0x34 top earpiece: 0xe = +7 dB raw, +1 dB with INPLEV=1 */
-#define T74_TDMSPKG_DEFAULT_BOT 13u     /* safe default for 0x35 bottom speaker: 0xd = +8 dB raw, +2 dB with INPLEV=1 */
+#define T74_TDMSPKG_DEFAULT_TOP 10u     /* safe no-DSP default for 0x34 top earpiece: 0xa = +11 dB (INPLEV=0) */
+#define T74_TDMSPKG_DEFAULT_BOT 8u      /* safe no-DSP default for 0x35 bottom speaker: 0x8 = +13 dB (INPLEV=0) */
 #define T74_TDMSPKG_MIN_GAIN    0xfu    /* maximum attenuation: +6 dB (INPLEV=0) / 0 dB (INPLEV=1) */
 
 /* tfa9874_specific(), revision 0x0c74 */
@@ -85,7 +85,7 @@ static const struct tfa_bf_val t74_dev_common[] = {
 	{ 0xffff, 0 },    /* the channel's TDMCSS and TDMVSS go here */
 	{ 0x6802, 0x3 },  /* TDMSRCMAP */      { 0x0401, 0x0 },  /* REFCKEXT */
 	{ 0xfffe, 0 },    /* the channel's TDMSPKS and TDMDCS go here */
-	{ 0x2310, 0x1 },  /* TDMDCE */         { 0x0240, 0x1 },  /* INPLEV (-6 dB TDM input attenuation) */ { 0x6163, 0xd },  /* TDMSPKG */
+	{ 0x2310, 0x1 },  /* TDMDCE */         { 0x0240, 0x0 },  /* INPLEV (0 dB) */  { 0x6163, 0x8 },  /* TDMSPKG */
 	{ 0x6123, 0xf },  /* TDMDCG */         { 0x6831, 0x1 },  { 0x6851, 0x2 },     { 0x0255, 0x16 }, /* FRACTDEL */
 	{ 0x5257, 0xbe }, /* AMPGAIN */        { 0x8790, 0x0 },  { 0x6505, 0x1 },     { 0x5350, 0x1 },
 	{ 0x64e1, 0x0 },  /* LPM1MODE */       { 0x5690, 0x0 },  { 0x6f02, 0x5 },     { 0x6f72, 0x1 },
@@ -105,7 +105,7 @@ static const uint16_t t74_dev_channel[2][5] = {
 
 /* the "speaker" profile, both devices, up to its Default marker */
 static const struct tfa_bf_val t74_prof_speaker[] = {
-	{ 0x64e1, 0x0 }, { 0x2310, 0x1 }, { 0x0040, 0x1 }, { 0x6163, 0xd }, { 0x0240, 0x1 }, { 0x62e1, 0x0 },
+	{ 0x64e1, 0x0 }, { 0x2310, 0x1 }, { 0x0040, 0x1 }, { 0x6163, 0x8 }, { 0x0240, 0x0 }, { 0x62e1, 0x0 },
 };
 
 static const uint8_t waffle_amp_addr[2] = { WAFFLE_AMP_ADDR0, WAFFLE_AMP_ADDR1 };
@@ -198,9 +198,9 @@ t74_configure(unsigned ch)
 {
 	uint8_t addr = waffle_amp_addr[ch];
 	uint16_t audfs = 0, fractdel = 0;
-	/* Default to safe DCA=1 + INPLEV=1 (-6 dB input). Without NXP protection, nodca=2 keeps the
-	 * adaptive boost running but disables cross-channel TDMDCE tracking; nodca=1 forces VBAT direct. */
-	uint32_t nodca = 2, inplev = 1, clkinv = 0, solo = 0;
+	/* Without NXP 0x1700b911 excursion DSP, default to nodca=1 (VBAT direct, DCA=0/TDMDCE=0)
+	 * and inplev=0 to avoid unguarded 9.5V boost pumping while keeping audible loudspeaker gain. */
+	uint32_t nodca = 1, inplev = 0, clkinv = 0, solo = 0;
 	uint32_t amp_bits = 0, reach_bits = 24u, fb = 0;
 	uint32_t fspol = 0xffu, tdmdel = 0xffu, tdmadj = 0xffu, ssize = 0xffu;
 
@@ -409,59 +409,114 @@ t74_powerdown(unsigned ch)
 	return ampe && pwdn && state == 0;
 }
 
-/* INIT_CF then OPERATING: needs the I2S bit clock running (CLKS) */
+/* Bring both TFA9874 chips from INIT_CF -> OPERATING in parallel so shared delays only pay once (~40 ms total). */
 static bool
-t74_start(unsigned ch)
+t74_start_pair(bool *zero_out, bool *one_out)
 {
-	uint8_t addr = waffle_amp_addr[ch];
-	uint16_t clks = 0, state = 0;
-	bool want_amp = !current_muted && t74_channel_enabled(ch);
+	static bool first_readback_done;
+	uint16_t clks[2] = { 0, 0 }, state[2] = { 0, 0 };
+	bool want_amp[2];
+	bool ok[2] = { true, true };
 
-	if (!waffle_amp_configured[ch] && !t74_configure(ch)) {
-		say("waffle: %#x: configuration failed\n", addr);
-		return false;
+	for (unsigned ch = 0; ch < 2; ch++) {
+		uint8_t addr = waffle_amp_addr[ch];
+		want_amp[ch] = !current_muted && t74_channel_enabled(ch);
+		if (!waffle_amp_configured[ch] && !t74_configure(ch)) {
+			say("waffle: %#x: configuration failed\n", addr);
+			ok[ch] = false;
+			continue;
+		}
+		if (!tfa_set_bf(addr, T74_BF_TDMSPKG, T74_TDMSPKG_MIN_GAIN) ||
+		    !tfa_set_bf(addr, T74_BF_MANSCONF, 1) || !tfa_set_bf(addr, T74_BF_PWDN, 0)) {
+			ok[ch] = false;
+		}
 	}
-	/* Bring up PLL/boost at minimum analog gain (TDMSPKG=0xf), wait for stable BCLK, then unmute cleanly. */
-	if (!tfa_set_bf(addr, T74_BF_TDMSPKG, T74_TDMSPKG_MIN_GAIN) ||
-	    !tfa_set_bf(addr, T74_BF_MANSCONF, 1) || !tfa_set_bf(addr, T74_BF_PWDN, 0)) {
-		return false;
-	}
-	for (unsigned i = 0; i < 50; i++) {
-		if (!tfa_get_bf(addr, T74_BF_CLKS, &clks) || clks == 1) {
+	for (unsigned i = 0; i < 50 && (ok[0] || ok[1]); i++) {
+		bool all_ready = true;
+		for (unsigned ch = 0; ch < 2; ch++) {
+			if (!ok[ch] || clks[ch] == 1) {
+				continue;
+			}
+			if (!tfa_get_bf(waffle_amp_addr[ch], T74_BF_CLKS, &clks[ch])) {
+				ok[ch] = false;
+			} else if (clks[ch] != 1) {
+				all_ready = false;
+			}
+		}
+		if (all_ready) {
 			break;
 		}
 		delay_for_interval(1, NSEC_PER_MSEC);
 	}
-	if (clks != 1) {
-		say("waffle: %#x: no stable clock (CLKS 0): is the I2S bit clock running?\n", addr);
-		t74_readback(ch, "without a clock");
+	for (unsigned ch = 0; ch < 2; ch++) {
+		if (ok[ch] && clks[ch] != 1) {
+			say("waffle: %#x: no stable clock (CLKS 0): is the I2S bit clock running?\n", waffle_amp_addr[ch]);
+			t74_readback(ch, "without a clock");
+			ok[ch] = false;
+		}
+	}
+	if (!ok[0] || !ok[1]) {
+		*zero_out = ok[0];
+		*one_out = ok[1];
 		return false;
 	}
 	delay_for_interval(5, NSEC_PER_MSEC);
-	if (!tfa_set_bf(addr, T74_BF_AMPE, want_amp ? 1 : 0)) {
-		return false;
+	for (unsigned ch = 0; ch < 2; ch++) {
+		if (!tfa_set_bf(waffle_amp_addr[ch], T74_BF_AMPE, want_amp[ch] ? 1 : 0)) {
+			ok[ch] = false;
+		}
 	}
-	for (unsigned i = 0; i < 100; i++) {
-		if (!tfa_get_bf(addr, T74_BF_MANSTATE, &state) || state >= (want_amp ? 9u : 6u)) {
+	for (unsigned i = 0; i < 100 && ok[0] && ok[1]; i++) {
+		bool all_ready = true;
+		for (unsigned ch = 0; ch < 2; ch++) {
+			uint16_t target = want_amp[ch] ? 9u : 6u;
+			if (state[ch] >= target) {
+				continue;
+			}
+			if (!tfa_get_bf(waffle_amp_addr[ch], T74_BF_MANSTATE, &state[ch])) {
+				ok[ch] = false;
+				all_ready = false;
+				break;
+			}
+			if (state[ch] < target) {
+				all_ready = false;
+			}
+		}
+		if (all_ready) {
 			break;
 		}
 		delay_for_interval(1, NSEC_PER_MSEC);
 	}
-	if (state >= 9u && want_amp) {
-		uint16_t dummy = 0;
+	if (ok[0] && ok[1] && ((state[0] >= 9u && want_amp[0]) || (state[1] >= 9u && want_amp[1]))) {
 		delay_for_interval(2, NSEC_PER_MSEC);
-		if (!t74_slew(addr, T74_TDMSPKG_MIN_GAIN, t74_ana_gain_for_channel(ch)) ||
-		    !tfa_get_bf(addr, T74_BF_CLKS, &clks) || clks != 1u) {
-			say("waffle: %#x: gain verification or BCLK failed\n", addr);
-			return false;
+		for (unsigned ch = 0; ch < 2; ch++) {
+			uint8_t addr = waffle_amp_addr[ch];
+			if (state[ch] >= 9u && want_amp[ch]) {
+				uint16_t dummy = 0;
+				if (!t74_slew(addr, T74_TDMSPKG_MIN_GAIN, t74_ana_gain_for_channel(ch)) ||
+				    !tfa_get_bf(addr, T74_BF_CLKS, &clks[ch]) || clks[ch] != 1u) {
+					say("waffle: %#x: gain verification or BCLK failed\n", addr);
+					ok[ch] = false;
+					continue;
+				}
+				(void)amp_reg_read16(addr, T74_REG_STATUS0, &dummy);
+				(void)amp_reg_write16(addr, T74_REG_IRQ_CLEAR, 0xffffu);
+			}
 		}
-		/* Clear any sticky startup flag latched before CLKS/TDM stabilized so readback shows live state. */
-		(void)amp_reg_read16(addr, T74_REG_STATUS0, &dummy);
-		(void)amp_reg_write16(addr, T74_REG_IRQ_CLEAR, 0xffffu);
-		delay_for_interval(2, NSEC_PER_MSEC);
 	}
-	t74_readback(ch, state >= (want_amp ? 9u : 6u) ? (want_amp ? "operating" : "standby") : "not operating");
-	return state >= (want_amp ? 9u : 6u);
+	for (unsigned ch = 0; ch < 2; ch++) {
+		bool reached = ok[ch] && state[ch] >= (want_amp[ch] ? 9u : 6u);
+		ok[ch] = reached;
+		if (!reached || !first_readback_done) {
+			t74_readback(ch, reached ? (want_amp[ch] ? "operating" : "standby") : "not operating");
+		}
+	}
+	if (ok[0] && ok[1]) {
+		first_readback_done = true;
+	}
+	*zero_out = ok[0];
+	*one_out = ok[1];
+	return ok[0] && ok[1];
 }
 
 static bool
@@ -540,7 +595,8 @@ waffle_amp_power(bool on)
 		return true;
 	}
 	if (on) {
-		bool zero = t74_start(0), one = zero && t74_start(1);
+		bool zero = false, one = false;
+		(void)t74_start_pair(&zero, &one);
 
 		if (!zero || !one) {
 			bool off0 = t74_powerdown(0), off1 = t74_powerdown(1);

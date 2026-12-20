@@ -42,7 +42,7 @@
 #define SNS_STD_SENSOR_MSGID_CONFIG     513u
 #define SNS_STD_SENSOR_MSGID_ON_CHANGE  514u
 #define SNS_STD_SENSOR_MSGID_PHYS_CFG   768u    /* from a physical sensor's SUID */
-#define SSC_MOTION_RATE_F32              0x40a00000u /* 5.0 Hz, sns_std_sensor_config.sample_rate */
+#define SSC_MOTION_RATE_F32              0x41a00000u /* 20.0 Hz, sns_std_sensor_config.sample_rate (mag 20 Hz, IMU >=50 Hz) */
 #define SSC_PRESSURE_RATE_F32            0x3f800000u /* 1.0 Hz, barometer stream rate */
 #define SSC_ALS_FALLBACK_RATE_F32        0x40000000u /* 2.0 Hz, fallback if ALS rejects on-change */
 #define SNS_PROXIMITY_MSGID_EVENT       769u
@@ -825,7 +825,11 @@ ssc_handle_prox_event(const struct ssc_suid *uid, const uint8_t *buf, size_t len
 			return;
 		}
 	}
-	if (!has_type || ptype > 1u || !has_adc || raw_adc > UINT32_MAX || !has_status) {
+	/* Proto3 omits default-zero fields (FAR=0, raw_adc=0, status=0); never drop FAR transitions. */
+	(void)has_type;
+	(void)has_adc;
+	(void)has_status;
+	if (ptype > 1u || raw_adc > UINT32_MAX) {
 		return;
 	}
 	uint8_t near = ptype == 1u ? 1u : 0u;

@@ -157,7 +157,7 @@ static volatile bool reach_recovering;
 static volatile bool reach_sound_wake;          /* a non-zero PCM frame arrived: keep/power the amplifiers */
 #if defined(KERNEL)
 static volatile uint32_t reach_recovery_count;
-static uint32_t reach_extra_db = 3u;            /* extra digital attenuation under iOS volume (boot-arg reach_extra_db=) */
+static uint32_t reach_extra_db = 0u;            /* extra digital attenuation under iOS volume (boot-arg reach_extra_db=) */
 #endif
 static uint32_t reach_sync_mode;
 
@@ -817,7 +817,7 @@ build_audioreach_graphs(void)
 	bool nxp_active = false;
 #if defined(KERNEL)
 	if (annibale_platform_is_waffle()) {
-		uint32_t want_nxp = 1u;
+		uint32_t want_nxp = 0u;
 		(void)PE_parse_boot_argn("reach_nxp", &want_nxp, sizeof(want_nxp));
 		if (want_nxp != 0u) {
 			/* Register NXP SpeakerBoost v4 RX/TX dynamic CAPIv2 modules with SPF AMDB (best-effort). */
@@ -1412,26 +1412,29 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 				break;
 			}
 			if (!amp_powered && !vol_muted && amp_retry_cooldown == 0) {
-				bool non_silent = false;
-				lck_spin_lock(audio_spin_lock);
-				/* Scan the whole pending ring: ringtone/alert writes may start with silence. */
-				uint32_t check_frames = backlog < RING_FRAMES ? backlog : RING_FRAMES;
-				if (ring_storage != NULL && check_frames > 0) {
-					for (uint32_t i = 0; i < check_frames; i++) {
-						uint32_t at = (ring_tail + i) & RING_MASK;
-						int16_t l = ring_storage[2 * at];
-						int16_t r = ring_storage[2 * at + 1];
-						if (l > 8 || l < -8 || r > 8 || r < -8) {
-							non_silent = true;
-							break;
+				bool non_silent = __atomic_load_n(&reach_sound_wake, __ATOMIC_ACQUIRE);
+				if (!non_silent) {
+					lck_spin_lock(audio_spin_lock);
+					/* Bound spinlock hold to one period; reach_sound_wake covers deeper non-zero writes. */
+					uint32_t check_frames = backlog < PERIOD_FRAMES ? backlog : PERIOD_FRAMES;
+					if (ring_storage != NULL && check_frames > 0) {
+						for (uint32_t i = 0; i < check_frames; i++) {
+							uint32_t at = (ring_tail + i) & RING_MASK;
+							int16_t l = ring_storage[2 * at];
+							int16_t r = ring_storage[2 * at + 1];
+							if (l > 8 || l < -8 || r > 8 || r < -8) {
+								non_silent = true;
+								break;
+							}
 						}
 					}
+					lck_spin_unlock(audio_spin_lock);
 				}
-				lck_spin_unlock(audio_spin_lock);
 
 				if (non_silent) {
+					/* Pre-queue up to 5 silence periods (100 ms) so SG_PLAY never underruns during amp start. */
 					for (uint32_t warm_idx = 0;
-					    warm_idx < 4 && inflight < IN_FLIGHT && !slot_busy;
+					    warm_idx < 5 && inflight < SLOTS && !slot_busy;
 					    warm_idx++) {
 						uint32_t warm_slot = next % SLOTS;
 						if (reach_buffer != NULL) {
@@ -1459,7 +1462,7 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 						amp_powered = true;
 						quiet_count = 0;
 						/* Allow the amplifier to settle before consuming the first audio frames. */
-						post_start_silence = 2;
+						post_start_silence = 1;
 						say("damp: smart amplifier powered on\n");
 					} else {
 						amp_retry_cooldown = 50;
@@ -1679,6 +1682,9 @@ annibale_audio_reach_init(void)
 		} else {
 			buffer_pa = low + 0x766f000ULL;
 		}
+	} else if (annibale_platform_is_waffle()) {
+		say("lowdma boot-arg missing on waffle; refusing unowned fallback PA %#llx\n", LOWDMA_AUDIO_PA);
+		return;
 	} else {
 		buffer_pa = LOWDMA_AUDIO_PA;
 	}

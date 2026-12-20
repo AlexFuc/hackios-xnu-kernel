@@ -94,7 +94,8 @@ fb_island_shape_for_display(uint32_t W, uint32_t H, struct fb_island_shape * s)
 {
 	int64_t x = ((int64_t) W - FB_ISLAND_WIDTH) / 2;
 
-	if (W != FB_ISLAND_DISPLAY_WIDTH || H != FB_ISLAND_DISPLAY_HEIGHT) {
+	if (!((W == FB_ISLAND_DISPLAY_WIDTH && H == FB_ISLAND_DISPLAY_HEIGHT) ||
+	    (W == 1200u && H == 2640u))) {
 		return false;
 	}
 	s->island = fb_island_capsule_of(x * FB_ISLAND_Q, (int64_t) FB_ISLAND_TOP * FB_ISLAND_Q,

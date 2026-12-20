@@ -29,7 +29,7 @@ AnnibaleGPUUserClient::submitQueueNew(struct msm_submitqueue * request)
 		IOLockUnlock(gGPULock);
 		return kIOReturnNoMemory;
 	}
-	if (annibale_platform_is_annibale()) {
+	if (annibale_platform_is_annibale() || annibale_platform_is_waffle()) {
 		uint64_t prios = 1;
 		ret = !annibale_gpu_parameter(0x07, &prios) ? kIOReturnNotReady
 		    : (request->flags != 0 || request->prio >= prios) ? kIOReturnBadArgument : kIOReturnSuccess;
@@ -104,7 +104,7 @@ AnnibaleGPUUserClient::submitQueueQuery(struct msm_submitqueue_query * query, ui
 		IOLockUnlock(gGPULock);
 		return kIOReturnBadArgument;
 	}
-	*faults = (query->param == 0 && annibale_platform_is_annibale() && slot >= 0) ?
+	*faults = (query->param == 0 && (annibale_platform_is_annibale() || annibale_platform_is_waffle()) && slot >= 0) ?
 	    annibale_gpu_context_faults(slot) : 0;
 	IOLockUnlock(gGPULock);
 	return query->param == 0 ? kIOReturnSuccess : kIOReturnUnsupported;
@@ -129,7 +129,7 @@ AnnibaleGPUUserClient::submit(struct msm_gem_submit * request, struct gpu_io_sta
 	uint64_t seg_room, seg_val, seg_flush, seg_sub, seg_qlog, seg_book, seg_reap, seg_end;
 	struct gpu_garbage garbage = {};
 	IOReturn ret = kIOReturnBadArgument;
-	const bool a830 = annibale_platform_is_annibale();
+	const bool a830 = annibale_platform_is_annibale() || annibale_platform_is_waffle();
 	int32_t slot = -1;
 	bool slotIsolated = false;
 

@@ -285,6 +285,8 @@ wmic_hw_down_all(void)
 	wmic_hw_up = false;
 }
 
+static volatile bool wmic_stopping;
+
 static bool
 wmic_start_pipeline(void)
 {
@@ -311,6 +313,7 @@ wmic_start_pipeline(void)
 		return false;
 	}
 	__atomic_store_n(&wmic_async_failed, false, __ATOMIC_RELEASE);
+	__atomic_store_n(&wmic_stopping, false, __ATOMIC_RELEASE);
 	wmic_graphs_started = true;
 	wsay("[step 3f OK] AudioReach SG_MIC (0x4007) & SG_CAPTURE (0x4003) RUNNING\n");
 	return true;
@@ -319,6 +322,7 @@ wmic_start_pipeline(void)
 static void
 wmic_stop_pipeline(bool close_and_hw_down)
 {
+	__atomic_store_n(&wmic_stopping, true, __ATOMIC_RELEASE);
 	if (wmic_graphs_started) {
 		wsay("capture stop summary: sent=%u done=%u err=%u frames=%u peak=%u nonzero=%u/%u\n",
 		    wmic_sent_cnt, wmic_done_cnt, wmic_err_cnt,
@@ -485,6 +489,17 @@ waffle_mic_gpr_event(uint32_t src_port, uint32_t dst_port, uint32_t opcode,
 	    (((done_addr - cap_base) % MIC_PERIOD_BYTES) == 0ULL);
 	uint32_t slot = addr_ok ? (uint32_t)((done_addr - cap_base) / MIC_PERIOD_BYTES) : 0u;
 
+	if (__atomic_load_n(&wmic_stopping, __ATOMIC_ACQUIRE) || !wmic_graphs_started) {
+		/* Ignore flushed OP_READ_BUF_DONE completions arriving during/after OP_GRAPH_STOP. */
+		if (addr_ok) {
+			lck_spin_lock(wmic_ring_lock);
+			wmic_inflight_mask &= ~(1u << slot);
+			lck_spin_unlock(wmic_ring_lock);
+		}
+		thread_wakeup((event_t)__DEVOLATILE(void *, &wmic_inflight_mask));
+		return true;
+	}
+
 	if (!addr_ok || (mask & (1u << slot)) == 0u || words[0] != 0u ||
 	    words[3] != map_handle || words[4] > MIC_PERIOD_BYTES ||
 	    (words[4] % sizeof(int16_t)) != 0u || words[13] != 0u) {
@@ -590,7 +605,22 @@ waffle_mic_read(struct uio *uio, int ioflag)
 	__atomic_store_n(&wmic_last_read_ns, read_ns, __ATOMIC_RELEASE);
 
 	lck_mtx_lock(&wmic_lock);
-	if (wmic_cap_error != 0 || (!wmic_graphs_started && !wmic_start_pipeline())) {
+	if (!wmic_graphs_started) {
+		if (wmic_cap_error != 0) {
+			/* Allow automatic recovery rather than permanently locking out /dev/annibale-audio readers. */
+			wmic_cap_error = 0;
+		}
+		if (nonblock) {
+			/* Never run synchronous WCD9395/SoundWire/GPR bring-up on CoreAudio's non-blocking IO thread. */
+			lck_mtx_unlock(&wmic_lock);
+			thread_wakeup((event_t)&wmic_open_clients);
+			return EAGAIN;
+		}
+		if (!wmic_start_pipeline()) {
+			lck_mtx_unlock(&wmic_lock);
+			return EIO;
+		}
+	} else if (wmic_cap_error != 0) {
 		lck_mtx_unlock(&wmic_lock);
 		return EIO;
 	}
@@ -678,13 +708,8 @@ wmic_cdev_open(__unused dev_t dev, __unused int flags, __unused int devtype, str
 		wmic_stop_pipeline(false);
 		wmic_cap_error = 0;
 	}
-	if (wmic_cap_error != 0 || (!wmic_graphs_started && !wmic_start_pipeline())) {
-		wsay("open refused: pid=%d (%s) err=%d\n", proc_selfpid(), who, wmic_cap_error);
-		lck_mtx_unlock(&wmic_lock);
-		return EIO;
-	}
 	wmic_open_clients++;
-	wsay("open: pid=%d (%s) clients=%u\n", proc_selfpid(), who, wmic_open_clients);
+	wsay("open: pid=%d (%s) clients=%u (async bring-up)\n", proc_selfpid(), who, wmic_open_clients);
 	lck_mtx_unlock(&wmic_lock);
 	thread_wakeup((event_t)&wmic_open_clients);
 	return 0;
@@ -906,10 +931,16 @@ wmic_run_stage4(void)
 	for (;;) {
 		if (wmic_capture_wanted()) {
 			lck_mtx_lock(&wmic_lock);
-			if (wmic_cap_error != 0 || (!wmic_graphs_started && !wmic_start_pipeline())) {
-				lck_mtx_unlock(&wmic_lock);
-				wmic_sleep_ms(50u);
-				continue;
+			if (wmic_cap_error != 0) {
+				wmic_cap_error = 0;
+			}
+			if (!wmic_graphs_started) {
+				__atomic_store_n(&wmic_stopping, false, __ATOMIC_RELEASE);
+				if (!wmic_start_pipeline()) {
+					lck_mtx_unlock(&wmic_lock);
+					wmic_sleep_ms(100u);
+					continue;
+				}
 			}
 			if (__atomic_load_n(&wmic_async_failed, __ATOMIC_ACQUIRE)) {
 				wmic_stop_pipeline(false);

@@ -286,6 +286,7 @@ qbg_battery_thread(__unused void *parameter, __unused wait_result_t result)
 	unsigned chgr_logged = 0;
 	uint32_t battmgr_mode = 0, battmgr_tempcap = 0, battmgr_chg = 1;
 	int32_t battmgr_curr_sign = -1;
+	int32_t last_battmgr_temp_c100 = 3800;
 	bool using_battmgr = false;
 
 	(void)PE_parse_boot_argn("waffle_battmgr", &battmgr_mode, sizeof(battmgr_mode));
@@ -322,6 +323,9 @@ qbg_battery_thread(__unused void *parameter, __unused wait_result_t result)
 			(void)annibale_waffle_battmgr_poll(false);
 			if (annibale_waffle_battmgr_build_state(chgr, battmgr_curr_sign, battmgr_tempcap,
 			    &bm_state, &raw_temp)) {
+				if (raw_temp > 0 && raw_temp < 10000) {
+					last_battmgr_temp_c100 = raw_temp;
+				}
 				if (battmgr_chg != 0u) {
 					(void)annibale_waffle_battmgr_charge_tick(chgr, bm_state.external != 0,
 					    raw_temp, bm_state.voltage_uv);
@@ -400,7 +404,8 @@ qbg_battery_thread(__unused void *parameter, __unused wait_result_t result)
 		state.percent_hundredths = shown;
 		state.voltage_uv = uv;
 		state.current_ua = -discharge_ua;
-		state.temperature_hundredths = 2500;
+		/* Never blind thermal throttling with 25 C if battmgr goes stale: retain last valid temp (>= 38 C). */
+		state.temperature_hundredths = last_battmgr_temp_c100 > 3800 ? last_battmgr_temp_c100 : 3800;
 		state.present = 1;
 		state.external = external;
 		state.status = !external ? 2 : charging ? 1 : shown >= 10000 ? 4 : 3;

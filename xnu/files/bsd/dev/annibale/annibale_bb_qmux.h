@@ -591,7 +591,8 @@ bbq_host(struct bbq_bridge *b, uint32_t channel, const uint8_t *f, uint32_t n, u
 	if (service == BBQ_SERVICE_WDS &&
 	    (r.message == BBQ_WDS_DELETE_ALL_PROFILES ||
 	     r.message == 0x5566u || r.message == 0x5568u || r.message == 0x556au)) {
-		r.len = bbq_service_message(BBQ_RESPONSE, bbq_rd16(s + 1), r.message, service, cid, BBQ_ERR_NOT_SUPPORTED, BBQ_NULL, 0, out, room);
+		uint16_t err = (r.message == 0x5566u || r.message == 0x5568u) ? 0u : BBQ_ERR_NOT_SUPPORTED;
+		r.len = bbq_service_message(BBQ_RESPONSE, bbq_rd16(s + 1), r.message, service, cid, err, BBQ_NULL, 0, out, room);
 		if (r.len) {
 			r.action = BBQ_REPLY;
 		} else {

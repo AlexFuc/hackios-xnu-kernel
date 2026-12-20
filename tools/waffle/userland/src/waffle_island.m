@@ -115,6 +115,10 @@ wi_insets(id self, SEL cmd)
 	return r;
 }
 
+#include <pthread.h>
+
+static pthread_mutex_t wi_lock = PTHREAD_MUTEX_INITIALIZER;
+
 static int
 wi_replace(Class cls, const char *name, const char *encoding, IMP imp, IMP *orig)
 {
@@ -125,7 +129,10 @@ wi_replace(Class cls, const char *name, const char *encoding, IMP imp, IMP *orig
 		wi_say("waffle_island: -%s: %s, left alone\n", name, have ? have : "missing");
 		return 0;
 	}
-	*orig = method_setImplementation(m, imp);
+	/* Store original IMP before publishing replacement so concurrent callers never observe NULL *orig. */
+	*orig = method_getImplementation(m);
+	__sync_synchronize();
+	(void)method_setImplementation(m, imp);
 	return 1;
 }
 
@@ -134,22 +141,27 @@ wi_hook(void)
 {
 	Class cls;
 
+	pthread_mutex_lock(&wi_lock);
 	if (wi_hooked || (cls = objc_getClass("SBUISystemApertureLayoutMetrics")) == Nil) {
+		pthread_mutex_unlock(&wi_lock);
 		return;
 	}
 	wi_hooked = 1;
 	/* the size and the gap are what the island's frame is made of; both or neither */
 	if (!wi_replace(cls, "sensorRegionSize", "{CGSize=dd}16@0:8", (IMP) wi_sensor, (IMP *) &wi_sensor0)) {
+		pthread_mutex_unlock(&wi_lock);
 		return;
 	}
 	if (!wi_replace(cls, "_minimumScreenEdgeInset", "d16@0:8", (IMP) wi_inset, (IMP *) &wi_inset0)) {
 		method_setImplementation(class_getInstanceMethod(cls, sel_registerName("sensorRegionSize")),
 		    (IMP) wi_sensor0);
+		pthread_mutex_unlock(&wi_lock);
 		return;
 	}
 	wi_replace(cls, "_inertSize", "{CGSize=dd}16@0:8", (IMP) wi_inert, (IMP *) &wi_inert0);
 	wi_replace(cls, "minimumScreenEdgeInsets", "{NSDirectionalEdgeInsets=dddd}16@0:8", (IMP) wi_insets,
 	    (IMP *) &wi_insets0);
+	pthread_mutex_unlock(&wi_lock);
 	wi_say("waffle_island: SpringBoard[%d]: island %.1f x %.1f points, %.1f from the top\n", getpid(), wi_w, wi_h,
 	    wi_top);
 }
@@ -165,7 +177,7 @@ wi_image_added(const struct mach_header *mh, intptr_t slide)
 __attribute__((constructor)) static void
 wi_install(void)
 {
-	char args[1024] = "";
+	char args[2048] = "";
 	size_t size = sizeof(args) - 1;
 	unsigned w, h, top;
 

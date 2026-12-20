@@ -137,8 +137,14 @@ def v5_tables(data):
         return [(lux[0], lux[1], [(c[0], c[1], struct.unpack_from('<%df' % floats, value[c[5]])) for c in children(lux)])
                 for lux in children(node)]
 
+    names_set = {n for n, _ in named}
     ccm = tree('cc14_ipe_v2', 9)
-    lsc = tree('lsc502_tfe_v2', 4 * GRID)
+    if (len(ccm) == 1 and len(ccm[0][2]) == 1 and
+            ccm[0][2][0][2] == (1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0) and
+            'cc13_ife_v2' in names_set):
+        ccm = tree('cc13_ife_v2', 9)
+    lsc_name = 'lsc502_tfe_v2' if 'lsc502_tfe_v2' in names_set else 'lsc50_ife_v2'
+    lsc = tree(lsc_name, 4 * GRID)
     for _, _, ranges in lsc:
         for _, _, grids in ranges:
             if any(not 0.9 <= grids[c * GRID + GRID // 2] <= 1.1 for c in range(4)):
@@ -190,7 +196,7 @@ def main():
     if len(sys.argv) not in (3, 5):
         sys.exit(__doc__)
     data = open(sys.argv[1], 'rb').read()
-    if data.startswith(b'QTI Chromatix Header') and b'Parameter Parser V5.2.1' in data[:0x60]:
+    if data.startswith(b'QTI Chromatix Header') and (b'Parameter Parser V5.2.1' in data[:0x60] or b'Parameter Parser V5.0.2' in data[:0x60]):
         ccm, lsc, refs = v5_tables(data)
     elif data.startswith(b'QTI Chromatix Header') and b'Parameter Parser V3.0.1' in data[:0x60]:
         syms = symbols(data)

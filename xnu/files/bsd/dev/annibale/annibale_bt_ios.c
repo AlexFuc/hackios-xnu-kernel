@@ -902,10 +902,16 @@ bt_pump_thread(void *arg __unused, wait_result_t w __unused)
 	extern void gic_v3_spi_unmask(uint32_t intid);
 	for (;;) {
 		bool woke = false;
+		uint32_t irq_seq = os_atomic_load(&bt_irq_event, acquire);
 
-		/* 等待中断唤醒或 20 ms 保底超时轮询 */
+		/* Re-enable GIC level IRQ before arming wait, then re-check bt_irq_event to prevent lost wakeups. */
+		gic_v3_spi_unmask(32u + 0x1cdu);
 		assert_wait_timeout((event_t)&bt_irq_event, THREAD_INTERRUPTIBLE, 20, NSEC_PER_MSEC);
-		thread_block(THREAD_CONTINUE_NULL);
+		if (os_atomic_load(&bt_irq_event, acquire) != irq_seq) {
+			clear_wait(current_thread(), THREAD_AWAKENED);
+		} else {
+			thread_block(THREAD_CONTINUE_NULL);
+		}
 
 		lck_mtx_lock(bt_ring_lock);
 		bt_ring_fill();
@@ -922,9 +928,6 @@ bt_pump_thread(void *arg __unused, wait_result_t w __unused)
 		if (woke) {
 			selwakeup(&bt_sel);
 		}
-
-		/* 处理完毕后重新使能 GIC 电平中断 */
-		gic_v3_spi_unmask(32u + 0x1cdu);
 	}
 }
 

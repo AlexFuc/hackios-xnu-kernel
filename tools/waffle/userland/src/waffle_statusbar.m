@@ -127,6 +127,10 @@ ws_uikit(id self, SEL cmd, UIView *container)
 	return regions;
 }
 
+#include <pthread.h>
+
+static pthread_mutex_t ws_lock = PTHREAD_MUTEX_INITIALIZER;
+
 static void
 ws_install(const char *name, IMP replacement, ws_setup_function *original)
 {
@@ -143,7 +147,10 @@ ws_install(const char *name, IMP replacement, ws_setup_function *original)
 		*original = (ws_setup_function) 1;     /* not again */
 		return;
 	}
-	*original = (ws_setup_function) method_setImplementation(m, replacement);
+	/* Store original IMP before publishing replacement to avoid NULL-IMP dereference or double-swizzle recursion. */
+	*original = (ws_setup_function) method_getImplementation(m);
+	__sync_synchronize();
+	(void) method_setImplementation(m, replacement);
 }
 
 static void
@@ -151,18 +158,20 @@ ws_added(const struct mach_header *header, intptr_t slide)
 {
 	(void) header;
 	(void) slide;
+	pthread_mutex_lock(&ws_lock);
 	if (ws_stui0 == NULL) {
 		ws_install("STUIStatusBarVisualProvider_DynamicSplit", (IMP) ws_stui, &ws_stui0);
 	}
 	if (ws_uikit0 == NULL) {
 		ws_install("_UIStatusBarVisualProvider_DynamicSplit", (IMP) ws_uikit, &ws_uikit0);
 	}
+	pthread_mutex_unlock(&ws_lock);
 }
 
 __attribute__((constructor)) static void
 waffle_statusbar_start(void)
 {
-	char args[1024] = "";
+	char args[2048] = "";
 	size_t len = sizeof(args) - 1;
 	unsigned top = 0, h = 0;
 

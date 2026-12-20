@@ -228,8 +228,7 @@ static uint64_t screen_touched;                 /* mach_absolute_time() of the l
 #define EXIT_HOLD_MS    1500
 
 extern void loader_return_by_gesture(void);
-extern void annibale_var_save_on_return(void);
-extern void annibale_wifi_stop(void);
+extern void loader_prepare_orderly_return(void);
 extern bool annibale_usb_host_attached(uint32_t *link);
 
 static thread_call_t exit_call;
@@ -246,8 +245,7 @@ exit_hold_elapsed(__unused thread_call_param_t p0, __unused thread_call_param_t 
 		return;
 	}
 	printf("\n--- %d fingers held on the screen for %d ms: back to the loader ---\n", EXIT_FINGERS, EXIT_HOLD_MS);
-	annibale_var_save_on_return();
-	annibale_wifi_stop();
+	loader_prepare_orderly_return();
 	loader_return_by_gesture();
 }
 

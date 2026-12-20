@@ -691,6 +691,12 @@ bb_qrtr_mux_receive(void *context, uint32_t node, uint32_t port, const void *dat
 		if (bb_out[BBQ_HDR] == BBQ_RESPONSE && bb_pending_answered(r.slot, bbq_rd16(bb_out + BBQ_HDR + 1))) {
 			continue;
 		}
+		if (r.service == 0x03u && bb_out[BBQ_HDR] == BBQ_INDICATION &&
+		    bb_nas_sub[r.slot].generation == bb_qmux.client[r.slot].generation &&
+		    bb_nas_sub[r.slot].subscription != 0) {
+			/* Shared NAS QRTR port is bound to Sub 0; do not mirror Sub 0 indications to Sub 1 CIDs. */
+			continue;
+		}
 		if (copies == 0) {
 			bb_trace("modem", r.channel + 1u, r.service, r.cid, bb_out + BBQ_HDR, r.len - BBQ_HDR);
 			if (r.service == 0x03u) {

@@ -216,6 +216,11 @@ dpu_scale_plan(uint32_t src_w, uint32_t src_h, uint32_t dst_w0, uint32_t dst_w1,
 	int64_t seam_pos = init_x0 + (int64_t) dst_w0 * (int64_t) step_h;
 	uint32_t split_x = (uint32_t) (seam_pos >> FLIP_QSEED3_PHASE_SHIFT);
 	int64_t init_x1 = seam_pos - ((int64_t) split_x << FLIP_QSEED3_PHASE_SHIFT);
+	/* Keep init_x1 within signed 21-bit Q0.21 [-0.5, +0.5) so bit 20 never overflows on upscale. */
+	if (init_x1 >= (int64_t) (FLIP_QSEED3_PHASE_UNIT / 2)) {
+		split_x++;
+		init_x1 -= (int64_t) FLIP_QSEED3_PHASE_UNIT;
+	}
 	/*
 	 * Left pipe source window: through the last source pixel touched by its last output,
 	 * plus the bilinear neighbour. On downscale this equals split_x (SM8750 test geometry);

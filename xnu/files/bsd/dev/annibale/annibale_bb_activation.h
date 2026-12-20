@@ -115,12 +115,18 @@ bba_chip_info(uint8_t *tlvs, uint32_t room, int extended, uint32_t chip, uint32_
 static inline uint32_t
 bba_uim_read_file(const uint8_t *sdu, uint32_t n)
 {
-	uint32_t len = 0;
-	const uint8_t *file;
+	uint32_t len = 0, slen = 0;
+	const uint8_t *file, *sess;
 
 	if (n < BBQ_SDU_HDR || BBQ_SDU_HDR + bbq_rd16(sdu + 5) > n || sdu[0] != BBQ_REQUEST ||
 	    bbq_rd16(sdu + 3) != BBA_UIM_READ_TRANSPARENT) {
 		return 0;
+	}
+	/* TLV 0x01 Session Information: only capture Slot 1 (0=Primary GW, 6=Card Slot 1)
+	 * so Dual-SIM Slot 2 reads (2=Secondary GW, 7=Card Slot 2) never overwrite Slot 1's BSP 0xb00c. */
+	sess = bbq_tlv(sdu + BBQ_SDU_HDR, bbq_rd16(sdu + 5), 0x01, &slen);
+	if (sess != BBQ_NULL && slen >= 1u && sess[0] != 0u && sess[0] != 6u) {
+		return 0u;
 	}
 	file = bbq_tlv(sdu + BBQ_SDU_HDR, bbq_rd16(sdu + 5), 0x02, &len);
 	return file != BBQ_NULL && len >= 3u ? bbq_rd16(file) : 0u;

@@ -883,12 +883,7 @@ serve_thread(__unused void *parameter, __unused wait_result_t result)
 {
 	uint64_t since = 0, limit;
 	uint32_t times = 0;
-	int major = cdevsw_add(-1, &torch_cdevsw);
 
-	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "annibale-torch") == NULL) {
-		say("torch: /dev/annibale-torch cannot be made\n");
-		goto done;
-	}
 	lck_mtx_lock(&torch_hv_lck);
 	if (!bring_up_locked()) {
 		lck_mtx_unlock(&torch_hv_lck);
@@ -896,6 +891,12 @@ serve_thread(__unused void *parameter, __unused wait_result_t result)
 	}
 	show_state("as found");
 	lck_mtx_unlock(&torch_hv_lck);
+
+	int major = cdevsw_add(-1, &torch_cdevsw);
+	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "annibale-torch") == NULL) {
+		say("torch: /dev/annibale-torch cannot be made\n");
+		goto done;
+	}
 	say("torch: the light is iOS's (/dev/annibale-torch): 1000 is %u mA, at most %u s at a time\n", milliamps, max_secs);
 	nanoseconds_to_absolutetime((uint64_t)max_secs * NSEC_PER_SEC, &limit);
 	for (;;) {

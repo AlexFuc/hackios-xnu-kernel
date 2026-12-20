@@ -244,7 +244,7 @@ ufs_strategy(buf_t bp)
 		return;
 	}
 
-	if (ufs_native_on && ufs_lun[part] != 0xff) {
+	if (ufs_native_on && ufs_lun[part] != 0xff && len == buf_count(bp)) {
 		int err = ufshc_strategy_async(bp, ufs_lun[part], ufs_lun_offset[part] + offset, !is_read);
 		if (err == 0) {
 			return; /* Completed asynchronously via GICv3 SPI 297 interrupt and completion thread */
@@ -330,18 +330,29 @@ ufs_ioctl(dev_t dev, u_long cmd, caddr_t data, __unused int fflag, __unused proc
 		return 0;
 	case DKIOCUNMAP: {
 		dk_unmap_t *unmap = (dk_unmap_t *)data;
-		uint32_t bsz = ufs_bsize[part] ? ufs_bsize[part] : 4096u;
+		uint64_t part_bytes = ufs_part_bytes(part);
+		uint32_t bsz = native ? native : 4096u;
 		if (ufs_darwin_var_part < 0 || part != (uint32_t)ufs_darwin_var_part) {
 			return EROFS;
 		}
 		if (unmap == NULL || unmap->extents == NULL || unmap->extentsCount == 0) {
 			return 0;
 		}
+		if (unmap->extentsCount > 256u) {
+			return EINVAL;
+		}
 		if (ufs_native_on && ufs_lun[part] != 0xff) {
+			user_addr_t uext = (user_addr_t)unmap->extents;
 			for (uint32_t i = 0; i < unmap->extentsCount; i++) {
-				uint64_t off = unmap->extents[i].offset;
-				uint64_t elen = unmap->extents[i].length;
-				if (off % bsz != 0 || elen % bsz != 0) {
+				dk_extent_t ext;
+				int cerr = copyin(uext + (user_addr_t)i * sizeof(ext), &ext, sizeof(ext));
+				if (cerr != 0) {
+					return cerr;
+				}
+				uint64_t off = ext.offset;
+				uint64_t elen = ext.length;
+				if (elen == 0 || off > part_bytes || elen > part_bytes - off ||
+				    off % bsz != 0 || elen % bsz != 0 || (elen / bsz) > UINT32_MAX) {
 					return EINVAL;
 				}
 				uint64_t lba = (ufs_lun_offset[part] + off) / bsz;

@@ -568,7 +568,7 @@ static int
 minisandbox_priv_grant(kauth_cred_t cred, int priv)
 {
 	static int seen[32];
-	static unsigned seen_count;
+	static uint32_t seen_count;
 	proc_t proc = current_proc();
 
 	if (priv == PRIV_WORK_INTERVAL ||
@@ -585,15 +585,22 @@ minisandbox_priv_grant(kauth_cred_t cred, int priv)
 			break;
 		}
 	}
-	for (unsigned i = 0; i < seen_count; i++) {
-		if (seen[i] == priv) {
+	uint32_t nseen = __atomic_load_n(&seen_count, __ATOMIC_ACQUIRE);
+	if (nseen > 32u) {
+		nseen = 32u;
+	}
+	for (uint32_t i = 0; i < nseen; i++) {
+		if (__atomic_load_n(&seen[i], __ATOMIC_RELAXED) == priv) {
 			return EPERM;
 		}
 	}
-	if (seen_count < sizeof(seen) / sizeof(seen[0])) {
-		seen[seen_count++] = priv;
-		printf("minisandbox: privilege %d refused to %s[%d] (first time)\n", priv, proc->p_comm,
-		    proc_getpid(proc));
+	if (nseen < 32u) {
+		uint32_t slot = __atomic_fetch_add(&seen_count, 1u, __ATOMIC_ACQ_REL);
+		if (slot < 32u) {
+			__atomic_store_n(&seen[slot], priv, __ATOMIC_RELEASE);
+			printf("minisandbox: privilege %d refused to %s[%d] (first time)\n", priv, proc->p_comm,
+			    proc_getpid(proc));
+		}
 	}
 	return EPERM;
 }
