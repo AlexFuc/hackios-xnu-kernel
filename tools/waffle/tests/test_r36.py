@@ -171,6 +171,68 @@ class WaffleTests(unittest.TestCase):
         self.assertIn(b'bb_sim_activation=1', parts[b'cmdline'])
 
     @unittest.skipUnless(shutil.which('gcc'), 'host gcc required')
+    def test_camera_bus(self):
+        source = (TOOLS.parents[1] /
+                  'xnu/files/bsd/dev/annibale/annibale_camera_waffle.inc').read_text()
+        functions = []
+        for name in ('wcam_rcg_write', 'wcam_cci_write'):
+            start = source.index(f'static bool\n{name}(')
+            functions.append(source[start:source.index('\n}', start) + 2])
+        harness = '''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+typedef uintptr_t vm_offset_t;
+#define NSEC_PER_USEC 1000
+#define WCAM_CCI_IRQ_CLEAR0 16
+#define WCAM_CCI_IRQ_GLOBAL_CLEAR 17
+#define WCAM_CCI_M_Q0_EXEC_CNT(master) (20 + (master))
+#define WCAM_CCI_M_Q0_LOAD_DATA(master) (22 + (master))
+#define WCAM_CCI_M_Q0_CTRL(master) (24 + (master))
+#define WCAM_CCI_QUEUE_START 26
+#define WCAM_CCI_IRQ_STATUS0 27
+#define WCAM_CCI_M_Q0_START(master) (1u << (2 * (master)))
+#define WCAM_CCI_M_Q0_REPORT(master) (1u << (master))
+#define WCAM_CCI_M_ERROR(master) (1u << (8 + (master)))
+static uint32_t regs[32], queue[4], queued;
+static void delay_for_interval(unsigned n, unsigned scale) { (void)n; (void)scale; }
+static uint32_t wcam_rd(vm_offset_t base, uint32_t reg) { (void)base; return regs[reg]; }
+static void wcam_wr(vm_offset_t base, uint32_t reg, uint32_t value) {
+    (void)base;
+    if (reg == WCAM_CCI_M_Q0_LOAD_DATA(1)) {
+        assert(queued < 4);
+        queue[queued++] = value;
+    }
+    regs[reg] = value;
+}
+static bool wcam_poll(vm_offset_t base, uint32_t reg, uint32_t mask, uint32_t expected, unsigned us) {
+    (void)base; (void)us;
+    assert((regs[reg] & 3) == 3);
+    regs[reg] &= ~1u;
+    return (regs[reg] & mask) == expected;
+}
+''' + '\n'.join(functions) + '''
+int main(void) {
+    assert(wcam_rcg_write(1, 4, 0x123, 0));
+    assert(regs[4] == 0 && regs[8] == 0x123);
+    assert(wcam_rcg_write(1, 4, 0x456, 2));
+    assert(regs[4] == 2 && regs[8] == 0x456);
+    regs[WCAM_CCI_IRQ_STATUS0] = WCAM_CCI_M_Q0_REPORT(1);
+    assert(wcam_cci_write(1, 1, 0x1a, 0x0136, 0x13, 1));
+    assert(queued == 3 && queue[1] == 0x13360139 && queue[2] == 0x108);
+    queued = 0;
+    assert(wcam_cci_write(1, 1, 0x1a, 0x0136, 0x1234, 2));
+    assert(queued == 4 && queue[1] == 0x12360149 && queue[2] == 0x34 && queue[3] == 0x108);
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / ('test.exe' if os.name == 'nt' else 'test')
+            subprocess.run(['gcc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-x', 'c', '-', '-o', str(exe)],
+                           input=harness, text=True, check=True)
+            subprocess.run([str(exe)], check=True)
+
+    @unittest.skipUnless(shutil.which('gcc'), 'host gcc required')
     def test_priming(self):
         source = (TOOLS.parents[1] / 'xnu/files/bsd/dev/annibale/annibale_audio_reach.c').read_text()
         start = source.index('static struct {', source.index('One period out of the ring'))

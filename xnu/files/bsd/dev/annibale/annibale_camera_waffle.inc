@@ -345,6 +345,7 @@ static bool wcam_smmu_ready, wcam_smmu_sync_failed;
 
 /* Clock / PHY / CSID runtime state */
 static bool wcam_clocks_owned, wcam_pll_changed, wcam_crm_active, wcam_crm_failed;
+static bool wcam_rcg_restore_failed;
 static bool wcam_phy_on, wcam_phy_supplies_on, wcam_aon_switched;
 static bool wcam_csid_clks_on, wcam_path_configured, wcam_submitted, wcam_reset_failed;
 static bool wcam_sensor_powered, wcam_sensor_streaming;
@@ -499,8 +500,16 @@ wcam_rcg_write(vm_offset_t base, uint32_t cmd, uint32_t cfg, uint32_t root_bits)
 		return false;
 	}
 	wcam_wr(base, cmd + 4u, cfg);
-	wcam_wr(base, cmd, (v & ~3u) | (root_bits & 2u) | 1u);
-	return wcam_poll(base, cmd, 1u, 0u, 5000u) && wcam_rd(base, cmd + 4u) == cfg;
+	/* Keep the root running until the hardware has latched the new source.
+	 * A saved disabled root can otherwise leave UPDATE set after stream-off. */
+	wcam_wr(base, cmd, (v & ~3u) | 3u);
+	if (!wcam_poll(base, cmd, 1u, 0u, 5000u) || wcam_rd(base, cmd + 4u) != cfg) {
+		return false;
+	}
+	if ((root_bits & 2u) == 0u) {
+		wcam_wr(base, cmd, wcam_rd(base, cmd) & ~3u);
+	}
+	return true;
 }
 
 /* ---- DMA buffer allocation (< 36-bit PA, 512-byte aligned, physically contiguous) ------------------- */
@@ -1029,7 +1038,7 @@ static bool
 wcam_clocks_up(void)
 {
 	if (wcam_clocks_owned) {
-		return !wcam_crm_failed;
+		return !wcam_crm_failed && !wcam_rcg_restore_failed;
 	}
 	/* 1. RPMh power domains + optional interconnect BCM votes */
 	if (!annibale_rpmh_arc_vote("mmcx.lvl", ANNIBALE_RPMPD_LEVEL_NOM) ||
@@ -1087,6 +1096,8 @@ wcam_clocks_up(void)
 		wcam_rcgs[i].saved_cmd = wcam_rd(camcc, wcam_rcgs[i].cmd);
 		if (wcam_rcgs[i].saved_cfg == UINT32_MAX || wcam_rcgs[i].saved_cmd == UINT32_MAX ||
 		    (wcam_rcgs[i].saved_cmd & 1u) != 0u) {
+			say("RCG +%#x unavailable before start (cmd=%#x cfg=%#x)\n",
+			    wcam_rcgs[i].cmd, wcam_rcgs[i].saved_cmd, wcam_rcgs[i].saved_cfg);
 			return false;
 		}
 	}
@@ -1194,7 +1205,7 @@ wcam_clocks_down(void)
 	if (!wcam_clocks_owned) {
 		return true;
 	}
-	if (wcam_crm_failed) {
+	if (wcam_crm_failed || wcam_rcg_restore_failed) {
 		return false;
 	}
 	if ((wcam_crm_changes & 2u) != 0u) {
@@ -1220,7 +1231,12 @@ wcam_clocks_down(void)
 	}
 	while (wcam_rcg_changes != 0u) {
 		struct wcam_rcg_cfg *r = &wcam_rcgs[wcam_rcg_changes - 1u];
-		(void)wcam_rcg_write(camcc, r->cmd, r->saved_cfg, r->saved_cmd);
+		if (!wcam_rcg_write(camcc, r->cmd, r->saved_cfg, r->saved_cmd)) {
+			wcam_rcg_restore_failed = true;
+			say("RCG +%#x restore failed (cmd=%#x cfg=%#x)\n", r->cmd,
+			    wcam_rd(camcc, r->cmd), wcam_rd(camcc, r->cmd + 4u));
+			return false;
+		}
 		wcam_rcg_changes--;
 	}
 	if (wcam_pll_changed) {
@@ -2308,7 +2324,8 @@ wcam_cci_write(vm_offset_t base, uint8_t master, uint8_t slave7, uint16_t reg, u
 
 	uint32_t set_param = 0x01u | ((uint32_t)(slave7 & 0x7fu) << 4) | (1u << 16);
 	uint32_t len = 2u + (uint32_t)bytes;
-	uint32_t wr0 = 0x00u | (len << 4) | (((uint32_t)(reg >> 8) & 0xffu) << 8) |
+	/* The low nibble is CCI I2C_WRITE, as for the address phase of a read. */
+	uint32_t wr0 = 0x09u | (len << 4) | (((uint32_t)(reg >> 8) & 0xffu) << 8) |
 	    (((uint32_t)reg & 0xffu) << 16);
 	uint32_t wr1 = 0u;
 	uint32_t exec_cnt;
