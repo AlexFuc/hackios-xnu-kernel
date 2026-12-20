@@ -22,11 +22,10 @@ INPUT26_TARGETS = (
 INPUT26_MEDIA_TARGET = "lib/libannibale-media.dylib"
 INPUT26_AUDIO_TARGET = "lib/AnnibaleAudio.driver/AnnibaleAudio"
 INPUT26_OPTIONAL_DYLIBS = (
-    ("lib/libannibale-audiomxd26.dylib", "/annibale/lib/libannibale-audiomxd26.dylib audiomxd"),
     ("lib/libannibale-compass26.dylib", "/annibale/lib/libannibale-compass26.dylib locationd Compass Maps Weather"),
+    ("lib/libannibale-oslog.dylib", "/annibale/lib/libannibale-oslog.dylib CommCenter"),
 )
 PRUNE_LAUNCH_DAEMONS = (
-    "/System/Library/LaunchDaemons/com.apple.airplayd.plist",
     "/System/Library/LaunchDaemons/com.apple.mobile.lockdown.plist",
 )
 
@@ -149,10 +148,10 @@ def install_input26(root, artifacts, scratch):
         staged_inj.write_text(inject_text, encoding='utf-8', newline='\n')
         inject_node.source = staged_inj
 
-    # Prune crashing airplayd (replaced by libannibale-audiomxd26.dylib) and K90-denied lockdownd.
+    # Prune K90-denied lockdownd (keep airplayd intact so VirtualAudio Speaker/Actuator routing stays healthy).
     xpc_dir = root.children.get('xpc')
     lp_node = xpc_dir.children.get('launchd.plist') if xpc_dir else None
-    if lp_node is not None and (artifacts / 'libannibale-audiomxd26.dylib').exists():
+    if lp_node is not None and PRUNE_LAUNCH_DAEMONS:
         pl = plistlib.loads(Path(lp_node.source).read_bytes())
         ld = pl.get('LaunchDaemons')
         if isinstance(ld, dict):

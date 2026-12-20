@@ -74,7 +74,7 @@
 #define WSWRM_MCP_CFG                   0x1048u
 #define WSWRM_MCP_STATUS                0x104cu
 #define WSWRM_MCP_SLV_STATUS            0x1090u
-#define WSWRM_DP_BLOCK_CTRL1(p)         (0x1020u + 0x100u * (p))
+#define WSWRM_DP_BLOCK_CTRL1(p)         (0x102cu + 0x100u * (p))
 #define WSWRM_DP_PORT_CTRL_BANK(p, b)   (0x1024u + 0x100u * (p) + 0x40u * (b))
 #define WSWRM_DP_HCTRL_BANK(p, b)       (0x1034u + 0x100u * (p) + 0x40u * (b))
 #define WSWRM_DP_LANE_CTRL_BANK(p, b)   (0x1038u + 0x100u * (p) + 0x40u * (b))
@@ -98,8 +98,8 @@
 #define WSWRS_SCP_CLK_SCALE_BANK(b)     (0x0062u + 0x10u * (b))
 #define WSWRS_SCP_HOST_CLK_DIV2_BANK(b) (0x00e0u + 0x10u * (b))
 #define WSWRS_DP_INT_STAT(p)            (0x0100u + 0x100u * (p))
-#define WSWRS_DP_BLOCK_CTRL1(p)         (0x0101u + 0x100u * (p))
 #define WSWRS_DP_PORT_CTRL(p)           (0x0102u + 0x100u * (p))
+#define WSWRS_DP_BLOCK_CTRL1(p)         (0x0103u + 0x100u * (p))
 #define WSWRS_DP_CH_EN_BANK(p, b)       (0x0120u + 0x100u * (p) + 0x10u * (b))
 #define WSWRS_DP_SI_1_BANK(p, b)        (0x0122u + 0x100u * (p) + 0x10u * (b))
 #define WSWRS_DP_SI_2_BANK(p, b)        (0x0123u + 0x100u * (p) + 0x10u * (b))
@@ -299,6 +299,8 @@ static uint32_t wmic_dec_override;      /* waffle_mic_dec=0..7 (0xffffffff=route
 static uint32_t wmic_gain = 12u;        /* waffle_mic_gain=0..20 dB */
 static uint32_t wmic_clk_khz = 9600u;   /* waffle_mic_clk=9600|4800 */
 static uint32_t wmic_si_override;       /* waffle_mic_si=0 (auto) or 1..255 */
+static uint32_t wmic_lane_override = 0xffffffffu; /* waffle_mic_lane=0..7 (0xffffffff=route default) */
+static uint32_t wmic_adcmode_override;  /* waffle_mic_adcmode=0 (route default) or 1..7 */
 static uint32_t wmic_lpaif = 1u;        /* waffle_mic_lpaif=1 (RXTX) */
 static uint32_t wmic_intf = 4u;         /* waffle_mic_intf=4 (TX_CDC_DMA_TX_3) */
 static uint32_t wmic_pmode;             /* waffle_mic_pmode=0|2 */
@@ -982,11 +984,12 @@ wmic_swr_port_program(uint8_t bank, bool send_div2, uint16_t si)
 	const struct wmic_route_cfg *rt = wmic_cur_route();
 	uint8_t p = rt->slave_dp;
 	uint8_t mp = rt->master_port;
+	uint8_t lane = (wmic_lane_override <= 7u) ? (uint8_t)wmic_lane_override : rt->lane_ctrl;
 
 	if (send_div2) {
 		(void)wmic_swr_write_raw(0x0fu, WSWRS_SCP_HOST_CLK_DIV2_BANK(bank), 0x01u, wmic_next_cmd_id());
 	}
-	/* Word length = 1 byte on slave & master data ports (matches WCD9395 TX SoundWire spec). */
+	/* Word length = 1 bit (0) on slave (0x0103) & master (0x102c) data ports (verified in swr_ctrl_dlkm.ko). */
 	(void)wmic_swr_write_raw(wmic_codec_dev, WSWRS_DP_BLOCK_CTRL1(p), 0x00u, wmic_next_cmd_id());
 	wmic_wr32(wmic_swrm_va, WSWRM_DP_BLOCK_CTRL1(mp), 0x00u);
 	/* Slave DPn (bank) */
@@ -995,7 +998,7 @@ wmic_swr_port_program(uint8_t bank, bool send_div2, uint16_t si)
 	(void)wmic_swr_write_raw(wmic_codec_dev, WSWRS_DP_SI_2_BANK(p, bank), (uint8_t)((si >> 8) & 0xffu), wmic_next_cmd_id());
 	(void)wmic_swr_write_raw(wmic_codec_dev, WSWRS_DP_OFF1_BANK(p, bank), rt->offset1, wmic_next_cmd_id());
 	(void)wmic_swr_write_raw(wmic_codec_dev, WSWRS_DP_OFF2_BANK(p, bank), 0u, wmic_next_cmd_id());
-	(void)wmic_swr_write_raw(wmic_codec_dev, WSWRS_DP_LANE_BANK(p, bank), rt->lane_ctrl, wmic_next_cmd_id());
+	(void)wmic_swr_write_raw(wmic_codec_dev, WSWRS_DP_LANE_BANK(p, bank), lane, wmic_next_cmd_id());
 
 	/* Master DP (mp = TX2 or TX3, bank) — identical SI formula in SM8650 swr_ctrl_dlkm.ko */
 	uint32_t port_ctrl = ((uint32_t)rt->master_ch_mask << 24) |
@@ -1003,7 +1006,7 @@ wmic_swr_port_program(uint8_t bank, bool send_div2, uint16_t si)
 	wmic_wr32(wmic_swrm_va, WSWRM_DP_PORT_CTRL_BANK(mp, bank), port_ctrl);
 	wmic_wr32(wmic_swrm_va, WSWRM_DP_SAMPLECTRL2_BANK(mp, bank), (uint32_t)((si >> 8) & 0xffu));
 	wmic_wr32(wmic_swrm_va, WSWRM_DP_HCTRL_BANK(mp, bank), 0xf0u);
-	wmic_wr32(wmic_swrm_va, WSWRM_DP_LANE_CTRL_BANK(mp, bank), rt->lane_ctrl);
+	wmic_wr32(wmic_swrm_va, WSWRM_DP_LANE_CTRL_BANK(mp, bank), lane);
 	return true;
 }
 
@@ -1068,15 +1071,18 @@ wmic_datapath_on(void)
 	(void)wmic_codec_bits(WCD9395_SWR_TX_CLK_RATE,
 	    slv_next ? 0x0fu : 0xf0u, (uint8_t)(slv_next ? wcd_rate : (wcd_rate << 4)));
 
-	uint8_t dp_en = 0, dp_si = 0, dp_ln = 0;
+	uint8_t dp_en = 0, dp_si = 0, dp_ln = 0, dp_blk = 0;
+	uint8_t lane = (wmic_lane_override <= 7u) ? (uint8_t)wmic_lane_override : rt->lane_ctrl;
 	(void)wmic_swr_read(wmic_codec_dev, WSWRS_DP_CH_EN_BANK(rt->slave_dp, next), &dp_en);
 	(void)wmic_swr_read(wmic_codec_dev, WSWRS_DP_SI_1_BANK(rt->slave_dp, next), &dp_si);
 	(void)wmic_swr_read(wmic_codec_dev, WSWRS_DP_LANE_BANK(rt->slave_dp, next), &dp_ln);
-	wsay("[step 3b OK] SWR datapath UP: bank=%u clk=%ukHz DP%u->TX%u ch=%#x si=%u lane=%u (rd=%#x/%u/%u)\n",
+	(void)wmic_swr_read(wmic_codec_dev, WSWRS_DP_BLOCK_CTRL1(rt->slave_dp), &dp_blk);
+	uint32_t m_blk = wmic_rd32(wmic_swrm_va, WSWRM_DP_BLOCK_CTRL1(rt->master_port));
+	wsay("[step 3b OK] SWR datapath UP: bank=%u clk=%ukHz DP%u->TX%u ch=%#x si=%u lane=%u (rd=%#x/%u/%u blk=%#x/%#x)\n",
 	    wmic_active_bank, use_9600 ? 9600u : 4800u,
 	    (unsigned)rt->slave_dp + 1u, (unsigned)rt->master_port,
-	    (unsigned)rt->slave_ch_mask, (unsigned)si, (unsigned)rt->lane_ctrl,
-	    dp_en, dp_si, dp_ln);
+	    (unsigned)rt->slave_ch_mask, (unsigned)si, (unsigned)lane,
+	    dp_en, dp_si, dp_ln, dp_blk, m_blk);
 	return true;
 }
 
@@ -1085,6 +1091,11 @@ wmic_adc_enable(void)
 {
 	const struct wmic_route_cfg *rt = wmic_cur_route();
 	uint8_t gain = (wmic_gain > 20u) ? 20u : (uint8_t)wmic_gain;
+	uint8_t wcd_rate = (wmic_clk_khz >= 9600u) ? 0u : 1u;
+	uint8_t mode_val = rt->mode_val;
+	if (wmic_adcmode_override > 0u && wmic_adcmode_override <= 7u) {
+		mode_val = (rt->mode_mask == 0xf0u) ? (uint8_t)(wmic_adcmode_override << 4) : (uint8_t)wmic_adcmode_override;
+	}
 
 	if (wmic_adc_on == 0u) {
 		wsay("[step 3c] WCD9395 MICBIAS & ADC left OFF (waffle_mic_adc=0 silence control)\n");
@@ -1101,21 +1112,23 @@ wmic_adc_enable(void)
 	    !wmic_codec_bits(rt->micbias_reg, 0xc0u, 0x40u)) {
 		return false;
 	}
-	/* ADC input MUX + analog gain + wcd939x_enable_req() */
+	wmic_sleep_ms(1u);
+	/* ADC input MUX + analog gain + TX clock rate + wcd939x_enable_req() */
 	if (!wmic_codec_bits(rt->mux_reg, rt->mux_mask, rt->mux_val) ||
 	    !wmic_codec_bits(rt->gain_reg, 0x1fu, gain) ||
 	    !wmic_codec_bits(WCD9395_CDC_ANA_CLK_CTL, 0x08u, 0x08u) ||
 	    !wmic_codec_bits(WCD9395_CDC_ANA_CLK_CTL, 0x10u, 0x10u) ||
+	    !wmic_codec_bits(WCD9395_SWR_TX_CLK_RATE, 0xffu, (uint8_t)(wcd_rate | (wcd_rate << 4))) ||
 	    !wmic_codec_bits(WCD9395_CDC_REQ_CTL, 0x02u, 0x02u) ||
 	    !wmic_codec_bits(WCD9395_CDC_REQ_CTL, 0x01u, 0x00u) ||
 	    !wmic_codec_bits(rt->hpf_reg, rt->hpf_bit, rt->hpf_bit) ||
-	    !wmic_codec_bits(rt->mode_reg, rt->mode_mask, rt->mode_val) ||
+	    !wmic_codec_bits(rt->mode_reg, rt->mode_mask, mode_val) ||
 	    !wmic_codec_bits(WCD9395_CDC_DIG_CLK_CTL, rt->dig_clk_bit, rt->dig_clk_bit) ||
 	    !wmic_codec_bits(rt->hpf_reg, rt->hpf_bit, 0x00u)) {
 		return false;
 	}
 	wsay("[step 3c OK] WCD9395 %s enabled (MICBIAS=%#04x gain=%udB mode=%#02x)\n",
-	    rt->name, rt->micbias_reg, (unsigned)gain, rt->mode_val);
+	    rt->name, rt->micbias_reg, (unsigned)gain, mode_val);
 	return true;
 }
 

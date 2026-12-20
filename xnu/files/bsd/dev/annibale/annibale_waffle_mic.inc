@@ -262,8 +262,8 @@ wmic_hw_up_all(void)
 	    !wmic_enum_wcd9395() ||
 	    !wmic_probe_chip_id() ||
 	    !wmic_wcd9395_init() ||
-	    !wmic_datapath_on() ||
 	    !wmic_adc_enable() ||
+	    !wmic_datapath_on() ||
 	    !wmic_tx_dec_on()) {
 		return false;
 	}
@@ -1065,6 +1065,8 @@ waffle_mic_init(void)
 	(void)PE_parse_boot_argn("waffle_mic_gain",   &wmic_gain,         sizeof(wmic_gain));
 	(void)PE_parse_boot_argn("waffle_mic_clk",    &wmic_clk_khz,      sizeof(wmic_clk_khz));
 	(void)PE_parse_boot_argn("waffle_mic_si",     &wmic_si_override,  sizeof(wmic_si_override));
+	(void)PE_parse_boot_argn("waffle_mic_lane",   &wmic_lane_override, sizeof(wmic_lane_override));
+	(void)PE_parse_boot_argn("waffle_mic_adcmode",&wmic_adcmode_override, sizeof(wmic_adcmode_override));
 	(void)PE_parse_boot_argn("waffle_mic_lpaif",  &wmic_lpaif,        sizeof(wmic_lpaif));
 	(void)PE_parse_boot_argn("waffle_mic_intf",   &wmic_intf,         sizeof(wmic_intf));
 	(void)PE_parse_boot_argn("waffle_mic_pmode",  &wmic_pmode,        sizeof(wmic_pmode));

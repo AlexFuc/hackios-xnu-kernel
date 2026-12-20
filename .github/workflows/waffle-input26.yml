@@ -173,6 +173,19 @@ jobs:
           codesign --verify --strict out/libannibale-compass26.dylib
           shasum -a 256 out/libannibale-compass26.dylib | tee out/libannibale-compass26.dylib.sha256
 
+          # CommCenter os_log probe (from K90 userland oslogwatch.c) to inspect exact data/SIM gate
+          if [ -f userland/userland/src/inject/oslogwatch.c ]; then
+            xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 \
+              -dynamiclib -install_name /annibale/lib/libannibale-oslog.dylib \
+              -Os -fblocks -Wall -Wextra -Werror \
+              -DOSLOG_LINES=600 \
+              '-DOSLOG_MATCH="Activation|DataSettings|AttachAPN|Profile|DataService|Data-only|userDataPreferred|Personality|SimPresent|CellularData|Bootstrap|Internet|SIM|Slot|UIM|pdp_ip|WDS"' \
+              userland/userland/src/inject/oslogwatch.c -o out/libannibale-oslog.dylib
+            codesign --force --sign - out/libannibale-oslog.dylib
+            codesign --verify --strict out/libannibale-oslog.dylib
+            shasum -a 256 out/libannibale-oslog.dylib | tee out/libannibale-oslog.dylib.sha256
+          fi
+
       - uses: actions/upload-artifact@v4
         with:
           name: waffle-input26-${{ github.sha }}

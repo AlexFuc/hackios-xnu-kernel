@@ -704,6 +704,7 @@ waffle_compass26_init(void)
 			CFPreferencesSynchronize(CFSTR("com.apple.locationd"), CFSTR("mobile"), kCFPreferencesAnyHost);
 			wc_log("waffle_compass26: locationd initialized LocationServicesEnabledIn8.0=true\n");
 		} else {
+			wc_log("waffle_compass26: locationd active (LocationServicesEnabledIn8.0 present)\n");
 			CFRelease(cur);
 		}
 		return;
