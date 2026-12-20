@@ -176,7 +176,7 @@ static bool
 arc_sequence_begin(struct arc_sequence *sequence)
 {
 	/* SM8650 (waffle) Apps DRV2 RSC is at 0x17a20000; SM8750 (K90) is at 0x16520000. */
-	arc_rsc.physical = annibale_platform_is_waffle() ? 0x17a20000ULL : 0x16520000ULL;
+	arc_rsc.phys = annibale_platform_is_waffle() ? 0x17a20000u : 0x16520000u;
 	for (unsigned i = 0; i < 2u; i++) {
 		sequence->addresses[i] = annibale_cmd_db_lookup(arc_resources[i], NULL, NULL);
 	}
