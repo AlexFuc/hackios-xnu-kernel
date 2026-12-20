@@ -36,6 +36,7 @@
 #define MINISANDBOX_EXTENSION_MODIFIERS 0x76ULL
 #define MINISANDBOX_EXTENSION_TOKEN_LENGTH 49
 #define MINISANDBOX_EXTENSION_TYPE_FILE 0
+#define MINISANDBOX_EXTENSION_TYPE_MACH 1
 #define MINISANDBOX_EXTENSION_TYPE_GENERIC 3
 #define MINISANDBOX_EXTENSION_CLASS_MAX 128
 /* 16 hex digits of identifier, 32 of keyed hash, ";class", for a file ";path", and the NUL */
@@ -378,7 +379,8 @@ minisandbox_extension_issue(proc_t issuer, user_addr_t arg)
 	uint64_t modifiers = args.flags & ~MINISANDBOX_EXTENSION_TARGET_AUDIT;
 	if ((modifiers & ~MINISANDBOX_EXTENSION_MODIFIERS) != 0 ||
 	    (target_bits == 0 ? args.pid != 0 || args.pidversion != 0 :
-	    target_bits != MINISANDBOX_EXTENSION_TARGET_AUDIT || args.type != MINISANDBOX_EXTENSION_TYPE_FILE)) {
+	    target_bits != MINISANDBOX_EXTENSION_TARGET_AUDIT ||
+	    (args.type != MINISANDBOX_EXTENSION_TYPE_FILE && args.type != MINISANDBOX_EXTENSION_TYPE_MACH))) {
 		return minisandbox_extension_unsupported(issuer, &args);
 	}
 	int lookup_flags = (modifiers & MINISANDBOX_EXTENSION_NOFOLLOW) != 0 ? VNODE_LOOKUP_NOFOLLOW : 0;
@@ -399,7 +401,7 @@ minisandbox_extension_issue(proc_t issuer, user_addr_t arg)
 	if (error) {
 		return error;
 	}
-	if (length < 2 || path[0] != '/') {
+	if (length < 2 || (args.type == MINISANDBOX_EXTENSION_TYPE_FILE && path[0] != '/')) {
 		return EINVAL;
 	}
 	target = proc_find((pid_t)args.pid);
@@ -410,27 +412,29 @@ minisandbox_extension_issue(proc_t issuer, user_addr_t arg)
 		error = ESRCH;
 		goto out_target;
 	}
-	context = vfs_context_create_with_proc(issuer);
-	if (context == NULL) {
-		error = ENOMEM;
-		goto out_target;
-	}
-	error = vnode_lookup(path, lookup_flags, &vnode, context);
-	if (error == 0) {
-		error = minisandbox_extension_class_rights(issuer, class_name, vnode, &rights);
-	}
-	if (error == 0) {
-		error = vnode_authorize(vnode, NULLVP, rights, context);
-	}
-	if (error == 0) {
-		error = vnode_ref(vnode);
-	}
-	if (vnode != NULLVP) {
-		vnode_put(vnode);
-	}
-	vfs_context_rele(context);
-	if (error) {
-		goto out_target;
+	if (args.type == MINISANDBOX_EXTENSION_TYPE_FILE) {
+		context = vfs_context_create_with_proc(issuer);
+		if (context == NULL) {
+			error = ENOMEM;
+			goto out_target;
+		}
+		error = vnode_lookup(path, lookup_flags, &vnode, context);
+		if (error == 0) {
+			error = minisandbox_extension_class_rights(issuer, class_name, vnode, &rights);
+		}
+		if (error == 0) {
+			error = vnode_authorize(vnode, NULLVP, rights, context);
+		}
+		if (error == 0) {
+			error = vnode_ref(vnode);
+		}
+		if (vnode != NULLVP) {
+			vnode_put(vnode);
+		}
+		vfs_context_rele(context);
+		if (error) {
+			goto out_target;
+		}
 	}
 	extension = kalloc_type(struct minisandbox_extension, Z_WAITOK | Z_ZERO);
 	if (extension == NULL) {

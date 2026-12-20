@@ -31,8 +31,8 @@ COMMON_ARGS = (
     "cpus=8 bootcpu=7 cpufreq=1 boot_defaults=0 fb_dcs=4 root_apfs=ufs_darwin "
     "launchd_unsecure_cache=1 ufs=2 ufs_native=1 dl_max=1 buttons=1 touchscreen=1 "
     "trikey=3 qbg=2 grip=1 fb_flip=2 fb_hz=120 fb_ca_hz=120 fb_vrr=2 adreno8=23 "
-    "adreno8_keep=1 adreno8_secure_preflight=4 fbwidth=1206 fbheight=2622 fbpitch=460 "
-    "fb_threads=2 fb_idle_probe=3 metal=1 gpu_cached=1 gpu_coherent=1 adreno8_speed=12 "
+    "adreno8_keep=1 adreno8_secure_preflight=4 fbwidth=1200 fbheight=2640 fbpitch=460 "
+    "fb_threads=4 fb_idle_probe=3 metal=1 gpu_cached=1 gpu_coherent=1 adreno8_speed=12 "
     "adreno8_uv=1 island_w=840 island_h=260 island_top=91 waffle_audio=1 waffle_sensors=1 "
     "surf_rowalign=512 waffle_battmgr=1"
 )

@@ -365,11 +365,12 @@ register_accel_service(IOHIDEventSystemClientRef client)
 	CFNumberRef p_sensor = accel_cfnum(HID_PAGE_SENSOR);
 	CFNumberRef u_orient = accel_cfnum(HID_USAGE_SENSOR_ORIENTATION);
 	CFNumberRef zero = accel_cfnum(0);
+	CFNumberRef one = accel_cfnum(1);
 	CFNumberRef interval = accel_cfnum(25000);
 	CFArrayRef pairs = NULL;
 	IOHIDServiceClientRef service = NULL;
 
-	if (!srv || !props || !pair0 || !pair1 || !p_apple || !u_accel || !p_sensor || !u_orient || !zero || !interval) {
+	if (!srv || !props || !pair0 || !pair1 || !p_apple || !u_accel || !p_sensor || !u_orient || !zero || !one || !interval) {
 		goto fail;
 	}
 	CFDictionarySetValue(pair0, CFSTR("DeviceUsagePage"), p_apple);
@@ -393,7 +394,10 @@ register_accel_service(IOHIDEventSystemClientRef client)
 	CFDictionarySetValue(props, CFSTR("Product"), CFSTR("Annibale accelerometer"));
 	CFDictionarySetValue(props, CFSTR("VendorID"), zero);
 	CFDictionarySetValue(props, CFSTR("ProductID"), zero);
+	CFDictionarySetValue(props, CFSTR("LocationID"), zero);
 	CFDictionarySetValue(props, CFSTR("ReportInterval"), interval);
+	CFDictionarySetValue(props, CFSTR("BatchInterval"), zero);
+	CFDictionarySetValue(props, CFSTR("SensorPropertyReportingState"), one);
 	srv->name = "accel";
 	srv->properties = props;
 
@@ -410,6 +414,7 @@ register_accel_service(IOHIDEventSystemClientRef client)
 	CFRelease(p_sensor);
 	CFRelease(u_orient);
 	CFRelease(zero);
+	CFRelease(one);
 	CFRelease(interval);
 	return service;
 
@@ -422,6 +427,7 @@ fail:
 	if (p_sensor) CFRelease(p_sensor);
 	if (u_orient) CFRelease(u_orient);
 	if (zero) CFRelease(zero);
+	if (one) CFRelease(one);
 	if (interval) CFRelease(interval);
 	if (props) CFRelease(props);
 	free(srv);
@@ -440,11 +446,12 @@ register_simple_sensor_service(IOHIDEventSystemClientRef client, const char *nam
 	CFNumberRef p_page = accel_cfnum(usage_page);
 	CFNumberRef u_id = accel_cfnum(usage);
 	CFNumberRef zero = accel_cfnum(0);
+	CFNumberRef one = accel_cfnum(1);
 	CFNumberRef interval = accel_cfnum(report_interval_us);
 	CFArrayRef pairs = NULL;
 	IOHIDServiceClientRef service = NULL;
 
-	if (!srv || !props || !pair0 || !p_page || !u_id || !zero || !interval) {
+	if (!srv || !props || !pair0 || !p_page || !u_id || !zero || !one || !interval) {
 		goto fail;
 	}
 	CFDictionarySetValue(pair0, CFSTR("DeviceUsagePage"), p_page);
@@ -466,7 +473,10 @@ register_simple_sensor_service(IOHIDEventSystemClientRef client, const char *nam
 	CFDictionarySetValue(props, CFSTR("Product"), product);
 	CFDictionarySetValue(props, CFSTR("VendorID"), zero);
 	CFDictionarySetValue(props, CFSTR("ProductID"), zero);
+	CFDictionarySetValue(props, CFSTR("LocationID"), zero);
 	CFDictionarySetValue(props, CFSTR("ReportInterval"), interval);
+	CFDictionarySetValue(props, CFSTR("BatchInterval"), zero);
+	CFDictionarySetValue(props, CFSTR("SensorPropertyReportingState"), one);
 	srv->name = name;
 	srv->properties = props;
 
@@ -480,6 +490,7 @@ register_simple_sensor_service(IOHIDEventSystemClientRef client, const char *nam
 	CFRelease(p_page);
 	CFRelease(u_id);
 	CFRelease(zero);
+	CFRelease(one);
 	CFRelease(interval);
 	return service;
 
@@ -489,6 +500,7 @@ fail:
 	if (p_page) CFRelease(p_page);
 	if (u_id) CFRelease(u_id);
 	if (zero) CFRelease(zero);
+	if (one) CFRelease(one);
 	if (interval) CFRelease(interval);
 	if (props) CFRelease(props);
 	free(srv);

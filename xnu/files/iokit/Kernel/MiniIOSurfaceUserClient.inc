@@ -428,6 +428,7 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 	 * (2026-10-30 rounds).
 	 */
 	case kSurfaceMethodQueryTransactionList:
+	case 32: /* iOS 26 surface accounting/metadata query: no-op success with zeroed outputs */
 		/* accounting and diagnostics: nothing depends on them here */
 		if (args->scalarOutputCount != 0) {
 			bzero(args->scalarOutput, args->scalarOutputCount * sizeof(args->scalarOutput[0]));

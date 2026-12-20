@@ -339,6 +339,8 @@ get(struct apple80211req *request)
 	case 70: case 87: case 96: case 423: case 552:
 		/* WOW_ENABLED, BTCOEX_MODE, primary VIRTUAL_IF_ROLE (0), COUNTRY_BAND_SUPPORT, DEVICE_TYPE_IN_DHCP_ALLOW */
 		return answer_value(request, 0u);
+	case 97:                                /* VIRTUAL_IF_PARENT: primary interface name */
+		return give(request, interface_name, sizeof(interface_name));
 	case 115: {                             /* POWER_DEBUG_INFO (2152 B in 23G90) */
 		uint8_t *pinfo = kalloc_data(2152, Z_WAITOK | Z_ZERO);
 		if (pinfo == NULL) {
@@ -450,8 +452,8 @@ get(struct apple80211req *request)
 		}
 		break;
 	}
-	case 8:                                 /* RATE (Mbit/s) */
-		error = state->phase != ANNIBALE_STA_JOINED || !state->tx_mbps ? ENXIO : answer_value(request, state->tx_mbps);
+	case 8:                                 /* RATE (Mbit/s): fall back to MCS7 baseline before first TX rate sample */
+		error = state->phase != ANNIBALE_STA_JOINED ? ENXIO : answer_value(request, state->tx_mbps ? state->tx_mbps : 72u);
 		break;
 	case 57:                                /* MCS */
 		error = state->phase != ANNIBALE_STA_JOINED ? ENXIO : answer_value(request, 7u);
@@ -819,7 +821,7 @@ set(const struct apple80211req *request, char *said, size_t said_size)
 		}
 		return 0;
 	}
-	case 25: case 51: case 87: case 365: case 383: case 389: case 450: case 470: case 471: case 473: case 479:
+	case 25: case 51: case 87: case 365: case 383: case 389: case 422: case 450: case 470: case 471: case 473: case 479:
 	case 480: case 481: case 482: case 483: case 485: case 489: case 510: case 511: case 512: case 531: case 539:
 	case 540: case 542: case 543: case 544: case 545: case 547: case 548: case 566: case 571: case 572: case 582:
 		return 0;

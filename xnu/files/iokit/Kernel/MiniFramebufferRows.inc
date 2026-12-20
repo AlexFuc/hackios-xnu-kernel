@@ -561,27 +561,55 @@ IOMobileFramebuffer::dirtyBand(RowJob * job)
 		fWholeFrames = first >= 0 && (int64_t) changed * 10 >= (int64_t) job->sh * 9 ? fWholeFrames + 1 : 0;
 		fUnhashed = 0;
 	}
-	if (first < 0) {
-		return false;
+	/*
+	 * A double-buffered panel draws into the buffer that was last written two frames ago (or
+	 * earlier): the rows this frame must draw are every row whose source changed since that
+	 * buffer's fBufferSeq, i.e. the union of the dirty rows of all frames since then, not just
+	 * the rows that differ from the immediately preceding frame. Otherwise a change at frame
+	 * N-1 stays in buffer A and alternates with the stale buffer B, which is the alert flicker.
+	 */
+	{
+		int32_t unionFirst = -1, unionLast = -1;
+		uint32_t unionRows = 0;
+
+		for (int32_t r = 0; r < job->sh; r++) {
+			if (fRowChanged[r] > job->bufferSeq) {
+				unionFirst = unionFirst < 0 ? r : unionFirst;
+				unionLast = r;
+				unionRows++;
+			}
+		}
+		bool allDirty = !known || fAllChangedSeq > job->bufferSeq;
+
+		if (unionFirst < 0) {
+			if (!allDirty) {
+				return false;
+			}
+			unionFirst = 0;
+			unionLast = job->sh - 1;
+			unionRows = (uint32_t) job->sh;
+		}
+		if (first >= 0) {
+			fStatRowsFrom = fStatRowsFrom < 0 || first < fStatRowsFrom ? first : fStatRowsFrom;
+			fStatRowsTo = last > fStatRowsTo ? last : fStatRowsTo;
+			fStatChangedRows += (uint64_t) changed;
+		}
+		/* the panel rows that sample source rows unionFirst .. unionLast, with a row to spare for the filter */
+		job->by0 = job->py0 + (int32_t) ((int64_t) (unionFirst - 1) * span / job->sh) - 1;
+		job->by1 = job->py0 + (int32_t) ((int64_t) (unionLast + 2) * span / job->sh) + 2;
+		job->by0 = job->by0 < job->py0 ? job->py0 : job->by0;
+		job->by1 = job->by1 > job->py1 ? job->py1 : job->by1;
+		job->allDirty = allDirty;
+		if (job->allDirty) {
+			job->by0 = job->py0;
+			job->by1 = job->py1;
+			job->drawWork = (uint32_t) (job->py1 - job->py0);
+		} else {
+			job->drawWork = unionRows;
+		}
+		fLastChangedRows = (uint32_t) changed;
+		return true;
 	}
-	fStatRowsFrom = fStatRowsFrom < 0 || first < fStatRowsFrom ? first : fStatRowsFrom;
-	fStatRowsTo = last > fStatRowsTo ? last : fStatRowsTo;
-	fStatChangedRows += (uint64_t) changed;
-	/* the panel rows that sample source rows first .. last, with a row to spare for the filter */
-	job->by0 = job->py0 + (int32_t) ((int64_t) (first - 1) * span / job->sh) - 1;
-	job->by1 = job->py0 + (int32_t) ((int64_t) (last + 2) * span / job->sh) + 2;
-	job->by0 = job->by0 < job->py0 ? job->py0 : job->by0;
-	job->by1 = job->by1 > job->py1 ? job->py1 : job->by1;
-	job->allDirty = !known || fAllChangedSeq > job->bufferSeq;
-	if (job->allDirty) {
-		job->by0 = job->py0;
-		job->by1 = job->py1;
-		job->drawWork = (uint32_t) (job->py1 - job->py0);
-	} else {
-		job->drawWork = (uint32_t) changed + (flip.ready ? fLastChangedRows : 0u);
-	}
-	fLastChangedRows = (uint32_t) changed;
-	return true;
 }
 
 void
@@ -692,7 +720,8 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	int32_t dx = dst[0], dy = dst[1], dw = dst[2], dh = dst[3];
 	int32_t px0, py0, px1, py1, cx0, cx1;
 	unsigned targetBuf = flip.ready ? (unsigned) (flip.shown ^ 1) : 0;
-	bool filter = gFilter == 1 || (gFilter == 2 && (fSettling || fFilterFrame));
+	/* fb_filter=2's nearest frames + delayed settle redraw are retired: always filter. */
+	bool filter = gFilter != 0;
 	RowJob job = {};
 
 	if (sw <= 0 || sh <= 0) {
@@ -829,7 +858,7 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 			fColumnValid = true;
 		}
 	}
-	fDrewNearest = fDrewNearest || (gFilter == 2 && !fSettling && !fFilterFrame);
+	fDrewNearest = false;
 	flip_band(&job.by0, &job.by1, job.py0, job.py1);
 	fLastBy0 = job.by0;
 	fLastBy1 = job.by1;

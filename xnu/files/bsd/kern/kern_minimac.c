@@ -571,7 +571,8 @@ minisandbox_priv_grant(kauth_cred_t cred, int priv)
 	static unsigned seen_count;
 	proc_t proc = current_proc();
 
-	if (priv == PRIV_WORK_INTERVAL) {
+	if (priv == PRIV_WORK_INTERVAL ||
+	    (priv == 1002 && strcmp(proc->p_comm, "cdpd") == 0)) {
 		return 0;
 	}
 	/* (the entitlements are the current process's: only for a question about its own credential) */

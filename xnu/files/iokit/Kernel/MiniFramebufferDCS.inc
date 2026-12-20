@@ -45,6 +45,7 @@
 #define DCS_DEFAULT             4u              /* fb_dcs without the boot-arg */
 
 static TUNABLE(uint32_t, gDcs, "fb_dcs", DCS_DEFAULT);
+static TUNABLE(uint32_t, gDcsPwm, "fb_pwm", 1u); /* waffle: BOE X1 3-pulse (<1100) / 1-pulse (>=1100) PWM switch */
 
 /* MiniAppleARMBacklight.cpp's: bl_trace=1 traces every request there and every write the panel gets here. */
 extern "C" {
@@ -146,6 +147,8 @@ static struct {
 	uint32_t        writes, checks;
 	unsigned        adfr;           /* fb_vrr=2: the panel's minimum rate, an index into dcsAdfrHz (0: 120, as at boot) */
 	uint32_t        adfrSends;
+	bool            onepulse;       /* waffle: true in One-Pulse DC-like mode (>=1100, reg 0x60=0x06, ADFR reg 0x89) */
+	uint32_t        pwmSends;
 } dcs;
 
 struct dcs_regs {
@@ -435,7 +438,7 @@ dcs_adfr(unsigned index)
 		why = dcs_short(0x98, index == 0 ? 0x00 : index == 1 ? 0x01 : 0x03);
 	}
 	if (why == NULL) {
-		why = dcs_short(0x85, dcsAdfrSkip[index]);
+		why = dcs_short(dcs.onepulse ? 0x89 : 0x85, dcsAdfrSkip[index]);
 	}
 	if (why == NULL) {
 		why = dcs_short(0xeb, 0x15);
@@ -462,6 +465,56 @@ dcs_adfr(unsigned index)
 	}
 	dcs.adfr = index;
 	return true;
+}
+
+/*
+ * waffle (BOE X1 AA545_P_3_A0005, timing@wqhd_sdc_120 in live-dts.txt:15772,15774):
+ * Switch between 3-pulse high-frequency PWM (< 1100 DBV: page 0 reg 0x60=0x02, page 0x2d reg 0x85)
+ * and One-Pulse DC-like mode (>= 1100 DBV: page 0 reg 0x60=0x06, page 0x2d reg 0x89). Called with dcs.lock held.
+ */
+static void
+dcs_waffle_pwm_update(uint32_t value)
+{
+	struct dcs_regs b, a;
+	const char * why;
+	bool want_onepulse;
+
+	if (!annibale_platform_is_waffle() || gDcsPwm == 0 || dcs.state != DCS_READY || value == 0) {
+		return;
+	}
+	want_onepulse = value >= DCS_WAFFLE_PWM_SWITCH;
+	if (want_onepulse == dcs.onepulse) {
+		return;
+	}
+	dcs_snap(&b);
+	why = dcs_page(0x00);
+	if (why == NULL) {
+		why = dcs_short(0x60, want_onepulse ? 0x06 : 0x02);
+	}
+	if (why == NULL) {
+		why = dcs_page(0x2d);
+	}
+	if (why == NULL) {
+		why = dcs_short(want_onepulse ? 0x89 : 0x85, dcsAdfrSkip[dcs.adfr]);
+	}
+	if (why == NULL) {
+		why = dcs_page(0x00);
+	}
+	dcs_snap(&a);
+	if (why == NULL) {
+		why = dcs_problem(&b, &a);
+	}
+	dcs.pwmSends++;
+	if (why != NULL || dcs.pwmSends <= DCS_ADFR_LOGGED) {
+		IOLog("MiniIOMobileFramebuffer: pwm: %s at dbv %u: %s; status %08x fifo %08x int %08x ack %08x\n",
+		    want_onepulse ? "one-pulse (0x60=06, 0x89)" : "three-pulse (0x60=02, 0x85)", value,
+		    why != NULL ? why : "done", a.status, a.fifo, a.ints, a.ack);
+	}
+	if (why != NULL) {
+		dcs_fail(why);
+		return;
+	}
+	dcs.onepulse = want_onepulse;
 }
 
 /* With dcs.lock held, frames on demand (flip.vrr): the minimum rate for the brightness last sent. */
@@ -580,7 +633,9 @@ dcs_test(void)
 		if (!annibale_backlight_load(&saved_v, NULL) || saved_v < 5 || saved_v > DCS_PANEL_MAX) {
 			saved_v = DCS_PANEL_MAX;
 		}
-		dcs_write(dcs_panel_value(saved_v), true);
+		if (dcs_write(dcs_panel_value(saved_v), true)) {
+			dcs_waffle_pwm_update(dcs.sent);
+		}
 	}
 	IOLog("MiniIOMobileFramebuffer: dcs: %s\n", gDcs >= 4 ? "brightness goes to the panel" : "tests done, nothing more sent");
 }
@@ -609,6 +664,7 @@ dcs_run(thread_call_param_t, thread_call_param_t)
 				thread_call_enter_delayed(dcs.check, settle);
 			}
 			if (written) {
+				dcs_waffle_pwm_update(dcs.sent);
 				dcs_adfr_update(false);
 			}
 		}

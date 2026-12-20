@@ -1,5 +1,6 @@
 /*
- * DPU 12.0 hardware scaling for single-layer full-screen swaps (boot-arg fb_dpu_scale=1, default 0).
+ * DPU 12.0 hardware scaling for single-layer full-screen swaps (boot-arg fb_dpu_scale=1,
+ * auto-enabled on OnePlus 12 / waffle so 1200x2640 surfaces upscale to 1440x3168 in hardware).
  *
  * When enabled on SM8750 dual-VIG split scanout (vig0 + vig1 -> lm0 + lm1), the presenter copies
  * the raw 1206x2622 BGRA8888 or l10r (BGR10A2) surface into splash_region A/B buffers and programs
@@ -12,7 +13,19 @@
  */
 
 #ifndef FB_DPU_SCALE_HOST_TEST
-static TUNABLE(uint32_t, gDpuScale, "fb_dpu_scale", 0);
+static TUNABLE(int32_t, gDpuScale, "fb_dpu_scale", -1);
+static inline bool
+dpu_scale_enabled(void)
+{
+	/* Auto-enabled on OnePlus 12 (waffle) when unset (-1); fb_dpu_scale=0 disables it as an escape hatch. */
+	return gDpuScale > 0 || (gDpuScale < 0 && annibale_platform_is_waffle());
+}
+#else
+static inline bool
+dpu_scale_enabled(void)
+{
+	return gDpuScale != 0;
+}
 #endif
 
 #define FLIP_SSPP_SRC_UNPACK_PATTERN    0x034u
@@ -79,6 +92,7 @@ struct dpu_scale_plan_t {
 static struct {
 	bool                    capable;
 	bool                    active;
+	bool                    allow_upscale;  /* waffle: 1200x2640 surface upscaled to 1440x3168 */
 	uint32_t                dst_w[2], dst_h;
 	uint32_t                src_w, src_h, stride, fmt;
 	struct dpu_pipe_saved   boot[2];
@@ -174,15 +188,20 @@ dpu_pipe_restore(unsigned p, const struct dpu_pipe_saved * s)
 
 static bool
 dpu_scale_plan(uint32_t src_w, uint32_t src_h, uint32_t dst_w0, uint32_t dst_w1, uint32_t dst_h,
-    uint32_t stride, uint32_t fmt, uint32_t boot_format, uint32_t boot_unpack, struct dpu_scale_plan_t * out)
+    uint32_t stride, uint32_t fmt, uint32_t boot_format, uint32_t boot_unpack, bool allow_up,
+    struct dpu_scale_plan_t * out)
 {
 	bool is_l10r = fmt == FLIP_FOURCC_L10R;
 	uint32_t dst_w = dst_w0 + dst_w1;
 
-	if ((fmt != FLIP_FOURCC_BGRA && !is_l10r) || dst_w0 == 0 || dst_w1 == 0 || dst_h == 0) {
+	if ((fmt != FLIP_FOURCC_BGRA && !is_l10r) || dst_w0 == 0 || dst_w1 == 0 || dst_h == 0 ||
+	    src_w == 0 || src_h == 0) {
 		return false;
 	}
-	if (src_w < dst_w || src_h < dst_h || src_w > dst_w * 4u || src_h > dst_h * 4u) {
+	if (!allow_up && (src_w < dst_w || src_h < dst_h)) {
+		return false;
+	}
+	if (src_w > dst_w * 4u || dst_w > src_w * 4u || src_h > dst_h * 4u || dst_h > src_h * 4u) {
 		return false;
 	}
 	if (stride < src_w * 4u || (stride & 3u) != 0) {
@@ -191,18 +210,32 @@ dpu_scale_plan(uint32_t src_w, uint32_t src_h, uint32_t dst_w0, uint32_t dst_w1,
 
 	uint32_t step_h = (uint32_t) (((uint64_t) src_w << FLIP_QSEED3_PHASE_SHIFT) / dst_w);
 	uint32_t step_v = (uint32_t) (((uint64_t) src_h << FLIP_QSEED3_PHASE_SHIFT) / dst_h);
-	int64_t init_x0 = (int64_t) (step_h - FLIP_QSEED3_PHASE_UNIT) / 2;
-	int64_t init_y = (int64_t) (step_v - FLIP_QSEED3_PHASE_UNIT) / 2;
+	/* Signed: on upscaling step < phase unit and the starting phase is negative. */
+	int64_t init_x0 = ((int64_t) step_h - (int64_t) FLIP_QSEED3_PHASE_UNIT) / 2;
+	int64_t init_y = ((int64_t) step_v - (int64_t) FLIP_QSEED3_PHASE_UNIT) / 2;
 	int64_t seam_pos = init_x0 + (int64_t) dst_w0 * (int64_t) step_h;
 	uint32_t split_x = (uint32_t) (seam_pos >> FLIP_QSEED3_PHASE_SHIFT);
 	int64_t init_x1 = seam_pos - ((int64_t) split_x << FLIP_QSEED3_PHASE_SHIFT);
+	/*
+	 * Left pipe source window: through the last source pixel touched by its last output,
+	 * plus the bilinear neighbour. On downscale this equals split_x (SM8750 test geometry);
+	 * on upscale it overlaps the right window by the two pixels straddling the seam.
+	 */
+	int64_t left_last = init_x0 + (int64_t) (dst_w0 - 1) * (int64_t) step_h;
+	int64_t left_w = (left_last >> FLIP_QSEED3_PHASE_SHIFT) + 2;
 
 	if (split_x == 0 || split_x >= src_w) {
 		return false;
 	}
+	if (left_w < (int64_t) split_x) {
+		left_w = split_x;
+	}
+	if (left_w > (int64_t) src_w) {
+		left_w = src_w;
+	}
 
 	out->src_x[0] = 0;
-	out->src_w[0] = split_x;
+	out->src_w[0] = (uint32_t) left_w;
 	out->src_x[1] = split_x;
 	out->src_w[1] = src_w - split_x;
 	out->dst_x[0] = 0;
@@ -234,8 +267,9 @@ dpu_scale_init(void)
 {
 	dpuScale.capable = false;
 	dpuScale.active = false;
+	dpuScale.allow_upscale = false;
 	dpuScale.frames = 0;
-	if (gDpuScale == 0 || flip.pipes != 0x3u || flip.offset[0] != 0 || flip.offset[1] != 0) {
+	if (!dpu_scale_enabled() || flip.pipes != 0x3u || flip.offset[0] != 0 || flip.offset[1] != 0) {
 		return;
 	}
 	dpu_pipe_save(0, &dpuScale.boot[0]);
@@ -251,6 +285,7 @@ dpu_scale_init(void)
 	dpuScale.dst_w[0] = w0;
 	dpuScale.dst_w[1] = w1;
 	dpuScale.dst_h = h0;
+	dpuScale.allow_upscale = (w0 + w1 == 1440u && h0 == 3168u);   /* OnePlus 12 panel: 1200x2640 upscale */
 	dpuScale.capable = true;
 #ifndef FB_DPU_SCALE_HOST_TEST
 	IOLog("MiniIOMobileFramebuffer: flip: DPU QSEED3LITE scaling ready (%u+%ux%u, slot %u MiB, boot fmt %08x unpack %08x)\n",
@@ -263,7 +298,7 @@ flip_config_scale(uint32_t src_w, uint32_t src_h, uint32_t stride, uint32_t fmt)
 {
 	struct dpu_scale_plan_t plan;
 
-	if (gDpuScale == 0 || !flip.ready || !dpuScale.capable) {
+	if (!dpu_scale_enabled() || !flip.ready || !dpuScale.capable) {
 		return false;
 	}
 	if ((uint64_t) src_h * (uint64_t) stride > (uint64_t) flip.slot_bytes) {
@@ -274,7 +309,8 @@ flip_config_scale(uint32_t src_w, uint32_t src_h, uint32_t stride, uint32_t fmt)
 		return true;
 	}
 	if (!dpu_scale_plan(src_w, src_h, dpuScale.dst_w[0], dpuScale.dst_w[1], dpuScale.dst_h,
-	    stride, fmt, dpuScale.boot[0].src_format, dpuScale.boot[0].unpack_pattern, &plan)) {
+	    stride, fmt, dpuScale.boot[0].src_format, dpuScale.boot[0].unpack_pattern, dpuScale.allow_upscale,
+	    &plan)) {
 		return false;
 	}
 	for (unsigned p = 0; p < 2; p++) {
@@ -361,7 +397,7 @@ flip_dpu_scale_prepare(uint8_t * dst_buf, const uint8_t * pixels, uint32_t surf_
     int32_t px0, int32_t py0, int32_t px1, int32_t py1, uint32_t panel_w, uint32_t panel_h,
     uint32_t * copy_stride_out, bool * whole_surf_out)
 {
-	if (gDpuScale == 0 || !flip.ready || !dpuScale.capable || dst_buf == NULL || pixels == NULL) {
+	if (!dpu_scale_enabled() || !flip.ready || !dpuScale.capable || dst_buf == NULL || pixels == NULL) {
 		return false;
 	}
 	if (px0 != 0 || py0 != 0 || px1 != (int32_t) panel_w || py1 != (int32_t) panel_h) {
@@ -435,8 +471,8 @@ flip_dpu_scale_restore(bool poweroff)
 	}
 	if (poweroff) {
 		flip_restore_boot_scale();
-		bzero(flip.va[0], flip.bytes);
-		bzero(flip.va[1], flip.bytes);
+		memset(flip.va[0], 0, flip.bytes);
+		memset(flip.va[1], 0, flip.bytes);
 		return true;
 	}
 	uint32_t panel_w = dpuScale.dst_w[0] + dpuScale.dst_w[1];

@@ -78,7 +78,7 @@ extern bool disable_serial_output;
 extern bool disable_kprintf_output;
 
 static uint32_t secs, milliamps = 125;
-static bool configured, lit, broken, leaving, timer_cleared, waffle_torch_armed;
+static bool configured, lit, broken, leaving, timer_cleared, waffle_torch_armed, waffle_torch_curve;
 static uint8_t timer_original;                  /* channel 0's safety timer as found, restored on the way out */
 
 /*
@@ -901,7 +901,15 @@ serve_thread(__unused void *parameter, __unused wait_result_t result)
 	for (;;) {
 		lck_mtx_lock(&torch_hv_lck);
 		uint32_t want = cut ? 0 : wanted;
-		uint32_t ma = (milliamps * want + 500) / 1000;
+		uint32_t ma;
+		if (want == 0) {
+			ma = 0;
+		} else if (waffle_torch_curve) {
+			/* ColorOS SingleTorchConfig: 65 mA floor, 75/110/145/180 mA at 250/500/750/1000 */
+			ma = want <= 250 ? 65u + (want * 10u + 125u) / 250u : 75u + ((want - 250u) * 105u + 375u) / 750u;
+		} else {
+			ma = (milliamps * want + 500) / 1000;
+		}
 		if (want != shown) {
 			bool ok = true;
 
@@ -956,14 +964,10 @@ torch_select_mode(bool is_waffle, bool has_torch_arg, int mode, uint32_t secs_ar
 		return false;
 	}
 	if (is_waffle) {
-		if (has_torch_arg && mode == 3) {
-			return true;
-		}
-		if (secs_arg > 0) {
+		if (secs_arg > 0 && (!has_torch_arg || mode != 3)) {
 			*use_blind_test = true;
-			return true;
 		}
-		return false;
+		return true;
 	}
 	if (mode != 3 && secs_arg > 0) {
 		*use_blind_test = true;
@@ -993,8 +997,11 @@ annibale_torch_init(void)
 	if (!torch_select_mode(is_waffle, has_torch_arg, mode, secs_arg, &use_blind_test)) {
 		return;
 	}
-	PE_parse_boot_argn("torch_ma", &milliamps, sizeof(milliamps));
-	if (milliamps == 0 || milliamps > TORCH_MAX_MA) {
+	bool has_torch_ma = PE_parse_boot_argn("torch_ma", &milliamps, sizeof(milliamps)) != 0;
+	if (is_waffle && !has_torch_ma) {
+		milliamps = 180;                  /* ColorOS CameraHWConfiguration.config max step: 75/110/145/180 mA */
+		waffle_torch_curve = true;
+	} else if (milliamps == 0 || milliamps > TORCH_MAX_MA) {
 		milliamps = 125;                  /* Android's torch current, as the POCO X5 Pro's */
 	}
 	PE_parse_boot_argn("torch_max_s", &max_secs, sizeof(max_secs));

@@ -558,7 +558,7 @@ IOMobileFramebuffer::start(IOService * provider)
 	}
 	uint32_t cornerRadius = gFBCornerRadius;
 	if (cornerRadius == 0 && annibale_platform_is_waffle()) {
-		cornerRadius = 28;
+		cornerRadius = 37;      /* OnePlus 12 panel physical corner radius */
 	}
 	if (cornerRadius != 0) {
 		IORegistryEntry * product = IORegistryEntry::fromPath("/product", gIODTPlane);

@@ -63,8 +63,8 @@
 #define T74_REG_IRQ_ENABLE      0x48u
 #define T74_PROFILE_SPEAKER     1u      /* the container's second profile */
 #define T74_TDMSPKG_DEFAULT     5u      /* vendor 'speaker' profile: +16 dB (INPLEV=0, requires NXP 0x1700b911 DSP) */
-#define T74_TDMSPKG_DEFAULT_TOP 11u     /* safe no-DSP default for 0x34 top earpiece: +10 dB (INPLEV=0) */
-#define T74_TDMSPKG_DEFAULT_BOT 8u      /* safe no-DSP default for 0x35 bottom speaker: +13 dB (INPLEV=0) */
+#define T74_TDMSPKG_DEFAULT_TOP 14u     /* safe default for 0x34 top earpiece: 0xe = +7 dB raw, +1 dB with INPLEV=1 */
+#define T74_TDMSPKG_DEFAULT_BOT 13u     /* safe default for 0x35 bottom speaker: 0xd = +8 dB raw, +2 dB with INPLEV=1 */
 #define T74_TDMSPKG_MIN_GAIN    0xfu    /* maximum attenuation: +6 dB (INPLEV=0) / 0 dB (INPLEV=1) */
 
 /* tfa9874_specific(), revision 0x0c74 */
@@ -85,7 +85,7 @@ static const struct tfa_bf_val t74_dev_common[] = {
 	{ 0xffff, 0 },    /* the channel's TDMCSS and TDMVSS go here */
 	{ 0x6802, 0x3 },  /* TDMSRCMAP */      { 0x0401, 0x0 },  /* REFCKEXT */
 	{ 0xfffe, 0 },    /* the channel's TDMSPKS and TDMDCS go here */
-	{ 0x2310, 0x1 },  /* TDMDCE */         { 0x0240, 0x0 },  /* INPLEV */         { 0x6163, 0x5 },  /* TDMSPKG */
+	{ 0x2310, 0x1 },  /* TDMDCE */         { 0x0240, 0x1 },  /* INPLEV (-6 dB TDM input attenuation) */ { 0x6163, 0xd },  /* TDMSPKG */
 	{ 0x6123, 0xf },  /* TDMDCG */         { 0x6831, 0x1 },  { 0x6851, 0x2 },     { 0x0255, 0x16 }, /* FRACTDEL */
 	{ 0x5257, 0xbe }, /* AMPGAIN */        { 0x8790, 0x0 },  { 0x6505, 0x1 },     { 0x5350, 0x1 },
 	{ 0x64e1, 0x0 },  /* LPM1MODE */       { 0x5690, 0x0 },  { 0x6f02, 0x5 },     { 0x6f72, 0x1 },
@@ -105,7 +105,7 @@ static const uint16_t t74_dev_channel[2][5] = {
 
 /* the "speaker" profile, both devices, up to its Default marker */
 static const struct tfa_bf_val t74_prof_speaker[] = {
-	{ 0x64e1, 0x0 }, { 0x2310, 0x1 }, { 0x0040, 0x1 }, { 0x6163, 0x5 }, { 0x0240, 0x0 }, { 0x62e1, 0x0 },
+	{ 0x64e1, 0x0 }, { 0x2310, 0x1 }, { 0x0040, 0x1 }, { 0x6163, 0xd }, { 0x0240, 0x1 }, { 0x62e1, 0x0 },
 };
 
 static const uint8_t waffle_amp_addr[2] = { WAFFLE_AMP_ADDR0, WAFFLE_AMP_ADDR1 };
@@ -176,7 +176,9 @@ t74_ana_gain_for_channel(unsigned ch)
 	/*
 	 * TFA9874 TDMSPKG (0x61[9:6], ctrl_attr) is ATTENUATION, not gain:
 	 *   0x0 -> +21 dB (maximum), 0x5 -> +16 dB (vendor 'speaker'), 0xf -> +6 dB (minimum).
-	 * With INPLEV=1 (-6 dB), subtract another 6 dB. Always drop to 0xf when muted.
+	 * With INPLEV=1 (-6 dB), subtract another 6 dB. The defaults are kept low (0xd..0xf) so a
+	 * full-scale PCM stream cannot clip or overdrive the speakers without the NXP DSP. Always
+	 * drop to 0xf when muted.
 	 */
 	if (current_muted) {
 		return T74_TDMSPKG_MIN_GAIN;
@@ -196,8 +198,9 @@ t74_configure(unsigned ch)
 {
 	uint8_t addr = waffle_amp_addr[ch];
 	uint16_t audfs = 0, fractdel = 0;
-	/* Without NXP 0x1700b911 excursion DSP, default to nodca=1 (VBAT direct, DCA=0/TDMDCE=0) to avoid 9.5V boost pumping. */
-	uint32_t nodca = 1, inplev = 0, clkinv = 0, solo = 0;
+	/* Default to safe DCA=1 + INPLEV=1 (-6 dB input). Without NXP protection, nodca=2 keeps the
+	 * adaptive boost running but disables cross-channel TDMDCE tracking; nodca=1 forces VBAT direct. */
+	uint32_t nodca = 2, inplev = 1, clkinv = 0, solo = 0;
 	uint32_t amp_bits = 0, reach_bits = 24u, fb = 0;
 	uint32_t fspol = 0xffu, tdmdel = 0xffu, tdmadj = 0xffu, ssize = 0xffu;
 
@@ -241,8 +244,8 @@ t74_configure(unsigned ch)
 	/*
 	 * Boot-arg A/B acoustic & TDM overrides (applied while TDME=0, zero playback I2C cost):
 	 *   waffle_amp_nodca=1  : DCA=0 + TDMDCE=0 (VBAT direct, no adaptive boost or cross-channel tracking)
-	 *   waffle_amp_nodca=2  : TDMDCE=0 only (keeps DCA=1, disables cross-channel DCDC tracking)
-	 *   waffle_amp_inplev=1 : INPLEV=1 (-6 dB TDM input attenuation)
+	 *   waffle_amp_nodca=2  : DCA=1 + TDMDCE=0 (default: keeps DCA, disables cross-channel DCDC tracking)
+	 *   waffle_amp_inplev=1 : INPLEV=1 (-6 dB TDM input attenuation; default 1)
 	 *   waffle_amp_clkinv=1 : TDMCLINV=1 (invert BCK clock sampling edge)
 	 *   waffle_amp_fb=0|1   : TDMCSE/TDMVSE TX feedback on SD0 (default 0: no ADSP VI-sense consumer)
 	 *   waffle_amp_bits=16|24|32 : match I2S slot width (16 -> 32 BCK/16-bit slot; 24/32 -> 64 BCK/32-bit slot)
@@ -295,14 +298,16 @@ t74_configure(unsigned ch)
 			return false;
 		}
 	} else if (nodca == 2u) {
-		if (!tfa_set_bf(addr, T74_BF_TDMDCE, 0u)) {
+		if (!tfa_set_bf(addr, T74_BF_DCA, 1u) || !tfa_set_bf(addr, T74_BF_TDMDCE, 0u)) {
+			return false;
+		}
+	} else {
+		if (!tfa_set_bf(addr, T74_BF_DCA, 1u)) {
 			return false;
 		}
 	}
-	if (inplev != 0u) {
-		if (!tfa_set_bf(addr, T74_BF_INPLEV, 1u)) {
-			return false;
-		}
+	if (!tfa_set_bf(addr, T74_BF_INPLEV, inplev != 0u ? 1u : 0u)) {
+		return false;
 	}
 	if (clkinv != 0u) {
 		if (!tfa_set_bf(addr, T74_BF_TDMCLINV, 1u)) {

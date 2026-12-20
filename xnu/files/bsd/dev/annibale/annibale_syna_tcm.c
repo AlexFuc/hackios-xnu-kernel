@@ -459,7 +459,7 @@ bring_up(void)
 	}
 	printf(TOUCH_BUS_NAME ": enabling SPI clocks\n");
 	if (clocks_on()) {
-		uint32_t spi_hz = 8000000;
+		uint32_t spi_hz = 16000000; /* ColorOS DTS synaptics_tcm_hbp@0 runs up to 19.0 MHz */
 
 		printf(TOUCH_BUS_NAME ": serial engine: firmware %#x, interface %#x, parameters %#x, source clock %u Hz\n",
 		    rd(GENI_FW_REVISION_RO), rd(GENI_IF_DISABLE_RO), rd(SE_HW_PARAM_0), se_source_hz);
@@ -468,7 +468,7 @@ bring_up(void)
 		}
 		PE_parse_boot_argn("touch_spi_hz", &spi_hz, sizeof(spi_hz));
 		if (spi_hz < 100000 || spi_hz > 19200000) {
-			spi_hz = 8000000;
+			spi_hz = 16000000;
 		}
 		printf(TOUCH_BUS_NAME ": the bus at %u Hz or less\n", spi_hz);
 		problem = geni_spi_init(spi_hz);

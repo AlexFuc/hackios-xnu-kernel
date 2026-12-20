@@ -329,6 +329,15 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 		args->scalarOutputCount = 1;
 		return kIOReturnSuccess;
 
+	case 57: /* iOS 26 backboardd display query: clean zeroed success */
+		if (args->scalarOutputCount != 0) {
+			bzero(out, args->scalarOutputCount * sizeof(out[0]));
+		}
+		if (args->structureOutput != NULL && args->structureOutputSize != 0) {
+			bzero(args->structureOutput, args->structureOutputSize);
+		}
+		return kIOReturnSuccess;
+
 	default:
 		break;
 	}

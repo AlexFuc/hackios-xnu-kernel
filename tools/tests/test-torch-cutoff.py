@@ -45,7 +45,7 @@ static unsigned ticks, enables, writes;
 static bool wrong_state;
 static int temp, scenario, locked, waiting;
 static jmp_buf end_of_run;
-static bool lit, broken, timer_cleared, cut;
+static bool lit, broken, timer_cleared, cut, waffle_torch_curve;
 static uint8_t timer_original;
 static uint32_t wanted, shown, milliamps=125, max_secs=30;
 static int torch_hv_lck;

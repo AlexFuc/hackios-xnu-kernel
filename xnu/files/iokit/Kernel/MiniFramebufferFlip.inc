@@ -662,7 +662,7 @@ flip_probe_autorefresh(unsigned pause_seconds, bool until_wake = false)
 	}
 	bool timed = pause_seconds != 0;
 	if (timed || until_wake) {
-		if (flip.pending || dcs.sent != DCS_PANEL_MIN || MiniIOMobileFramebufferDCSWanted() > DCS_PANEL_MIN ||
+		if (flip.pending || dcs.sent != DCS_MIN || MiniIOMobileFramebufferDCSWanted() > DCS_MIN ||
 		    (flip_rd(FLIP_CTL(flip.ctl) + FLIP_CTL_FLUSH) & flip.flush) != 0 ||
 		    (dcs_rd(DSI_STATUS) & DSI_STATUS_DMA_BUSY) != 0) {
 			return EBUSY;

@@ -2847,16 +2847,16 @@ static lck_grp_t *wcam_dev_lck_grp;
 static lck_mtx_t *wcam_dev_lock;
 static bool wcam_dev_registered;
 static bool wcam_dev_open_flag;
-static const struct wcam_tab *wcam_dev_tab, *wcam_back_tab;
-static const struct wcam_reg *wcam_back_regs;
-static const struct wcam_power *wcam_back_power;
+static const struct wcam_tab *wcam_dev_tab, *wcam_front_tab, *wcam_back_tab;
+static const struct wcam_reg *wcam_front_regs, *wcam_back_regs;
+static const struct wcam_power *wcam_front_power, *wcam_back_power;
 static const struct wcam_power *wcam_dev_pwr;
 static const struct wcam_reg *wcam_dev_regs;
 static struct annibale_camera_capture wcam_dev_cap;
 static uint32_t wcam_dev_writing, wcam_dev_ready;
 static bool wcam_dev_dma_verified;
 static uint32_t wcam_dev_exp_lines = WCAM_IMX615_FLL_MIN - WCAM_IMX615_MARGIN;
-static uint32_t wcam_dev_gain = WCAM_IMX615_GAIN_UNITY;
+static uint32_t wcam_dev_gain = WCAM_IMX615_GAIN_UNITY * 4u;
 static uint32_t wcam_dev_fll = WCAM_IMX615_FLL_MIN;
 static uint32_t wcam_dev_applied_exp, wcam_dev_applied_gain, wcam_dev_applied_fll;
 static bool wcam_dev_prof_active;
@@ -2911,7 +2911,10 @@ wcam_dev_open(dev_t dev __unused, int flags __unused, int devtype __unused, stru
 		lck_mtx_unlock(wcam_dev_lock);
 		return EBUSY;
 	}
-	wcam_dev_tab = tab_load(&wcam_dev_pwr, &wcam_dev_regs);
+	wcam_front_tab = tab_load(&wcam_front_power, &wcam_front_regs);
+	wcam_dev_tab = wcam_front_tab;
+	wcam_dev_pwr = wcam_front_power;
+	wcam_dev_regs = wcam_front_regs;
 	if (wcam_dev_tab == NULL) {
 		lck_mtx_unlock(wcam_dev_lock);
 		return ENXIO;
@@ -2943,7 +2946,7 @@ wcam_dev_open(dev_t dev __unused, int flags __unused, int devtype __unused, stru
 	wcam_dev_fll = wcam_dev_tab->frame_length >= WCAM_IMX615_FLL_MIN ?
 	    wcam_dev_tab->frame_length : WCAM_IMX615_FLL_MIN;
 	wcam_dev_exp_lines = wcam_dev_fll - WCAM_IMX615_MARGIN;
-	wcam_dev_gain = WCAM_IMX615_GAIN_UNITY;
+	wcam_dev_gain = WCAM_IMX615_GAIN_UNITY * 4u;
 	wcam_dev_applied_exp = wcam_dev_applied_gain = wcam_dev_applied_fll = 0;
 	say("dev open: IMX615 %ux%u stride=%u ready\n",
 	    wcam_dev_tab->width, wcam_dev_tab->height, wcam_stride);
@@ -3305,7 +3308,7 @@ wcam_dev_write(dev_t dev __unused, struct uio *uio, int ioflag __unused)
 			lck_mtx_unlock(wcam_dev_lock);
 			return EBUSY;
 		}
-		const struct wcam_tab *t = rear ? wcam_back_tab : wcam_dev_tab;
+		const struct wcam_tab *t = rear ? wcam_back_tab : wcam_front_tab;
 		uint32_t stride = 0;
 		uint32_t dma = t ? wcam_calc_dma_bytes(t->width, t->height, &stride) : 0u;
 		if (!dma || prof.width != t->width || prof.height != t->height ||
@@ -3316,14 +3319,12 @@ wcam_dev_write(dev_t dev __unused, struct uio *uio, int ioflag __unused)
 			lck_mtx_unlock(wcam_dev_lock);
 			return EINVAL;
 		}
-		if (rear) {
-			wcam_dev_tab = t;
-			wcam_dev_regs = wcam_back_regs;
-			wcam_dev_pwr = wcam_back_power;
-			wcam_dev_fll = t->frame_length;
-			wcam_dev_exp_lines = 1000u;
-			wcam_dev_gain = WCAM_IMX615_GAIN_UNITY;
-		}
+		wcam_dev_tab = t;
+		wcam_dev_regs = rear ? wcam_back_regs : wcam_front_regs;
+		wcam_dev_pwr = rear ? wcam_back_power : wcam_front_power;
+		wcam_dev_fll = rear ? t->frame_length : (t->frame_length >= WCAM_IMX615_FLL_MIN ? t->frame_length : WCAM_IMX615_FLL_MIN);
+		wcam_dev_exp_lines = wcam_dev_fll > WCAM_IMX615_MARGIN ? wcam_dev_fll - WCAM_IMX615_MARGIN : 1000u;
+		wcam_dev_gain = WCAM_IMX615_GAIN_UNITY * 4u;
 		wcam_dma_bytes = dma;
 		wcam_stride = stride;
 		wcam_dev_prof_active = true;

@@ -295,6 +295,20 @@ clocks_on(void)
 	}
 	se_clock_select = 0;
 	wr(GCC_VOTE, rd(GCC_VOTE) | VOTE_SE);
+#ifdef TOUCH_BUS_WAFFLE
+	/* The SE registers sit behind the wrapper's AHB clocks: make sure both branches are running. */
+	for (int i = 0; i < 1000; i++) {
+		if (!((rd(GCC_QUP1_M_AHB_CBCR) | rd(GCC_QUP1_S_AHB_CBCR)) & CLOCK_OFF)) {
+			break;
+		}
+		sleep_us(10);
+	}
+	if ((rd(GCC_QUP1_M_AHB_CBCR) | rd(GCC_QUP1_S_AHB_CBCR)) & CLOCK_OFF) {
+		printf(TOUCH_BUS_NAME ": the wrapper's AHB clocks stay off (M %#x S %#x)\n",
+		    rd(GCC_QUP1_M_AHB_CBCR), rd(GCC_QUP1_S_AHB_CBCR));
+		return false;
+	}
+#endif
 	for (int i = 0; i < 1000; i++) {
 		if (!(rd(TB_SE_HALT) & CLOCK_OFF)) {
 #ifdef TB_SRC_DIV
@@ -380,13 +394,17 @@ geni_spi_init(uint32_t hz)
 	if ((rd(GENI_FW_REVISION_RO) >> 8 & 0xff) != 1) {
 		return "the serial engine has no SPI firmware";
 	}
-	if (rd(GENI_IF_DISABLE_RO) & 1) {
-		return "the serial engine's FIFO interface is disabled";
-	}
 	fifo_depth = rd(SE_HW_PARAM_0) >> 16 & 0x3f;
 	if (fifo_depth < 4) {
 		return "the serial engine reports no FIFO";
 	}
+	/*
+	 * Reset the GENI core to its default FIFO configuration before checking
+	 * GENI_IF_DISABLE_RO: the bootloader can leave the SE in a GSI/DMA state whose
+	 * stale RO bit reads back as "FIFO interface disabled". Configure the engine
+	 * first, then read the status again and only log the result (a truly FIFO-less
+	 * engine fails the probe below and falls back to bit-bang as before).
+	 */
 	wr(SE_GSI_EVENT_EN, 0);
 	wr(GENI_M_IRQ_CLEAR, 0xffffffff);
 	wr(GENI_S_IRQ_CLEAR, 0xffffffff);
@@ -422,6 +440,10 @@ geni_spi_init(uint32_t hz)
 	divider = (se_source_hz + hz - 1) / hz;
 	wr(GENI_CLK_SEL, se_clock_select & 7);
 	wr(GENI_SER_M_CLK_CFG, (divider ? divider : 1) << 4 | 1);
+	if (rd(GENI_IF_DISABLE_RO) & 1) {
+		printf(TOUCH_BUS_NAME ": the serial engine still reports FIFO interface disabled (cfg %#x); trying FIFO mode\n",
+		    rd(GENI_IF_DISABLE_RO));
+	}
 	return NULL;
 }
 

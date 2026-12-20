@@ -154,6 +154,7 @@ static volatile uint32_t in_flight_mask;
 static volatile bool reach_write_failed;
 static volatile bool reach_stream_active;
 static volatile bool reach_recovering;
+static volatile bool reach_sound_wake;          /* a non-zero PCM frame arrived: keep/power the amplifiers */
 #if defined(KERNEL)
 static volatile uint32_t reach_recovery_count;
 static uint32_t reach_extra_db = 3u;            /* extra digital attenuation under iOS volume (boot-arg reach_extra_db=) */
@@ -816,7 +817,7 @@ build_audioreach_graphs(void)
 	bool nxp_active = false;
 #if defined(KERNEL)
 	if (annibale_platform_is_waffle()) {
-		uint32_t want_nxp = 0u;
+		uint32_t want_nxp = 1u;
 		(void)PE_parse_boot_argn("reach_nxp", &want_nxp, sizeof(want_nxp));
 		if (want_nxp != 0u) {
 			/* Register NXP SpeakerBoost v4 RX/TX dynamic CAPIv2 modules with SPF AMDB (best-effort). */
@@ -1291,6 +1292,10 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 		return;
 	}
 	for (;;) {
+		if (__atomic_exchange_n(&reach_sound_wake, false, __ATOMIC_ACQ_REL)) {
+			/* A fresh non-zero PCM write (ringtone/alert) keeps the amplifiers awake. */
+			quiet_count = 0;
+		}
 		if (__atomic_load_n(&reach_write_failed, __ATOMIC_ACQUIRE)) {
 			__atomic_store_n(&reach_stream_active, false, __ATOMIC_RELAXED);
 			(void)annibale_audio_amp_power(false);
@@ -1409,7 +1414,8 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 			if (!amp_powered && !vol_muted && amp_retry_cooldown == 0) {
 				bool non_silent = false;
 				lck_spin_lock(audio_spin_lock);
-				uint32_t check_frames = backlog < PERIOD_FRAMES ? backlog : PERIOD_FRAMES;
+				/* Scan the whole pending ring: ringtone/alert writes may start with silence. */
+				uint32_t check_frames = backlog < RING_FRAMES ? backlog : RING_FRAMES;
 				if (ring_storage != NULL && check_frames > 0) {
 					for (uint32_t i = 0; i < check_frames; i++) {
 						uint32_t at = (ring_tail + i) & RING_MASK;
@@ -1565,7 +1571,14 @@ reach_audio_sink(const int16_t *frames, uint32_t count)
 		return count;
 	}
 	uint64_t now = mach_absolute_time(), since = 0;
+	bool sound = false;
 
+	for (uint32_t i = 0; i < count * CHANNELS; i++) {
+		if (frames[i] > 8 || frames[i] < -8) {
+			sound = true;
+			break;
+		}
+	}
 	lck_spin_lock(audio_spin_lock);
 	/* a write this late is a stream started anew: it does not go on where the last one broke off */
 	absolutetime_to_nanoseconds(now - stream.written_at, &since);
@@ -1584,7 +1597,10 @@ reach_audio_sink(const int16_t *frames, uint32_t count)
 		taken++;
 	}
 	lck_spin_unlock(audio_spin_lock);
-	if (taken > 0) {
+	if (sound) {
+		__atomic_store_n(&reach_sound_wake, true, __ATOMIC_RELEASE);
+	}
+	if (taken > 0 || sound) {
 		thread_wakeup((event_t)__DEVOLATILE(void *, &in_flight_mask));
 	}
 	return taken;
