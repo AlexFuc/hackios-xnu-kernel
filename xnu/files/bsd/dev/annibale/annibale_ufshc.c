@@ -77,6 +77,7 @@ extern void CleanPoC_DcacheRegion(vm_offset_t va, size_t length);
 extern void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
 extern void IOSleep(unsigned int milliseconds);
 extern boolean_t ml_set_interrupts_enabled(boolean_t enable);
+extern bool annibale_platform_is_waffle(void);
 
 #define UFSHC_PHYS          0x1d84000ULL        /* ufshc@1d84000, "ufs_mem", in the phone's Android device tree */
 #define UFSHC_SIZE          0x3000

@@ -392,7 +392,10 @@ waffle_iris_hw_probe_firmware(void)
 	}
 
 	/* Do not permanently latch fw_checked on early miss before rootfs/UFS mounts. */
-	iris_say("waffle vpu33_4v.mbn / vpu33_p4.mbn not yet available\n");
+	if (!g_iris.fw_checked) {
+		g_iris.fw_checked = true;
+		iris_say("waffle vpu33_4v.mbn / vpu33_p4.mbn not yet available\n");
+	}
 	return false;
 }
 
@@ -1032,7 +1035,7 @@ waffle_iris_worker_thread(void *param __unused, wait_result_t wr __unused)
 {
 	uint32_t mode = waffle_iris_boot_mode();
 
-	/* Wait politely up to 5s for ramdisk/rootfs/UFS FAT16 firmware availability */
+	/* Wait politely up to 25s for ramdisk/UFS FAT16 or /private/var/firmware/ mount availability. */
 	for (uint32_t i = 0; i < 50u; i++) {
 		uint64_t probe_sz = 0;
 		int disk = 0;
@@ -1040,10 +1043,10 @@ waffle_iris_worker_thread(void *param __unused, wait_result_t wr __unused)
 		    annibale_image_file("fw", g_waffle_iris_platform.fw_fallback, &probe_sz, &disk) != NULL ||
 		    annibale_ufs_fat16_fw_read(g_waffle_iris_platform.fw_primary, &probe_sz, NULL, 0) ||
 		    annibale_ufs_fat16_fw_read(g_waffle_iris_platform.fw_fallback, &probe_sz, NULL, 0) ||
-		    WAFFLE_IRIS_VFS_READY()) {
+		    (WAFFLE_IRIS_VFS_READY() && waffle_iris_hw_probe_firmware())) {
 			break;
 		}
-		iris_sleep_us(100000u);
+		iris_sleep_us(500000u);
 	}
 
 	if (mode == 1u) {

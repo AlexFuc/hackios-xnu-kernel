@@ -25,9 +25,13 @@
 #define UFS_CBCR_UNIPRO         0x7706cu        /* gcc_ufs_phy_unipro_core_clk */
 #define UFS_CBCR_ICE            0x7707cu        /* gcc_ufs_phy_ice_core_clk */
 #define UFS_CBCR_AUX            0x770bcu        /* gcc_ufs_phy_phy_aux_clk */
-#define UFS_RCG_AXI             0x77034u        /* gcc_ufs_phy_axi_clk_src.cmd_rcgr */
-#define UFS_RCG_ICE             0x7708cu        /* gcc_ufs_phy_ice_core_clk_src.cmd_rcgr */
-#define UFS_RCG_UNIPRO          0x770a4u        /* gcc_ufs_phy_unipro_core_clk_src.cmd_rcgr */
+#define UFS_RCG_AXI             0x77034u        /* SM8750 gcc_ufs_phy_axi_clk_src.cmd_rcgr */
+#define UFS_RCG_ICE             0x7708cu        /* SM8750 gcc_ufs_phy_ice_core_clk_src.cmd_rcgr */
+#define UFS_RCG_UNIPRO          0x770a4u        /* SM8750 gcc_ufs_phy_unipro_core_clk_src.cmd_rcgr */
+/* Hardware-verified SM8650 (waffle / OnePlus 12) UFS PHY RCG cmd_rcgr offsets (cfg at +4 = 0x503 -> 403 MHz). */
+#define WAFFLE_UFS_RCG_AXI      0x77030u        /* SM8650 gcc_ufs_phy_axi_clk_src.cmd_rcgr */
+#define WAFFLE_UFS_RCG_ICE      0x77080u        /* SM8650 gcc_ufs_phy_ice_core_clk_src.cmd_rcgr */
+#define WAFFLE_UFS_RCG_UNIPRO   0x77098u        /* SM8650 gcc_ufs_phy_unipro_core_clk_src.cmd_rcgr */
 #define RCG_CMD_ROOT_OFF        (1u << 31)
 #define RCG_CFG_OFFSET          4u
 #define UFS_MEM_PEAK_KBPS       7643136u        /* ufs_qcom_bw_table[MODE_MAX][0][0].mem_bw */
@@ -141,9 +145,14 @@ ufshc_power_resident(void)
 	bool cx = false, mx = false;
 
 	if (page != 0) {
-		hz[0] = ufs_rcg_hz(page, UFS_RCG_AXI);
-		hz[1] = ufs_rcg_hz(page, UFS_RCG_UNIPRO);
-		hz[2] = ufs_rcg_hz(page, UFS_RCG_ICE);
+#ifdef KERNEL
+		bool is_waffle = annibale_platform_is_waffle();
+#else
+		bool is_waffle = false;
+#endif
+		hz[0] = ufs_rcg_hz(page, is_waffle ? WAFFLE_UFS_RCG_AXI : UFS_RCG_AXI);
+		hz[1] = ufs_rcg_hz(page, is_waffle ? WAFFLE_UFS_RCG_UNIPRO : UFS_RCG_UNIPRO);
+		hz[2] = ufs_rcg_hz(page, is_waffle ? WAFFLE_UFS_RCG_ICE : UFS_RCG_ICE);
 		/* ml_io_map() mappings are permanent kernel map entries: unmapping one panics in vm_map_delete() */
 		ufs_gcc_page = page;
 	}
@@ -158,23 +167,6 @@ ufshc_power_resident(void)
 	hc_say("ufs: native: own votes: cx.lvl=%d mx.lvl=%d at level %u (axi %d, unipro %d, ice %d MHz; -1: not in the table)\n",
 	    cx ? 1 : 0, mx ? 1 : 0, level, hz[0] == UINT32_MAX ? -1 : (int)(hz[0] / UFS_MHZ),
 	    hz[1] == UINT32_MAX ? -1 : (int)(hz[1] / UFS_MHZ), hz[2] == UINT32_MAX ? -1 : (int)(hz[2] / UFS_MHZ));
-	if (page != 0 && (hz[0] == UINT32_MAX || hz[1] == UINT32_MAX || hz[2] == UINT32_MAX)) {
-		/* Read-only diagnostic of 0x77000..0x770dc (inside already-mapped UFS_GCC_PAGE_PHYS) to identify SoC RCG layout. */
-		char dbg[384];
-		size_t pos = 0;
-		for (uint32_t off = 0x77000u; off <= 0x770dcu && pos + 20u < sizeof(dbg); off += 4u) {
-			uint32_t v = *ufs_gcc_register(page, off);
-			if (v != 0u) {
-				int n = snprintf(dbg + pos, sizeof(dbg) - pos, " %02x=%x", off - 0x77000u, v);
-				if (n > 0) {
-					pos += (size_t)n;
-				}
-			}
-		}
-		if (pos > 0) {
-			hc_say("ufs: native: gcc+77000 nonzero:%s\n", dbg);
-		}
-	}
 }
 
 static bool
