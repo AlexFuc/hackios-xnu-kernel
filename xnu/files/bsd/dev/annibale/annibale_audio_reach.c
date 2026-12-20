@@ -501,8 +501,9 @@ annibale_audio_reach_send_cmd(const void *raw_pkt, uint32_t raw_len, const char 
 
 	uint32_t request_opcode = 0;
 	memcpy(&request_opcode, p.buf + 20, sizeof(request_opcode));
-	/* AudioReach control requests use a five-second deadline in upstream Linux; give STOP/FLUSH 1 s. */
-	uint32_t wait_ms = (request_opcode == APM_CMD_GET_SPF_STATE || raw_len > 512u) ? 5000u :
+	/* DSP startup can delay the shared-buffer mapping. Use the full control timeout for it. */
+	bool long_control = request_opcode == APM_CMD_GET_SPF_STATE || request_opcode == OP_MEM_MAP || raw_len > 512u;
+	uint32_t wait_ms = long_control ? 5000u :
 	    (request_opcode == OP_GRAPH_STOP || request_opcode == OP_GRAPH_FLUSH) ? 1000u : 250u;
 	uint32_t rop = 0;
 	uint32_t rwords[16] = { 0 };
