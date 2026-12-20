@@ -130,10 +130,10 @@ def v5_tables(data):
         header = first(name)
         node = struct.unpack('<2f4I', value[struct.unpack_from('<I', header, len(header) - 4)[0]])
         # The levels above the lux index and the colour temperature (DRC gain, exposure ratio, flash...) are
-        # taken where they hold 1, or else 0 (the flash off): a preview's, assumed from their ranges only.
+        # taken where they hold 0 (flash off), or else 1 (default DRC/exposure ratio): a non-flash preview's.
         while depth(node) > 2:
             nodes = children(node)
-            node = next((n for n in nodes if n[0] <= 1 <= n[1]), next((n for n in nodes if n[0] <= 0 <= n[1]), nodes[0]))
+            node = next((n for n in nodes if n[0] <= 0 <= n[1]), next((n for n in nodes if n[0] <= 1 <= n[1]), nodes[0]))
         return [(lux[0], lux[1], [(c[0], c[1], struct.unpack_from('<%df' % floats, value[c[5]])) for c in children(lux)])
                 for lux in children(node)]
 
@@ -192,10 +192,29 @@ def on_window(grids, part):
     return out
 
 
+def clamp_lsc(grids, lsc_max):
+    return [min(x, lsc_max) for x in grids]
+
+
 def main():
-    if len(sys.argv) not in (3, 5):
+    args = sys.argv[1:]
+    no_refs = False
+    lsc_max = None
+    pos = []
+    i = 0
+    while i < len(args):
+        if args[i] == '--no-refs':
+            no_refs = True
+            i += 1
+        elif args[i] == '--lsc-max' and i + 1 < len(args):
+            lsc_max = float(args[i + 1])
+            i += 2
+        else:
+            pos.append(args[i])
+            i += 1
+    if len(pos) not in (2, 4):
         sys.exit(__doc__)
-    data = open(sys.argv[1], 'rb').read()
+    data = open(pos[0], 'rb').read()
     if data.startswith(b'QTI Chromatix Header') and (b'Parameter Parser V5.2.1' in data[:0x60] or b'Parameter Parser V5.0.2' in data[:0x60]):
         ccm, lsc, refs = v5_tables(data)
     elif data.startswith(b'QTI Chromatix Header') and b'Parameter Parser V3.0.1' in data[:0x60]:
@@ -205,11 +224,16 @@ def main():
         refs = references(syms)
     else:
         sys.exit('camtuning.py: not a tuning file of the kind known here')
-    if len(sys.argv) == 5:
-        part = window(open(sys.argv[3], 'rb').read(), int(sys.argv[4]))
+    if len(pos) == 4:
+        part = window(open(pos[2], 'rb').read(), int(pos[3]))
         print('the mode\'s picture: from %.4f, %.4f of the sensor, %.4f x %.4f of it' % part)
         lsc = [(lux_from, lux_to, [(cct_from, cct_to, on_window(v, part)) for cct_from, cct_to, v in ranges])
                for lux_from, lux_to, ranges in lsc]
+    if lsc_max is not None:
+        lsc = [(lux_from, lux_to, [(cct_from, cct_to, clamp_lsc(v, lsc_max)) for cct_from, cct_to, v in ranges])
+               for lux_from, lux_to, ranges in lsc]
+    if no_refs:
+        refs = []
 
     for what, tree in (('colour matrix', ccm), ('lens shading', lsc)):
         for lux_from, lux_to, ranges in tree:
@@ -222,7 +246,7 @@ def main():
                 print('%-13s lux index %4.0f-%-4.0f CCT %5.0f-%-5.0f %s' % (what, lux_from, lux_to, cct_from, cct_to, shown))
     for rg, bg, cct in refs:
         print('reference light R/G %.3f B/G %.3f, tables of %.0f K' % (rg, bg, cct))
-    if sys.argv[2] == '-':
+    if pos[1] == '-':
         return
 
     out = bytearray(b'RWCISP02')
@@ -235,7 +259,7 @@ def main():
     out += struct.pack('<I', len(refs))
     for ref in refs:
         out += struct.pack('<3f', *ref)
-    open(sys.argv[2], 'wb').write(out)
+    open(pos[1], 'wb').write(out)
 
 
 if __name__ == '__main__':

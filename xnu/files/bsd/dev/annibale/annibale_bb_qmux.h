@@ -629,7 +629,7 @@ bbq_host(struct bbq_bridge *b, uint32_t channel, const uint8_t *f, uint32_t n, u
 		uint32_t tlen = bbq_rd16(s + 5), vlen = 0;
 		const uint8_t *v;
 		/* Strip Apple proprietary TLVs (0x90..0xdd) from WDS profile/attach requests that SM8650 MPSS rejects. */
-		if (r.message == 0x0030u || r.message == 0x003eu ||
+		if (r.message == 0x0030u || r.message == 0x003eu || r.message == 0x00c7u ||
 		    r.message == BBQ_WDS_CREATE_PROFILE || r.message == BBQ_WDS_MODIFY_PROFILE) {
 			uint32_t new_len = bbq_wds_strip_apple_tlvs(f, n, out, room);
 			if (new_len != 0 && new_len != n - BBQ_HDR) {

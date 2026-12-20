@@ -558,6 +558,14 @@ bb_host_qmux(uint32_t channel, const uint8_t *data, uint32_t len)
 			IOLog("annibale-bb: ctl ch %u msg 0x%x service 0x%x cid %u slot %d\n", qmux + 1u, r.message, r.service, r.cid, r.slot);
 		}
 		if (data[4] != 0 && bb_refused++ < 64u) {
+			if (r.service == BBQ_SERVICE_WDS && r.message == 0x5566u && len >= BBQ_HDR + BBQ_SDU_HDR) {
+				uint32_t tlen = len - (BBQ_HDR + BBQ_SDU_HDR);
+				const uint8_t *tv = data + BBQ_HDR + BBQ_SDU_HDR;
+				IOLog("annibale-bb: WDS 0x5566 CellularDataStatus cid=%u tlen=%u b=%02x %02x %02x %02x\n",
+				    r.cid, tlen,
+				    tlen > 0 ? tv[0] : 0, tlen > 1 ? tv[1] : 0,
+				    tlen > 2 ? tv[2] : 0, tlen > 3 ? tv[3] : 0);
+			}
 			IOLog("annibale-bb: svc 0x%x msg 0x%x from cid %u answered locally\n", r.service, r.message, r.cid);
 		}
 		bb_push(channel, bb_out, r.len);
@@ -673,6 +681,60 @@ bb_qrtr_receive(void *context, uint32_t node, uint32_t port, const void *data, s
  * A message on the shared port of table entry `context` - 1: a response for the client that asked, an indication for all.
  * An indication is traced once, under its first client: one line per copy would spend the trace budget some 19 times faster.
  */
+/*
+ * Waffle SM8650 Fix-B: Restore IMS Voice bit (0x01) in 9-byte NAS IpPrefInfo TLV
+ * (NAS 0x0074 IND TLV 0x01 / NAS 0x0073 RESP TLV 0x10) when sys_mode is LTE (0x08)
+ * or NR5G (0x0C) and MPSS reports non-zero IMS support with Voice cleared (e.g. SMS-only).
+ * Prevents CommCenter SignalStrengthController from clamping bars to 0 on data-centric 5G SA.
+ */
+static void
+bb_nas_patch_ims_voice_pref(uint8_t *sdu, uint32_t len, bool log_once)
+{
+	if (!annibale_platform_is_waffle() || len < BBQ_SDU_HDR) {
+		return;
+	}
+	uint8_t type = sdu[0];
+	uint16_t msg = bbq_rd16(sdu + 3);
+	uint16_t tlen = bbq_rd16(sdu + 5);
+	uint8_t target_tlv = 0;
+
+	if (type == BBQ_INDICATION && msg == 0x0074u) {
+		target_tlv = 0x01u;
+	} else if (type == BBQ_RESPONSE && msg == 0x0073u) {
+		target_tlv = 0x10u;
+	} else {
+		return;
+	}
+	if (BBQ_SDU_HDR + (uint32_t)tlen > len) {
+		return;
+	}
+	uint8_t *tlvs = sdu + BBQ_SDU_HDR;
+	uint32_t pos = 0;
+	while (pos + 3u <= tlen) {
+		uint8_t t = tlvs[pos];
+		uint16_t l = bbq_rd16(tlvs + pos + 1u);
+		if (pos + 3u + (uint32_t)l > tlen) {
+			break;
+		}
+		if (t == target_tlv && l == 9u) {
+			uint8_t *v = tlvs + pos + 3u;
+			uint8_t sm = v[0];
+			if (sm == 0x08u || sm == 0x0cu) {
+				uint64_t m64 = (uint64_t)bbq_rd32(v + 1u) | ((uint64_t)bbq_rd32(v + 5u) << 32);
+				if (m64 != 0ULL && (m64 & 0x01ULL) == 0ULL) {
+					v[1] |= 0x01u;
+					if (log_once) {
+						IOLog("annibale-bb: NAS 0x%x IpPrefInfo sys_mode=0x%x patched IMS voice bit (0x%02x)\n",
+						    msg, sm, v[1]);
+					}
+				}
+			}
+			return;
+		}
+		pos += 3u + (uint32_t)l;
+	}
+}
+
 static void
 bb_qrtr_mux_receive(void *context, uint32_t node, uint32_t port, const void *data, size_t length)
 {
@@ -696,6 +758,9 @@ bb_qrtr_mux_receive(void *context, uint32_t node, uint32_t port, const void *dat
 		    bb_nas_sub[r.slot].subscription != 0) {
 			/* Shared NAS QRTR port is bound to Sub 0; do not mirror Sub 0 indications to Sub 1 CIDs. */
 			continue;
+		}
+		if (r.service == 0x03u && r.len > BBQ_HDR) {
+			bb_nas_patch_ims_voice_pref(bb_out + BBQ_HDR, r.len - BBQ_HDR, copies == 0);
 		}
 		if (copies == 0) {
 			bb_trace("modem", r.channel + 1u, r.service, r.cid, bb_out + BBQ_HDR, r.len - BBQ_HDR);

@@ -1,14 +1,9 @@
 --- a/userland/src/services/audio_plugin.c
 +++ b/userland/src/services/audio_plugin.c
-@@ -624,6 +624,42 @@
+@@ -624,6 +624,37 @@
  		case kAudioDevicePropertyZeroTimeStampPeriod:
  			WORD(TIMESTAMP_PERIOD);
  			break;
-+		case 'pvpr':
-+			if (d->object == OBJECT_SPEAKER || d->object == OBJECT_CODEC) {
-+				WORD(1);
-+			}
-+			break;
 +		case kAudioDevicePropertyDataSource:
 +		case kAudioDevicePropertyDataSources:
 +			if (d->object == OBJECT_SPEAKER && scope != kAudioObjectPropertyScopeInput) {

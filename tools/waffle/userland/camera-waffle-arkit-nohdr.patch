@@ -1,0 +1,54 @@
+--- a/userland/src/services/camera_formats_ios26.inc
++++ b/userland/src/services/camera_formats_ios26.inc
+@@ -84,14 +84,15 @@
+ output_info(int width, int height, double max_fps)
+ {
+ 	CFMutableDictionaryRef o = (CFMutableDictionaryRef)new_dict();
+-	CFNumberRef pf[6] = {
++	/* Waffle: omit 10-bit HDR 'x420'/'x422' video formats to avoid 72 ms HDR compute stalls
++	 * and backboardd EDR queue SIGSEGV on Video mode switch; keep 8-bit 420f/420v + xf20/BGRA. */
++	CFNumberRef pf[4] = {
+ 		number_i(PF_420F), number_i(PF_420V),
+-		number_i(PF_X420), number_i(PF_X422),
+ 		number_i(PF_XF20), number_i(PF_BGRA)
+ 	};
+-	CFArrayRef pfs = CFArrayCreate(NULL, (const void **)pf, 6, &kCFTypeArrayCallBacks);
+-
+-	for (int i = 0; i < 6; i++) {
++	CFArrayRef pfs = CFArrayCreate(NULL, (const void **)pf, 4, &kCFTypeArrayCallBacks);
++
++	for (int i = 0; i < 4; i++) {
+ 		CFRelease(pf[i]);
+ 	}
+ 	put(o, "SupportedPixelFormats", pfs);
+--- a/userland/src/services/camera_device_stream.inc
++++ b/userland/src/services/camera_device_stream.inc
+@@ -858,6 +858,28 @@
+ 		m = (CFMutableDictionaryRef)CFRetain(ours);
+ 	}
+ 	CMSetAttachment(sbuf, md_attachment, m, kCMAttachmentMode_ShouldPropagate);
++	if (image != NULL && s != NULL && s->camera != NULL &&
++	    CMGetAttachment(sbuf, kCMSampleBufferAttachmentKey_CameraIntrinsicMatrix, NULL) == NULL) {
++		size_t iw = CVPixelBufferGetWidth(image);
++		size_t ih = CVPixelBufferGetHeight(image);
++		if (iw > 0 && ih > 0) {
++			double fov = s->camera->field_of_view > 1.0 ? s->camera->field_of_view : 69.4;
++			double zoom = s->zoom >= 1.0f ? (double)s->zoom : 1.0;
++			float f = (float)(((double)iw * 0.5 / tan(fov * 0.5 * (M_PI / 180.0))) * zoom);
++			/* Column-major 3x3 simd_float3x3 (3 x vector_float4 = 48 bytes) */
++			float mat[12] = {
++				f, 0.0f, 0.0f, 0.0f,
++				0.0f, f, 0.0f, 0.0f,
++				(float)iw * 0.5f, (float)ih * 0.5f, 1.0f, 0.0f,
++			};
++			CFDataRef idata = CFDataCreate(NULL, (const UInt8 *)mat, sizeof(mat));
++			if (idata != NULL) {
++				CMSetAttachment(sbuf, kCMSampleBufferAttachmentKey_CameraIntrinsicMatrix,
++				    idata, kCMAttachmentMode_ShouldPropagate);
++				CFRelease(idata);
++			}
++		}
++	}
+ 	CFRelease(m);
+ 	CFRelease(ours);
+ 	return 0;

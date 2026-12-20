@@ -876,7 +876,7 @@ rw_surface_through_copy(AnnibaleMetalDevice *device, MTLTextureDescriptor *d, vo
 		}
 		return [self newRotatedTextureWithShape:&shape iosurface:s];
 	}
-	if (shape.pixel_format == 500 || shape.pixel_format == 505)
+	if (shape.pixel_format == 500 || shape.pixel_format == 505 || shape.pixel_format == 520)
 		return rw_combined_yuv(self, d, s, p, &shape);
 	if (shape.pixel_format == 540 || shape.pixel_format == 542 || shape.pixel_format == 543 ||
 	    shape.pixel_format == 544)

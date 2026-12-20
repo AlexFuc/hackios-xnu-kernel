@@ -830,6 +830,8 @@ MiniIOMobileFramebufferQuiesce(void)
 		return false;
 	}
 	uint32_t paused = __atomic_load_n(&flip.probe_auto, __ATOMIC_ACQUIRE);
+	bool had_vrr = flip.vrr;
+	uint32_t wait_us = had_vrr ? 150000u : 40000u;
 	uint32_t frame_reg = FLIP_INTF(flip.intf) + FLIP_INTF_FRAME_COUNT;
 	uint32_t frame = paused != 0 ? flip_rd(frame_reg) : 0;
 	flip_resume_probe_locked("loader", false);
@@ -841,7 +843,7 @@ MiniIOMobileFramebufferQuiesce(void)
 		loader_set_scanout_pa(0);
 		return true;
 	}
-	if (!flip_taken(40000, false)) {
+	if (!flip_taken(wait_us, false)) {
 		annibale_tl("fb return: previous flush still pending\n");
 		return false;
 	}
@@ -851,7 +853,7 @@ MiniIOMobileFramebufferQuiesce(void)
 	}
 	if (scaled || flip.shown == 1) {
 		flip_program(0);
-		if (!flip_taken(40000, false)) {
+		if (!flip_taken(wait_us, false)) {
 			annibale_tl("fb return: boot framebuffer flush still pending\n");
 			return false;
 		}

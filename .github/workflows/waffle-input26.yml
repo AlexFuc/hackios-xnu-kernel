@@ -8,7 +8,7 @@ name: waffle-input26
 on:
   push:
     branches: [waffle-gate, codex/waffle-r36-integration]
-    paths: ['tools/waffle/userland/**', '.github/workflows/waffle-input26.yml']
+    paths: ['tools/waffle/userland/**', 'tools/userland-driver/**', '.github/workflows/waffle-input26.yml']
   workflow_dispatch:
 
 permissions:
@@ -151,6 +151,27 @@ jobs:
           codesign --force --sign - ../../out/AnnibaleAudio
           codesign --verify --strict ../../out/AnnibaleAudio
           shasum -a 256 ../../out/AnnibaleAudio | tee ../../out/AnnibaleAudio.sha256
+
+      - name: libannibale-audiomxd26.dylib and libannibale-compass26.dylib
+        run: |
+          set -x
+          mkdir -p out
+          SRC="$PWD/tools/waffle/userland/src"
+          xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 \
+            -dynamiclib -install_name /annibale/lib/libannibale-audiomxd26.dylib \
+            -Os -fblocks -Wall -Wextra -framework CoreFoundation \
+            "$SRC/waffle_audiomxd26.c" -o out/libannibale-audiomxd26.dylib
+          codesign --force --sign - out/libannibale-audiomxd26.dylib
+          codesign --verify --strict out/libannibale-audiomxd26.dylib
+          shasum -a 256 out/libannibale-audiomxd26.dylib | tee out/libannibale-audiomxd26.dylib.sha256
+
+          xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 \
+            -dynamiclib -install_name /annibale/lib/libannibale-compass26.dylib \
+            -Os -fblocks -Wall -Wextra -Werror -framework CoreFoundation -lobjc \
+            "$SRC/waffle_compass26.c" -o out/libannibale-compass26.dylib
+          codesign --force --sign - out/libannibale-compass26.dylib
+          codesign --verify --strict out/libannibale-compass26.dylib
+          shasum -a 256 out/libannibale-compass26.dylib | tee out/libannibale-compass26.dylib.sha256
 
       - uses: actions/upload-artifact@v4
         with:

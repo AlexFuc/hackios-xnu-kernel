@@ -42,7 +42,8 @@
 #define SNS_STD_SENSOR_MSGID_CONFIG     513u
 #define SNS_STD_SENSOR_MSGID_ON_CHANGE  514u
 #define SNS_STD_SENSOR_MSGID_PHYS_CFG   768u    /* from a physical sensor's SUID */
-#define SSC_MOTION_RATE_F32              0x41a00000u /* 20.0 Hz, sns_std_sensor_config.sample_rate (mag 20 Hz, IMU >=50 Hz) */
+#define SSC_MOTION_RATE_F32              0x41a00000u /* 20.0 Hz, sns_std_sensor_config.sample_rate (mag 20 Hz, K90 IMU) */
+#define SSC_IMU_RATE_F32                 0x42c80000u /* 100.0 Hz, waffle accel/gyro for ARKit/Measure VIO */
 #define SSC_PRESSURE_RATE_F32            0x3f800000u /* 1.0 Hz, barometer stream rate */
 #define SSC_ALS_FALLBACK_RATE_F32        0x40000000u /* 2.0 Hz, fallback if ALS rejects on-change */
 #define SNS_PROXIMITY_MSGID_EVENT       769u
@@ -62,10 +63,13 @@ static uint32_t ssc_als_stream_fallback;
 static uint64_t ssc_service_generation;
 static uint16_t ssc_txn_id;
 static struct ssc_suid ssc_als_suid, ssc_prox_suid;
-static struct ssc_suid ssc_als_rear_suid, ssc_wise_light_suid;
+static struct ssc_suid ssc_als_rear_suid, ssc_wise_light_suid, ssc_mag_cal_suid;
 static uint32_t ssc_resp_logs, ssc_als_logs, ssc_prox_logs, ssc_ind_count, ssc_rx_diag_logs;
-static uint32_t ssc_cfg_logs, ssc_als_rear_logs, ssc_wise_logs;
-static bool ssc_front_als_seen, ssc_als_smooth_init;
+static uint32_t ssc_cfg_logs, ssc_als_rear_logs, ssc_wise_logs, ssc_mag_cal_logs;
+static bool ssc_front_als_seen, ssc_als_smooth_init, ssc_mag_cal_seen;
+static int32_t ssc_mag_bias_milli[3];
+static int64_t ssc_qtimer_offset;
+static bool ssc_qtimer_offset_init;
 static uint32_t ssc_als_smooth_lux;
 static struct ssc_motion_stream {
 	struct ssc_suid suid;
@@ -93,6 +97,7 @@ enum ssc_sensor_id {
 	SSC_WISE_LIGHT,
 	SSC_MAG,
 	SSC_PRESSURE,
+	SSC_MAG_CAL,
 	SSC_SENSOR_COUNT
 };
 
@@ -111,6 +116,7 @@ static const struct {
 	[SSC_WISE_LIGHT] = { "wise_light", &ssc_wise_light_suid },
 	[SSC_MAG] = { "mag", &ssc_mag.suid },
 	[SSC_PRESSURE] = { "pressure", &ssc_pressure.suid },
+	[SSC_MAG_CAL] = { "mag_cal", &ssc_mag_cal_suid },
 };
 
 static bool
@@ -593,6 +599,7 @@ ssc_suid_name(const struct ssc_suid *uid)
 	if (ssc_suid_is(uid, &ssc_accel.suid)) return "accel";
 	if (ssc_suid_is(uid, &ssc_gyro.suid)) return "gyro";
 	if (ssc_suid_is(uid, &ssc_mag.suid)) return "mag";
+	if (ssc_suid_is(uid, &ssc_mag_cal_suid)) return "mag_cal";
 	if (ssc_suid_is(uid, &ssc_pressure.suid)) return "pressure";
 	if (ssc_suid_is(uid, &ssc_als_suid)) return "ambient_light";
 	if (ssc_suid_is(uid, &ssc_als_rear_suid)) return "ambient_light_rear";
@@ -642,12 +649,53 @@ ssc_handle_motion_sample(struct ssc_motion_stream *stream, const struct ssc_suid
 		lck_mtx_unlock(&sensors_lck);
 		return;
 	}
+	int32_t raw_xyz[3];
 	for (uint32_t i = 0; i < 3u; i++) {
-		stream->sample.sensor_xyz_milli[i] = ssc_f32_bits_to_milli(f32[i]);
+		raw_xyz[i] = ssc_f32_bits_to_milli(f32[i]);
+	}
+	if (waffle && stream == &ssc_mag) {
+		if (ssc_mag_cal_seen) {
+			for (uint32_t i = 0; i < 3u; i++) {
+				raw_xyz[i] -= ssc_mag_bias_milli[i];
+			}
+		} else {
+			/* OnePlus 12 AK09919 raw output has a ~93.5 uT hard-iron chassis offset
+			 * (persist/sensors/registry/sns_mag_fusion.bias: +82.55, -31.43, -30.72 uT).
+			 * Apply baseline subtraction when raw |B| > 85 uT until ADSP mag_cal reports. */
+			int64_t r2 = ((int64_t)raw_xyz[0] * raw_xyz[0] +
+			              (int64_t)raw_xyz[1] * raw_xyz[1] +
+			              (int64_t)raw_xyz[2] * raw_xyz[2]) / 1000000LL;
+			if (r2 > 85LL * 85LL) {
+				raw_xyz[0] -= 82554;
+				raw_xyz[1] -= -31430;
+				raw_xyz[2] -= -30723;
+			}
+		}
+	}
+	for (uint32_t i = 0; i < 3u; i++) {
+		stream->sample.sensor_xyz_milli[i] = raw_xyz[i];
+	}
+	uint64_t now_abs = mach_absolute_time();
+	uint64_t ts_abs = now_abs;
+	if (waffle && ssc_ticks != NULL && *ssc_ticks != 0) {
+		/* Align ADSP 19.2 MHz QTimer ticks to AP mach_absolute_time() (19.2 MHz CNTVCT_EL0)
+		 * using a minimum-latency anchor so accel & gyro share hardware sample timestamps. */
+		int64_t diff = (int64_t)now_abs - (int64_t)(*ssc_ticks);
+		if (!ssc_qtimer_offset_init || diff < ssc_qtimer_offset) {
+			ssc_qtimer_offset = diff;
+			ssc_qtimer_offset_init = true;
+		}
+		int64_t mapped = (int64_t)(*ssc_ticks) + ssc_qtimer_offset;
+		if (mapped > 0 && (uint64_t)mapped <= now_abs && (now_abs - (uint64_t)mapped) < 19200000ULL) {
+			ts_abs = (uint64_t)mapped;
+		}
+		if (ts_abs <= stream->sample.received_at) {
+			ts_abs = stream->sample.received_at + 1u;
+		}
 	}
 	stream->ssc_ticks = ssc_ticks ? *ssc_ticks : 0;
 	stream->has_ssc_ticks = ssc_ticks != NULL;
-	stream->sample.received_at = mach_absolute_time();
+	stream->sample.received_at = ts_abs;
 	stream->sample.ssc_status = status;
 	uint32_t count = ++stream->sample.sequence;
 	int32_t xyz[3];
@@ -733,6 +781,29 @@ ssc_handle_std_sensor_event(const struct ssc_suid *uid, const uint8_t *buf, size
 		ssc_handle_motion_sample(&ssc_gyro, uid, f32, n, status, ssc_ticks);
 	} else if (ssc_suid_is(uid, &ssc_mag.suid)) {
 		ssc_handle_motion_sample(&ssc_mag, uid, f32, n, status, ssc_ticks);
+	} else if (waffle && ssc_suid_is(uid, &ssc_mag_cal_suid) && n >= 3u) {
+		bool valid = true;
+		int32_t b[3];
+		for (uint32_t i = 0; i < 3u; i++) {
+			if (((f32[i] >> 23) & 0xffu) == 0xffu) {
+				valid = false;
+				break;
+			}
+			b[i] = ssc_f32_bits_to_milli(f32[i]);
+		}
+		if (valid) {
+			lck_mtx_lock(&sensors_lck);
+			if (ssc_srv_up && ssc_suid_is(uid, &ssc_mag_cal_suid)) {
+				memcpy(ssc_mag_bias_milli, b, sizeof(b));
+				ssc_mag_cal_seen = true;
+			}
+			lck_mtx_unlock(&sensors_lck);
+			if (ssc_mag_cal_logs < 8u) {
+				ssc_mag_cal_logs++;
+				say("sensors-ssc: mag_cal #%u bias=(%d,%d,%d) mUT status=%llu\n",
+				    ssc_mag_cal_logs, b[0], b[1], b[2], (unsigned long long)status);
+			}
+		}
 	} else if (ssc_suid_is(uid, &ssc_pressure.suid)) {
 		ssc_handle_pressure_sample(uid, f32, n, status, ssc_ticks);
 	} else if (ssc_suid_is(uid, &ssc_als_suid)) {
@@ -1031,10 +1102,13 @@ ssc_qrtr_server(void *context __unused, bool arrived, uint32_t service, uint32_t
 	ssc_accel.sample.received_at = ssc_gyro.sample.received_at = ssc_mag.sample.received_at = 0;
 	ssc_pressure.received_at = 0;
 	ssc_als_suid.valid = ssc_prox_suid.valid = false;
-	ssc_als_rear_suid.valid = ssc_wise_light_suid.valid = false;
+	ssc_als_rear_suid.valid = ssc_wise_light_suid.valid = ssc_mag_cal_suid.valid = false;
 	ssc_accel.suid.valid = ssc_gyro.suid.valid = ssc_mag.suid.valid = ssc_pressure.suid.valid = false;
 	ssc_front_als_seen = false;
 	ssc_als_smooth_init = false;
+	ssc_mag_cal_seen = false;
+	ssc_qtimer_offset_init = false;
+	bzero(ssc_mag_bias_milli, sizeof(ssc_mag_bias_milli));
 	ssc_als_stream_fallback = 0;
 	bzero(ssc_cfg_txn, sizeof(ssc_cfg_txn));
 	ssc_pending_configs = 0;
@@ -1063,7 +1137,9 @@ ssc_send_config(uint32_t node, uint32_t port, unsigned sensor, const struct ssc_
 {
 	uint32_t rate_f32 = 0;
 
-	if (sensor == SSC_ACCEL || sensor == SSC_GYRO || sensor == SSC_MAG) {
+	if (sensor == SSC_ACCEL || sensor == SSC_GYRO) {
+		rate_f32 = waffle ? SSC_IMU_RATE_F32 : SSC_MOTION_RATE_F32;
+	} else if (sensor == SSC_MAG) {
 		rate_f32 = SSC_MOTION_RATE_F32;
 	} else if (sensor == SSC_PRESSURE) {
 		rate_f32 = SSC_PRESSURE_RATE_F32;
@@ -1124,8 +1200,10 @@ ssc_run_request(unsigned sensor, bool lookup, uint64_t generation)
 	} else if (lookup) {
 		say("sensors-ssc: SUID lookup \"%s\"%s -> err=%d\n", name, all_matches ? " (all)" : "", err);
 	} else if (sensor == SSC_ACCEL || sensor == SSC_GYRO || sensor == SSC_MAG) {
+		uint32_t rbits = (waffle && (sensor == SSC_ACCEL || sensor == SSC_GYRO)) ?
+		    SSC_IMU_RATE_F32 : SSC_MOTION_RATE_F32;
 		say("sensors-ssc: subscribed %s (stream %u Hz) err=%d\n", name,
-		    ssc_f32_bits_to_u32(SSC_MOTION_RATE_F32, 1000u), err);
+		    ssc_f32_bits_to_u32(rbits, 1000u), err);
 	} else if (sensor == SSC_PRESSURE) {
 		say("sensors-ssc: subscribed %s (stream %u Hz) err=%d\n", name,
 		    ssc_f32_bits_to_u32(SSC_PRESSURE_RATE_F32, 1000u), err);

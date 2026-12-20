@@ -388,21 +388,21 @@ static Boolean
 accel_set_property(__unused void *target, void *refcon, IOHIDServiceClientRef service, CFStringRef key, CFTypeRef value)
 {
 	struct waffle_accel_service *srv = (struct waffle_accel_service *)refcon;
-	static unsigned prop_logs;
+	static unsigned prop_logs[4];
 
 	if (!key || !srv || !srv->properties) return false;
+	unsigned index = !strcmp(srv->name, "accel") ? 0 :
+	    !strcmp(srv->name, "gyro") ? 1 :
+	    !strcmp(srv->name, "compass") ? 2 : 3;
 	pthread_mutex_lock(&property_lock);
 	if (value) CFDictionarySetValue(srv->properties, key, value);
 	else CFDictionaryRemoveValue(srv->properties, key);
-	bool log_property = prop_logs < 48;
-	if (log_property) prop_logs++;
+	bool log_property = prop_logs[index] < 16;
+	if (log_property) prop_logs[index]++;
 	if (CFEqual(key, CFSTR("ReportInterval")) ||
 	    CFEqual(key, CFSTR("ReportIntervalUS")) ||
 	    CFEqual(key, CFSTR("SensorPropertyReportInterval"))) {
 		long long us = 0;
-		unsigned index = !strcmp(srv->name, "accel") ? 0 :
-		    !strcmp(srv->name, "gyro") ? 1 :
-		    !strcmp(srv->name, "compass") ? 2 : 3;
 		if (value && CFGetTypeID(value) == CFNumberGetTypeID() &&
 		    !CFNumberGetValue(value, kCFNumberLongLongType, &us)) {
 			us = 0;
@@ -517,10 +517,8 @@ register_accel_service(IOHIDEventSystemClientRef client)
 	}
 	CFDictionarySetValue(pair0, CFSTR("DeviceUsagePage"), p_apple);
 	CFDictionarySetValue(pair0, CFSTR("DeviceUsage"), u_accel);
-	CFDictionarySetValue(pair1, CFSTR("DeviceUsagePage"), p_sensor);
-	CFDictionarySetValue(pair1, CFSTR("DeviceUsage"), u_orient);
-	const void *pair_items[2] = { pair0, pair1 };
-	pairs = CFArrayCreate(NULL, pair_items, 2, &kCFTypeArrayCallBacks);
+	const void *pair_items[1] = { pair0 };
+	pairs = CFArrayCreate(NULL, pair_items, 1, &kCFTypeArrayCallBacks);
 	if (!pairs) {
 		goto fail;
 	}
@@ -536,10 +534,8 @@ register_accel_service(IOHIDEventSystemClientRef client)
 	CFDictionarySetValue(props, CFSTR("Product"), CFSTR("Annibale accelerometer"));
 	CFDictionarySetValue(props, CFSTR("VendorID"), zero);
 	CFDictionarySetValue(props, CFSTR("ProductID"), zero);
-	CFDictionarySetValue(props, CFSTR("LocationID"), zero);
-	CFDictionarySetValue(props, CFSTR("ReportInterval"), interval);
+	CFDictionarySetValue(props, CFSTR("ReportInterval"), zero);
 	CFDictionarySetValue(props, CFSTR("BatchInterval"), zero);
-	CFDictionarySetValue(props, CFSTR("SensorPropertyReportingState"), one);
 	srv->name = "accel";
 	srv->properties = props;
 
@@ -615,10 +611,9 @@ register_simple_sensor_service(IOHIDEventSystemClientRef client, const char *nam
 	CFDictionarySetValue(props, CFSTR("Product"), product);
 	CFDictionarySetValue(props, CFSTR("VendorID"), zero);
 	CFDictionarySetValue(props, CFSTR("ProductID"), zero);
-	CFDictionarySetValue(props, CFSTR("LocationID"), zero);
-	CFDictionarySetValue(props, CFSTR("ReportInterval"), interval);
+	CFDictionarySetValue(props, CFSTR("ReportInterval"), zero);
 	CFDictionarySetValue(props, CFSTR("BatchInterval"), zero);
-	CFDictionarySetValue(props, CFSTR("SensorPropertyReportingState"), one);
+	(void)report_interval_us;
 	srv->name = name;
 	srv->properties = props;
 

@@ -52,3 +52,15 @@
  		}
  		gain = (uint32_t)(g * f->gain_unity);
  	}
+@@ -352,7 +357,10 @@
+ 	uint32_t i;
+ 	float u;
+ 
+-	if (t == NULL || t->refs < 2 || isp->wb[0] <= 0 || isp->wb[2] <= 0) {
++	if (t == NULL || isp->wb[0] <= 0 || isp->wb[2] <= 0) {
+ 		return 0;
+ 	}
++	if (t->refs < 2) {
++		return 5000;
++	}
+ 	on_reference_line(t, 1 / isp->wb[0], 1 / isp->wb[2], &i, &u);

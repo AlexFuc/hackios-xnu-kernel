@@ -267,6 +267,11 @@ ui_flush_splash_fb(void)
 		clean_dcache(SCREEN.base, SCREEN.base + bytes);
 		memcpy((void *)(uintptr_t)0xfd400000ULL, (const void *)(uintptr_t)SCREEN.base, bytes);
 		clean_dcache(0xfd400000ULL, 0xfd400000ULL + bytes);
+	} else if (SCREEN.base == 0xd5100000ULL) {
+		uint64_t bytes = (uint64_t)SCREEN.height * SCREEN.stride;
+		clean_dcache(SCREEN.base, SCREEN.base + bytes);
+		memcpy((void *)(uintptr_t)0xd6300000ULL, (const void *)(uintptr_t)SCREEN.base, bytes);
+		clean_dcache(0xd6300000ULL, 0xd6300000ULL + bytes);
 	}
 }
 

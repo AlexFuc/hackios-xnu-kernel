@@ -1780,6 +1780,25 @@ wcam_imx615_gain_reg(uint32_t gain_q8)
 	return (uint16_t)(reg > 1008u ? 1008u : reg);
 }
 
+/*
+ * Sony LYT-808 (OnePlus 12 /odm/lib64/camera/com.qti.sensor.lyt808.so):
+ *   14-bit analog gain: reg = 16384 - floor(16384 * 256 / gain_q8), clamped [0 .. 0x3f00] (64x).
+ *   0x0204 = (reg >> 8) & 0x3f, 0x0205 = reg & 0xff.
+ */
+static uint16_t
+wcam_lyt808_gain_reg(uint32_t gain_q8)
+{
+	if (gain_q8 <= WCAM_IMX615_GAIN_UNITY) {
+		return 0u;
+	}
+	if (gain_q8 >= WCAM_IMX615_GAIN_MAX) {
+		return 0x3f00u;
+	}
+	uint32_t div = (16384u * WCAM_IMX615_GAIN_UNITY) / gain_q8;
+	uint32_t reg = div >= 16384u ? 0u : (16384u - div);
+	return (uint16_t)(reg > 0x3f00u ? 0x3f00u : reg);
+}
+
 static bool
 wcam_imx615_apply_exposure(uint8_t slave, uint32_t fll, uint32_t lines, uint32_t gain_q8)
 {
@@ -3116,7 +3135,7 @@ wcam_dev_expose(const struct wcam_tab *t)
 	uint8_t slave = (uint8_t)t->slave;
 	uint32_t fll = wcam_dev_fll;
 	uint32_t exp = wcam_dev_exp_lines;
-	uint16_t gain_reg = wcam_imx615_gain_reg(wcam_dev_gain);
+	uint16_t gain_reg = wcam_lyt808_gain_reg(wcam_dev_gain);
 	bool chg_fll = (wcam_dev_applied_fll != fll);
 	bool chg_exp = (wcam_dev_applied_exp != exp);
 	bool chg_gain = (wcam_dev_applied_gain != wcam_dev_gain);
@@ -3136,7 +3155,7 @@ wcam_dev_expose(const struct wcam_tab *t)
 		     wcam_rear_reg_write(s, wcam_rear_cci, slave, 0x0203, (uint8_t)exp, 1);
 	}
 	if (ok && chg_gain) {
-		ok = wcam_rear_reg_write(s, wcam_rear_cci, slave, 0x0204, (uint8_t)((gain_reg >> 8) & 0x03u), 1) &&
+		ok = wcam_rear_reg_write(s, wcam_rear_cci, slave, 0x0204, (uint8_t)((gain_reg >> 8) & 0x3fu), 1) &&
 		     wcam_rear_reg_write(s, wcam_rear_cci, slave, 0x0205, (uint8_t)gain_reg, 1);
 	}
 	return wcam_rear_reg_write(s, wcam_rear_cci, slave, 0x0104, 0, 1) && ok;

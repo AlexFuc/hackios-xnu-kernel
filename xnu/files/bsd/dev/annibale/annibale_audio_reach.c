@@ -1432,9 +1432,9 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 				}
 
 				if (non_silent) {
-					/* Pre-queue up to 5 silence periods (100 ms) so SG_PLAY never underruns during amp start. */
+					/* Pre-queue full ring of silence periods (160 ms) so SG_PLAY never underruns during amp start. */
 					for (uint32_t warm_idx = 0;
-					    warm_idx < 5 && inflight < SLOTS && !slot_busy;
+					    warm_idx < SLOTS && inflight < SLOTS && !slot_busy;
 					    warm_idx++) {
 						uint32_t warm_slot = next % SLOTS;
 						if (reach_buffer != NULL) {

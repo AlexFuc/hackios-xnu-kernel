@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import os
+import plistlib
 import stat
 import sys
 import tempfile
@@ -20,6 +21,14 @@ INPUT26_TARGETS = (
 )
 INPUT26_MEDIA_TARGET = "lib/libannibale-media.dylib"
 INPUT26_AUDIO_TARGET = "lib/AnnibaleAudio.driver/AnnibaleAudio"
+INPUT26_OPTIONAL_DYLIBS = (
+    ("lib/libannibale-audiomxd26.dylib", "/annibale/lib/libannibale-audiomxd26.dylib audiomxd"),
+    ("lib/libannibale-compass26.dylib", "/annibale/lib/libannibale-compass26.dylib locationd Compass Maps Weather"),
+)
+PRUNE_LAUNCH_DAEMONS = (
+    "/System/Library/LaunchDaemons/com.apple.airplayd.plist",
+    "/System/Library/LaunchDaemons/com.apple.mobile.lockdown.plist",
+)
 
 
 class RawImage:
@@ -110,6 +119,48 @@ def install_input26(root, artifacts, scratch):
         staged = scratch / ('input26-' + node.name)
         staged.write_bytes(data)
         node.source = staged
+
+    import mkapfs
+    lib_dir = root.children.get('lib')
+    etc_dir = root.children.get('etc')
+    inject_node = etc_dir.children.get('inject.conf') if etc_dir else None
+    inject_text = Path(inject_node.source).read_text(encoding='utf-8') if inject_node else ''
+    inject_changed = False
+    for rel_path, inject_line in INPUT26_OPTIONAL_DYLIBS:
+        fname = Path(rel_path).name
+        artifact = artifacts / fname
+        if not artifact.exists():
+            continue
+        data = artifact.read_bytes()
+        fields = artifact.with_name(fname + '.sha256').read_text(encoding='ascii').split()
+        if not data or not fields or hashlib.sha256(data).hexdigest() != fields[0].lower():
+            raise ValueError(f"invalid input26 artifact digest: {artifact}")
+        staged = scratch / ('input26-' + fname)
+        staged.write_bytes(data)
+        if lib_dir is not None:
+            lib_dir.children[fname] = mkapfs.Node(fname, stat.S_IFREG | 0o755, source=staged)
+        if inject_node is not None and inject_line not in inject_text:
+            if inject_text and not inject_text.endswith('\n'):
+                inject_text += '\n'
+            inject_text += inject_line + '\n'
+            inject_changed = True
+    if inject_changed and inject_node is not None:
+        staged_inj = scratch / 'inject.conf'
+        staged_inj.write_text(inject_text, encoding='utf-8', newline='\n')
+        inject_node.source = staged_inj
+
+    # Prune crashing airplayd (replaced by libannibale-audiomxd26.dylib) and K90-denied lockdownd.
+    xpc_dir = root.children.get('xpc')
+    lp_node = xpc_dir.children.get('launchd.plist') if xpc_dir else None
+    if lp_node is not None and (artifacts / 'libannibale-audiomxd26.dylib').exists():
+        pl = plistlib.loads(Path(lp_node.source).read_bytes())
+        ld = pl.get('LaunchDaemons')
+        if isinstance(ld, dict):
+            removed = [k for k in PRUNE_LAUNCH_DAEMONS if ld.pop(k, None) is not None]
+            if removed:
+                staged_lp = scratch / 'launchd.plist'
+                staged_lp.write_bytes(plistlib.dumps(pl, fmt=plistlib.FMT_BINARY))
+                lp_node.source = staged_lp
 
 
 def rebuild(base, firmware, output, *, apfs_tools=None, input26_artifacts=None):

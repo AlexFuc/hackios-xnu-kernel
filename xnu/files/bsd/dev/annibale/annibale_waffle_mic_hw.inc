@@ -74,6 +74,7 @@
 #define WSWRM_MCP_CFG                   0x1048u
 #define WSWRM_MCP_STATUS                0x104cu
 #define WSWRM_MCP_SLV_STATUS            0x1090u
+#define WSWRM_DP_BLOCK_CTRL1(p)         (0x1020u + 0x100u * (p))
 #define WSWRM_DP_PORT_CTRL_BANK(p, b)   (0x1024u + 0x100u * (p) + 0x40u * (b))
 #define WSWRM_DP_HCTRL_BANK(p, b)       (0x1034u + 0x100u * (p) + 0x40u * (b))
 #define WSWRM_DP_LANE_CTRL_BANK(p, b)   (0x1038u + 0x100u * (p) + 0x40u * (b))
@@ -97,6 +98,7 @@
 #define WSWRS_SCP_CLK_SCALE_BANK(b)     (0x0062u + 0x10u * (b))
 #define WSWRS_SCP_HOST_CLK_DIV2_BANK(b) (0x00e0u + 0x10u * (b))
 #define WSWRS_DP_INT_STAT(p)            (0x0100u + 0x100u * (p))
+#define WSWRS_DP_BLOCK_CTRL1(p)         (0x0101u + 0x100u * (p))
 #define WSWRS_DP_PORT_CTRL(p)           (0x0102u + 0x100u * (p))
 #define WSWRS_DP_CH_EN_BANK(p, b)       (0x0120u + 0x100u * (p) + 0x10u * (b))
 #define WSWRS_DP_SI_1_BANK(p, b)        (0x0122u + 0x100u * (p) + 0x10u * (b))
@@ -199,7 +201,7 @@ static const struct wmic_route_cfg wmic_routes[4] = {
 		.hpf_bit = 0x40u,
 		.mode_reg = WCD9395_CDC_TX_ANA_MODE_0_1,
 		.mode_mask = 0x0fu,
-		.mode_val = 0x05u,      /* ADC_LP */
+		.mode_val = 0x03u,      /* ADC_NORMAL (matches 9.6 MHz PDM rate) */
 		.dig_clk_bit = 0x10u,
 	},
 	{
@@ -222,7 +224,7 @@ static const struct wmic_route_cfg wmic_routes[4] = {
 		.hpf_bit = 0x20u,
 		.mode_reg = WCD9395_CDC_TX_ANA_MODE_2_3,
 		.mode_mask = 0xf0u,
-		.mode_val = 0x50u,      /* ADC_LP */
+		.mode_val = 0x30u,      /* ADC_NORMAL */
 		.dig_clk_bit = 0x80u,
 	},
 	{
@@ -245,7 +247,7 @@ static const struct wmic_route_cfg wmic_routes[4] = {
 		.hpf_bit = 0x40u,
 		.mode_reg = WCD9395_CDC_TX_ANA_MODE_2_3,
 		.mode_mask = 0x0fu,
-		.mode_val = 0x05u,      /* ADC_LP */
+		.mode_val = 0x03u,      /* ADC_NORMAL */
 		.dig_clk_bit = 0x40u,
 	},
 	{
@@ -268,7 +270,7 @@ static const struct wmic_route_cfg wmic_routes[4] = {
 		.hpf_bit = 0x20u,
 		.mode_reg = WCD9395_CDC_TX_ANA_MODE_0_1,
 		.mode_mask = 0xf0u,
-		.mode_val = 0x50u,      /* ADC_LP */
+		.mode_val = 0x30u,      /* ADC_NORMAL */
 		.dig_clk_bit = 0x20u,
 	}
 };
@@ -294,8 +296,8 @@ static lck_spin_t *wmic_ring_lock;
 static uint32_t wmic_mode;              /* waffle_mic=0..4 (0=disabled) */
 static uint32_t wmic_sel;               /* waffle_mic_sel=0..3 (0=AMIC1, 1=AMIC5, 2=AMIC3, 3=AMIC2) */
 static uint32_t wmic_dec_override;      /* waffle_mic_dec=0..7 (0xffffffff=route default) */
-static uint32_t wmic_gain = 6u;         /* waffle_mic_gain=0..20 dB */
-static uint32_t wmic_clk_khz = 4800u;   /* waffle_mic_clk=4800|9600 */
+static uint32_t wmic_gain = 12u;        /* waffle_mic_gain=0..20 dB */
+static uint32_t wmic_clk_khz = 9600u;   /* waffle_mic_clk=9600|4800 */
 static uint32_t wmic_si_override;       /* waffle_mic_si=0 (auto) or 1..255 */
 static uint32_t wmic_lpaif = 1u;        /* waffle_mic_lpaif=1 (RXTX) */
 static uint32_t wmic_intf = 4u;         /* waffle_mic_intf=4 (TX_CDC_DMA_TX_3) */
@@ -984,6 +986,9 @@ wmic_swr_port_program(uint8_t bank, bool send_div2, uint16_t si)
 	if (send_div2) {
 		(void)wmic_swr_write_raw(0x0fu, WSWRS_SCP_HOST_CLK_DIV2_BANK(bank), 0x01u, wmic_next_cmd_id());
 	}
+	/* Word length = 1 byte on slave & master data ports (matches WCD9395 TX SoundWire spec). */
+	(void)wmic_swr_write_raw(wmic_codec_dev, WSWRS_DP_BLOCK_CTRL1(p), 0x00u, wmic_next_cmd_id());
+	wmic_wr32(wmic_swrm_va, WSWRM_DP_BLOCK_CTRL1(mp), 0x00u);
 	/* Slave DPn (bank) */
 	(void)wmic_swr_write_raw(wmic_codec_dev, WSWRS_DP_CH_EN_BANK(p, bank), rt->slave_ch_mask, wmic_next_cmd_id());
 	(void)wmic_swr_write_raw(wmic_codec_dev, WSWRS_DP_SI_1_BANK(p, bank), (uint8_t)(si & 0xffu), wmic_next_cmd_id());
@@ -1016,7 +1021,7 @@ wmic_datapath_on(void)
 	uint8_t  sdw_scale = use_9600 ? 2u : 3u;
 	uint32_t clk_div   = use_9600 ? 0u : 1u;
 	uint32_t ssp_val   = use_9600 ? 5u : 2u;
-	uint16_t si        = (wmic_si_override != 0u) ? (uint16_t)wmic_si_override : (use_9600 ? 3u : 1u);
+	uint16_t si        = (wmic_si_override != 0u) ? (uint16_t)wmic_si_override : 1u;
 	uint8_t  frame_byte = (1u << 3) | 7u; /* 50 rows x 16 cols = 0x0f */
 
 	uint8_t scp_ctl = 0;
@@ -1033,7 +1038,8 @@ wmic_datapath_on(void)
 	uint8_t next = (uint8_t)(mstr_cur ^ 1u);
 
 	wmic_wr32(wmic_swrm_va, WSWRM_V2_IRQ_CPU_EN, WSWRM_IRQ_MASK);
-	(void)wmic_swr_port_program(next, true, si);
+	/* Do not broadcast HOST_CLK_DIV2=1 (double-divides PDM clock and causes constant periodic tone). */
+	(void)wmic_swr_port_program(next, false, si);
 
 	uint32_t cur_fc = wmic_rd32(wmic_swrm_va, WSWRM_MCP_FRAME_CTRL_BANK(next));
 	uint32_t new_fc = (cur_fc & ~0x00ff07ffu) | (ssp_val << 16) | (clk_div << 8) | frame_byte;

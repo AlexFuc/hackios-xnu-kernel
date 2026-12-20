@@ -54,6 +54,9 @@
 #define T74_BF_TDMCSE           0x2330u /* reg 0x23[3]: current sense TX feedback on DATAO (SD0) */
 #define T74_BF_TDMVSE           0x2340u /* reg 0x23[4]: voltage sense TX feedback on DATAO (SD0) */
 #define T74_BF_TDMSPKG          0x6163u /* reg 0x61[9:6] (ctrl_attr): speaker ATTENUATION 0..15; gain = (INPLEV ? 15 : 21) - val dB */
+#define T74_BF_LNMODE           0x62e1u /* reg 0x62[15:14]: low-noise/gain mode (3 = factory DCA=0 setting) */
+#define T74_BF_DCIE             0x7090u /* reg 0x70[9]: DCDC boost adaptive enable (0 = disabled) */
+#define T74_BF_DCDIS            0x70e0u /* reg 0x70[14]: DCDC boost converter disable (1 = disabled / VBAT direct) */
 #define T74_BF_SWPROFIL         0xee0fu
 #define T74_BF_SWVSTEP          0xef0fu
 #define T74_REG_REV             0x03u
@@ -198,9 +201,9 @@ t74_configure(unsigned ch)
 {
 	uint8_t addr = waffle_amp_addr[ch];
 	uint16_t audfs = 0, fractdel = 0;
-	/* Without NXP 0x1700b911 excursion DSP, default to nodca=1 (VBAT direct, DCA=0/TDMDCE=0)
-	 * and inplev=0 to avoid unguarded 9.5V boost pumping while keeping audible loudspeaker gain. */
-	uint32_t nodca = 1, inplev = 0, clkinv = 0, solo = 0;
+	/* Without NXP 0x1700b911 excursion DSP, default to nodca=1 (VBAT direct, DCA=0/TDMDCE=0/DCDIS=1/DCIE=0/LNMODE=3),
+	 * inplev=0, and clkinv=1 (invert BCK sampling edge at 3.072 MHz to eliminate MSB crackles). */
+	uint32_t nodca = 1, inplev = 0, clkinv = 1, solo = 0;
 	uint32_t amp_bits = 0, reach_bits = 24u, fb = 0;
 	uint32_t fspol = 0xffu, tdmdel = 0xffu, tdmadj = 0xffu, ssize = 0xffu;
 
@@ -294,7 +297,9 @@ t74_configure(unsigned ch)
 		}
 	}
 	if (nodca == 1u) {
-		if (!tfa_set_bf(addr, T74_BF_DCA, 0u) || !tfa_set_bf(addr, T74_BF_TDMDCE, 0u)) {
+		if (!tfa_set_bf(addr, T74_BF_DCA, 0u) || !tfa_set_bf(addr, T74_BF_TDMDCE, 0u) ||
+		    !tfa_set_bf(addr, T74_BF_DCDIS, 1u) || !tfa_set_bf(addr, T74_BF_DCIE, 0u) ||
+		    !tfa_set_bf(addr, T74_BF_LNMODE, 3u)) {
 			return false;
 		}
 	} else if (nodca == 2u) {
