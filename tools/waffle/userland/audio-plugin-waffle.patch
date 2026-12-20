@@ -1,9 +1,20 @@
 --- a/userland/src/services/audio_plugin.c
 +++ b/userland/src/services/audio_plugin.c
-@@ -624,6 +624,31 @@
+@@ -624,6 +624,42 @@
  		case kAudioDevicePropertyZeroTimeStampPeriod:
  			WORD(TIMESTAMP_PERIOD);
  			break;
++		case 'pvpr':
++			if (d->object == OBJECT_SPEAKER || d->object == OBJECT_CODEC) {
++				WORD(1);
++			}
++			break;
++		case kAudioDevicePropertyDataSource:
++		case kAudioDevicePropertyDataSources:
++			if (d->object == OBJECT_SPEAKER && scope != kAudioObjectPropertyScopeInput) {
++				WORD('spkr');
++			}
++			break;
 +		case kAudioDevicePropertyClockAlgorithm:
 +			if (scope == kAudioObjectPropertyScopeGlobal) {
 +				WORD(kAudioDeviceClockAlgorithmRaw);
@@ -32,7 +43,30 @@
  		}
  		if (v.size == 0 && !v.empty && d->object == OBJECT_ACTUATOR) {
  			(void)actuator_device_property(address, &v);
-@@ -906,6 +931,7 @@
+@@ -739,7 +775,8 @@
+ 			    (address->mSelector == kAudioDevicePropertyVolumeScalar ||
+ 			    address->mSelector == PROP_VIRTUAL_MASTER_VOL ||
+ 			    address->mSelector == kAudioDevicePropertyVolumeDecibels ||
+-			    address->mSelector == kAudioDevicePropertyMute)) ||
++			    address->mSelector == kAudioDevicePropertyMute ||
++			    address->mSelector == kAudioDevicePropertyDataSource)) ||
+ 			    (d->object == OBJECT_CODEC && address->mSelector == kAudioDevicePropertyDataSource);
+ 		}
+ 	} else {
+@@ -853,6 +890,12 @@
+ 		}
+ 		return 0;
+ 	}
++	if (object == OBJECT_SPEAKER && address->mSelector == kAudioDevicePropertyDataSource) {
++		if (size != sizeof(UInt32)) {
++			return kAudioHardwareBadPropertySizeError;
++		}
++		return 0;
++	}
+ 	if (object == OBJECT_SPEAKER && address->mSelector == kAudioDevicePropertyMute) {
+ 		AudioObjectPropertyAddress mute_changed = {
+ 			kAudioDevicePropertyMute, kAudioObjectPropertyScopeOutput, 0
+@@ -906,6 +949,7 @@
  	if (d == NULL || object != d->object) {
  		return kAudioHardwareBadObjectError;
  	}
@@ -40,7 +74,7 @@
  	pthread_mutex_lock(&lock);
  	if (d->running++ == 0) {
  		d->anchor = mach_absolute_time();
-@@ -916,10 +942,13 @@
+@@ -916,10 +960,13 @@
  			say("annibale: audio: playing\n");
  		}
  		if (d->object == OBJECT_CODEC) {
@@ -55,7 +89,7 @@
  	return 0;
  }
  
-@@ -931,16 +960,20 @@
+@@ -931,16 +978,20 @@
  	if (d == NULL || object != d->object) {
  		return kAudioHardwareBadObjectError;
  	}
@@ -77,13 +111,17 @@
  	return 0;
  }
  
+
 --- a/userland/src/services/audio_plugin_codec.inc
 +++ b/userland/src/services/audio_plugin_codec.inc
-@@ -194,26 +194,35 @@
+@@ -194,29 +194,59 @@
   * is open. A read gives what has come and never waits; what it does not give is silence. Said when it
   * starts and stops, with how much came.
   */
 +static pthread_mutex_t mic_lock = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t mic_drain_cond = PTHREAD_COND_INITIALIZER;
++static unsigned mic_active_readers;
++static bool mic_closing;
 +
  static void
  codec_open(void)
@@ -92,6 +130,8 @@
 -	mic = open(dev_path, O_RDONLY | O_NONBLOCK);
 -	if (mic < 0) {
 +	int fd = open(dev_path, O_RDONLY | O_NONBLOCK);
++	int old_fd = -1;
++
 +	if (fd < 0) {
  		dev_path = ANNIBALE_AUDIO_DEVICE;
 -		mic = open(dev_path, O_RDONLY | O_NONBLOCK);
@@ -100,13 +140,22 @@
 +	}
 +	pthread_mutex_lock(&mic_lock);
 +	if (mic >= 0) {
-+		close(mic);
++		mic_closing = true;
++		while (mic_active_readers > 0) {
++			pthread_cond_wait(&mic_drain_cond, &mic_lock);
++		}
++		old_fd = mic;
++		mic = -1;
 +	}
 +	mic = fd;
++	mic_closing = false;
  	mic_frames = mic_heard = mic_short = 0;
  	mic_peak = 0;
 -	say("annibale: audio: the microphone is listened to (%s: %s)\n", dev_path, mic < 0 ? strerror(errno) : "open");
 +	pthread_mutex_unlock(&mic_lock);
++	if (old_fd >= 0) {
++		close(old_fd);
++	}
 +	say("annibale: audio: the microphone is listened to (%s: %s)\n", dev_path, fd < 0 ? strerror(errno) : "open");
  }
  
@@ -114,23 +163,53 @@
  codec_close(void)
  {
 +	pthread_mutex_lock(&mic_lock);
++	mic_closing = true;
++	while (mic_active_readers > 0) {
++		pthread_cond_wait(&mic_drain_cond, &mic_lock);
++	}
  	int old_mic = mic;
 -
  	mic = -1;
++	UInt64 frames = mic_frames, heard = mic_heard, shorts = mic_short;
++	int peak = mic_peak;
++	mic_closing = false;
 +	pthread_mutex_unlock(&mic_lock);
  	say("annibale: audio: the microphone stops: %llu.%02llu s asked for, %llu.%02llu s of it from the kernel (peak %d of 32768), "
- 	    "%llu reads short\n", mic_frames / ANNIBALE_AUDIO_RATE, mic_frames % ANNIBALE_AUDIO_RATE * 100 / ANNIBALE_AUDIO_RATE,
- 	    mic_heard / ANNIBALE_AUDIO_RATE, mic_heard % ANNIBALE_AUDIO_RATE * 100 / ANNIBALE_AUDIO_RATE, mic_peak, mic_short);
-@@ -230,10 +239,10 @@
- 	ssize_t got;
+-	    "%llu reads short\n", mic_frames / ANNIBALE_AUDIO_RATE, mic_frames % ANNIBALE_AUDIO_RATE * 100 / ANNIBALE_AUDIO_RATE,
+-	    mic_heard / ANNIBALE_AUDIO_RATE, mic_heard % ANNIBALE_AUDIO_RATE * 100 / ANNIBALE_AUDIO_RATE, mic_peak, mic_short);
++	    "%llu reads short\n", frames / ANNIBALE_AUDIO_RATE, frames % ANNIBALE_AUDIO_RATE * 100 / ANNIBALE_AUDIO_RATE,
++	    heard / ANNIBALE_AUDIO_RATE, heard % ANNIBALE_AUDIO_RATE * 100 / ANNIBALE_AUDIO_RATE, peak, shorts);
+ 	if (old_mic >= 0) {
+ 		close(old_mic);
+ 	}
+@@ -226,14 +256,24 @@
+ static void
+ codec_read(int16_t *samples, UInt32 frames)
+ {
+-	int fd;
+-	ssize_t got;
++	int fd = -1;
++	ssize_t got = -1;
  	UInt32 have;
  
 -	pthread_mutex_lock(&lock);
-+	pthread_mutex_lock(&mic_lock);
- 	fd = mic;
- 	got = fd >= 0 ? read(fd, samples, (size_t)frames * 2) : -1;
+-	fd = mic;
+-	got = fd >= 0 ? read(fd, samples, (size_t)frames * 2) : -1;
 -	pthread_mutex_unlock(&lock);
++	pthread_mutex_lock(&mic_lock);
++	if (mic >= 0 && !mic_closing) {
++		fd = mic;
++		mic_active_readers++;
++	}
 +	pthread_mutex_unlock(&mic_lock);
++	if (fd >= 0) {
++		got = read(fd, samples, (size_t)frames * 2);
++		pthread_mutex_lock(&mic_lock);
++		if (--mic_active_readers == 0 && mic_closing) {
++			pthread_cond_broadcast(&mic_drain_cond);
++		}
++		pthread_mutex_unlock(&mic_lock);
++	}
  	have = got > 0 ? (UInt32)got / 2 : 0;
  
  	if (have > 0 && mic_heard == 0) {
