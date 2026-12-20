@@ -34,6 +34,29 @@ HARNESS = r"""
 #define __DECONST(type, p)  ((type)(uintptr_t)(const void *)(p))
 #endif
 
+static bool annibale_platform_is_waffle(void) { return false; }
+
+#if defined(__linux__)
+static size_t strlcpy(char *dest, const char *src, size_t cap) {
+    size_t len = strlen(src);
+    if (cap != 0) {
+        size_t copied = MIN(len, cap - 1u);
+        memcpy(dest, src, copied);
+        dest[copied] = '\0';
+    }
+    return len;
+}
+
+static char *strnstr(const char *text, const char *needle, size_t cap) {
+    size_t len = strlen(needle);
+    if (len == 0) return (char *)text;
+    for (; cap >= len && *text != '\0'; text++, cap--) {
+        if (strncmp(text, needle, len) == 0) return (char *)text;
+    }
+    return NULL;
+}
+#endif
+
 typedef int lck_mtx_t;
 static lck_mtx_t glink_intent_lock;
 static lck_mtx_t glink_rx_lock;
@@ -134,9 +157,9 @@ static void adsp_smmu_wr(uint32_t off, uint32_t val) {
 static uint8_t g_heap_mem[0x00c00000u];
 static uint8_t g_invoke_mem[0x10000u] __attribute__((aligned(4096)));
 static uint8_t g_sns_mem[0x10000u] __attribute__((aligned(4096)));
-/* lowdma=0xc772c000 lowdma_mb=128 (s2m boot-args): heap, then the root and sensors staging slots. */
+/* The lowdma staging area reserves root, sensors and audio slots below the heap. */
 static uint64_t g_lowdma[2] = { 0xc772c000ULL, 128u };
-static uint64_t g_fake_heap_pa = 0xcdc00000ULL, g_fake_buf_pa = 0xcdbe0000ULL, g_fake_sns_pa = 0xcdbf0000ULL;
+static uint64_t g_fake_heap_pa = 0xcdc00000ULL, g_fake_buf_pa = 0xcdbd0000ULL, g_fake_sns_pa = 0xcdbe0000ULL;
 static uint64_t g_now_us_val = 0;
 
 static uint64_t host_now_us(void) { return g_now_us_val; }
@@ -635,16 +658,18 @@ int main(void) {
         /* fopen_with_env: "" opens the name as given (outside the trees), then <dir>/adsp/<name>, <dir>/<name>. */
         g_vfs_trace_n = 0;
         assert(rv_fopen(R, "ADSP_LIBRARY_PATH", ".//lowi//lowi_lp.conf", "r", &fd2) == ENOENT);
-        assert(g_vfs_trace_n == 4u);
+        assert(g_vfs_trace_n == 6u);
         assert(strcmp(g_vfs_trace[0], VOL "/vendor/lib/rfsa/adsp/adsp/.//lowi//lowi_lp.conf") == 0);
         assert(strcmp(g_vfs_trace[1], VOL "/vendor/lib/rfsa/adsp/.//lowi//lowi_lp.conf") == 0);
-        assert(strcmp(g_vfs_trace[2], VOL "/vendor/dsp/adsp/.//lowi//lowi_lp.conf") == 0);
-        assert(strcmp(g_vfs_trace[3], VOL "/vendor/dsp/.//lowi//lowi_lp.conf") == 0);
+        assert(strcmp(g_vfs_trace[2], VOL "/odm/lib/rfsa/adsp/adsp/.//lowi//lowi_lp.conf") == 0);
+        assert(strcmp(g_vfs_trace[3], VOL "/odm/lib/rfsa/adsp/.//lowi//lowi_lp.conf") == 0);
+        assert(strcmp(g_vfs_trace[4], VOL "/vendor/dsp/adsp/.//lowi//lowi_lp.conf") == 0);
+        assert(strcmp(g_vfs_trace[5], VOL "/vendor/dsp/.//lowi//lowi_lp.conf") == 0);
         assert(log_since(mark, "apps_std ADSP_LIBRARY_PATH './/lowi//lowi_lp.conf' -> 2"));
         fs_add(VOL "/vendor/dsp/lowi/lowi_lp.conf", false, "k=1\n", 4u);
         g_vfs_trace_n = 0;
         assert(rv_fopen(R, "ADSP_LIBRARY_PATH", ".//lowi//lowi_lp.conf", "r", &fd2) == 0);
-        assert(g_vfs_trace_n == 4u && fd2 >= ADSP_FASTRPC_FD_BASE);
+        assert(g_vfs_trace_n == 6u && fd2 >= ADSP_FASTRPC_FD_BASE);
         assert(rv_fd(R, APPS_STD_OP_FCLOSE, fd2, 0u, 0u, NULL) == 0);
         assert(rv_fopen(R, "FOO_PATH", "x", "r", &fd2) == APPS_STD_AEE_EBADPARM);
         /* fopen_with_env_fd (ext 36): ENOENT when the search finds nothing, ENOSYS for an existing file. */
@@ -910,7 +935,14 @@ int main(void) {
     assert(adsp_fastrpc_root.pending_tx == FASTRPC_TX_REMOTECTL_OPEN);
     assert(adsp_fastrpc_root.stage == FASTRPC_STAGE_WAIT_INIT_ROOT);
     assert(g_tx_rec_count == tx_before_busy);
-    assert(g_cmd2_last_cmd == GLINK_RX_INTENT_REQ && g_cmd2_last_p2 == sizeof(struct fastrpc_wire_msg));
+    assert(g_cmd2_req_count == 1u && g_cmd2_last_cmd == GLINK_RX_INTENT_REQ);
+    assert(g_cmd2_last_p2 == ADSP_FASTRPC_REMOTE_INTENT_MIN);
+    g_now_us_val += ADSP_FASTRPC_INTENT_REQ_INTERVAL_US - 1u;
+    adsp_fastrpc_service();
+    assert(g_cmd2_req_count == 1u && g_tx_rec_count == tx_before_busy);
+    g_now_us_val++;
+    adsp_fastrpc_service();
+    assert(g_cmd2_req_count == 2u && g_tx_rec_count == tx_before_busy);
     /* Arrival of a 40-byte remote intent flushes the deferred remotectl_open with COMPUTE_SID (0x1004). */
     adsp_fastrpc_on_intent(11u, 206u, 40u);
     adsp_fastrpc_service();
@@ -1120,7 +1152,7 @@ int main(void) {
             assert(S->stage == FASTRPC_STAGE_FAILED && !S->buf_ready && g_tx_rec_count == 0u && g_contig_calls == 0u);
             assert(rv_name(R, APPS_STD_OP_GETENV, SL("X"), 64u, 8u, "X", 4u, o) == -1);
         }
-        assert(log_since(mark, "sensors invoke buffer at pa 0xcdbf0000 could not be mapped"));
+        assert(log_since(mark, "sensors invoke buffer at pa 0xcdbe0000 could not be mapped"));
         assert(log_since(mark, "sensors invoke buffer needs the loader's lowdma window"));
         assert(log_since(mark, "sensors bringup stopped at idle: no invoke buffer"));
 

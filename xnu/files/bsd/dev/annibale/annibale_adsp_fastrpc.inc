@@ -299,6 +299,27 @@ adsp_fastrpc_on_tx_done(uint32_t iid, bool reuse)
 	glink_complete_their_intent(&adsp_fastrpc_intents, iid, reuse);
 }
 
+/* Root and sensors share a channel. Either session can exhaust the remote receive intents. */
+static bool
+adsp_fastrpc_request_intent(uint64_t now, uint32_t length)
+{
+	if (adsp_fastrpc_intent_reqs != 0 &&
+	    now - adsp_fastrpc_intent_req_us < ADSP_FASTRPC_INTENT_REQ_INTERVAL_US) {
+		return true;
+	}
+	if (adsp_fastrpc_intent_reqs >= ADSP_FASTRPC_INTENT_REQ_RETRIES) {
+		return false;
+	}
+	uint32_t size = length > ADSP_FASTRPC_REMOTE_INTENT_MIN ? length : ADSP_FASTRPC_REMOTE_INTENT_MIN;
+	if (adsp_fastrpc_intent_reqs == 0) {
+		say("fastrpc: requesting remote intent (%uB)\n", size);
+	}
+	adsp_fastrpc_intent_reqs++;
+	adsp_fastrpc_intent_req_us = now;
+	glink_send_cmd2(GLINK_RX_INTENT_REQ, adsp_fastrpc_our_cid, size);
+	return true;
+}
+
 static bool
 adsp_fastrpc_tx_send(const void *data, uint32_t length)
 {
@@ -307,9 +328,11 @@ adsp_fastrpc_tx_send(const void *data, uint32_t length)
 		return false;
 	}
 	uint32_t iid = 0;
-	if (!glink_try_take_their_intent(&adsp_fastrpc_intents, adsp_fastrpc_our_cid, length, &iid)) {
+	if (!glink_try_take_their_intent(&adsp_fastrpc_intents, 0, length, &iid)) {
+		(void)adsp_fastrpc_request_intent(adsp_fastrpc_now_us(), length);
 		return false;
 	}
+	adsp_fastrpc_intent_reqs = 0;
 	uint32_t max_chunk = (glink_our_q_size > 128u) ? (glink_our_q_size - 64u) : length;
 	if (max_chunk > 512u) {
 		max_chunk = 512u;
@@ -809,23 +832,9 @@ adsp_fastrpc_root_start(uint64_t now)
 	has_intent = (adsp_fastrpc_intents.head != NULL);
 	lck_mtx_unlock(&glink_intent_lock);
 	if (!has_intent) {
-		/* ADSP fastrpcglink-apps-dsp queues TX intents only after GLINK_RX_INTENT_REQ. */
-		if (adsp_fastrpc_intent_reqs == 0 ||
-		    now - adsp_fastrpc_intent_req_us >= ADSP_FASTRPC_INTENT_REQ_INTERVAL_US) {
-			if (adsp_fastrpc_intent_reqs < ADSP_FASTRPC_INTENT_REQ_RETRIES) {
-				if (adsp_fastrpc_intent_reqs == 0) {
-					say("fastrpc: requesting remote intent (%uB)\n",
-					    ADSP_FASTRPC_REMOTE_INTENT_MIN);
-				}
-				adsp_fastrpc_intent_reqs++;
-				adsp_fastrpc_intent_req_us = now;
-				glink_send_cmd2(GLINK_RX_INTENT_REQ, adsp_fastrpc_our_cid,
-				    ADSP_FASTRPC_REMOTE_INTENT_MIN);
-			} else {
-				say("fastrpc: no remote intent after %u requests\n",
-				    adsp_fastrpc_intent_reqs);
-				adsp_fastrpc_root.stage = FASTRPC_STAGE_FAILED;
-			}
+		if (!adsp_fastrpc_request_intent(now, ADSP_FASTRPC_REMOTE_INTENT_MIN)) {
+			say("fastrpc: no remote intent after %u requests\n", adsp_fastrpc_intent_reqs);
+			adsp_fastrpc_root.stage = FASTRPC_STAGE_FAILED;
 		}
 		return;
 	}
