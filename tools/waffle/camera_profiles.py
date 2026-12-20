@@ -55,7 +55,7 @@ def descriptor(tab, sensor):
     require(HEADER.size + sum(rest[:-1]) * 12 == size and rest[-1] != bytes(32), "program length or origin")
     if sensor == 2:
         expected = (16, 22, 0x615, 1, 3280, 2464, 4, 30000, 3768, 2512, 286520000)
-        n, abi_mode, bayer, settle = 6440, 4, 1, 28
+        n, abi_mode, bayer, settle = 6440, 4, 0, 28  # ColorOS: RGGB with no odd-pixel mode crop
     else:
         expected = (26, 22, 0x9186, 7, 1984, 1488, 3, 24000, 14976, 2380, 205710000)
         n, abi_mode, bayer, settle = 16136, 24, 0, 63

@@ -275,7 +275,7 @@ extern boolean_t ml_set_interrupts_enabled(boolean_t enable);
 /* ---- IMX615 exposure & frame buffer geometry -------------------------------------------------------- */
 
 #define WCAM_SLOT_SIZE                  0x00c00000UL    /* 12 MiB per slot (IMX615 3280x2464 RAW10 = 10.13 MiB) */
-#define WCAM_IMX615_BAYER_GRBG          1u              /* CFA 3 -> GRBG (0 RGGB, 1 GRBG, 2 GBRG, 3 BGGR) */
+#define WCAM_IMX615_BAYER_RGGB          0u              /* ColorOS reports RGGB; mode 1 has an even crop origin */
 #define WCAM_IMX615_BLACK_10BIT         64u
 #define WCAM_IMX615_MARGIN              18u             /* IMX615 CIT <= FLL - 18 */
 #define WCAM_IMX615_FLL_MIN             2512u           /* mode 1 30 fps default */
@@ -2861,7 +2861,7 @@ static uint32_t wcam_dev_fll = WCAM_IMX615_FLL_MIN;
 static uint32_t wcam_dev_applied_exp, wcam_dev_applied_gain, wcam_dev_applied_fll;
 static bool wcam_dev_prof_active;
 static uint32_t wcam_dev_prof_width, wcam_dev_prof_height, wcam_dev_prof_stride;
-static uint32_t wcam_dev_prof_bayer = WCAM_IMX615_BAYER_GRBG;
+static uint32_t wcam_dev_prof_bayer = WCAM_IMX615_BAYER_RGGB;
 static uint32_t wcam_dev_prof_sensor = 2u;
 
 static uint32_t
@@ -2887,7 +2887,7 @@ wcam_dev_out_stride(void)
 static uint32_t
 wcam_dev_out_bayer(void)
 {
-	return wcam_dev_prof_active ? wcam_dev_prof_bayer : WCAM_IMX615_BAYER_GRBG;
+	return wcam_dev_prof_active ? wcam_dev_prof_bayer : WCAM_IMX615_BAYER_RGGB;
 }
 
 static uint32_t
@@ -2932,7 +2932,7 @@ wcam_dev_open(dev_t dev __unused, int flags __unused, int devtype __unused, stru
 	wcam_dev_prof_width = wcam_dev_tab->width;
 	wcam_dev_prof_height = wcam_dev_tab->height;
 	wcam_dev_prof_stride = wcam_stride;
-	wcam_dev_prof_bayer = WCAM_IMX615_BAYER_GRBG;
+	wcam_dev_prof_bayer = WCAM_IMX615_BAYER_RGGB;
 	wcam_dev_prof_sensor = 2u;
 	bzero(&wcam_dev_cap, sizeof(wcam_dev_cap));
 	wcam_dev_cap.state = ANNIBALE_CAM_CAPTURE_READY;
@@ -3309,7 +3309,7 @@ wcam_dev_write(dev_t dev __unused, struct uio *uio, int ioflag __unused)
 		uint32_t stride = 0;
 		uint32_t dma = t ? wcam_calc_dma_bytes(t->width, t->height, &stride) : 0u;
 		if (!dma || prof.width != t->width || prof.height != t->height ||
-		    prof.stride != stride || prof.bayer != (rear ? 0u : WCAM_IMX615_BAYER_GRBG) ||
+		    prof.stride != stride || prof.bayer != (rear ? 0u : WCAM_IMX615_BAYER_RGGB) ||
 		    prof.data_type != 0x2bu || prof.lane_count != t->lanes ||
 		    prof.fps_milli != t->fps_milli || prof.frame_length != t->frame_length ||
 		    memcmp(prof.source_sha256, t->source_sha256, sizeof(prof.source_sha256))) {

@@ -1,0 +1,24 @@
+--- a/userland/src/services/camera_device_worker.inc
++++ b/userland/src/services/camera_device_worker.inc
+@@ -429,13 +429,14 @@
+ 		say("worker: realtime policy failed (%d)", (int)rt_kr);
+ 	}
+ 	isp_init(&isp);
+-	/*
+-	 * The rigging's orientation switches, once a stream start (camera_device_orient.inc): the front
+-	 * camera's frames turned half round in the pixel domain as they used to be, against the
+-	 * sensor-native delivery that leaves righting them to the pipeline.
+-	 */
+-	isp.turned = s->camera->sensor == 2 && rigging_switch_on("ANNIBALE_FRONT_TURNED", "/private/var/tmp/annibale_front_turned");
+-	if (isp.turned) {
++	/* Normalize Waffle's IMX615 mounting angle before the capture pipeline applies orientation. */
++	struct annibale_camera_info info;
++	bool imx615 = profile.sensor == 2 && ioctl(device, CAMIOC_G_INFO, &info) == 0 && info.front_chip_id == 0x0615u;
++	isp.turned = imx615 || (profile.sensor == 2 &&
++	    rigging_switch_on("ANNIBALE_FRONT_TURNED", "/private/var/tmp/annibale_front_turned"));
++	if (imx615) {
++		say("stream: IMX615 mounting orientation corrected by 180 degrees");
++	} else if (isp.turned) {
+ 		say("stream: the front camera's frames turned half round here (the rigging's): the pipeline's correction comes on top");
+ 	}
+ 	s->exif_mode = orient_exif_mode();

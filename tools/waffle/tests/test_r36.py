@@ -13,7 +13,7 @@ from pathlib import Path
 TOOLS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TOOLS))
 import pack_waffle as pack
-from camera_profiles import HEADER, FRONT
+from camera_profiles import ABI, HEADER, FRONT
 from uefi_dualboot_prep import main as plan_dualboot, validate_boot_image
 from waffle_root import (DEFAULT_APFS, INPUT26_MEDIA_TARGET, INPUT26_TARGETS, inspect_root,
                          load_apfs_tools, rebuild, volume)
@@ -132,7 +132,8 @@ class WaffleTests(unittest.TestCase):
             self.assertEqual((original_after.mode, original_after.owner, original_after.group),
                              (stat.S_IFREG | 0o600, 501, 20))
             self.assertEqual(original_after.contents(), original.read_bytes())
-            self.assertIsNotNone(result.lookup('/fw/' + FRONT))
+            front = result.inode(result.lookup('/fw/' + FRONT)[0]).contents()
+            self.assertEqual(ABI.unpack_from(front)[7], 0)  # ColorOS RGGB
             self.assertIsNotNone(result.lookup('/fw/sns/odm/test.json'))
             for path in targets:
                 built = result.inode(result.lookup('/' + path)[0])
@@ -143,7 +144,10 @@ class WaffleTests(unittest.TestCase):
     def test_images(self):
         with self.assertRaisesRegex(ValueError, 'bdwlan.b0c'):
             inspect_root(OLD)
-        inspect_root(NEW)
+        with tempfile.TemporaryDirectory() as tmp:
+            refreshed = Path(tmp) / 'root.apfs'
+            rebuild(NEW, None, refreshed)
+            inspect_root(refreshed)
         def entries(v, oid=2, path=''):
             for name, child, kind in v.dir_entries(oid):
                 key = path + '/' + name
