@@ -102,7 +102,7 @@ bba_activation_dsds(uint8_t *tlvs, uint32_t room, const uint8_t *iccid1, const u
 		{ 0x51, 2 }, /* Slot2 CardProvisionedState = kCardProvisionedStateProvisioned */
 		{ 0x52, 0 }, /* ActivationResult = 0 */
 		{ 0x53, 1 }, /* DsdsAllowed = true */
-		{ 0x54, 1 }, /* NrAllowed = true */
+		{ 0x54, 2 }, /* Slot2 CardProvisionedState = 2 (also nonzero true if NrAllowed) */
 		{ 0x56, 1 }, /* Slot1 IsAccepted = true */
 		{ 0x57, 1 }, /* Slot2 IsAccepted = true */
 		{ 0x58, 0 }, /* Slot1 IsEmbedded = false */

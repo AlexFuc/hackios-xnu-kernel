@@ -303,6 +303,118 @@ bb_waffle_std_local(uint32_t channel, const struct bbq_result &r, const uint8_t 
 }
 
 /*
+ * Waffle SM8650 DMS 0x0025 (GetDeviceSerialNumbers) IMEI synthesis (strictly waffle-gated; K90 untouched):
+ * SM8650 MPSS omits TLV 0x11 (15-byte IMEI) when /oem/nvbk is not mounted over RMTFS, returning only
+ * TLV 0x12 (14-byte MEID) + TLV 0x13 (SVN). Without TLV 0x11 CommCenter's SlotConfigEvaluator sees
+ * "num of IMEIs (0)" and rejects every dual-SIM slot config ("Evaluated slot config is invalid"),
+ * blocking kSimStateReady and pdp_ip0 activation.
+ * Passively track each DMS client's BindSubscription (0x0054 TLV 0x01) and, when a DMS 0x0025 reply
+ * lacks TLV 0x11, append a Luhn-valid 15-digit decimal IMEI derived from TLV 0x12 (guaranteed distinct
+ * between primary/secondary subscriptions). Never logs serial digits; never touches UFS.
+ */
+static struct {
+	uint64_t generation;
+	uint8_t subscription;
+} bb_waffle_dms_sub[BBQ_MAX_CLIENTS];
+
+static void
+bb_waffle_dms_track_sub(const struct bbq_result &r, const uint8_t *sdu)
+{
+	uint32_t vlen = 0;
+	const uint8_t *v;
+
+	if (!annibale_platform_is_waffle() || r.service != 0x02u || r.slot < 0 || r.slot >= (int)BBQ_MAX_CLIENTS ||
+	    r.len < BBQ_SDU_HDR || sdu[0] != BBQ_REQUEST || bbq_rd16(sdu + 3) != 0x0054u ||
+	    BBQ_SDU_HDR + bbq_rd16(sdu + 5) > r.len) {
+		return;
+	}
+	v = bbq_tlv(sdu + BBQ_SDU_HDR, bbq_rd16(sdu + 5), 0x01, &vlen);
+	if (v != NULL && vlen >= 1u) {
+		bb_waffle_dms_sub[r.slot].generation = bb_qmux.client[r.slot].generation;
+		bb_waffle_dms_sub[r.slot].subscription = v[0];
+	}
+}
+
+static void
+bb_waffle_dms_patch_imei(struct bbq_result *r, uint8_t *frame, uint32_t room)
+{
+	static uint8_t base_seen[2][14];
+	static bool base_valid[2];
+	static uint32_t logged;
+	uint8_t imei[15];
+	uint32_t tlen, vlen = 0, sum = 0;
+	const uint8_t *tlvs, *res, *meid;
+	uint8_t sub = 0, other;
+
+	if (!annibale_platform_is_waffle() || r->service != 0x02u || r->len < BBQ_HDR + BBQ_SDU_HDR ||
+	    frame[BBQ_HDR] != BBQ_RESPONSE || bbq_rd16(frame + BBQ_HDR + 3) != 0x0025u) {
+		return;
+	}
+	tlen = bbq_rd16(frame + BBQ_HDR + 5);
+	if (BBQ_HDR + BBQ_SDU_HDR + tlen != r->len || r->len + 18u > room) {
+		return;
+	}
+	tlvs = frame + BBQ_HDR + BBQ_SDU_HDR;
+	res = bbq_tlv(tlvs, tlen, 0x02, &vlen);
+	if (res == NULL || vlen != 4u || bbq_rd16(res) != 0u || bbq_rd16(res + 2) != 0u) {
+		return;
+	}
+	if (bbq_tlv(tlvs, tlen, 0x11, &vlen) != NULL) {
+		return;
+	}
+	if (r->slot >= 0 && r->slot < (int)BBQ_MAX_CLIENTS &&
+	    bb_waffle_dms_sub[r->slot].generation == bb_qmux.client[r->slot].generation) {
+		sub = bb_waffle_dms_sub[r->slot].subscription;
+	}
+	meid = bbq_tlv(tlvs, tlen, 0x12, &vlen);
+	if (meid != NULL && vlen >= 14u) {
+		for (uint32_t i = 0; i < 14u; i++) {
+			uint8_t c = meid[i];
+			if (c >= '0' && c <= '9') {
+				imei[i] = c;
+			} else if (c >= 'A' && c <= 'F') {
+				imei[i] = (uint8_t)('0' + (c - 'A'));
+			} else if (c >= 'a' && c <= 'f') {
+				imei[i] = (uint8_t)('0' + (c - 'a'));
+			} else {
+				imei[i] = '0';
+			}
+		}
+	} else {
+		memcpy(imei, "35384110000000", 14);
+	}
+	other = (sub == 0u) ? 1u : 0u;
+	if ((base_valid[other] && memcmp(imei, base_seen[other], 14) == 0) ||
+	    (sub != 0u && (meid == NULL || vlen < 14u))) {
+		imei[13] = (uint8_t)('0' + ((imei[13] - '0' + (sub != 0u ? sub : 1u)) % 10u));
+	}
+	if (sub < 2u) {
+		memcpy(base_seen[sub], imei, 14);
+		base_valid[sub] = true;
+	}
+	for (uint32_t i = 0; i < 14u; i++) {
+		uint32_t d = (uint32_t)(imei[i] - '0');
+		if ((i & 1u) != 0u) {
+			d *= 2u;
+			if (d >= 10u) {
+				d -= 9u;
+			}
+		}
+		sum += d;
+	}
+	imei[14] = (uint8_t)('0' + ((10u - (sum % 10u)) % 10u));
+	bb_tlv(frame + r->len, 0x11, imei, 15);
+	tlen += 18u;
+	r->len += 18u;
+	bbq_wr16(frame + BBQ_HDR + 5, tlen);
+	bbq_wr16(frame + 1, r->len - 1u);
+	if (logged++ < 8u) {
+		IOLog("annibale-bb: waffle DMS 0x25 cid=%u sub=%u synthesized TLV 0x11 IMEI (15B, new_len=%u)\n",
+		    r->cid, sub, r->len);
+	}
+}
+
+/*
  * Requests the modem has not answered. CommCenter gives a QMI request 25 seconds and then resets the baseband ("Reset requested
  * ...: ATCS_TIMEOUT on message for svc=34 client=1 (txid=9 msgid=0x55)"). The MPSS answers most of COEX's Apple message 0x55
  * NOT_SUPPORTED but leaves some unanswered, and on 2026-12-08 that reset the baseband about every 20 seconds (P13 9.22.4). A

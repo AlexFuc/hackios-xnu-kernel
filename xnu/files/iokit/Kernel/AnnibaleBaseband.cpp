@@ -637,6 +637,7 @@ bb_host_qmux(uint32_t channel, const uint8_t *data, uint32_t len)
 		    bb_nas_sub_local(channel, r, data + BBQ_HDR) || bb_waffle_std_local(channel, r, data + BBQ_HDR)) {
 			break;
 		}
+		bb_waffle_dms_track_sub(r, data + BBQ_HDR);
 		bb_sim_request(qmux, r, data + BBQ_HDR);
 		bb_queue_tx(r, (r.rewritten ? bb_out : data) + BBQ_HDR);
 		break;
@@ -722,6 +723,7 @@ bb_qrtr_receive(void *context, uint32_t node, uint32_t port, const void *data, s
 		r.action = BBQ_DROP;
 	}
 	if (r.action == BBQ_REPLY) {
+		bb_waffle_dms_patch_imei(&r, bb_out, sizeof(bb_out));
 		if (r.service == BBQ_SERVICE_WDS && sdu[0] == BBQ_RESPONSE &&
 		    bbq_rd16(sdu + 3) == BBQ_WDS_START_NETWORK) {
 			uint32_t result = 0, error = 0;
@@ -729,7 +731,7 @@ bb_qrtr_receive(void *context, uint32_t node, uint32_t port, const void *data, s
 			IOLog("annibale-bb: WDS Start reply cid=%u txn=%u valid=%d result=%u error=%u events=%#x\n",
 			    r.cid, bbq_rd16(sdu + 1), valid, result, error, r.wds_event);
 		}
-		bb_trace("modem", r.channel + 1u, r.service, r.cid, sdu, (uint32_t)length);
+		bb_trace("modem", r.channel + 1u, r.service, r.cid, bb_out + BBQ_HDR, r.len - BBQ_HDR);
 		bb_push(bb_qmux_channel(r.channel), bb_out, r.len, r.slot);
 		bb_sim_answer(r, sdu, (uint32_t)length);
 	}
