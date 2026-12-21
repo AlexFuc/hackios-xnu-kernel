@@ -499,6 +499,20 @@ loc:
 			printf("annibale-modem: QMI LOC probe START (15s bounded)\n");
 		}
 	}
+	if (modem_is_waffle() && qmi_slots[SLOT_LOC].online && loc_reg_ok) {
+		bool wanted = (loc_demand_until_tick != 0u && modem_tick < loc_demand_until_tick);
+		if (wanted && !loc_demand_started && !loc_probe_started) {
+			if (modem_qmi_send(SLOT_LOC, QMI_LOC_START, loc_start_tlvs, sizeof(loc_start_tlvs)) == 0) {
+				loc_demand_started = true;
+				printf("annibale-modem: QMI LOC on-demand START (waffle)\n");
+			}
+		} else if (!wanted && loc_demand_started && modem_loc_probe_arg == 0) {
+			if (modem_qmi_send(SLOT_LOC, QMI_LOC_STOP, loc_stop_tlvs, sizeof(loc_stop_tlvs)) == 0) {
+				loc_demand_started = false;
+				printf("annibale-modem: QMI LOC on-demand auto-STOP (waffle)\n");
+			}
+		}
+	}
 }
 
 /* Explicit start/stop control for pdp_ip0 only (sysctl and the diagnostic test route). */

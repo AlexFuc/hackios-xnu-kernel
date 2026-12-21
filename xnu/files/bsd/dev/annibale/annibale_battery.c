@@ -1188,7 +1188,7 @@ annibale_waffle_battmgr_build_state(int32_t chgr_hw_state, int32_t curr_sign, ui
 	    bval[BATTMGR_W_CHG_CNTR] >= 0 && bval[BATTMGR_W_CHG_CNTR] <= 15000000) {
 		charge_uah = bval[BATTMGR_W_CHG_CNTR];
 	}
-	int32_t cycles = 0;
+	int32_t cycles = 1;
 	if (waffle_battmgr_fresh(bat[BATTMGR_W_CYCLES], now, stale_ticks) &&
 	    bval[BATTMGR_W_CYCLES] > 0 && bval[BATTMGR_W_CYCLES] <= 10000) {
 		cycles = bval[BATTMGR_W_CYCLES];

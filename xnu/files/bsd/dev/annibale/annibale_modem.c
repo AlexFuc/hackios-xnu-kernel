@@ -202,12 +202,36 @@ struct annibale_modem_sms_cmd {
 	uint8_t  pdu[180];
 };
 
+struct annibale_modem_location {
+	uint32_t magic;
+	uint32_t valid;
+	uint32_t seq;
+	uint32_t status;
+	uint32_t sv_used;
+	uint32_t fix_count;
+	uint32_t loc_online;
+	uint32_t loc_reg_ok;
+	uint32_t session_active;
+	uint32_t _pad0;
+	uint64_t lat_bits;
+	uint64_t lon_bits;
+	uint32_t alt_bits;
+	uint32_t h_acc_bits;
+	uint32_t v_acc_bits;
+	uint32_t speed_bits;
+	uint32_t heading_bits;
+	uint32_t _pad1;
+	uint64_t timestamp_utc_ms;
+};
+_Static_assert(sizeof(struct annibale_modem_location) == 88u, "modem location ioctl ABI");
+
 #define ANNIBALE_MODEM_MAGIC             0x414e4e4du
 #define ANNIBALE_MODEM_IOC_GET_STATUS    _IOR('M', 1, struct annibale_modem_status)
 #define ANNIBALE_MODEM_IOC_POLL          _IO('M', 2)
 #define ANNIBALE_MODEM_IOC_DATA_CALL     _IOW('M', 3, uint32_t)
 #define ANNIBALE_MODEM_IOC_VOICE_CMD     _IOW('M', 4, struct annibale_modem_voice_cmd)
 #define ANNIBALE_MODEM_IOC_SMS_SEND      _IOW('M', 5, struct annibale_modem_sms_cmd)
+#define ANNIBALE_MODEM_IOC_GET_LOCATION  _IOR('M', 6, struct annibale_modem_location)
 #include <sys/annibale_modem_pin.h>
 #include <sys/annibale_modem_route_test.h>
 /* ---- Sysctls under kern.annibale.* ------------------------------------------------------------------ */
@@ -344,9 +368,9 @@ static uint8_t wds_pending_mux, wds_last_rx_mux;
 static uint64_t wds_pending_deadline;
 static uint32_t modem_wds_manual_arg, modem_loc_probe_arg;
 static uint8_t dms_retry_count;
-static uint32_t modem_tick, dms_retry_at_tick, loc_stop_tick;
+static uint32_t modem_tick, dms_retry_at_tick, loc_stop_tick, loc_demand_until_tick;
 static uint16_t dms_pending_txn, dms_pending_message;
-static bool loc_rev_done, loc_reg_sent, loc_reg_ok, loc_min_retried, loc_probe_started, loc_probe_stopped;
+static bool loc_rev_done, loc_reg_sent, loc_reg_ok, loc_min_retried, loc_probe_started, loc_probe_stopped, loc_demand_started;
 static const uint8_t loc_start_tlvs[] = { 0x01, 0x01, 0x00, 0x01, 0x10, 0x04, 0x00, 0x01, 0, 0, 0,
     0x12, 0x04, 0x00, 0x01, 0, 0, 0, 0x13, 0x04, 0x00, 0xe8, 0x03, 0, 0 };
 static const uint8_t loc_stop_tlvs[] = { 0x01, 0x01, 0x00, 0x01 };

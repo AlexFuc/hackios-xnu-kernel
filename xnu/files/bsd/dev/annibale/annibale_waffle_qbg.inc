@@ -413,6 +413,7 @@ qbg_battery_thread(__unused void *parameter, __unused wait_result_t result)
 		state.design_uah = QBG_DESIGN_UAH;
 		state.full_uah = QBG_DESIGN_UAH;
 		state.charge_uah = (int32_t)((int64_t)QBG_DESIGN_UAH * state.percent_hundredths / 10000);
+		state.cycles = 1;
 		annibale_battery_report(&state);
 
 		if (samples++ < QBG_LOGGED) {

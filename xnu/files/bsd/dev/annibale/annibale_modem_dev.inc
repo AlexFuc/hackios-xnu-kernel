@@ -103,6 +103,7 @@ modem_dev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, int fflag, __unuse
 	/* The node also serves status readers. Authorize control using the current thread's credential. */
 	switch (cmd) {
 	case ANNIBALE_MODEM_IOC_GET_STATUS:
+	case ANNIBALE_MODEM_IOC_GET_LOCATION:
 		break;
 	case ANNIBALE_MODEM_IOC_PIN_STATUS:
 	case ANNIBALE_MODEM_IOC_VERIFY_PIN:
@@ -136,6 +137,38 @@ modem_dev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, int fflag, __unuse
 	case ANNIBALE_MODEM_IOC_GET_STATUS:
 		*(struct annibale_modem_status *)data = modem_status;
 		break;
+	case ANNIBALE_MODEM_IOC_GET_LOCATION: {
+		struct annibale_modem_location *out = (struct annibale_modem_location *)data;
+		bzero(out, sizeof(*out));
+		out->magic = ANNIBALE_MODEM_MAGIC;
+		out->valid = modem_loc_fix.valid;
+		out->seq = modem_loc_fix.seq;
+		out->status = modem_loc_fix.status;
+		out->sv_used = modem_loc_fix.sv_used;
+		out->fix_count = modem_loc_fix.fix_count;
+		out->loc_online = qmi_slots[SLOT_LOC].online ? 1u : 0u;
+		out->loc_reg_ok = loc_reg_ok ? 1u : 0u;
+		out->session_active = (loc_demand_started || (loc_probe_started && !loc_probe_stopped)) ? 1u : 0u;
+		out->lat_bits = modem_loc_fix.lat_bits;
+		out->lon_bits = modem_loc_fix.lon_bits;
+		out->alt_bits = modem_loc_fix.alt_bits;
+		out->h_acc_bits = modem_loc_fix.h_acc_bits;
+		out->v_acc_bits = modem_loc_fix.v_acc_bits;
+		out->speed_bits = modem_loc_fix.speed_bits;
+		out->heading_bits = modem_loc_fix.heading_bits;
+		out->timestamp_utc_ms = modem_loc_fix.timestamp_utc_ms;
+		if (modem_is_waffle()) {
+			loc_demand_until_tick = modem_tick + 1200u;
+			if (qmi_slots[SLOT_LOC].online && loc_reg_ok && !loc_demand_started && !loc_probe_started) {
+				if (modem_qmi_send(SLOT_LOC, QMI_LOC_START, loc_start_tlvs, sizeof(loc_start_tlvs)) == 0) {
+					loc_demand_started = true;
+					out->session_active = 1u;
+					printf("annibale-modem: QMI LOC on-demand START (waffle)\n");
+				}
+			}
+		}
+		break;
+	}
 	case ANNIBALE_MODEM_IOC_POLL:
 		for (unsigned i = 0; i < SLOT_COUNT; i++) {
 			qmi_slots[i].queried = false;

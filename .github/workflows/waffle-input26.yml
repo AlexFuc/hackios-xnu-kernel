@@ -173,6 +173,14 @@ jobs:
           codesign --verify --strict out/libannibale-compass26.dylib
           shasum -a 256 out/libannibale-compass26.dylib | tee out/libannibale-compass26.dylib.sha256
 
+          xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 \
+            -dynamiclib -install_name /annibale/lib/libannibale-store26.dylib \
+            -Os -fblocks -Wall -Wextra -Werror -framework CoreFoundation -lobjc \
+            "$SRC/waffle_store26.c" -o out/libannibale-store26.dylib
+          codesign --force --sign - out/libannibale-store26.dylib
+          codesign --verify --strict out/libannibale-store26.dylib
+          shasum -a 256 out/libannibale-store26.dylib | tee out/libannibale-store26.dylib.sha256
+
           # CommCenter os_log probe (from K90 userland oslogwatch.c) to inspect exact data/SIM gate
           if [ -f userland/userland/src/inject/oslogwatch.c ]; then
             xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 \

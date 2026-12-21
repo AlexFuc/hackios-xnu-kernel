@@ -617,6 +617,23 @@ static struct {
 	.dms_mode = 0xffu, .uim_card = 0xffu, .uim_err = 0xffu, .loc_eng = -1, .loc_fix = 0xffu,
 };
 
+/* Raw IEEE-754 bit patterns from QMI_LOC 0x0024 (no kernel FPU; never logged). */
+static struct {
+	uint32_t valid;
+	uint32_t seq;
+	uint32_t status;
+	uint32_t sv_used;
+	uint32_t fix_count;
+	uint64_t lat_bits;
+	uint64_t lon_bits;
+	uint32_t alt_bits;
+	uint32_t h_acc_bits;
+	uint32_t v_acc_bits;
+	uint32_t speed_bits;
+	uint32_t heading_bits;
+	uint64_t timestamp_utc_ms;
+} modem_loc_fix;
+
 static void
 modem_format_loc_status(char *out, size_t cap, bool loc_reg, bool loc_fb)
 {
@@ -791,25 +808,71 @@ modem_loc_handle_rx(uint8_t qmi_flags, uint16_t txn_id, uint16_t msg_id, const u
 		break;
 	}
 	case 0x0024u: { /* QMI_LOC_EVENT_POSITION_REPORT_IND */
-		uint16_t l_st = 0, l_sid = 0, l_lat = 0, l_lon = 0, l_tech = 0, l_fix = 0, l_sv = 0;
+		uint16_t l_st = 0, l_sid = 0, l_lat = 0, l_lon = 0, l_hacc = 0, l_alte = 0, l_altm = 0;
+		uint16_t l_vacc = 0, l_spd = 0, l_hdg = 0, l_ts = 0, l_tech = 0, l_fix = 0, l_sv = 0;
 		const uint8_t *v_st = annibale_qmi_find_tlv(tlvs, tlv_len, 0x01u, &l_st);
 		const uint8_t *v_sid = annibale_qmi_find_tlv(tlvs, tlv_len, 0x02u, &l_sid);
 		const uint8_t *v_lat = annibale_qmi_find_tlv(tlvs, tlv_len, 0x10u, &l_lat);
 		const uint8_t *v_lon = annibale_qmi_find_tlv(tlvs, tlv_len, 0x11u, &l_lon);
+		const uint8_t *v_hacc = annibale_qmi_find_tlv(tlvs, tlv_len, 0x12u, &l_hacc);
+		const uint8_t *v_alte = annibale_qmi_find_tlv(tlvs, tlv_len, 0x16u, &l_alte);
+		const uint8_t *v_altm = annibale_qmi_find_tlv(tlvs, tlv_len, 0x17u, &l_altm);
+		const uint8_t *v_vacc = annibale_qmi_find_tlv(tlvs, tlv_len, 0x18u, &l_vacc);
+		const uint8_t *v_spd = annibale_qmi_find_tlv(tlvs, tlv_len, 0x19u, &l_spd);
+		const uint8_t *v_hdg = annibale_qmi_find_tlv(tlvs, tlv_len, 0x1bu, &l_hdg);
+		const uint8_t *v_ts = annibale_qmi_find_tlv(tlvs, tlv_len, 0x22u, &l_ts);
 		const uint8_t *v_tech = annibale_qmi_find_tlv(tlvs, tlv_len, 0x23u, &l_tech);
 		const uint8_t *v_fix = annibale_qmi_find_tlv(tlvs, tlv_len, 0x2bu, &l_fix);
 		const uint8_t *v_sv = annibale_qmi_find_tlv(tlvs, tlv_len, 0x2cu, &l_sv);
 		uint32_t st = 0, tech = 0, fix_cnt = 0;
 		uint8_t sid = 0, sv_used = 0;
+		bool has_latlon = (v_lat != NULL && l_lat == 8u && v_lon != NULL && l_lon == 8u);
 
 		if (v_st != NULL && l_st >= 4u) memcpy(&st, v_st, 4u);
 		if (v_sid != NULL && l_sid >= 1u) sid = v_sid[0];
 		if (v_tech != NULL && l_tech >= 4u) memcpy(&tech, v_tech, 4u);
 		if (v_fix != NULL && l_fix >= 4u) memcpy(&fix_cnt, v_fix, 4u);
 		if (v_sv != NULL && l_sv >= 1u) sv_used = v_sv[0];
+		if (has_latlon && (st == 0u || st == 1u)) {
+			uint32_t vmask = 1u;
+			memcpy(&modem_loc_fix.lat_bits, v_lat, 8u);
+			memcpy(&modem_loc_fix.lon_bits, v_lon, 8u);
+			if (v_altm != NULL && l_altm == 4u) {
+				memcpy(&modem_loc_fix.alt_bits, v_altm, 4u);
+				vmask |= (1u << 1);
+			} else if (v_alte != NULL && l_alte == 4u) {
+				memcpy(&modem_loc_fix.alt_bits, v_alte, 4u);
+				vmask |= (1u << 1);
+			}
+			if (v_hacc != NULL && l_hacc == 4u) {
+				memcpy(&modem_loc_fix.h_acc_bits, v_hacc, 4u);
+				vmask |= (1u << 2);
+			}
+			if (v_vacc != NULL && l_vacc == 4u) {
+				memcpy(&modem_loc_fix.v_acc_bits, v_vacc, 4u);
+				vmask |= (1u << 3);
+			}
+			if (v_spd != NULL && l_spd == 4u) {
+				memcpy(&modem_loc_fix.speed_bits, v_spd, 4u);
+				vmask |= (1u << 4);
+			}
+			if (v_hdg != NULL && l_hdg == 4u) {
+				memcpy(&modem_loc_fix.heading_bits, v_hdg, 4u);
+				vmask |= (1u << 5);
+			}
+			if (v_ts != NULL && l_ts == 8u) {
+				memcpy(&modem_loc_fix.timestamp_utc_ms, v_ts, 8u);
+				vmask |= (1u << 6);
+			}
+			modem_loc_fix.status = st;
+			modem_loc_fix.sv_used = sv_used;
+			modem_loc_fix.fix_count = fix_cnt;
+			modem_loc_fix.valid = vmask;
+			modem_loc_fix.seq++;
+		}
 		/* Privacy contract: never log raw latitude/longitude coordinates. */
 		printf("annibale-modem: QMI LOC pos_ind status=%u sid=%u has_latlon=%d tech=%#x fixes=%u sv_used=%u\n",
-		    st, sid, (v_lat != NULL && l_lat == 8u && v_lon != NULL && l_lon == 8u) ? 1 : 0,
+		    st, sid, has_latlon ? 1 : 0,
 		    tech, fix_cnt, sv_used);
 		break;
 	}

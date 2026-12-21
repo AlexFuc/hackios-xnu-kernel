@@ -1063,6 +1063,7 @@ waffle_mic_init(void)
 	(void)PE_parse_boot_argn("waffle_mic_sel",    &wmic_sel,          sizeof(wmic_sel));
 	(void)PE_parse_boot_argn("waffle_mic_dec",    &wmic_dec_override, sizeof(wmic_dec_override));
 	(void)PE_parse_boot_argn("waffle_mic_gain",   &wmic_gain,         sizeof(wmic_gain));
+	(void)PE_parse_boot_argn("waffle_mic_dgain",  &wmic_dgain_db,     sizeof(wmic_dgain_db));
 	(void)PE_parse_boot_argn("waffle_mic_clk",    &wmic_clk_khz,      sizeof(wmic_clk_khz));
 	(void)PE_parse_boot_argn("waffle_mic_si",     &wmic_si_override,  sizeof(wmic_si_override));
 	(void)PE_parse_boot_argn("waffle_mic_lane",   &wmic_lane_override, sizeof(wmic_lane_override));
@@ -1074,9 +1075,9 @@ waffle_mic_init(void)
 	(void)PE_parse_boot_argn("waffle_mic_adc",    &wmic_adc_on,       sizeof(wmic_adc_on));
 	(void)PE_parse_boot_argn("waffle_mic_norpmh", &wmic_norpmh,       sizeof(wmic_norpmh));
 
-	wsay("init waffle_mic=%u route=%s dec=%u gain=%udB clk=%ukHz lpaif=%u intf=%u pmode=%u adc=%u\n",
+	wsay("init waffle_mic=%u route=%s dec=%u gain=%udB dgain=%ddB clk=%ukHz lpaif=%u intf=%u pmode=%u adc=%u\n",
 	    wmic_mode, wmic_cur_route()->name, (unsigned)wmic_cur_dec(),
-	    wmic_gain, wmic_clk_khz, wmic_lpaif, wmic_intf, wmic_pmode, wmic_adc_on);
+	    wmic_gain, wmic_dgain_db, wmic_clk_khz, wmic_lpaif, wmic_intf, wmic_pmode, wmic_adc_on);
 
 	if (wmic_ring_lock == NULL) {
 		wmic_ring_lock = lck_spin_alloc_init(&wmic_lck_grp, LCK_ATTR_NULL);

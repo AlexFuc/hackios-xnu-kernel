@@ -289,7 +289,8 @@ static unsigned crash_reason_logs;
 static void modem_log_crash_reason(void) {{ crash_reason_logs++; }}
 
 static struct {{ bool queried; }} qmi_slots[SLOT_COUNT];
-static bool loc_rev_done, loc_reg_sent, loc_reg_ok, loc_min_retried, loc_probe_started, loc_probe_stopped;
+static bool loc_rev_done, loc_reg_sent, loc_reg_ok, loc_min_retried, loc_probe_started, loc_probe_stopped, loc_demand_started;
+static uint32_t loc_demand_until_tick;
 static uint16_t dms_pending_txn;
 static uint8_t dms_retry_count;
 static uint32_t dms_retry_at_tick, modem_wds_manual_arg, modem_no_wds_arg, modem_bb_arg;
@@ -317,6 +318,7 @@ static struct {{
     char rat[16], operator_name[32];
 }} modem_status;
 static struct {{ uint8_t dms_mode, uim_card, uim_err; }} modem_loc_diag;
+static struct {{ uint32_t valid, seq; }} modem_loc_fix;
 static unsigned sysctl_syncs;
 static void modem_sync_sysctls(void) {{ assert(modem_lock == 1); sysctl_syncs++; }}
 static struct {{ bool open; uint32_t part_idx, rd_ops, wr_ops; }} rmtfs_callers[RMTFS_MAX_CALLERS];
