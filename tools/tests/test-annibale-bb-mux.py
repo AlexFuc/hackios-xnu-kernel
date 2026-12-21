@@ -424,6 +424,8 @@ extern "C" uint64_t annibale_qrtr_mpss_server_find(uint32_t service, uint32_t *n
 
 KERNEL_CASES = COMMON + r'''
 static IOLock lock_object;
+static bool waffle_stub = false;
+extern "C" bool annibale_platform_is_waffle(void) { return waffle_stub; }
 static bool ipa_ready_stub = true;
 extern "C" bool annibale_ipa_data_ready(void) { return ipa_ready_stub; }
 static struct {
@@ -926,6 +928,45 @@ int main() {
         host(0, audio_req, an);
         assert(drain(got) == 1 && got[0].service == 0xe1 && got[0].txn == 78 &&
                got[0].message == 0x0099u && got[0].err == BBQ_ERR_NOT_SUPPORTED);
+    }
+    /* Waffle DSDS: secondary NAS clients (sub=1) get their own shared QRTR port (m=1) isolated from primary (m=0) */
+    {
+        waffle_stub = true;
+        annibale_bb_modem_reset();
+        drain(got);
+        annibale_bb_poll();
+        client p1 = open_client(0, 0x03);
+        client s1 = open_client(0, 0x03);
+        client s2 = open_client(1, 0x03);
+        unsigned b0 = sends;
+        assert(bind(p1, 80, 0x45, 0) == 0 && sends == b0 + 1);
+        annibale_qrtr_port *pri_port = sent[b0].port;
+        assert(bind(s1, 81, 0x45, 1) == 0 && sends == b0 + 2);
+        annibale_qrtr_port *sec_port = sent[b0 + 1].port;
+        assert(sec_port != pri_port && sec_port->open && pri_port->open);
+        assert(bind(s2, 82, 0x45, 1) == 0 && sends == b0 + 3 && sent[b0 + 2].port == sec_port);
+        /* secondary mixed 0x33 strips Apple TLV 0xa5 and sends standard TLV 0x31 on sec_port; Apple-only stays local */
+        assert(prefs(s1, 83, 0xa4) == 1 && got[0].message == 0x33 && got[0].txn == 83 && sends == b0 + 3);
+        assert(prefs(s1, 84, 0x31) == 0 && sends == b0 + 4 && sent[b0 + 3].port == sec_port);
+        assert(sent[b0 + 3].len == BBQ_SDU_HDR + 4 && sent[b0 + 3].data[BBQ_SDU_HDR] == 0x31);
+        /* response on sec_port routes back to s1 with client txn 84 */
+        deliver(sec_port, 41, BBQ_RESPONSE, bbq_rd16(sent[b0 + 3].data + 1));
+        assert(drain(got) == 1 && got[0].service == 0x03 && got[0].cid == s1.cid && got[0].txn == 84);
+        /* indications on pri_port reach ONLY p1; indications on sec_port reach ONLY s1 and s2 */
+        deliver(pri_port, 41, BBQ_INDICATION, 0);
+        assert(drain(got) == 1 && got[0].cid == p1.cid && got[0].type == BBQ_INDICATION);
+        deliver(sec_port, 41, BBQ_INDICATION, 0);
+        unsigned sn = drain(got);
+        assert(sn == 2 && ((got[0].cid == s1.cid && got[1].cid == s2.cid) || (got[0].cid == s2.cid && got[1].cid == s1.cid)));
+        /* closing all secondary clients closes sec_port while keeping pri_port open */
+        close_client(s1);
+        close_client(s2);
+        annibale_bb_poll();
+        assert(!sec_port->open && pri_port->open);
+        close_client(p1);
+        annibale_bb_poll();
+        assert(!pri_port->open);
+        waffle_stub = false;
     }
     puts("bb shared port worker path: PASS");
     return 0;

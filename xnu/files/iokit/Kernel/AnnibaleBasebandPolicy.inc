@@ -180,12 +180,19 @@ bb_nas_sub_local(uint32_t channel, struct bbq_result &r, const uint8_t *sdu)
 	if (message == 0x45u && (v = bbq_tlv(sdu + BBQ_SDU_HDR, bbq_rd16(sdu + 5), 0x01, &vlen)) != NULL && vlen >= 1u) {
 		bb_nas_sub[r.slot].generation = generation;
 		bb_nas_sub[r.slot].subscription = v[0];
+		if (annibale_platform_is_waffle()) {
+			bbq_mux_set_secondary(&bb_qmux, (unsigned)r.slot, v[0] == 1u ? 1u : 0u);
+		}
 		if (v[0] == 0) {
+			return false;
+		}
+		if (annibale_platform_is_waffle() && v[0] == 1u) {
 			return false;
 		}
 	} else if (message != 0x33u) {
 		return false;
-	} else if (bb_nas_sub[r.slot].generation != generation || bb_nas_sub[r.slot].subscription == 0) {
+	} else if (bb_nas_sub[r.slot].generation != generation || bb_nas_sub[r.slot].subscription == 0 ||
+	    (annibale_platform_is_waffle() && bb_nas_sub[r.slot].subscription == 1u)) {
 		apple = bb_apple_tlvs_only(sdu + BBQ_SDU_HDR, bbq_rd16(sdu + 5));
 		if (!apple) {
 			uint32_t stripped = 0;

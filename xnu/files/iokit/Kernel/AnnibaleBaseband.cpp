@@ -817,7 +817,7 @@ bb_qrtr_mux_receive(void *context, uint32_t node, uint32_t port, const void *dat
 		if (bb_out[BBQ_HDR] == BBQ_RESPONSE && bb_pending_answered(r.slot, bbq_rd16(bb_out + BBQ_HDR + 1))) {
 			continue;
 		}
-		if (r.service == 0x03u && bb_out[BBQ_HDR] == BBQ_INDICATION &&
+		if (!annibale_platform_is_waffle() && r.service == 0x03u && bb_out[BBQ_HDR] == BBQ_INDICATION &&
 		    bb_nas_sub[r.slot].generation == bb_qmux.client[r.slot].generation &&
 		    bb_nas_sub[r.slot].subscription != 0) {
 			/* Shared NAS QRTR port is bound to Sub 0; do not mirror Sub 0 indications to Sub 1 CIDs. */
@@ -828,7 +828,7 @@ bb_qrtr_mux_receive(void *context, uint32_t node, uint32_t port, const void *dat
 		}
 		if (copies == 0) {
 			bb_trace("modem", r.channel + 1u, r.service, r.cid, bb_out + BBQ_HDR, r.len - BBQ_HDR);
-			if (r.service == 0x03u) {
+			if (r.service == 0x03u && m == BBQ_MUX_NAS_PRIMARY) {
 				bb_nas_serving(r.slot, sdu, (uint32_t)length);
 			}
 		}
@@ -925,7 +925,7 @@ annibale_bb_poll(void)
 		}
 		tx = bb_txq[bb_tx_head];
 		live = bbq_queued_client_current(&bb_qmux, tx.slot, tx.generation);
-		mux = bbq_mux_index(tx.service);
+		mux = live ? bbq_client_mux_index(&bb_qmux.client[tx.slot]) : bbq_mux_index(tx.service);
 		port = !live ? NULL : mux >= 0 ? bb_mux_port[mux] : bb_port[tx.slot];
 		IOLockUnlock(bb_lock);
 		if (live && port == NULL) {
@@ -998,7 +998,7 @@ annibale_bb_poll(void)
 			/* The bridge's transaction goes out in place of the client's, which is put back after the send. */
 			txn = bbq_rd16(tx.data + 1);
 			IOLockLock(bb_lock);
-			mux_txn = bbq_mux_track(&bb_qmux, tx.slot, tx.generation, txn);
+			mux_txn = bbq_mux_track_on(&bb_qmux, (unsigned)mux, tx.slot, tx.generation, txn);
 			IOLockUnlock(bb_lock);
 			live = mux_txn != 0;
 			if (live) {
@@ -1104,11 +1104,17 @@ annibale_bb_report(void)
 		const struct bbq_mux *x = &bb_qmux.mux[m];
 		clients = 0;
 		for (unsigned i = 0; i < BBQ_MAX_CLIENTS; i++) {
-			clients += bb_qmux.client[i].state == BBQ_OPEN && bb_qmux.client[i].service == bbq_mux_service(m);
+			clients += bb_qmux.client[i].state == BBQ_OPEN && bbq_client_mux_index(&bb_qmux.client[i]) == (int)m;
 		}
-		IOLog("annibale-bb: shared port svc 0x%x %s: %u clients, in flight %u, answered %u, indications %u, dropped %u, "
-		    "given up %u\n", bbq_mux_service(m), bb_mux_port[m] != NULL ? "open" : "closed", clients, x->waiting, x->answered,
-		    x->indications, x->dropped, x->evicted);
+		if (m == 0) {
+			IOLog("annibale-bb: shared port svc 0x%x %s: %u clients, in flight %u, answered %u, indications %u, dropped %u, "
+			    "given up %u\n", bbq_mux_service(m), bb_mux_port[m] != NULL ? "open" : "closed", clients, x->waiting, x->answered,
+			    x->indications, x->dropped, x->evicted);
+		} else if (clients != 0 || bb_mux_port[m] != NULL || x->answered != 0 || x->indications != 0) {
+			IOLog("annibale-bb: shared port svc 0x%x[sub %u] %s: %u clients, in flight %u, answered %u, indications %u, dropped %u, "
+			    "given up %u\n", bbq_mux_service(m), m, bb_mux_port[m] != NULL ? "open" : "closed", clients, x->waiting, x->answered,
+			    x->indications, x->dropped, x->evicted);
+		}
 	}
 	IOLockUnlock(bb_lock);
 }
