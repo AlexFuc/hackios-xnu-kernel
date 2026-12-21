@@ -178,8 +178,8 @@ jobs:
             xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 \
               -dynamiclib -install_name /annibale/lib/libannibale-oslog.dylib \
               -Os -fblocks -Wall -Wextra -Werror \
-              -DOSLOG_LINES=600 \
-              '-DOSLOG_MATCH="Activation|DataSettings|AttachAPN|Profile|DataService|Data-only|userDataPreferred|Personality|SimPresent|CellularData|Bootstrap|Internet|SIM|Slot|UIM|pdp_ip|WDS"' \
+              -DOSLOG_LINES=2000 \
+              '-DOSLOG_MATCH="MSIM|fPreferredDataSIM|fCurrentDataSIM|DataServiceController|Connection.Internet|SimState|kSimState|CardProvision|Activation|userDataPreferred|PersonalWallet|cb.client|WDS|pdp_ip|AttachAPN|Sim Present|simStatus|ICCID|CarrierBundle|DataSettings"' \
               userland/userland/src/inject/oslogwatch.c -o out/libannibale-oslog.dylib
             codesign --force --sign - out/libannibale-oslog.dylib
             codesign --verify --strict out/libannibale-oslog.dylib

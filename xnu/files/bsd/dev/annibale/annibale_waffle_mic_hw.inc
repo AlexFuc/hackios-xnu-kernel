@@ -74,10 +74,12 @@
 #define WSWRM_MCP_CFG                   0x1048u
 #define WSWRM_MCP_STATUS                0x104cu
 #define WSWRM_MCP_SLV_STATUS            0x1090u
-#define WSWRM_DP_BLOCK_CTRL1(p)         (0x102cu + 0x100u * (p))
 #define WSWRM_DP_PORT_CTRL_BANK(p, b)   (0x1024u + 0x100u * (p) + 0x40u * (b))
+#define WSWRM_DP_LANE_CTRL_BANK(p, b)   (0x1028u + 0x100u * (p) + 0x40u * (b))
+#define WSWRM_DP_BLOCK_CTRL1(p)         (0x102cu + 0x100u * (p))
+#define WSWRM_DP_BLOCK_CTRL2_BANK(p, b) (0x1030u + 0x100u * (p) + 0x40u * (b))
 #define WSWRM_DP_HCTRL_BANK(p, b)       (0x1034u + 0x100u * (p) + 0x40u * (b))
-#define WSWRM_DP_LANE_CTRL_BANK(p, b)   (0x1038u + 0x100u * (p) + 0x40u * (b))
+#define WSWRM_DP_BLOCK_CTRL3_BANK(p, b) (0x1038u + 0x100u * (p) + 0x40u * (b))
 #define WSWRM_DP_SAMPLECTRL2_BANK(p, b) (0x103cu + 0x100u * (p) + 0x40u * (b))
 #define WSWRM_V2_IRQ_CPU_EN             0x5004u
 #define WSWRM_V2_IRQ_CLEAR              0x5008u
@@ -186,11 +188,11 @@ static const struct wmic_route_cfg wmic_routes[4] = {
 		.adc_idx = 0u,
 		.slave_dp = 0u,
 		.slave_ch_mask = 0x01u,
-		.master_port = 2u,
+		.master_port = 3u,      /* SWRM_TX2 (mixer_paths.xml amic1: ADC1 ChMap = SWRM_TX2_CH1) */
 		.master_ch_mask = 0x01u,
 		.offset1 = 0u,
 		.lane_ctrl = 1u,
-		.smic_sel = 1u,         /* SWR_MIC0 (SWRM_TX1_CH1 = Master Port 2, ch_mask 0x01) */
+		.smic_sel = 5u,         /* SWR_MIC4 (mixer_paths.xml amic1: TX SMIC MUX2 = SWR_MIC4) */
 		.default_dec = 2u,      /* main-mic-test -> TX DEC2 -> ch_mask 0x4 */
 		.micbias_reg = WCD9395_ANA_MICB1,
 		.mux_reg = WCD9395_ANA_TX_CH1_2_MUX,
@@ -209,11 +211,11 @@ static const struct wmic_route_cfg wmic_routes[4] = {
 		.adc_idx = 3u,
 		.slave_dp = 1u,         /* DP2 (qcom,tx_swr_ch_map: 1 21 2 0 31) */
 		.slave_ch_mask = 0x02u,
-		.master_port = 2u,      /* SWRM_TX1 (qcom,swr-port-mapping: 2 31 8) */
-		.master_ch_mask = 0x08u,
-		.offset1 = 1u,
-		.lane_ctrl = 0u,
-		.smic_sel = 4u,         /* SWR_MIC3 (SWRM_TX1_CH4 = Master Port 2, ch_mask 0x08) */
+		.master_port = 4u,      /* SWRM_TX3 (mixer_paths.xml amic5: ADC4 ChMap = SWRM_TX3_CH2) */
+		.master_ch_mask = 0x02u,
+		.offset1 = 0u,          /* usecase 0 (9.6M): off1=0 lane=2; usecase 1 (4.8M): off1=1 lane=0 */
+		.lane_ctrl = 2u,
+		.smic_sel = 10u,        /* SWR_MIC9 (mixer_paths.xml amic5: TX SMIC MUX3 = SWR_MIC9) */
 		.default_dec = 3u,      /* sec-mic-test -> TX DEC3 -> ch_mask 0x8 */
 		.micbias_reg = WCD9395_ANA_MICB3,
 		.mux_reg = WCD9395_ANA_TX_CH3_4_MUX,
@@ -984,29 +986,37 @@ wmic_swr_port_program(uint8_t bank, bool send_div2, uint16_t si)
 	const struct wmic_route_cfg *rt = wmic_cur_route();
 	uint8_t p = rt->slave_dp;
 	uint8_t mp = rt->master_port;
-	uint8_t lane = (wmic_lane_override <= 7u) ? (uint8_t)wmic_lane_override : rt->lane_ctrl;
+	bool use_9600 = (wmic_clk_khz >= 9600u);
+	/* qcom,swr-tx-port-params: DP1=(0,1) at both 9.6M/4.8M; DP2=(0,2) at 9.6M, (1,0) at 4.8M */
+	uint8_t off1 = (p == 1u && !use_9600) ? 1u : rt->offset1;
+	uint8_t lane = (p == 1u && !use_9600) ? 0u : rt->lane_ctrl;
+	if (wmic_lane_override <= 7u) {
+		lane = (uint8_t)wmic_lane_override;
+	}
 
 	if (send_div2) {
 		(void)wmic_swr_write_raw(0x0fu, WSWRS_SCP_HOST_CLK_DIV2_BANK(bank), 0x01u, wmic_next_cmd_id());
 	}
-	/* Word length = 1 bit (0) on slave (0x0103) & master (0x102c) data ports (verified in swr_ctrl_dlkm.ko). */
+	/* Word length = 1 bit (0) on slave (0x0103) & master (0x102c), port ctrl = 0 on slave (0x0102). */
 	(void)wmic_swr_write_raw(wmic_codec_dev, WSWRS_DP_BLOCK_CTRL1(p), 0x00u, wmic_next_cmd_id());
+	(void)wmic_swr_write_raw(wmic_codec_dev, WSWRS_DP_PORT_CTRL(p), 0x00u, wmic_next_cmd_id());
 	wmic_wr32(wmic_swrm_va, WSWRM_DP_BLOCK_CTRL1(mp), 0x00u);
 	/* Slave DPn (bank) */
 	(void)wmic_swr_write_raw(wmic_codec_dev, WSWRS_DP_CH_EN_BANK(p, bank), rt->slave_ch_mask, wmic_next_cmd_id());
 	(void)wmic_swr_write_raw(wmic_codec_dev, WSWRS_DP_SI_1_BANK(p, bank), (uint8_t)(si & 0xffu), wmic_next_cmd_id());
 	(void)wmic_swr_write_raw(wmic_codec_dev, WSWRS_DP_SI_2_BANK(p, bank), (uint8_t)((si >> 8) & 0xffu), wmic_next_cmd_id());
-	(void)wmic_swr_write_raw(wmic_codec_dev, WSWRS_DP_OFF1_BANK(p, bank), rt->offset1, wmic_next_cmd_id());
+	(void)wmic_swr_write_raw(wmic_codec_dev, WSWRS_DP_OFF1_BANK(p, bank), off1, wmic_next_cmd_id());
 	(void)wmic_swr_write_raw(wmic_codec_dev, WSWRS_DP_OFF2_BANK(p, bank), 0u, wmic_next_cmd_id());
 	(void)wmic_swr_write_raw(wmic_codec_dev, WSWRS_DP_LANE_BANK(p, bank), lane, wmic_next_cmd_id());
 
-	/* Master DP (mp = TX2 or TX3, bank) — identical SI formula in SM8650 swr_ctrl_dlkm.ko */
+	/* Master DP (swrm_copy_data_port_config in SM8650 swr_ctrl_dlkm.ko: 0x1024/0x1028/0x1034/0x103c) */
 	uint32_t port_ctrl = ((uint32_t)rt->master_ch_mask << 24) |
-	    ((uint32_t)rt->offset1 << 8) | (uint32_t)(si & 0xffu);
+	    ((uint32_t)off1 << 8) | (uint32_t)(si & 0xffu);
 	wmic_wr32(wmic_swrm_va, WSWRM_DP_PORT_CTRL_BANK(mp, bank), port_ctrl);
-	wmic_wr32(wmic_swrm_va, WSWRM_DP_SAMPLECTRL2_BANK(mp, bank), (uint32_t)((si >> 8) & 0xffu));
-	wmic_wr32(wmic_swrm_va, WSWRM_DP_HCTRL_BANK(mp, bank), 0xf0u);
 	wmic_wr32(wmic_swrm_va, WSWRM_DP_LANE_CTRL_BANK(mp, bank), lane);
+	wmic_wr32(wmic_swrm_va, WSWRM_DP_HCTRL_BANK(mp, bank), 0xf0u);
+	wmic_wr32(wmic_swrm_va, WSWRM_DP_BLOCK_CTRL3_BANK(mp, bank), 0x00u);
+	wmic_wr32(wmic_swrm_va, WSWRM_DP_SAMPLECTRL2_BANK(mp, bank), (uint32_t)((si >> 8) & 0xffu));
 	return true;
 }
 
@@ -1072,17 +1082,22 @@ wmic_datapath_on(void)
 	    slv_next ? 0x0fu : 0xf0u, (uint8_t)(slv_next ? wcd_rate : (wcd_rate << 4)));
 
 	uint8_t dp_en = 0, dp_si = 0, dp_ln = 0, dp_blk = 0;
-	uint8_t lane = (wmic_lane_override <= 7u) ? (uint8_t)wmic_lane_override : rt->lane_ctrl;
+	uint8_t lane = (rt->slave_dp == 1u && !use_9600) ? 0u : rt->lane_ctrl;
+	if (wmic_lane_override <= 7u) {
+		lane = (uint8_t)wmic_lane_override;
+	}
 	(void)wmic_swr_read(wmic_codec_dev, WSWRS_DP_CH_EN_BANK(rt->slave_dp, next), &dp_en);
 	(void)wmic_swr_read(wmic_codec_dev, WSWRS_DP_SI_1_BANK(rt->slave_dp, next), &dp_si);
 	(void)wmic_swr_read(wmic_codec_dev, WSWRS_DP_LANE_BANK(rt->slave_dp, next), &dp_ln);
 	(void)wmic_swr_read(wmic_codec_dev, WSWRS_DP_BLOCK_CTRL1(rt->slave_dp), &dp_blk);
-	uint32_t m_blk = wmic_rd32(wmic_swrm_va, WSWRM_DP_BLOCK_CTRL1(rt->master_port));
-	wsay("[step 3b OK] SWR datapath UP: bank=%u clk=%ukHz DP%u->TX%u ch=%#x si=%u lane=%u (rd=%#x/%u/%u blk=%#x/%#x)\n",
+	uint32_t m_blk  = wmic_rd32(wmic_swrm_va, WSWRM_DP_BLOCK_CTRL1(rt->master_port));
+	uint32_t m_lane = wmic_rd32(wmic_swrm_va, WSWRM_DP_LANE_CTRL_BANK(rt->master_port, next));
+	uint32_t m_pctl = wmic_rd32(wmic_swrm_va, WSWRM_DP_PORT_CTRL_BANK(rt->master_port, next));
+	wsay("[step 3b OK] SWR datapath UP: bank=%u clk=%ukHz DP%u->MP%u ch=%#x si=%u lane=%u (slv=%#x/%u/%u mstr_pctl=%#x mstr_ln=%u blk=%#x/%#x)\n",
 	    wmic_active_bank, use_9600 ? 9600u : 4800u,
 	    (unsigned)rt->slave_dp + 1u, (unsigned)rt->master_port,
 	    (unsigned)rt->slave_ch_mask, (unsigned)si, (unsigned)lane,
-	    dp_en, dp_si, dp_ln, dp_blk, m_blk);
+	    dp_en, dp_si, dp_ln, m_pctl, m_lane, dp_blk, m_blk);
 	return true;
 }
 
