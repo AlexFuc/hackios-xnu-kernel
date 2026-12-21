@@ -42,11 +42,11 @@ PROFILE_SPECS: dict[str, str] = {
     ),
     "full": (
         "waffle_mic=4 cam=5 waffle_cam=2 waffle_cam_dev=1 torch=3 waffle_iris=2 "
-        "waffle_periph=1 waffle_modem=2 waffle_ipa=2 waffle_bb=1 autounlock=1 loader_return_after=85"
+        "waffle_periph=1 waffle_modem=2 waffle_ipa=2 waffle_bb=1 modem_nas_usage=2 autounlock=1 loader_return_after=85"
     ),
     "live": (
         "waffle_mic=4 cam=5 waffle_cam=2 waffle_cam_dev=1 torch=3 waffle_iris=2 "
-        "waffle_periph=1 waffle_modem=2 waffle_ipa=2 waffle_bb=1 "
+        "waffle_periph=1 waffle_modem=2 waffle_ipa=2 waffle_bb=1 modem_nas_usage=2 "
         "autounlock=1"
     ),
     "live_nomodem": (

@@ -218,6 +218,63 @@ bb_nas_sub_local(uint32_t channel, struct bbq_result &r, const uint8_t *sdu)
 }
 
 /*
+ * Waffle SM8650 DSDS & 23G90 QMI hygiene (strictly waffle-gated; K90 untouched):
+ *  - UIM (0x0b) 0x006e (MapProvisioningSessionToSlot): Apple multi-slot session map; SM8650 MPSS
+ *    already activates both USIMs to READY and rejects 0x006e, so acknowledge OK locally so
+ *    DataSubscriptionController publishes /cc/props/subscription_configuration -> kSimStateReady.
+ *  - UIM (0x0b) 0x5558..0x555f: Apple unmapped-card extensions -> NOT_SUPPORTED (0x5e) locally
+ *    instead of MPSS 0x47 (INVALID_QMI_CMD).
+ *  - WDS (0x01) 0x555b/0x5569/0x5570 -> OK; other 0x5556..0x5572 -> NOT_SUPPORTED.
+ *  - NAS (0x03) 0x00eb/0x00ec (DisableIccid) & DSD (0x2a) 0x5550..0x5553 -> NOT_SUPPORTED.
+ */
+static bool
+bb_waffle_std_local(uint32_t channel, const struct bbq_result &r, const uint8_t *sdu)
+{
+	static uint32_t logged_uim6e, logged_other;
+	uint16_t message, err;
+	uint32_t n;
+
+	if (!annibale_platform_is_waffle() || r.len < BBQ_SDU_HDR || sdu[0] != BBQ_REQUEST) {
+		return false;
+	}
+	message = (uint16_t)bbq_rd16(sdu + 3);
+	if (r.service == BBQ_SERVICE_UIM) {
+		if (message == 0x006eu) {
+			err = 0u;
+			if (logged_uim6e++ < 16u) {
+				IOLog("annibale-bb: waffle UIM 0x006e MapProvisioningSessionToSlot cid=%u answered OK\n", r.cid);
+			}
+		} else if (message >= 0x5558u && message <= 0x555fu) {
+			err = BBQ_ERR_NOT_SUPPORTED;
+		} else {
+			return false;
+		}
+	} else if (r.service == BBQ_SERVICE_WDS) {
+		if (message == 0x555bu || message == 0x5569u || message == 0x5570u) {
+			err = 0u;
+		} else if (message >= 0x5556u && message <= 0x5572u) {
+			err = BBQ_ERR_NOT_SUPPORTED;
+		} else {
+			return false;
+		}
+	} else if (r.service == 0x03u && (message == 0x00ebu || message == 0x00ecu)) {
+		err = BBQ_ERR_NOT_SUPPORTED;
+	} else if (r.service == BBQ_SERVICE_DSD && message >= 0x5550u && message <= 0x5553u) {
+		err = BBQ_ERR_NOT_SUPPORTED;
+	} else {
+		return false;
+	}
+	n = bbq_service_message(BBQ_RESPONSE, bbq_rd16(sdu + 1), message, r.service, r.cid, err, NULL, 0, bb_out, sizeof(bb_out));
+	if (n != 0) {
+		bb_push(channel, bb_out, n);
+	}
+	if (logged_other++ < 24u && !(r.service == BBQ_SERVICE_UIM && message == 0x006eu)) {
+		IOLog("annibale-bb: waffle svc 0x%x msg 0x%x cid=%u answered locally (err=0x%x)\n", r.service, message, r.cid, err);
+	}
+	return true;
+}
+
+/*
  * Requests the modem has not answered. CommCenter gives a QMI request 25 seconds and then resets the baseband ("Reset requested
  * ...: ATCS_TIMEOUT on message for svc=34 client=1 (txid=9 msgid=0x55)"). The MPSS answers most of COEX's Apple message 0x55
  * NOT_SUPPORTED but leaves some unanswered, and on 2026-12-08 that reset the baseband about every 20 seconds (P13 9.22.4). A

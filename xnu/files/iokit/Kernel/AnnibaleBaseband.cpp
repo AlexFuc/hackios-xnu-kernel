@@ -356,17 +356,21 @@ bb_tlv(uint8_t *out, uint8_t type, const uint8_t *value, uint32_t len)
 }
 
 /* The client that registered for the activation indication, and slot one's ICCID and IMSI as the card gave them (bb_lock held). */
+extern "C" bool annibale_platform_is_waffle(void);
+
 static struct {
 	bool extended;                          /* bb_sim_activation=1: the 23G90 additions (annibale_bb_activation.h) */
 	bool registered, iccid_known, imsi_known;
+	bool iccid2_known, imsi2_known;
 	uint8_t channel, cid;
 	uint8_t iccid[BBA_ICCID_BYTES], imsi[BBA_IMSI_BYTES];
+	uint8_t iccid2[BBA_ICCID_BYTES], imsi2[BBA_IMSI_BYTES];
 	uint32_t sent;
 } bb_act;
 
 /* CommCenter's EF_ICCID and EF_IMSI reads in flight: the asking client and transaction, so the answer can be told apart. */
 static struct {
-	uint8_t used, qmux, cid;
+	uint8_t used, qmux, cid, sim_slot;
 	uint16_t txn, file;
 } bb_sim_reads[8];
 static uint32_t bb_sim_next;
@@ -374,22 +378,35 @@ static uint32_t bb_sim_next;
 static void
 bb_activation_indicate(void)
 {
-	uint8_t status[BBA_ACTIVATION_MAX];
+	uint8_t status[128];
 	uint32_t st, n;
 
 	if (!bb_act.registered) {
 		return;
 	}
-	st = bba_activation(status, sizeof(status), bb_act.extended, bb_act.iccid_known ? bb_act.iccid : BBQ_NULL,
-	    bb_act.imsi_known ? bb_act.imsi : BBQ_NULL);
+	if (annibale_platform_is_waffle() && bb_act.extended) {
+		st = bba_activation_dsds(status, sizeof(status),
+		    bb_act.iccid_known ? bb_act.iccid : BBQ_NULL,
+		    bb_act.imsi_known ? bb_act.imsi : BBQ_NULL,
+		    bb_act.iccid2_known ? bb_act.iccid2 : BBQ_NULL,
+		    bb_act.imsi2_known ? bb_act.imsi2 : BBQ_NULL);
+	} else {
+		st = bba_activation(status, sizeof(status), bb_act.extended, bb_act.iccid_known ? bb_act.iccid : BBQ_NULL,
+		    bb_act.imsi_known ? bb_act.imsi : BBQ_NULL);
+	}
 	n = bbq_service_message(BBQ_INDICATION, 0, BBA_ACTIVATION_REGISTER, BBA_SVC_BSP, bb_act.cid, 0, status, st, bb_out,
 	    sizeof(bb_out));
 	if (st != 0 && n != 0) {
 		bb_push(bb_act.channel, bb_out, n);
-		if (bb_act.sent++ < 8u) {
-			IOLog("annibale-bb: activation indication sent: activated%s, slot one ICCID %s, IMSI %s\n",
-			    bb_act.extended ? " with the 23G90 additions" : "", bb_act.iccid_known ? "included" : "not read yet",
-			    bb_act.imsi_known ? "included" : "not read yet");
+		if (bb_act.sent++ < 12u) {
+			if (annibale_platform_is_waffle() && bb_act.extended) {
+				IOLog("annibale-bb: activation indication sent: DSDS+NR, slot1 iccid=%d imsi=%d, slot2 iccid=%d imsi=%d\n",
+				    bb_act.iccid_known, bb_act.imsi_known, bb_act.iccid2_known, bb_act.imsi2_known);
+			} else {
+				IOLog("annibale-bb: activation indication sent: activated%s, slot one ICCID %s, IMSI %s\n",
+				    bb_act.extended ? " with the 23G90 additions" : "", bb_act.iccid_known ? "included" : "not read yet",
+				    bb_act.imsi_known ? "included" : "not read yet");
+			}
 		}
 	}
 }
@@ -398,10 +415,19 @@ bb_activation_indicate(void)
 static void
 bb_sim_request(uint32_t qmux, const struct bbq_result &r, const uint8_t *sdu)
 {
-	uint32_t file = bb_act.extended && r.service == BBA_SVC_UIM ? bba_uim_read_file(sdu, r.len) : 0;
+	uint8_t sim_slot = 0u;
+	uint32_t file = 0u;
 
+	if (bb_act.extended && r.service == BBA_SVC_UIM) {
+		if (annibale_platform_is_waffle()) {
+			file = bba_uim_read_file_slot(sdu, r.len, &sim_slot);
+		} else {
+			file = bba_uim_read_file(sdu, r.len);
+		}
+	}
 	if (file == BBA_EF_ICCID || file == BBA_EF_IMSI) {
-		bb_sim_reads[bb_sim_next++ % 8u] = { 1, (uint8_t)qmux, (uint8_t)r.cid, (uint16_t)bbq_rd16(sdu + 1), (uint16_t)file };
+		bb_sim_reads[bb_sim_next++ % 8u] = { 1, (uint8_t)qmux, (uint8_t)r.cid, sim_slot,
+		    (uint16_t)bbq_rd16(sdu + 1), (uint16_t)file };
 	}
 }
 
@@ -424,8 +450,12 @@ bb_sim_answer(const struct bbq_result &r, const uint8_t *sdu, uint32_t n)
 		if (iccid ? !bba_iccid_from_ef(ef, len, value) : !bba_imsi_from_ef(ef, len, value)) {
 			return;
 		}
-		uint8_t *have = iccid ? bb_act.iccid : bb_act.imsi;
-		bool *known = iccid ? &bb_act.iccid_known : &bb_act.imsi_known;
+		uint8_t *have = (q.sim_slot == 1u)
+		    ? (iccid ? bb_act.iccid2 : bb_act.imsi2)
+		    : (iccid ? bb_act.iccid : bb_act.imsi);
+		bool *known = (q.sim_slot == 1u)
+		    ? (iccid ? &bb_act.iccid2_known : &bb_act.imsi2_known)
+		    : (iccid ? &bb_act.iccid_known : &bb_act.imsi_known);
 		uint32_t size = iccid ? BBA_ICCID_BYTES : BBA_IMSI_BYTES;
 		if (*known && memcmp(value, have, size) == 0) {
 			return;
@@ -455,6 +485,17 @@ bb_bsp(uint32_t channel, const struct bbq_result &r, const uint8_t *sdu)
 		/* Answered below with no TLV; the indication goes after the answer. */
 		break;
 	case 0xe00du:
+		break;
+	case 0xe009u:
+	case 0xe014u:
+	case 0xe018u:
+	case 0x8801u:
+	case 0x8802u:
+	case 0xe00fu:
+	case 0xe029u:
+		if (!annibale_platform_is_waffle()) {
+			return false;
+		}
 		break;
 	case 0xa000u: {
 		uint32_t len = bbq_rd16(sdu + 5), off = BBQ_SDU_HDR;
@@ -572,7 +613,7 @@ bb_host_qmux(uint32_t channel, const uint8_t *data, uint32_t len)
 		break;
 	case BBQ_FORWARD:
 		if (bb_pdc_local(channel, r, data + BBQ_HDR) || bb_coex_local(channel, r, data + BBQ_HDR) ||
-		    bb_nas_sub_local(channel, r, data + BBQ_HDR)) {
+		    bb_nas_sub_local(channel, r, data + BBQ_HDR) || bb_waffle_std_local(channel, r, data + BBQ_HDR)) {
 			break;
 		}
 		bb_sim_request(qmux, r, data + BBQ_HDR);
@@ -687,8 +728,6 @@ bb_qrtr_receive(void *context, uint32_t node, uint32_t port, const void *data, s
  * or NR5G (0x0C) and MPSS reports non-zero IMS support with Voice cleared (e.g. SMS-only).
  * Prevents CommCenter SignalStrengthController from clamping bars to 0 on data-centric 5G SA.
  */
-extern "C" bool annibale_platform_is_waffle(void);
-
 static void
 bb_nas_patch_ims_voice_pref(uint8_t *sdu, uint32_t len, bool log_once)
 {

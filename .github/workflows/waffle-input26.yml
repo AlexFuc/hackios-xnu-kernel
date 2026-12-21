@@ -179,7 +179,7 @@ jobs:
               -dynamiclib -install_name /annibale/lib/libannibale-oslog.dylib \
               -Os -fblocks -Wall -Wextra -Werror \
               -DOSLOG_LINES=4000 \
-              '-DOSLOG_MATCH="MSIM|fPreferredDataSIM|fCurrentDataSIM|kSimStateReady|kSimStateDetected|StartNetwork|handleActivate|qmiOnline|invalid sim slot|kDataNot|kDataAttached|kDataSupported|CarrierBundleChange|cp.l.list|DATA.QMIContext|CellularDataSwitch|updateActiveSim|handleRegistrationStatusChanged|Internal event|NWAgent: agent flags|pdp_ip|isDataAllowed|kDataConnectionInternet"' \
+              '-DOSLOG_MATCH="data.sub|subscription_configuration|basebandProvisionedState|sim is |kSimStateReady|kSimStateDetected|StartNetwork|handleActivate|qmiOnline|kDataNot|kDataAttached|kDataSupported|CarrierBundleChange|cp.l.list|DATA.QMIContext|handleRegistrationStatusChanged|Internal event|pdp_ip|isDataAllowed|activation_gemini|Data is not|DataMode|InHomeCountry"' \
               userland/userland/src/inject/oslogwatch.c -o out/libannibale-oslog.dylib
             codesign --force --sign - out/libannibale-oslog.dylib
             codesign --verify --strict out/libannibale-oslog.dylib

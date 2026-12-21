@@ -40,6 +40,7 @@
 #define BBA_ICCID_BYTES                 10u
 #define BBA_IMSI_BYTES                  8u
 #define BBA_ACTIVATION_MAX              (6u * 4u + 3u + BBA_ICCID_BYTES + 3u + BBA_IMSI_BYTES)
+#define BBA_ACTIVATION_DSDS_MAX         (13u * 4u + 2u * (3u + BBA_ICCID_BYTES) + 2u * (3u + BBA_IMSI_BYTES))
 #define BBA_CHIP_INFO_MAX               (3u + 8u + 3u + 8u)
 
 /* One TLV at `out`, or 0 if it does not fit in `room`. */
@@ -79,6 +80,57 @@ bba_activation(uint8_t *tlvs, uint32_t room, int extended, const uint8_t *iccid,
 		w += bba_tlv(tlvs + w, room - w, 0x42, iccid, BBA_ICCID_BYTES);
 		if (imsi != BBQ_NULL) {
 			w += bba_tlv(tlvs + w, room - w, 0x43, imsi, BBA_IMSI_BYTES);
+		}
+	}
+	return w;
+}
+
+/*
+ * Waffle DSDS + 5G NR activation indication (23G90): includes DsdsAllowed (0x53=1 ->
+ * /cc/prefs-nb/activation_gemini_support), NrAllowed (0x54=1), Slot 2 CardProvisionedState
+ * (0x51=2 when Slot 2 known), IsEmbedded/IsBootstrap (0x58/0x59/0x63/0x64=0), and per-slot
+ * ICCID/IMSI (Slot 1: 0x42/0x43, Slot 2: 0x46/0x47).
+ */
+static inline uint32_t
+bba_activation_dsds(uint8_t *tlvs, uint32_t room, const uint8_t *iccid1, const uint8_t *imsi1,
+    const uint8_t *iccid2, const uint8_t *imsi2)
+{
+	static const uint8_t base[][2] = {
+		{ 0x01, 0 }, /* ActivationState = kActivated */
+		{ 0x4f, 2 }, /* ServiceProvisionedState = kProvisioned */
+		{ 0x50, 2 }, /* Slot1 CardProvisionedState = kCardProvisionedStateProvisioned */
+		{ 0x52, 0 }, /* ActivationResult = 0 */
+		{ 0x53, 1 }, /* DsdsAllowed = true */
+		{ 0x54, 1 }, /* NrAllowed = true */
+		{ 0x56, 1 }, /* Slot1 IsAccepted = true */
+		{ 0x57, 1 }, /* Slot2 IsAccepted = true */
+		{ 0x58, 0 }, /* Slot1 IsEmbedded = false */
+		{ 0x59, 0 }, /* Slot2 IsEmbedded = false */
+		{ 0x63, 0 }, /* Slot1 IsBootstrap = false */
+		{ 0x64, 0 }, /* Slot2 IsBootstrap = false */
+	};
+	const uint8_t provisioned = 2u;
+	uint32_t w = 0;
+
+	if (room < BBA_ACTIVATION_DSDS_MAX) {
+		return 0;
+	}
+	for (uint32_t i = 0; i < sizeof(base) / sizeof(base[0]); i++) {
+		w += bba_tlv(tlvs + w, room - w, base[i][0], &base[i][1], 1);
+	}
+	if (iccid2 != BBQ_NULL || imsi2 != BBQ_NULL) {
+		w += bba_tlv(tlvs + w, room - w, 0x51, &provisioned, 1);
+	}
+	if (iccid1 != BBQ_NULL) {
+		w += bba_tlv(tlvs + w, room - w, 0x42, iccid1, BBA_ICCID_BYTES);
+		if (imsi1 != BBQ_NULL) {
+			w += bba_tlv(tlvs + w, room - w, 0x43, imsi1, BBA_IMSI_BYTES);
+		}
+	}
+	if (iccid2 != BBQ_NULL) {
+		w += bba_tlv(tlvs + w, room - w, 0x46, iccid2, BBA_ICCID_BYTES);
+		if (imsi2 != BBQ_NULL) {
+			w += bba_tlv(tlvs + w, room - w, 0x47, imsi2, BBA_IMSI_BYTES);
 		}
 	}
 	return w;
@@ -130,6 +182,38 @@ bba_uim_read_file(const uint8_t *sdu, uint32_t n)
 	}
 	file = bbq_tlv(sdu + BBQ_SDU_HDR, bbq_rd16(sdu + 5), 0x02, &len);
 	return file != BBQ_NULL && len >= 3u ? bbq_rd16(file) : 0u;
+}
+
+/* Dual-SIM variant: returns file ID and writes logical slot (0=Slot 1, 1=Slot 2) to *slot_out. */
+static inline uint32_t
+bba_uim_read_file_slot(const uint8_t *sdu, uint32_t n, uint8_t *slot_out)
+{
+	uint32_t len = 0, slen = 0;
+	const uint8_t *file, *sess;
+	uint8_t slot = 0u;
+
+	if (n < BBQ_SDU_HDR || BBQ_SDU_HDR + bbq_rd16(sdu + 5) > n || sdu[0] != BBQ_REQUEST ||
+	    bbq_rd16(sdu + 3) != BBA_UIM_READ_TRANSPARENT) {
+		return 0;
+	}
+	sess = bbq_tlv(sdu + BBQ_SDU_HDR, bbq_rd16(sdu + 5), 0x01, &slen);
+	if (sess != BBQ_NULL && slen >= 1u) {
+		if (sess[0] == 0u || sess[0] == 6u) {
+			slot = 0u;
+		} else if (sess[0] == 2u || sess[0] == 7u) {
+			slot = 1u;
+		} else {
+			return 0u;
+		}
+	}
+	file = bbq_tlv(sdu + BBQ_SDU_HDR, bbq_rd16(sdu + 5), 0x02, &len);
+	if (file == BBQ_NULL || len < 3u) {
+		return 0u;
+	}
+	if (slot_out != BBQ_NULL) {
+		*slot_out = slot;
+	}
+	return bbq_rd16(file);
 }
 
 /* The content of a successful read answer, at most `room` bytes: its length, or 0. */
