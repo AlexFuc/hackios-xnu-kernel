@@ -71,6 +71,19 @@ int main(void) {
     n = bba_activation(t, sizeof(t), 1, NULL, imsi);
     assert(n == 24 && bbq_tlv(t, n, 0x43, &(uint32_t){0}) == NULL);
 
+    /* Waffle DSDS+NR 0xb00c indication: both slots wire 3 (Provisioned), DsdsAllowed/NrAllowed = 1 */
+    {
+        uint8_t d[BBA_ACTIVATION_DSDS_MAX];
+        n = bba_activation_dsds(d, sizeof(d), iccid, imsi, iccid, imsi);
+        assert(n == BBA_ACTIVATION_DSDS_MAX);
+        assert(value(d, n, 0x01, 1)[0] == 0 && value(d, n, 0x4f, 1)[0] == 2);
+        assert(value(d, n, 0x50, 1)[0] == 3 && value(d, n, 0x51, 1)[0] == 3);
+        assert(value(d, n, 0x52, 1)[0] == 0 && value(d, n, 0x53, 1)[0] == 1 && value(d, n, 0x54, 1)[0] == 1);
+        assert(value(d, n, 0x56, 1)[0] == 1 && value(d, n, 0x57, 1)[0] == 1);
+        assert(memcmp(value(d, n, 0x42, 10), iccid, 10) == 0 && memcmp(value(d, n, 0x43, 8), imsi, 8) == 0);
+        assert(memcmp(value(d, n, 0x46, 10), iccid, 10) == 0 && memcmp(value(d, n, 0x47, 8), imsi, 8) == 0);
+    }
+
     /* ChipInfo: {chip id, serial} and the serial again as 64 bits */
     n = bba_chip_info(t, sizeof(t), 1, 0x001f30e1u, 0x4b393030u);
     const uint8_t chip[8] = { 0xe1, 0x30, 0x1f, 0x00, 0x30, 0x30, 0x39, 0x4b };

@@ -87,9 +87,11 @@ bba_activation(uint8_t *tlvs, uint32_t room, int extended, const uint8_t *iccid,
 
 /*
  * Waffle DSDS + 5G NR activation indication (23G90): includes DsdsAllowed (0x53=1 ->
- * /cc/prefs-nb/activation_gemini_support), NrAllowed (0x54=1), Slot 2 CardProvisionedState
- * (0x51=2 when Slot 2 known), IsEmbedded/IsBootstrap (0x58/0x59/0x63/0x64=0), and per-slot
- * ICCID/IMSI (Slot 1: 0x42/0x43, Slot 2: 0x46/0x47).
+ * /cc/prefs-nb/activation_gemini_support), NrAllowed (0x54=1), Slot 1/2 CardProvisionedState
+ * (0x50=3, 0x51=3 -> Apple 23G90 Mav13 QMI table 0x402010300 maps wire 3 -> internal 2 ->
+ * CommCenter kCardProvisionedStateProvisioned, whereas wire 2 maps to internal 1 ->
+ * kCardProvisionedStateProvisioningFailed), IsEmbedded/IsBootstrap (0x58/0x59/0x63/0x64=0),
+ * and per-slot ICCID/IMSI (Slot 1: 0x42/0x43, Slot 2: 0x46/0x47).
  */
 static inline uint32_t
 bba_activation_dsds(uint8_t *tlvs, uint32_t room, const uint8_t *iccid1, const uint8_t *imsi1,
@@ -97,11 +99,11 @@ bba_activation_dsds(uint8_t *tlvs, uint32_t room, const uint8_t *iccid1, const u
 {
 	static const uint8_t base[][2] = {
 		{ 0x01, 0 }, /* ActivationState = kActivated */
-		{ 0x4f, 2 }, /* ServiceProvisionedState = kProvisioned */
-		{ 0x50, 2 }, /* Slot1 CardProvisionedState = kCardProvisionedStateProvisioned */
-		{ 0x51, 2 }, /* Slot2 CardProvisionedState = kCardProvisionedStateProvisioned */
+		{ 0x4f, 2 }, /* ServiceProvisionedState = kProvisioned (legacy OTASP) */
+		{ 0x50, 3 }, /* Slot1 CardProvisionedState: wire 3 -> internal 2 -> Provisioned */
+		{ 0x51, 3 }, /* Slot2 CardProvisionedState: wire 3 -> internal 2 -> Provisioned */
 		{ 0x52, 0 }, /* ActivationResult = 0 */
-		{ 0x53, 2 }, /* Slot2 CardProvisionedState = 2 (also nonzero true if DsdsAllowed) */
+		{ 0x53, 1 }, /* DsdsAllowed = true */
 		{ 0x54, 1 }, /* NrAllowed = true */
 		{ 0x56, 1 }, /* Slot1 IsAccepted = true */
 		{ 0x57, 1 }, /* Slot2 IsAccepted = true */
