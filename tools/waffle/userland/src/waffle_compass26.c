@@ -178,6 +178,7 @@ struct wc_cl_entry {
 	uintptr_t key;
 	id        mgr;
 	bool      native_seen;
+	uint32_t  delivered_seq;
 };
 typedef void (^wc_dm_handler_t)(id motion, id error);
 
@@ -198,6 +199,7 @@ static bool g_cm_hooked, g_dm_abi_ok;
 static IMP g_orig_cl_cls_avail, g_orig_cl_inst_avail, g_orig_cl_start, g_orig_cl_stop;
 static IMP g_orig_cl_get, g_orig_cl_on_evt, g_orig_cl_dealloc;
 static IMP g_orig_cl_start_loc, g_orig_cl_stop_loc, g_orig_cl_req_loc, g_orig_cl_loc;
+static IMP g_orig_cl_loc_enabled, g_orig_cl_auth_inst, g_orig_cl_auth_cls, g_orig_cl_loc_err;
 static IMP g_orig_cm_avail, g_orig_cm_frames, g_orig_cm_start, g_orig_cm_start_ref;
 static IMP g_orig_cm_start_q, g_orig_cm_start_ref_q;
 static IMP g_orig_cm_stop, g_orig_cm_dm, g_orig_cm_dealloc;
@@ -445,13 +447,52 @@ wc_alloc_location_obj(const struct waffle_modem_location *loc)
 	    coord, (double)alt_f, (double)hacc_f, (double)vacc_f, (double)hdg_f, (double)spd_f, ts);
 }
 
+static void
+wc_dispatch_loc_to_mgr(id mgr, const struct waffle_modem_location *loc)
+{
+	if (!mgr || !loc) return;
+	struct waffle_modem_location loc_copy = *loc;
+	dispatch_async(dispatch_get_main_queue(), ^{
+		bool alive = false;
+		os_unfair_lock_lock(&g_lock);
+		for (unsigned j = 0; j < WC_MAX_MGRS; j++) {
+			if (g_cl_loc_mgrs[j].key == (uintptr_t)mgr && !g_cl_loc_mgrs[j].native_seen) {
+				alive = true;
+				break;
+			}
+		}
+		os_unfair_lock_unlock(&g_lock);
+		if (!alive) return;
+		id del = ((id (*)(id, SEL))objc_msgSend)(mgr, sel_registerName("delegate"));
+		if (!del) return;
+		SEL cb_new = sel_registerName("locationManager:didUpdateLocations:");
+		SEL cb_old = sel_registerName("locationManager:didUpdateToLocation:fromLocation:");
+		BOOL has_new = ((BOOL (*)(id, SEL, SEL))objc_msgSend)(del, sel_registerName("respondsToSelector:"), cb_new);
+		BOOL has_old = !has_new && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(del, sel_registerName("respondsToSelector:"), cb_old);
+		if (!has_new && !has_old) return;
+		id lobj = wc_alloc_location_obj(&loc_copy);
+		if (!lobj) return;
+		if (has_new) {
+			Class arr_cls = objc_getClass("NSArray");
+			if (arr_cls) {
+				id arr = ((id (*)(id, SEL, id))objc_msgSend)((id)arr_cls, sel_registerName("arrayWithObject:"), lobj);
+				if (arr) {
+					((void (*)(id, SEL, id, id))objc_msgSend)(del, cb_new, mgr, arr);
+				}
+			}
+		} else {
+			((void (*)(id, SEL, id, id, id))objc_msgSend)(del, cb_old, mgr, lobj, nil);
+		}
+		((void (*)(id, SEL))objc_msgSend)(lobj, sel_registerName("release"));
+	});
+}
+
 static void *
 wc_reader_thread(void *arg __unused)
 {
 	int fd = open(ANNIBALE_SENSORS_DEVICE, O_RDONLY | O_NONBLOCK);
 	int mfd = -1;
 	uint32_t last_mag_seq = 0;
-	uint32_t last_loc_seq = 0;
 	unsigned loc_tick = 0;
 
 	for (;;) {
@@ -475,8 +516,7 @@ wc_reader_thread(void *arg __unused)
 				if (ioctl(mfd, ANNIBALE_MODEM_IOC_GET_LOCATION, &mloc) == 0 &&
 				    mloc.magic == ANNIBALE_MODEM_MAGIC &&
 				    (mloc.valid & 1u) != 0u &&
-				    mloc.seq != last_loc_seq) {
-					last_loc_seq = mloc.seq;
+				    mloc.seq != 0u) {
 					id ltargets[WC_MAX_MGRS];
 					unsigned nlt = 0;
 					os_unfair_lock_lock(&g_lock);
@@ -484,42 +524,15 @@ wc_reader_thread(void *arg __unused)
 					g_has_loc = true;
 					for (unsigned i = 0; i < WC_MAX_MGRS; i++) {
 						if (g_cl_loc_mgrs[i].key != 0 && g_cl_loc_mgrs[i].mgr != nil &&
-						    !g_cl_loc_mgrs[i].native_seen) {
+						    !g_cl_loc_mgrs[i].native_seen &&
+						    g_cl_loc_mgrs[i].delivered_seq != mloc.seq) {
+							g_cl_loc_mgrs[i].delivered_seq = mloc.seq;
 							ltargets[nlt++] = g_cl_loc_mgrs[i].mgr;
 						}
 					}
 					os_unfair_lock_unlock(&g_lock);
-					struct waffle_modem_location loc_copy = mloc;
 					for (unsigned i = 0; i < nlt; i++) {
-						id mgr = ltargets[i];
-						dispatch_async(dispatch_get_main_queue(), ^{
-							bool alive = false;
-							os_unfair_lock_lock(&g_lock);
-							for (unsigned j = 0; j < WC_MAX_MGRS; j++) {
-								if (g_cl_loc_mgrs[j].key == (uintptr_t)mgr && !g_cl_loc_mgrs[j].native_seen) {
-									alive = true;
-									break;
-								}
-							}
-							os_unfair_lock_unlock(&g_lock);
-							if (!alive) return;
-							id del = ((id (*)(id, SEL))objc_msgSend)(mgr, sel_registerName("delegate"));
-							SEL cb = sel_registerName("locationManager:didUpdateLocations:");
-							if (del && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(del, sel_registerName("respondsToSelector:"), cb)) {
-								id lobj = wc_alloc_location_obj(&loc_copy);
-								Class arr_cls = objc_getClass("NSArray");
-								if (lobj && arr_cls) {
-									id arr = ((id (*)(id, SEL, id))objc_msgSend)((id)arr_cls,
-									    sel_registerName("arrayWithObject:"), lobj);
-									if (arr) {
-										((void (*)(id, SEL, id, id))objc_msgSend)(del, cb, mgr, arr);
-									}
-									((void (*)(id, SEL))objc_msgSend)(lobj, sel_registerName("release"));
-								} else if (lobj) {
-									((void (*)(id, SEL))objc_msgSend)(lobj, sel_registerName("release"));
-								}
-							}
-						});
+						wc_dispatch_loc_to_mgr(ltargets[i], &mloc);
 					}
 				}
 			}
@@ -752,6 +765,8 @@ static void
 wc_cl_loc_track(id self)
 {
 	if (!g_loc_hooked || !self) return;
+	struct waffle_modem_location cached;
+	bool send_now = false;
 	os_unfair_lock_lock(&g_lock);
 	int slot = -1;
 	for (unsigned i = 0; i < WC_MAX_MGRS; i++) {
@@ -762,9 +777,18 @@ wc_cl_loc_track(id self)
 		g_cl_loc_mgrs[slot].key = (uintptr_t)self;
 		g_cl_loc_mgrs[slot].mgr = self;
 		g_cl_loc_mgrs[slot].native_seen = false;
+		g_cl_loc_mgrs[slot].delivered_seq = 0;
+		if (g_has_loc && g_last_loc.seq != 0u) {
+			cached = g_last_loc;
+			g_cl_loc_mgrs[slot].delivered_seq = cached.seq;
+			send_now = true;
+		}
 	}
 	os_unfair_lock_unlock(&g_lock);
 	wc_maybe_spawn_reader();
+	if (send_now) {
+		wc_dispatch_loc_to_mgr(self, &cached);
+	}
 }
 
 static void
@@ -776,9 +800,48 @@ wc_cl_loc_detach(id self)
 			g_cl_loc_mgrs[i].key = 0;
 			g_cl_loc_mgrs[i].mgr = nil;
 			g_cl_loc_mgrs[i].native_seen = false;
+			g_cl_loc_mgrs[i].delivered_seq = 0;
 		}
 	}
 	os_unfair_lock_unlock(&g_lock);
+}
+
+static BOOL
+wc_cl_loc_enabled(id self, SEL cmd)
+{
+	BOOL orig = g_orig_cl_loc_enabled ? ((BOOL (*)(id, SEL))g_orig_cl_loc_enabled)(self, cmd) : NO;
+	if (orig) return YES;
+	return access(ANNIBALE_MODEM_DEVICE, R_OK) == 0 ? YES : NO;
+}
+
+static int
+wc_cl_auth_inst(id self, SEL cmd)
+{
+	int st = g_orig_cl_auth_inst ? ((int (*)(id, SEL))g_orig_cl_auth_inst)(self, cmd) : 0;
+	if ((st == 0 || st == 2) && access(ANNIBALE_MODEM_DEVICE, R_OK) == 0) {
+		return 4; /* kCLAuthorizationStatusAuthorizedWhenInUse */
+	}
+	return st;
+}
+
+static int
+wc_cl_auth_cls(id self, SEL cmd)
+{
+	int st = g_orig_cl_auth_cls ? ((int (*)(id, SEL))g_orig_cl_auth_cls)(self, cmd) : 0;
+	if ((st == 0 || st == 2) && access(ANNIBALE_MODEM_DEVICE, R_OK) == 0) {
+		return 4; /* kCLAuthorizationStatusAuthorizedWhenInUse */
+	}
+	return st;
+}
+
+static void
+wc_cl_on_loc_err(id self, SEL cmd, id evt)
+{
+	os_unfair_lock_lock(&g_lock);
+	bool have = g_has_loc;
+	os_unfair_lock_unlock(&g_lock);
+	if (have) return;
+	if (g_orig_cl_loc_err) ((void (*)(id, SEL, id))g_orig_cl_loc_err)(self, cmd, evt);
 }
 
 static void
@@ -1020,14 +1083,18 @@ wc_try_hook_all(void)
 		if (mgr && loc &&
 		    class_getInstanceMethod(loc, sel_registerName("initWithCoordinate:altitude:horizontalAccuracy:verticalAccuracy:course:speed:timestamp:"))) {
 			g_loc_hooked = true;
+			wc_swizzle(mgr, "locationServicesEnabled", (IMP)wc_cl_loc_enabled, &g_orig_cl_loc_enabled, true);
+			wc_swizzle(mgr, "authorizationStatus", (IMP)wc_cl_auth_inst, &g_orig_cl_auth_inst, false);
+			wc_swizzle(mgr, "authorizationStatus", (IMP)wc_cl_auth_cls, &g_orig_cl_auth_cls, true);
 			wc_swizzle(mgr, "startUpdatingLocation", (IMP)wc_cl_start_loc, &g_orig_cl_start_loc, false);
 			wc_swizzle(mgr, "stopUpdatingLocation", (IMP)wc_cl_stop_loc, &g_orig_cl_stop_loc, false);
 			wc_swizzle(mgr, "requestLocation", (IMP)wc_cl_req_loc, &g_orig_cl_req_loc, false);
 			wc_swizzle(mgr, "location", (IMP)wc_cl_loc_get, &g_orig_cl_loc, false);
+			wc_swizzle(mgr, "onClientEventLocationError:", (IMP)wc_cl_on_loc_err, &g_orig_cl_loc_err, false);
 			if (!g_cl_hooked) {
 				wc_swizzle(mgr, "dealloc", (IMP)wc_cl_dealloc, &g_orig_cl_dealloc, false);
 			}
-			wc_log("waffle_compass26: CoreLocation GNSS bridge armed (/dev/annibale-modem)\n");
+			wc_log("waffle_compass26: CoreLocation GNSS bridge armed (/dev/annibale-modem, auth+per-mgr)\n");
 		}
 	}
 	if (!g_cm_hooked) {

@@ -189,6 +189,14 @@ ws_install_hooks(void)
 		if (!cls) continue;
 		SEL sel = sel_registerName(h->sel_name);
 		Method m = h->is_class ? class_getClassMethod(cls, sel) : class_getInstanceMethod(cls, sel);
+		if (!m) {
+			/* Fallback: probe opposite (+ vs -) in case an iOS 26 class moved a method. */
+			bool alt = !h->is_class;
+			m = alt ? class_getClassMethod(cls, sel) : class_getInstanceMethod(cls, sel);
+			if (m) {
+				h->is_class = alt;
+			}
+		}
 		if (!m) continue;
 		Class super = class_getSuperclass(cls);
 		if (super != NULL) {
@@ -212,12 +220,22 @@ ws_on_image_added(const struct mach_header *hdr __unused, intptr_t slide __unuse
 	unsigned n = ws_install_hooks();
 	if (n > 0) {
 		unsigned total = 0;
+		const char *first_missing = NULL;
 		for (size_t i = 0; i < sizeof(g_hooks) / sizeof(g_hooks[0]); i++) {
-			if (g_hooks[i].installed) total++;
+			if (g_hooks[i].installed) {
+				total++;
+			} else if (first_missing == NULL) {
+				first_missing = g_hooks[i].sel_name;
+			}
 		}
-		char buf[160];
-		snprintf(buf, sizeof(buf), "waffle_store26(%s): armed %u/%zu AMS hooks (sf=%s)\n",
-		    g_prog, total, sizeof(g_hooks) / sizeof(g_hooks[0]), WS_DEFAULT_STOREFRONT);
+		char buf[224];
+		if (first_missing != NULL) {
+			snprintf(buf, sizeof(buf), "waffle_store26(%s): armed %u/%zu AMS hooks (sf=%s, miss=%s)\n",
+			    g_prog, total, sizeof(g_hooks) / sizeof(g_hooks[0]), WS_DEFAULT_STOREFRONT, first_missing);
+		} else {
+			snprintf(buf, sizeof(buf), "waffle_store26(%s): armed %u/%zu AMS hooks (sf=%s)\n",
+			    g_prog, total, sizeof(g_hooks) / sizeof(g_hooks[0]), WS_DEFAULT_STOREFRONT);
+		}
 		ws_log(buf);
 	}
 }
@@ -231,7 +249,9 @@ waffle_store26_init(void)
 	if (strcmp(prog, "appstored") != 0 &&
 	    strcmp(prog, "AppStore") != 0 &&
 	    strcmp(prog, "Music") != 0 &&
-	    strcmp(prog, "itunesstored") != 0) {
+	    strcmp(prog, "itunesstored") != 0 &&
+	    strcmp(prog, "amsengagementd") != 0 &&
+	    strcmp(prog, "amsaccountsd") != 0) {
 		return;
 	}
 	g_prog = prog;
