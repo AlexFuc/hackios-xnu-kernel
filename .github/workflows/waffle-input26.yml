@@ -193,7 +193,25 @@ jobs:
             codesign --force --sign - out/libannibale-oslog.dylib
             codesign --verify --strict out/libannibale-oslog.dylib
             shasum -a 256 out/libannibale-oslog.dylib | tee out/libannibale-oslog.dylib.sha256
+
+            xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 \
+              -dynamiclib -install_name /annibale/lib/libannibale-oslog-audio.dylib \
+              -Os -fblocks -Wall -Wextra -Werror \
+              -DOSLOG_LINES=1500 \
+              '-DOSLOG_MATCH="RoutingHandler|Volume|volume|Speaker|Null_Device|vdef|Pickable|pickable|endpoint|Endpoint|Route|route|Failed|failed|Error|error|AcousticID|Output|output|MediaExperience|AVAudioSession|AudioQueue"' \
+              userland/userland/src/inject/oslogwatch.c -o out/libannibale-oslog-audio.dylib
+            codesign --force --sign - out/libannibale-oslog-audio.dylib
+            codesign --verify --strict out/libannibale-oslog-audio.dylib
+            shasum -a 256 out/libannibale-oslog-audio.dylib | tee out/libannibale-oslog-audio.dylib.sha256
           fi
+
+          xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 \
+            -Os -fobjc-arc -Wall -Wextra -Werror \
+            -framework Foundation -framework AVFoundation -framework CoreMedia -framework CoreVideo -lobjc \
+            "$SRC/waffle_probe.m" -o out/waffle_probe
+          codesign --force --sign - --entitlements "$SRC/waffle_probe.entitlements" out/waffle_probe
+          codesign --verify --strict out/waffle_probe
+          shasum -a 256 out/waffle_probe | tee out/waffle_probe.sha256
 
       - uses: actions/upload-artifact@v4
         with:

@@ -25,6 +25,10 @@ INPUT26_OPTIONAL_DYLIBS = (
     ("lib/libannibale-compass26.dylib", "/annibale/lib/libannibale-compass26.dylib locationd Compass Maps Weather Measure"),
     ("lib/libannibale-store26.dylib", "/annibale/lib/libannibale-store26.dylib appstored AppStore Music itunesstored amsengagementd amsaccountsd accountsd akd"),
     ("lib/libannibale-oslog.dylib", "/annibale/lib/libannibale-oslog.dylib CommCenter"),
+    ("lib/libannibale-oslog-audio.dylib", "/annibale/lib/libannibale-oslog-audio.dylib audiomxd airplayd mediaremoted"),
+)
+INPUT26_OPTIONAL_BINS = (
+    "waffle_probe",
 )
 PRUNE_LAUNCH_DAEMONS = (
     "/System/Library/LaunchDaemons/com.apple.mobile.lockdown.plist",
@@ -164,6 +168,20 @@ def install_input26(root, artifacts, scratch):
         staged_inj = scratch / 'inject.conf'
         staged_inj.write_text(inject_text, encoding='utf-8', newline='\n')
         inject_node.source = staged_inj
+
+    bin_dir = root.children.get('bin')
+    if bin_dir is not None:
+        for bname in INPUT26_OPTIONAL_BINS:
+            artifact = artifacts / bname
+            if not artifact.exists():
+                continue
+            data = artifact.read_bytes()
+            fields = artifact.with_name(bname + '.sha256').read_text(encoding='ascii').split()
+            if not data or not fields or hashlib.sha256(data).hexdigest() != fields[0].lower():
+                raise ValueError(f"invalid input26 artifact digest: {artifact}")
+            staged = scratch / ('input26-' + bname)
+            staged.write_bytes(data)
+            bin_dir.children[bname] = mkapfs.Node(bname, stat.S_IFREG | 0o755, source=staged)
 
     # Prune K90-denied lockdownd (keep airplayd intact so VirtualAudio Speaker/Actuator routing stays healthy).
     xpc_dir = root.children.get('xpc')

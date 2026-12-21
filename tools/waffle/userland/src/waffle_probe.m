@@ -1,0 +1,316 @@
+/*
+ * waffle_probe: OnePlus 12 (waffle) end-to-end hardware & iOS 26 service verifier.
+ *
+ * Subcommands:
+ *   sensors        drop to uid 501 and verify /dev/annibale-sensors (accel/gyro/mag) + modem loc
+ *   audio          inspect AVAudioSession, AVOutputContext, and AVSystemController pickable routes/volume
+ *   video [front]  run real AVCaptureSession video+audio capture for 2.5 s and count non-black frames
+ *   open BUNDLEID  launch an iOS app via FBSOpenApplicationService / LSApplicationWorkspace
+ */
+#import <AVFoundation/AVFoundation.h>
+#import <CoreMedia/CoreMedia.h>
+#import <CoreVideo/CoreVideo.h>
+#import <Foundation/Foundation.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+
+struct waffle_motion_snapshot_v1 {
+	uint64_t received_at;
+	uint64_t ssc_status;
+	uint32_t sequence;
+	int32_t  sensor_xyz_milli[3];
+};
+
+struct waffle_modem_location {
+	uint32_t magic;
+	uint32_t valid;
+	uint32_t seq;
+	uint32_t status;
+	uint32_t sv_used;
+	uint32_t fix_count;
+	uint32_t loc_online;
+	uint32_t loc_reg_ok;
+	uint32_t session_active;
+	uint32_t _pad0;
+	uint64_t lat_bits;
+	uint64_t lon_bits;
+	uint32_t alt_bits;
+	uint32_t h_acc_bits;
+	uint32_t v_acc_bits;
+	uint32_t speed_bits;
+	uint32_t heading_bits;
+	uint32_t _pad1;
+	uint64_t timestamp_utc_ms;
+};
+
+#define ANNIBALE_SENSORS_GET_ACCEL_V1   _IOR('S', 4, struct waffle_motion_snapshot_v1)
+#define ANNIBALE_SENSORS_GET_GYRO_V1    _IOR('S', 5, struct waffle_motion_snapshot_v1)
+#define ANNIBALE_SENSORS_GET_MAG_V1     _IOR('S', 7, struct waffle_motion_snapshot_v1)
+#define ANNIBALE_MODEM_IOC_GET_LOCATION _IOR('M', 6, struct waffle_modem_location)
+
+static int
+cmd_sensors(void)
+{
+	if (geteuid() == 0) {
+		(void)setgid(501);
+		(void)setuid(501);
+	}
+	printf("waffle_probe: sensors uid=%u euid=%u\n", (unsigned)getuid(), (unsigned)geteuid());
+	int fd = open("/dev/annibale-sensors", O_RDONLY | O_NONBLOCK);
+	if (fd < 0) {
+		printf("waffle_probe: open /dev/annibale-sensors failed errno=%d (%s)\n", errno, strerror(errno));
+		return 1;
+	}
+	struct {
+		const char *name;
+		unsigned long cmd;
+	} list[] = {
+		{ "accel", ANNIBALE_SENSORS_GET_ACCEL_V1 },
+		{ "gyro",  ANNIBALE_SENSORS_GET_GYRO_V1  },
+		{ "mag",   ANNIBALE_SENSORS_GET_MAG_V1   },
+	};
+	int fail = 0;
+	for (size_t i = 0; i < 3; i++) {
+		struct waffle_motion_snapshot_v1 s;
+		memset(&s, 0, sizeof(s));
+		if (ioctl(fd, list[i].cmd, &s) == 0) {
+			printf("waffle_probe: %s OK seq=%u ts=%llu xyz_milli=(%d,%d,%d)\n",
+			    list[i].name, s.sequence, (unsigned long long)s.received_at,
+			    s.sensor_xyz_milli[0], s.sensor_xyz_milli[1], s.sensor_xyz_milli[2]);
+			if (s.received_at == 0) fail++;
+		} else {
+			printf("waffle_probe: %s FAIL errno=%d (%s)\n", list[i].name, errno, strerror(errno));
+			fail++;
+		}
+	}
+	close(fd);
+
+	int mfd = open("/dev/annibale-modem", O_RDONLY | O_NONBLOCK);
+	if (mfd >= 0) {
+		struct waffle_modem_location loc;
+		memset(&loc, 0, sizeof(loc));
+		if (ioctl(mfd, ANNIBALE_MODEM_IOC_GET_LOCATION, &loc) == 0) {
+			printf("waffle_probe: modem_loc OK magic=0x%x valid=0x%x seq=%u fixes=%u online=%u reg=%u\n",
+			    loc.magic, loc.valid, loc.seq, loc.fix_count, loc.loc_online, loc.loc_reg_ok);
+		} else {
+			printf("waffle_probe: modem_loc FAIL errno=%d (%s)\n", errno, strerror(errno));
+		}
+		close(mfd);
+	} else {
+		printf("waffle_probe: open /dev/annibale-modem failed errno=%d (%s)\n", errno, strerror(errno));
+	}
+	return fail ? 1 : 0;
+}
+
+static int
+cmd_audio(void)
+{
+	(void)dlopen("/System/Library/PrivateFrameworks/Celestial.framework/Celestial", RTLD_NOW);
+	(void)dlopen("/System/Library/PrivateFrameworks/MediaExperience.framework/MediaExperience", RTLD_NOW);
+	Class avsc = objc_getClass("AVSystemController");
+	id ctrl = avsc ? ((id (*)(id, SEL))objc_msgSend)((id)avsc, sel_registerName("sharedAVSystemController")) : nil;
+	printf("waffle_probe: AVSystemController=%s\n", ctrl ? "present" : "nil");
+	if (ctrl) {
+		NSArray *cats = @[ @"Audio/Video", @"Ringtone", @"MediaPlayback", @"Playback" ];
+		for (NSString *cat in cats) {
+			float vol = -1.0f;
+			BOOL ok = ((BOOL (*)(id, SEL, float *, id))objc_msgSend)(
+			    ctrl, sel_registerName("getVolume:forCategory:"), &vol, cat);
+			id routes = ((id (*)(id, SEL, id))objc_msgSend)(
+			    ctrl, sel_registerName("pickableRoutesForCategory:"), cat);
+			printf("waffle_probe: cat=%s getVol ok=%d val=%.4f pickable=%lu\n",
+			    cat.UTF8String, ok, vol,
+			    [routes isKindOfClass:[NSArray class]] ? (unsigned long)[(NSArray *)routes count] : 0UL);
+			if ([routes isKindOfClass:[NSArray class]]) {
+				for (id r in (NSArray *)routes) {
+					printf("waffle_probe:   route=%s\n", [[r description] stringByReplacingOccurrencesOfString:@"\n" withString:@" "].UTF8String);
+				}
+			}
+		}
+		float activeVol = -1.0f;
+		id activeCat = nil;
+		BOOL aok = ((BOOL (*)(id, SEL, float *, id *))objc_msgSend)(
+		    ctrl, sel_registerName("getActiveCategoryVolume:andName:"), &activeVol, &activeCat);
+		printf("waffle_probe: activeCategory ok=%d name=%s vol=%.4f\n",
+		    aok, activeCat ? [activeCat description].UTF8String : "(null)", activeVol);
+
+		float testVol = (activeVol > 0.45f) ? 0.375f : 0.625f;
+		BOOL sok = ((BOOL (*)(id, SEL, float, id))objc_msgSend)(
+		    ctrl, sel_registerName("setVolumeTo:forCategory:"), testVol, @"Audio/Video");
+		float afterVol = -1.0f;
+		(void)((BOOL (*)(id, SEL, float *, id))objc_msgSend)(
+		    ctrl, sel_registerName("getVolume:forCategory:"), &afterVol, @"Audio/Video");
+		printf("waffle_probe: setVolumeTo(%.3f, Audio/Video) ok=%d after=%.4f\n", testVol, sok, afterVol);
+		if (activeVol >= 0.0f && activeVol <= 1.0f) {
+			(void)((BOOL (*)(id, SEL, float, id))objc_msgSend)(
+			    ctrl, sel_registerName("setVolumeTo:forCategory:"), activeVol, @"Audio/Video");
+		}
+	}
+
+	AVAudioSession *sess = [AVAudioSession sharedInstance];
+	NSError *err = nil;
+	BOOL cok = [sess setCategory:AVAudioSessionCategoryPlayback error:&err];
+	BOOL aok = [sess setActive:YES error:&err];
+	AVAudioSessionRouteDescription *rt = sess.currentRoute;
+	printf("waffle_probe: AVAudioSession Playback cat=%d act=%d err=%ld vol=%.3f outs=%lu\n",
+	    cok, aok, (long)err.code, sess.outputVolume, (unsigned long)rt.outputs.count);
+	for (AVAudioSessionPortDescription *p in rt.outputs) {
+		printf("waffle_probe:   out=%s (%s)\n", p.portType.UTF8String, p.UID.UTF8String);
+	}
+	return 0;
+}
+
+@interface WaffleVideoSink : NSObject <AVCaptureVideoDataOutputSampleBufferDelegate>
+@property (nonatomic, assign) int frames;
+@property (nonatomic, assign) int nonBlack;
+@property (nonatomic, assign) int width;
+@property (nonatomic, assign) int height;
+@property (nonatomic, assign) double avgLuma;
+@end
+
+@implementation WaffleVideoSink
+- (void)captureOutput:(AVCaptureOutput *)output
+didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
+       fromConnection:(AVCaptureConnection *)connection
+{
+	(void)output;
+	(void)connection;
+	CVImageBufferRef img = CMSampleBufferGetImageBuffer(sampleBuffer);
+	if (!img) return;
+	CVPixelBufferLockBaseAddress(img, kCVPixelBufferLock_ReadOnly);
+	size_t w = CVPixelBufferGetWidth(img);
+	size_t h = CVPixelBufferGetHeight(img);
+	const uint8_t *y = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(img, 0);
+	size_t bpr = CVPixelBufferGetBytesPerRowOfPlane(img, 0);
+	uint64_t sum = 0, cnt = 0;
+	if (y && w > 0 && h > 0) {
+		for (size_t row = 0; row < h; row += 16) {
+			const uint8_t *rp = y + row * bpr;
+			for (size_t col = 0; col < w; col += 16) {
+				sum += rp[col];
+				cnt++;
+			}
+		}
+	}
+	CVPixelBufferUnlockBaseAddress(img, kCVPixelBufferLock_ReadOnly);
+	double mean = cnt ? (double)sum / (double)cnt : 0.0;
+	self.frames++;
+	self.width = (int)w;
+	self.height = (int)h;
+	self.avgLuma = mean;
+	if (mean > 2.0) self.nonBlack++;
+}
+@end
+
+static int
+cmd_video(bool front)
+{
+	AVCaptureDevicePosition pos = front ? AVCaptureDevicePositionFront : AVCaptureDevicePositionBack;
+	AVCaptureDevice *dev = [AVCaptureDevice defaultDeviceWithDeviceType:AVCaptureDeviceTypeBuiltInWideAngleCamera
+	                                                          mediaType:AVMediaTypeVideo
+	                                                           position:pos];
+	if (!dev) {
+		printf("waffle_probe: video (%s) device not found\n", front ? "front" : "back");
+		return 1;
+	}
+	NSError *err = nil;
+	AVCaptureDeviceInput *vin = [AVCaptureDeviceInput deviceInputWithDevice:dev error:&err];
+	if (!vin) {
+		printf("waffle_probe: video input error=%s\n", err.description.UTF8String);
+		return 1;
+	}
+	AVCaptureSession *session = [[AVCaptureSession alloc] init];
+	session.sessionPreset = AVCaptureSessionPreset1280x720;
+	if (![session canAddInput:vin]) {
+		printf("waffle_probe: cannot add video input\n");
+		return 1;
+	}
+	[session addInput:vin];
+
+	AVCaptureDevice *adev = [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeAudio];
+	AVCaptureDeviceInput *ain = adev ? [AVCaptureDeviceInput deviceInputWithDevice:adev error:&err] : nil;
+	if (ain && [session canAddInput:ain]) {
+		[session addInput:ain];
+	}
+	WaffleVideoSink *sink = [[WaffleVideoSink alloc] init];
+	AVCaptureVideoDataOutput *vout = [[AVCaptureVideoDataOutput alloc] init];
+	dispatch_queue_t q = dispatch_queue_create("waffle.probe.video", DISPATCH_QUEUE_SERIAL);
+	[vout setSampleBufferDelegate:sink queue:q];
+	if ([session canAddOutput:vout]) {
+		[session addOutput:vout];
+	}
+	printf("waffle_probe: video (%s) starting session (audio_in=%d)...\n",
+	    front ? "front" : "back", ain != nil);
+	[session startRunning];
+	usleep(2500000);
+	[session stopRunning];
+	printf("waffle_probe: video (%s) done: frames=%d nonBlack=%d dims=%dx%d luma=%.1f\n",
+	    front ? "front" : "back", sink.frames, sink.nonBlack, sink.width, sink.height, sink.avgLuma);
+	return sink.frames > 0 ? 0 : 1;
+}
+
+static int
+cmd_open(const char *bid_c)
+{
+	NSString *bid = [NSString stringWithUTF8String:bid_c];
+	(void)dlopen("/System/Library/PrivateFrameworks/FrontBoardServices.framework/FrontBoardServices", RTLD_NOW);
+	Class svcCls = objc_getClass("FBSOpenApplicationService");
+	if (svcCls) {
+		id svc = ((id (*)(id, SEL))objc_msgSend)((id)svcCls, sel_registerName("serviceWithDefaultShellEndpoint"));
+		if (svc) {
+			dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+			__block int rc = 0;
+			void (^cb)(id, NSError *) = ^(id proc, NSError *error) {
+				if (error) {
+					printf("waffle_probe: open %s FBS err=%ld (%s)\n",
+					    bid_c, (long)error.code, error.localizedDescription.UTF8String);
+					rc = 1;
+				} else {
+					printf("waffle_probe: open %s FBS OK proc=%s\n",
+					    bid_c, proc ? [proc description].UTF8String : "(ok)");
+				}
+				dispatch_semaphore_signal(sem);
+			};
+			((void (*)(id, SEL, id, id, id))objc_msgSend)(
+			    svc, sel_registerName("openApplication:withOptions:completion:"), bid, nil, cb);
+			if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 8LL * NSEC_PER_SEC)) != 0) {
+				printf("waffle_probe: open %s FBS timeout\n", bid_c);
+				return 1;
+			}
+			return rc;
+		}
+	}
+	Class wsCls = objc_getClass("LSApplicationWorkspace");
+	id ws = wsCls ? ((id (*)(id, SEL))objc_msgSend)((id)wsCls, sel_registerName("defaultWorkspace")) : nil;
+	BOOL ok = ws ? ((BOOL (*)(id, SEL, id))objc_msgSend)(ws, sel_registerName("openApplicationWithBundleID:"), bid) : NO;
+	printf("waffle_probe: open %s LSWorkspace ok=%d\n", bid_c, ok);
+	return ok ? 0 : 1;
+}
+
+int
+main(int argc, char **argv)
+{
+	@autoreleasepool {
+		setvbuf(stdout, NULL, _IONBF, 0);
+		if (argc < 2) {
+			printf("usage: waffle_probe sensors | audio | video [front] | open BUNDLEID\n");
+			return 2;
+		}
+		if (strcmp(argv[1], "sensors") == 0) return cmd_sensors();
+		if (strcmp(argv[1], "audio") == 0) return cmd_audio();
+		if (strcmp(argv[1], "video") == 0) return cmd_video(argc > 2 && strcmp(argv[2], "front") == 0);
+		if (strcmp(argv[1], "open") == 0 && argc > 2) return cmd_open(argv[2]);
+		printf("unknown subcommand: %s\n", argv[1]);
+		return 2;
+	}
+}
