@@ -91,6 +91,7 @@ static struct {
 /* Waffle DSDS shared NAS port hygiene: per-port BindSubscription cache and monotonic 0x0003 indication mask. */
 static uint8_t bb_nas_port_bound[2];
 static uint32_t bb_nas_ind_mask[2][4];
+static void bb_usage_pre_request_sub1(int slot);
 
 static void
 bb_nas_port_state_reset(unsigned m)
@@ -289,11 +290,8 @@ bb_nas_sub_local(uint32_t channel, struct bbq_result &r, const uint8_t *sdu)
 					return true;
 				}
 				bb_nas_port_bound[sub] = 1u;
-				if (sub == 1u && bb_usage_arg == 2u && !bb_serving[1].pre_usage_sent) {
-					bb_serving[1].pre_usage_sent = true;
-					bb_usage[1].want = true;
-					bb_usage[1].node = bb_qmux.client[r.slot].node;
-					bb_usage[1].port = bb_qmux.client[r.slot].port;
+				if (sub == 1u) {
+					bb_usage_pre_request_sub1(r.slot);
 				}
 				return false;
 			}
@@ -714,6 +712,19 @@ static struct {
 	uint32_t node, port;                    /* the NAS server */
 } bb_usage[2];
 static struct annibale_qrtr_port *bb_usage_port[2];    /* the worker thread's only */
+
+static void
+bb_usage_pre_request_sub1(int slot)
+{
+	if (!annibale_platform_is_waffle() || slot < 0 || bb_usage_arg != 2u ||
+	    bb_serving[1].pre_usage_sent) {
+		return;
+	}
+	bb_serving[1].pre_usage_sent = true;
+	bb_usage[1].want = true;
+	bb_usage[1].node = bb_qmux.client[slot].node;
+	bb_usage[1].port = bb_qmux.client[slot].port;
+}
 
 static void
 bb_nas_serving(unsigned sub, int slot, const uint8_t *sdu, uint32_t n)
