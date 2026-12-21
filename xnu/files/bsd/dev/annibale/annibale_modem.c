@@ -373,6 +373,9 @@ static uint16_t dms_pending_txn, dms_pending_message;
 static bool loc_rev_done, loc_reg_sent, loc_reg_ok, loc_min_retried, loc_probe_started, loc_probe_stopped, loc_demand_started;
 static const uint8_t loc_start_tlvs[] = { 0x01, 0x01, 0x00, 0x01, 0x10, 0x04, 0x00, 0x01, 0, 0, 0,
     0x12, 0x04, 0x00, 0x01, 0, 0, 0, 0x13, 0x04, 0x00, 0xe8, 0x03, 0, 0 };
+/* OnePlus 12 (waffle): TLV 0x12 = 3 (eQMI_LOC_ACCURACY_HIGH) so MPSS runs GNSS instead of coarse CellID. */
+static const uint8_t loc_start_tlvs_high[] = { 0x01, 0x01, 0x00, 0x01, 0x10, 0x04, 0x00, 0x01, 0, 0, 0,
+    0x12, 0x04, 0x00, 0x03, 0, 0, 0, 0x13, 0x04, 0x00, 0xe8, 0x03, 0, 0 };
 static const uint8_t loc_stop_tlvs[] = { 0x01, 0x01, 0x00, 0x01 };
 /* ---- Low-level MMIO & SMEM helpers ----------------------------------------------------------------- */
 static inline void modem_sleep_ms(uint32_t ms) { delay_for_interval(ms, NSEC_PER_MSEC); }

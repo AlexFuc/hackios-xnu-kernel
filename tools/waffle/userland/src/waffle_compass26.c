@@ -580,6 +580,25 @@ wc_alloc_location_obj(const struct waffle_modem_location *loc)
 		memcpy(&hacc_f, &loc->h_acc_bits, sizeof(hacc_f));
 		if (!isfinite(hacc_f) || hacc_f <= 0.0f) hacc_f = 15.0f;
 	}
+	/*
+	 * Reject coarse country-centroid CellID guesses (status=IN_PROGRESS, sv_used=0, h_acc > 50 km)
+	 * so Weather/Maps are never poisoned by MCC-level fallback coordinates before GNSS locks.
+	 */
+	bool reject_coarse = (loc->status != 0u && loc->sv_used == 0u &&
+	    (loc->valid & (1u << 2)) != 0u && hacc_f > 50000.0f);
+	static uint32_t s_logged_seq;
+	if (loc->seq != s_logged_seq) {
+		s_logged_seq = loc->seq;
+		char buf[160];
+		snprintf(buf, sizeof(buf),
+		    "waffle-compass26(%s): loc seq=%u status=%u sv_used=%u h_acc_m=%d %s",
+		    g_prog, loc->seq, loc->status, loc->sv_used, (int)hacc_f,
+		    reject_coarse ? "REJECT(coarse)" : "ACCEPT");
+		wc_log(buf);
+	}
+	if (reject_coarse) {
+		return nil;
+	}
 	if ((loc->valid & (1u << 3)) != 0u) {
 		memcpy(&vacc_f, &loc->v_acc_bits, sizeof(vacc_f));
 		if (!isfinite(vacc_f) || vacc_f <= 0.0f) vacc_f = -1.0f;

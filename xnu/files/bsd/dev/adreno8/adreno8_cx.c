@@ -846,15 +846,30 @@ adreno8_scm_call(uint64_t function, uint64_t arginfo, uint64_t argument0,
 	return -1;
 }
 
+static bool adreno8_scm_gpu_inited;
+
 bool
 adreno8_scm_gpu_init(void)
 {
 	uint64_t answer = 0;
-	int32_t status = adreno8_scm_call(0x42000601, 1, 0x02002801, 0, 0, 0, &answer);
+	int32_t status;
+
+	/*
+	 * On SM8650 (gen7 / Adreno 750), GPU recovery keeps CX powered up without collapsing
+	 * the CX GDSC. TrustZone's 0x42000601/0x42002801 init is one-shot per CX power cycle;
+	 * re-invoking it while CX stays up hangs inside TZ while holding gGPULock.
+	 */
+	if (adreno8_gen7 && adreno8_scm_gpu_inited && adreno8_cx_ready()) {
+		printf("adreno8: %u: gen7 recovery: CX remained up; skipping redundant SCM GPU init\n", adreno8_step);
+		return true;
+	}
+
+	status = adreno8_scm_call(0x42000601, 1, 0x02002801, 0, 0, 0, &answer);
 
 	/* qcom_scm_kgsl_init_regs permits EOPNOTSUPP; all other errors stop this probe. */
 	if (status == -4 || (status == 0 && answer == 0)) {
 		printf("adreno8: %u: SCM GPU register initialization unavailable\n", adreno8_step);
+		adreno8_scm_gpu_inited = true;
 		return true;
 	}
 	if (status != 0 || answer != 1) {
@@ -862,7 +877,11 @@ adreno8_scm_gpu_init(void)
 	}
 	/* kgsl_util.h: mandatory register access and TSENSE IDs; BCL and CLX are disabled. */
 	status = adreno8_scm_call(0x42002801, 1, 0x9, 0, 0, 0, &answer);
-	return status == 0 || status == -4;
+	if (status == 0 || status == -4) {
+		adreno8_scm_gpu_inited = true;
+		return true;
+	}
+	return false;
 }
 
 /* kgsl_iommu.c configures the ordinary GPU aperture after default TTBR0.

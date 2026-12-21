@@ -713,6 +713,14 @@ adreno8_step_gmu_start(void)
 void
 adreno8_gmu_reset_for_recovery(void)
 {
+	if (adreno8_gen7 && adreno8_gpu.base != 0) {
+		/* Fence in-flight hung GPU memory transactions before halting CM3 on SM8650. */
+		adreno8_put(&adreno8_gpu, "halt GBIF for recovery", GPU_GBIF_HALT, 0x3u);
+		if (!adreno8_wait_for(&adreno8_gpu, GPU_GBIF_HALT + 4u, 0x3u, 0x3u, 10)) {
+			printf("adreno8: %u: gen7 GBIF halt ack timed out (%#x)\n", adreno8_step,
+			    adreno8_rd(adreno8_gpu.base + GPU_GBIF_HALT + 4u));
+		}
+	}
 	if (adreno8_gmu.base != 0) {
 		adreno8_put(&adreno8_gmu, "mask ao interrupts for recovery", GMU_AO_INTERRUPT_MASK, ~0u);
 		adreno8_put(&adreno8_gmu, "mask gmu2host interrupts for recovery", GMU_GMU2HOST_MASK, ~0u);

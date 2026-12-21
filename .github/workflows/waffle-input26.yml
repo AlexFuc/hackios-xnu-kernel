@@ -160,7 +160,7 @@ jobs:
           SRC="$PWD/tools/waffle/userland/src"
           xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 \
             -dynamiclib -install_name /annibale/lib/libannibale-audiomxd26.dylib \
-            -Os -fblocks -Wall -Wextra -framework CoreFoundation \
+            -Os -fblocks -Wall -Wextra -Werror -framework CoreFoundation \
             "$SRC/waffle_audiomxd26.c" -o out/libannibale-audiomxd26.dylib
           codesign --force --sign - out/libannibale-audiomxd26.dylib
           codesign --verify --strict out/libannibale-audiomxd26.dylib
@@ -197,8 +197,8 @@ jobs:
             xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 \
               -dynamiclib -install_name /annibale/lib/libannibale-oslog-audio.dylib \
               -Os -fblocks -Wall -Wextra -Werror \
-              -DOSLOG_LINES=1500 \
-              '-DOSLOG_MATCH="RoutingHandler|Volume|volume|Speaker|Null_Device|vdef|Pickable|pickable|endpoint|Endpoint|Route|route|Failed|failed|Error|error|AcousticID|Output|output|MediaExperience|AVAudioSession|AudioQueue"' \
+              -DOSLOG_LINES=450 \
+              '-DOSLOG_MATCH="RoutingHandler|Volume|Speaker|Null_Device|vdef|fiid|beam_mic|AVAudioSession|AudioQueue|AMSBag|AMSURL|AMSError|Store|Music|bag|fairplay|FairPlay|ADI|adid|GEO|Tile|Shift|Country|Location|Network|Error|error|Failed|failed"' \
               userland/userland/src/inject/oslogwatch.c -o out/libannibale-oslog-audio.dylib
             codesign --force --sign - out/libannibale-oslog-audio.dylib
             codesign --verify --strict out/libannibale-oslog-audio.dylib

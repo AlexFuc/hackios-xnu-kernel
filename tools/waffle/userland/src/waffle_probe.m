@@ -100,8 +100,13 @@ cmd_sensors(void)
 		struct waffle_modem_location loc;
 		memset(&loc, 0, sizeof(loc));
 		if (ioctl(mfd, ANNIBALE_MODEM_IOC_GET_LOCATION, &loc) == 0) {
-			printf("waffle_probe: modem_loc OK magic=0x%x valid=0x%x seq=%u fixes=%u online=%u reg=%u\n",
-			    loc.magic, loc.valid, loc.seq, loc.fix_count, loc.loc_online, loc.loc_reg_ok);
+			float hacc = -1.0f;
+			if ((loc.valid & (1u << 2)) != 0u) {
+				memcpy(&hacc, &loc.h_acc_bits, sizeof(hacc));
+			}
+			printf("waffle_probe: modem_loc OK magic=0x%x valid=0x%x seq=%u status=%u sv=%u h_acc_m=%.1f fixes=%u online=%u reg=%u\n",
+			    loc.magic, loc.valid, loc.seq, loc.status, loc.sv_used, hacc,
+			    loc.fix_count, loc.loc_online, loc.loc_reg_ok);
 		} else {
 			printf("waffle_probe: modem_loc FAIL errno=%d (%s)\n", errno, strerror(errno));
 		}

@@ -257,6 +257,43 @@
 	}
 	NSUInteger gn[3] = { groups.width, groups.height, groups.depth };
 	NSUInteger gs[3] = { size.width, size.height, size.depth };
+	NSUInteger maxTpg = [_pipeline maxTotalThreadsPerThreadgroup];
+	if (maxTpg == 0 || maxTpg > 1024) {
+		maxTpg = 1024;
+	}
+	/* Adreno 750 hardware hard-hangs (EOP timeout) if local_x * local_y * local_z > 1024
+	 * (e.g. NTKFaceSnapshotService Weave face emitting 128x16x1 = 2048). Subdivide the
+	 * largest local dimension and double its group count so total thread coverage stays exact. */
+	if (gs[0] > 0 && gs[1] > 0 && gs[2] > 0 &&
+	    (uint64_t)gs[0] * gs[1] * gs[2] > (uint64_t)maxTpg) {
+		NSUInteger ogn[3] = { gn[0], gn[1], gn[2] };
+		NSUInteger ogs[3] = { gs[0], gs[1], gs[2] };
+		while ((uint64_t)gs[0] * gs[1] * gs[2] > (uint64_t)maxTpg) {
+			unsigned d = 0;
+			if (gs[1] > gs[d]) d = 1;
+			if (gs[2] > gs[d]) d = 2;
+			if (gs[d] <= 1) break;
+			if ((gs[d] & 1u) == 0u) {
+				gs[d] >>= 1;
+				gn[d] <<= 1;
+			} else {
+				gs[d] = (gs[d] + 1u) >> 1;
+				gn[d] <<= 1;
+			}
+		}
+		groups = MTLSizeMake(gn[0], gn[1], gn[2]);
+		size = MTLSizeMake(gs[0], gs[1], gs[2]);
+		static unsigned clamped_tg_logged;
+		if (__atomic_fetch_add(&clamped_tg_logged, 1, __ATOMIC_RELAXED) < 8) {
+			rw_print("compute: clamped dispatchThreadgroups %lux%lux%lu of %lux%lux%lu -> "
+			         "%lux%lux%lu of %lux%lux%lu (max %lu)\n",
+			         (unsigned long)ogn[0], (unsigned long)ogn[1], (unsigned long)ogn[2],
+			         (unsigned long)ogs[0], (unsigned long)ogs[1], (unsigned long)ogs[2],
+			         (unsigned long)gn[0], (unsigned long)gn[1], (unsigned long)gn[2],
+			         (unsigned long)gs[0], (unsigned long)gs[1], (unsigned long)gs[2],
+			         (unsigned long)maxTpg);
+		}
+	}
 	uint64_t threads = 1;
 
 	for (unsigned i = 0; i < 3; i++) {
@@ -339,6 +376,29 @@
 	NSUInteger g[3] = { size.width, size.height, size.depth };
 
 	if (_ended) return;
+	NSUInteger maxTpg = _pipeline != nil ? [_pipeline maxTotalThreadsPerThreadgroup] : 1024;
+	if (maxTpg == 0 || maxTpg > 1024) {
+		maxTpg = 1024;
+	}
+	if (g[0] > 0 && g[1] > 0 && g[2] > 0 &&
+	    (uint64_t)g[0] * g[1] * g[2] > (uint64_t)maxTpg) {
+		NSUInteger og[3] = { g[0], g[1], g[2] };
+		while ((uint64_t)g[0] * g[1] * g[2] > (uint64_t)maxTpg) {
+			unsigned d = 0;
+			if (g[1] > g[d]) d = 1;
+			if (g[2] > g[d]) d = 2;
+			if (g[d] <= 1) break;
+			g[d] >>= 1;
+		}
+		static unsigned clamped_dt_logged;
+		if (__atomic_fetch_add(&clamped_dt_logged, 1, __ATOMIC_RELAXED) < 8) {
+			rw_print("compute: clamped dispatchThreads %lux%lux%lu group %lux%lux%lu -> %lux%lux%lu (max %lu)\n",
+			         (unsigned long)t[0], (unsigned long)t[1], (unsigned long)t[2],
+			         (unsigned long)og[0], (unsigned long)og[1], (unsigned long)og[2],
+			         (unsigned long)g[0], (unsigned long)g[1], (unsigned long)g[2],
+			         (unsigned long)maxTpg);
+		}
+	}
 	for (unsigned i = 0; i < 3; i++)
 		while (g[i] > 1 && t[i] % g[i] != 0 && [_pipeline groupFree])
 			g[i]--;

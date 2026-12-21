@@ -1,26 +1,3 @@
---- a/userland/src/services/camera_formats_ios26.inc
-+++ b/userland/src/services/camera_formats_ios26.inc
-@@ -84,14 +84,15 @@
- output_info(int width, int height, double max_fps)
- {
- 	CFMutableDictionaryRef o = (CFMutableDictionaryRef)new_dict();
--	CFNumberRef pf[6] = {
-+	/* Waffle: omit 10-bit HDR 'x420'/'x422' video formats to avoid 72 ms HDR compute stalls
-+	 * and backboardd EDR queue SIGSEGV on Video mode switch; keep 8-bit 420f/420v + xf20/BGRA. */
-+	CFNumberRef pf[4] = {
- 		number_i(PF_420F), number_i(PF_420V),
--		number_i(PF_X420), number_i(PF_X422),
- 		number_i(PF_XF20), number_i(PF_BGRA)
- 	};
--	CFArrayRef pfs = CFArrayCreate(NULL, (const void **)pf, 6, &kCFTypeArrayCallBacks);
--
--	for (int i = 0; i < 6; i++) {
-+	CFArrayRef pfs = CFArrayCreate(NULL, (const void **)pf, 4, &kCFTypeArrayCallBacks);
-+
-+	for (int i = 0; i < 4; i++) {
- 		CFRelease(pf[i]);
- 	}
- 	put(o, "SupportedPixelFormats", pfs);
 --- a/userland/src/services/camera_device_stream.inc
 +++ b/userland/src/services/camera_device_stream.inc
 @@ -858,6 +858,28 @@

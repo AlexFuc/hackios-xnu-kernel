@@ -72,7 +72,9 @@ modem_dev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	} else if (strncmp(cmd, "answer", 6) == 0) {
 		err = modem_voice_text_action(QMI_VOICE_ANSWER_CALL);
 	} else if (strncmp(cmd, "gps_start", 9) == 0) {
-		modem_qmi_send(SLOT_LOC, QMI_LOC_START, loc_start_tlvs, sizeof(loc_start_tlvs));
+		const uint8_t *start_tlvs = modem_is_waffle() ? loc_start_tlvs_high : loc_start_tlvs;
+		uint16_t start_len = (uint16_t)(modem_is_waffle() ? sizeof(loc_start_tlvs_high) : sizeof(loc_start_tlvs));
+		modem_qmi_send(SLOT_LOC, QMI_LOC_START, start_tlvs, start_len);
 	} else if (strncmp(cmd, "gps_stop", 8) == 0) {
 		modem_qmi_send(SLOT_LOC, QMI_LOC_STOP, loc_stop_tlvs, sizeof(loc_stop_tlvs));
 	}
@@ -160,10 +162,10 @@ modem_dev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, int fflag, __unuse
 		if (modem_is_waffle()) {
 			loc_demand_until_tick = modem_tick + 1200u;
 			if (qmi_slots[SLOT_LOC].online && loc_reg_ok && !loc_demand_started && !loc_probe_started) {
-				if (modem_qmi_send(SLOT_LOC, QMI_LOC_START, loc_start_tlvs, sizeof(loc_start_tlvs)) == 0) {
+				if (modem_qmi_send(SLOT_LOC, QMI_LOC_START, loc_start_tlvs_high, sizeof(loc_start_tlvs_high)) == 0) {
 					loc_demand_started = true;
 					out->session_active = 1u;
-					printf("annibale-modem: QMI LOC on-demand START (waffle)\n");
+					printf("annibale-modem: QMI LOC on-demand START (waffle high-accuracy)\n");
 				}
 			}
 		}

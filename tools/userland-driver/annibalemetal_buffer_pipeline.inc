@@ -397,7 +397,8 @@
 - (NSUInteger)maxTotalThreadsPerThreadgroup
 {
 	[self ensureLimitsMaterialized];
-	return __atomic_load_n(&_info.max_threads_per_group, __ATOMIC_ACQUIRE);
+	NSUInteger m = __atomic_load_n(&_info.max_threads_per_group, __ATOMIC_ACQUIRE);
+	return (m == 0 || m > 1024) ? 1024 : m;
 }
 - (NSUInteger)threadExecutionWidth
 {

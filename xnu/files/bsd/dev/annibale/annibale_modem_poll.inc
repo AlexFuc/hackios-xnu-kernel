@@ -493,7 +493,9 @@ loc:
 		}
 	}
 	if (modem_loc_probe_arg == 1 && qmi_slots[SLOT_LOC].online && loc_reg_ok && !loc_probe_started) {
-		if (modem_qmi_send(SLOT_LOC, QMI_LOC_START, loc_start_tlvs, sizeof(loc_start_tlvs)) == 0) {
+		const uint8_t *start_tlvs = modem_is_waffle() ? loc_start_tlvs_high : loc_start_tlvs;
+		uint16_t start_len = (uint16_t)(modem_is_waffle() ? sizeof(loc_start_tlvs_high) : sizeof(loc_start_tlvs));
+		if (modem_qmi_send(SLOT_LOC, QMI_LOC_START, start_tlvs, start_len) == 0) {
 			loc_probe_started = true;
 			loc_stop_tick = modem_tick + 600u;
 			printf("annibale-modem: QMI LOC probe START (15s bounded)\n");
@@ -502,9 +504,9 @@ loc:
 	if (modem_is_waffle() && qmi_slots[SLOT_LOC].online && loc_reg_ok) {
 		bool wanted = (loc_demand_until_tick != 0u && modem_tick < loc_demand_until_tick);
 		if (wanted && !loc_demand_started && !loc_probe_started) {
-			if (modem_qmi_send(SLOT_LOC, QMI_LOC_START, loc_start_tlvs, sizeof(loc_start_tlvs)) == 0) {
+			if (modem_qmi_send(SLOT_LOC, QMI_LOC_START, loc_start_tlvs_high, sizeof(loc_start_tlvs_high)) == 0) {
 				loc_demand_started = true;
-				printf("annibale-modem: QMI LOC on-demand START (waffle)\n");
+				printf("annibale-modem: QMI LOC on-demand START (waffle high-accuracy)\n");
 			}
 		} else if (!wanted && loc_demand_started && modem_loc_probe_arg == 0) {
 			if (modem_qmi_send(SLOT_LOC, QMI_LOC_STOP, loc_stop_tlvs, sizeof(loc_stop_tlvs)) == 0) {
