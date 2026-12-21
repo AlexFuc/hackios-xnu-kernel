@@ -99,6 +99,7 @@ bba_activation_dsds(uint8_t *tlvs, uint32_t room, const uint8_t *iccid1, const u
 		{ 0x01, 0 }, /* ActivationState = kActivated */
 		{ 0x4f, 2 }, /* ServiceProvisionedState = kProvisioned */
 		{ 0x50, 2 }, /* Slot1 CardProvisionedState = kCardProvisionedStateProvisioned */
+		{ 0x51, 2 }, /* Slot2 CardProvisionedState = kCardProvisionedStateProvisioned */
 		{ 0x52, 0 }, /* ActivationResult = 0 */
 		{ 0x53, 1 }, /* DsdsAllowed = true */
 		{ 0x54, 1 }, /* NrAllowed = true */
@@ -109,7 +110,6 @@ bba_activation_dsds(uint8_t *tlvs, uint32_t room, const uint8_t *iccid1, const u
 		{ 0x63, 0 }, /* Slot1 IsBootstrap = false */
 		{ 0x64, 0 }, /* Slot2 IsBootstrap = false */
 	};
-	const uint8_t provisioned = 2u;
 	uint32_t w = 0;
 
 	if (room < BBA_ACTIVATION_DSDS_MAX) {
@@ -117,9 +117,6 @@ bba_activation_dsds(uint8_t *tlvs, uint32_t room, const uint8_t *iccid1, const u
 	}
 	for (uint32_t i = 0; i < sizeof(base) / sizeof(base[0]); i++) {
 		w += bba_tlv(tlvs + w, room - w, base[i][0], &base[i][1], 1);
-	}
-	if (iccid2 != BBQ_NULL || imsi2 != BBQ_NULL) {
-		w += bba_tlv(tlvs + w, room - w, 0x51, &provisioned, 1);
 	}
 	if (iccid1 != BBQ_NULL) {
 		w += bba_tlv(tlvs + w, room - w, 0x42, iccid1, BBA_ICCID_BYTES);

@@ -170,6 +170,8 @@ bb_recent_dump(void)
 	memset(bb_recent, 0, sizeof(bb_recent));
 }
 
+extern "C" bool annibale_platform_is_waffle(void);
+
 #include "AnnibaleBasebandRadio.inc"
 
 /* The header of one QMI message: service, type, message, transaction, length, and the QMI error of a response. */
@@ -207,6 +209,26 @@ bb_trace(const char *dir, uint32_t channel, uint32_t service, uint32_t cid, cons
 	    (v = bbq_tlv(sdu + BBQ_SDU_HDR, n - BBQ_SDU_HDR, 0x01, &vlen)) != NULL && vlen >= 1u) {
 		bb_dms_mode = v[0];
 		bb_dms_sets++;
+	}
+	/* Privacy-safe DMS 0x0025 (GetDeviceSerialNumbers) TLV shape log: types and lengths only, never serial digits. */
+	if (annibale_platform_is_waffle() && service == 0x02u && msg == 0x25u && sdu[0] == BBQ_RESPONSE && strcmp(dir, "modem") == 0) {
+		static uint32_t dms25_logs;
+		if (dms25_logs++ < 8u && n >= BBQ_SDU_HDR) {
+			char shape[128];
+			uint32_t w = 0, off = BBQ_SDU_HDR;
+			uint32_t tlen = bbq_rd16(sdu + 5);
+			uint32_t end = BBQ_SDU_HDR + tlen <= n ? BBQ_SDU_HDR + tlen : n;
+			shape[0] = 0;
+			while (off + 3u <= end && w + 12u < sizeof(shape)) {
+				uint32_t tl = bbq_rd16(sdu + off + 1);
+				if (off + 3u + tl > end) {
+					break;
+				}
+				w += (uint32_t)snprintf(shape + w, sizeof(shape) - w, " %02x:%u", sdu[off], tl);
+				off += 3u + tl;
+			}
+			IOLog("annibale-bb: waffle DMS 0x25 resp cid=%u len=%u tlvs:%s\n", cid, n, shape);
+		}
 	}
 	/* Preserve the PDN transitions after general QMI tracing rolls off.
 	 * Never log the APN, addresses, SIM identifiers or authentication TLVs. */
@@ -356,7 +378,6 @@ bb_tlv(uint8_t *out, uint8_t type, const uint8_t *value, uint32_t len)
 }
 
 /* The client that registered for the activation indication, and slot one's ICCID and IMSI as the card gave them (bb_lock held). */
-extern "C" bool annibale_platform_is_waffle(void);
 
 static struct {
 	bool extended;                          /* bb_sim_activation=1: the 23G90 additions (annibale_bb_activation.h) */

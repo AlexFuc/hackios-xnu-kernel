@@ -219,6 +219,13 @@ bb_nas_sub_local(uint32_t channel, struct bbq_result &r, const uint8_t *sdu)
 
 /*
  * Waffle SM8650 DSDS & 23G90 QMI hygiene (strictly waffle-gated; K90 untouched):
+ *  - DMS (0x02) 0x002e (SetOperatingMode) mode 4 (RESET) / 7 (SHUTDOWN): SM8650 MPSS never
+ *    recovers cleanly from DMS RESET without a full SSR, and forwarding mode 4 kills QMI
+ *    services and triggers iOS "iPhone not activated" alerts. Acknowledge OK locally while
+ *    still forwarding mode 0 (ONLINE) and mode 5 (LPM).
+ *  - DMS (0x02) 0x555c: Apple proprietary DMS extension -> NOT_SUPPORTED locally.
+ *  - PDC (0x24) 0x0020 (Reset): SM8650 MPSS drops it silently, causing a 20s timeout stall ->
+ *    NOT_SUPPORTED locally.
  *  - UIM (0x0b) 0x006e (MapProvisioningSessionToSlot): Apple multi-slot session map; SM8650 MPSS
  *    already activates both USIMs to READY and rejects 0x006e, so acknowledge OK locally so
  *    DataSubscriptionController publishes /cc/props/subscription_configuration -> kSimStateReady.
@@ -230,7 +237,7 @@ bb_nas_sub_local(uint32_t channel, struct bbq_result &r, const uint8_t *sdu)
 static bool
 bb_waffle_std_local(uint32_t channel, const struct bbq_result &r, const uint8_t *sdu)
 {
-	static uint32_t logged_uim6e, logged_other;
+	static uint32_t logged_uim6e, logged_dms_reset, logged_other;
 	uint16_t message, err;
 	uint32_t n;
 
@@ -238,7 +245,27 @@ bb_waffle_std_local(uint32_t channel, const struct bbq_result &r, const uint8_t 
 		return false;
 	}
 	message = (uint16_t)bbq_rd16(sdu + 3);
-	if (r.service == BBQ_SERVICE_UIM) {
+	if (r.service == 0x02u) {
+		if (message == 0x002eu && BBQ_SDU_HDR + bbq_rd16(sdu + 5) <= r.len) {
+			uint32_t vlen = 0;
+			const uint8_t *v = bbq_tlv(sdu + BBQ_SDU_HDR, bbq_rd16(sdu + 5), 0x01, &vlen);
+			if (v != NULL && vlen >= 1u && (v[0] == 4u || v[0] == 7u)) {
+				err = 0u;
+				if (logged_dms_reset++ < 16u) {
+					IOLog("annibale-bb: waffle DMS 0x002e mode=%u cid=%u answered OK locally (MPSS kept alive)\n",
+					    v[0], r.cid);
+				}
+			} else {
+				return false;
+			}
+		} else if (message == 0x555cu) {
+			err = BBQ_ERR_NOT_SUPPORTED;
+		} else {
+			return false;
+		}
+	} else if (r.service == 0x24u && message == 0x0020u) {
+		err = BBQ_ERR_NOT_SUPPORTED;
+	} else if (r.service == BBQ_SERVICE_UIM) {
 		if (message == 0x006eu) {
 			err = 0u;
 			if (logged_uim6e++ < 16u) {
@@ -268,7 +295,8 @@ bb_waffle_std_local(uint32_t channel, const struct bbq_result &r, const uint8_t 
 	if (n != 0) {
 		bb_push(channel, bb_out, n);
 	}
-	if (logged_other++ < 24u && !(r.service == BBQ_SERVICE_UIM && message == 0x006eu)) {
+	if (logged_other++ < 24u && !(r.service == BBQ_SERVICE_UIM && message == 0x006eu) &&
+	    !(r.service == 0x02u && message == 0x002eu)) {
 		IOLog("annibale-bb: waffle svc 0x%x msg 0x%x cid=%u answered locally (err=0x%x)\n", r.service, message, r.cid, err);
 	}
 	return true;
