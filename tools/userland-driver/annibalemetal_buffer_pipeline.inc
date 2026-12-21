@@ -312,6 +312,7 @@
 	return _responsibleProcess != 0 ? _responsibleProcess : getpid();
 }
 - (void)setResponsibleProcess:(int)pid { _responsibleProcess = pid; }
+- (kern_return_t)setOwnerWithIdentity:(uint32_t)identity { (void)identity; return 0; }
 - (void)addDebugMarker:(NSString *)marker range:(NSRange)range { (void)marker; (void)range; }
 - (void)removeAllDebugMarkers { }
 

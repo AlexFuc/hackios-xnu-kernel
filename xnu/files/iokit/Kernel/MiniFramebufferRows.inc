@@ -278,8 +278,16 @@ IOMobileFramebuffer::islandPanel(void)
 
 /* A scanout slot can lag by more than one frame; include every row changed since its last copy. */
 void
-IOMobileFramebuffer::copyDpuRows(const RowJob * job, int32_t y, int32_t end)
+IOMobileFramebuffer::copyDpuRows(const RowJob * job, int32_t y, int32_t end, uint32_t * islandRow)
 {
+	const bool l10r = job->pixelFormat == FOURCC('l', '1', '0', 'r');
+	const int32_t iy0 = fIslandCopy.y0;
+	const int32_t iy1 = fIslandCopy.y0 + fIslandCopy.h;
+	const size_t rowPixels = (size_t) job->sw;
+	const size_t rowBytes = rowPixels * 4u;
+	const size_t dstStride = job->dpuScaleWhole ? (size_t) job->stride : (size_t) job->copyStride;
+	const bool bounceIsland = islandRow != NULL && rowPixels <= (size_t) fPanelWidth && rowBytes <= dstStride;
+
 	while (y < end) {
 		while (y < end && !job->allDirty && fRowChanged[y] <= job->bufferSeq) {
 			y++;
@@ -292,13 +300,37 @@ IOMobileFramebuffer::copyDpuRows(const RowJob * job, int32_t y, int32_t end)
 				y++;
 			}
 		}
-		dpu_scale_copy_rows(job->dstBase, job->pixels, job->stride, job->copyStride,
-		    job->sx, job->sy, first, y, job->dpuScaleWhole);
-		/* Partial coverage at the island edge must be applied only to freshly copied pixels. */
-		int32_t r = first > fIslandCopy.y0 ? first : fIslandCopy.y0;
-		for (; r < y && r < fIslandCopy.y0 + fIslandCopy.h; r++) {
-			fb_island_row(&fIslandCopy, r, (uint32_t *) (void *) (job->dstBase + (size_t) r * job->copyStride),
-			    job->pixelFormat == FOURCC('l', '1', '0', 'r'));
+		/* Partial coverage at the island edge must be applied only to freshly copied pixels.
+		 * Bounce island rows through cached islandRow so fb_island_row never reads back WC splash RAM. */
+		int32_t m0 = first > iy0 ? first : iy0;
+		int32_t m1 = y < iy1 ? y : iy1;
+		if (m0 < m1 && bounceIsland) {
+			if (first < m0) {
+				dpu_scale_copy_rows(job->dstBase, job->pixels, job->stride, job->copyStride,
+				    job->sx, job->sy, first, m0, job->dpuScaleWhole);
+			}
+			for (int32_t r = m0; r < m1; r++) {
+				const uint8_t * src = job->dpuScaleWhole
+				    ? job->pixels + (size_t) r * (size_t) job->stride
+				    : job->pixels + (size_t) (job->sy + r) * (size_t) job->stride + (size_t) job->sx * 4u;
+				uint8_t * dst = job->dstBase + (size_t) r * dstStride;
+				memcpy(islandRow, src, rowBytes);
+				fb_island_row(&fIslandCopy, r, islandRow, l10r);
+				memcpy(dst, islandRow, rowBytes);
+				if (dstStride > rowBytes) {
+					memcpy(dst + rowBytes, src + rowBytes, dstStride - rowBytes);
+				}
+			}
+			if (m1 < y) {
+				dpu_scale_copy_rows(job->dstBase, job->pixels, job->stride, job->copyStride,
+				    job->sx, job->sy, m1, y, job->dpuScaleWhole);
+			}
+		} else {
+			dpu_scale_copy_rows(job->dstBase, job->pixels, job->stride, job->copyStride,
+			    job->sx, job->sy, first, y, job->dpuScaleWhole);
+			for (int32_t r = m0; r < m1; r++) {
+				fb_island_row(&fIslandCopy, r, (uint32_t *) (void *) (job->dstBase + (size_t) r * job->copyStride), l10r);
+			}
 		}
 	}
 }
@@ -336,7 +368,7 @@ IOMobileFramebuffer::helperMain(void * self, wait_result_t result __unused)
 			y0 = job->by0 + (int32_t) ((int64_t) rows * (index + 1) / fb->fThreads);
 			y1 = job->by0 + (int32_t) ((int64_t) rows * (index + 2) / fb->fThreads);
 			if (job->dpuScaleCopy) {
-				fb->copyDpuRows(job, y0, y1);
+				fb->copyDpuRows(job, y0, y1, fb->fIslandRow[index + 1]);
 			} else {
 				blend = fb->fHelperBlend[index];
 				fb->drawRows(job, y0, y1, blend, fb->fIslandRow[index + 1]);
@@ -626,7 +658,7 @@ IOMobileFramebuffer::runHelperRows(RowJob * job, uint32_t * blendRow)
 	IOLockUnlock(fHelperLock);
 	uint64_t began = mach_absolute_time();
 	if (job->dpuScaleCopy) {
-		copyDpuRows(job, y0, y1);
+		copyDpuRows(job, y0, y1, fIslandRow[0]);
 	} else {
 		/* (in two, timed apart: the rows down to the island's bottom are the only ones the island reads back) */
 		int32_t top = fIsland.h != 0 ? fIsland.y0 + fIsland.h : y0;
@@ -691,13 +723,18 @@ IOMobileFramebuffer::drawDpuScaled(MiniIOSurface * s, int32_t sx, int32_t sy, in
 
 	began = timing ? mach_absolute_time() : 0;
 	islandMask(&fIslandCopy, (uint32_t) sw, (uint32_t) sh);
+	if (fIslandCopy.h != 0 && fIslandRow[0] == NULL) {
+		for (unsigned i = 0; i < fThreads && i < 8; i++) {
+			fIslandRow[i] = IONew(uint32_t, fPanelWidth);
+		}
+	}
 	/* dirtyBand's first/last changed rows describe only the last frame, not the target slot. */
 	job.by0 = 0;
 	job.by1 = sh;
 	if (fThreads > 1 && fHelpersStarted + 1 == fThreads && shouldParallelDraw(&job)) {
 		runHelperRows(&job, NULL);
 	} else {
-		copyDpuRows(&job, 0, sh);
+		copyDpuRows(&job, 0, sh, fIslandRow[0]);
 	}
 	fBufferSeq[flip.shown ^ 1] = fRowSeq;
 	flip_dpu_scale_finish();

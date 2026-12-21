@@ -167,7 +167,7 @@ public:
     void drawLayer(MiniIOSurface *s, const int32_t *src, const int32_t *dst, RowTiming *timing = NULL);
     bool drawDpuScaled(MiniIOSurface *s, int32_t sx, int32_t sy, int32_t sw, int32_t sh,
                        int32_t px0, int32_t py0, int32_t px1, int32_t py1, RowTiming *timing);
-    void copyDpuRows(const RowJob * job, int32_t y, int32_t end);
+    void copyDpuRows(const RowJob * job, int32_t y, int32_t end, uint32_t * islandRow);
     void runHelperRows(struct RowJob *job, uint32_t *blendRow);
     void drawRows(const struct RowJob *job, int32_t y0, int32_t y1, uint32_t *blendRow, uint32_t *islandRow);
     void hashRows(struct RowJob *job, unsigned share, unsigned shares);

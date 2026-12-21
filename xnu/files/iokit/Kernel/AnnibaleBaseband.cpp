@@ -829,7 +829,9 @@ bb_qrtr_mux_receive(void *context, uint32_t node, uint32_t port, const void *dat
 		if (copies == 0) {
 			bb_trace("modem", r.channel + 1u, r.service, r.cid, bb_out + BBQ_HDR, r.len - BBQ_HDR);
 			if (r.service == 0x03u && m == BBQ_MUX_NAS_PRIMARY) {
-				bb_nas_serving(r.slot, sdu, (uint32_t)length);
+				bb_nas_serving(0u, r.slot, sdu, (uint32_t)length);
+			} else if (annibale_platform_is_waffle() && r.service == 0x03u && m == BBQ_MUX_NAS_SECONDARY) {
+				bb_nas_serving(1u, r.slot, sdu, (uint32_t)length);
 			}
 		}
 		bb_push(bb_qmux_channel(r.channel), bb_out, r.len, r.slot);
@@ -989,7 +991,7 @@ annibale_bb_poll(void)
 				const uint8_t *profile = bbq_tlv(tx.data + BBQ_SDU_HDR, tx.len - BBQ_SDU_HDR, 0x31, &len);
 				IOLog("annibale-bb: WDS Start request cid=%u txn=%u mux=%u profile=%u known=%u reg=%u ps=%u rat=%u\n",
 				    tx.cid, bbq_rd16(tx.data + 1), bb_qmux.client[tx.slot].wds_mux_id,
-				    profile && len == 1 ? profile[0] : 0, bb_serving.known, bb_serving.reg, bb_serving.ps, bb_serving.rat);
+				    profile && len == 1 ? profile[0] : 0, bb_serving[0].known, bb_serving[0].reg, bb_serving[0].ps, bb_serving[0].rat);
 			}
 			pending = bb_pending_add(tx);
 			IOLockUnlock(bb_lock);
@@ -1059,10 +1061,12 @@ annibale_bb_modem_reset(void)
 	bb_act.registered = false;
 	memset(bb_sim_reads, 0, sizeof(bb_sim_reads));
 	memset(bb_pending, 0, sizeof(bb_pending));
-	memset(&bb_serving, 0, sizeof(bb_serving));
+	memset(bb_serving, 0, sizeof(bb_serving));
 	bb_appender.pdp_blocked_mask = 0;
-	bb_usage.want = false;
-	bb_usage.close = true;
+	for (unsigned sub = 0; sub < 2u; sub++) {
+		bb_usage[sub].want = false;
+		bb_usage[sub].close = true;
+	}
 	bb_mpss_stops++;
 	bb_recent_dump();
 	n = bbq_restart(&bb_qmux, bb_out, sizeof(bb_out));
@@ -1344,7 +1348,7 @@ annibale_bb_sahara_status(char *text, unsigned size)
 	    ch->count, ch->frames_in, ch->bytes_in, ch->frames_out, ch->bytes_out, ch->dropped,
 	    ch->rd_notopen + ch->rd_badarg + ch->rd_nores + ch->rd_vm + ch->rd_aborted,
 	    bb_qmux.private_requests, bb_bsp_answers, bb_bsp_last, bb_private_unsupported, mux_dropped, mux_evicted,
-	    bb_serving.known ? (int)bb_serving.reg : -1, bb_serving.rat, bb_serving_changes, bb_usage_requests, bb_answered_here,
+	    bb_serving[0].known ? (int)bb_serving[0].reg : -1, bb_serving[0].rat, bb_serving_changes, bb_usage_requests, bb_answered_here,
 	    bb_mpss_stops, bb_dms_mode, bb_dms_sets);
 	IOLockUnlock(bb_lock);
 	return n;

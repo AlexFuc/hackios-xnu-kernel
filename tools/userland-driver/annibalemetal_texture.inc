@@ -588,6 +588,7 @@ region_words_suspect(const void *texture, const uint64_t *word, const void *byte
 	return _responsibleProcess != 0 ? _responsibleProcess : getpid();
 }
 - (void)setResponsibleProcess:(int)pid { _responsibleProcess = pid; }
+- (kern_return_t)setOwnerWithIdentity:(uint32_t)identity { (void)identity; return 0; }
 
 @end
 

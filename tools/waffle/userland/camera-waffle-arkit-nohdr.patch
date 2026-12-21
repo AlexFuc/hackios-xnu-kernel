@@ -52,3 +52,40 @@
  	CFRelease(m);
  	CFRelease(ours);
  	return 0;
++--- a/userland/src/inject/inject_media.c
+++++ b/userland/src/inject/inject_media.c
++@@ -824,6 +824,25 @@
++ 	stream_class = make_class("AnnibaleFlashlightStream", stream, sizeof(stream) / sizeof(stream[0]));
++ }
++
+++/*
+++ * Waffle iOS 26 Video mode: AudioRemixSubscriber activates SoundAnalysis, which fails synchronously
+++ * on the same dispatch queue and triggers a dispatch_sync-on-owned-queue SIGTRAP in
+++ * -[AudioRemixSubscriber handleReceiveCompletion:]. Bypass activation cleanly.
+++ */
+++static uintptr_t
+++audio_remix_activate(id self, SEL selector)
+++{
+++	static bool logged;
+++	Method m = class_getInstanceMethod(object_getClass(self), selector);
+++	const char *enc = m ? method_getTypeEncoding(m) : NULL;
+++
+++	if (!logged) {
+++		logged = true;
+++		say("annibale: media: -[AudioRemixSubscriber activate] bypassed (enc=%s)\n", enc ? enc : "?");
+++	}
+++	return (enc != NULL && (enc[0] == 'B' || enc[0] == 'c')) ? 1UL : 0UL;
+++}
+++
++ /*
++  * The class methods replaced, each as soon as its class exists. `expected` is the unslid address
++  * of the code in iOS 16.5 (20F66); on iOS 26 (arm64e), methods are matched by selector via the
++@@ -859,6 +878,7 @@
++ 	  &original_ms_allocate_pools, true, false },
++ 	{ "BWMultiStreamCameraSourceNode", "prepareForCurrentConfigurationToBecomeLive", 0UL, (IMP)ms_prepare, &original_ms_prepare, true, false },
++ 	{ "BWMultiStreamCameraSourceNode", "start:", 0UL, (IMP)ms_start, &original_ms_start, true, false },
+++	{ "AudioRemixSubscriber", "activate", 0UL, (IMP)audio_remix_activate, NULL, true, false },
++ };
++
++ /* ---- the Metal device leaves this process on iOS 16.5 when cvadepth-iOS.metallib is absent -------- */
+

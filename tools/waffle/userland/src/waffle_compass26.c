@@ -14,6 +14,7 @@
  *     native CoreLocation/CoreMotion has not produced a valid heading (yields immediately
  *     if native delivery succeeds).
  */
+#include <Block.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <dispatch/dispatch.h>
 #include <errno.h>
@@ -22,6 +23,7 @@
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <os/lock.h>
+#include <os/log.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -97,6 +99,7 @@ _Static_assert(sizeof(struct waffle_cm_device_motion_internal_arg) == 16u, "23G9
 static void
 wc_log(const char *msg)
 {
+	os_log(OS_LOG_DEFAULT, "%{public}s", msg);
 	int fd = open("/dev/console", O_WRONLY | O_NOCTTY);
 	if (fd >= 0) {
 		(void)write(fd, msg, strlen(msg));
@@ -144,9 +147,13 @@ struct wc_cl_entry {
 	id        mgr;
 	bool      native_seen;
 };
+typedef void (^wc_dm_handler_t)(id motion, id error);
+
 struct wc_cm_entry {
-	uintptr_t key;
-	bool      native_seen;
+	uintptr_t       key;
+	id              queue;
+	wc_dm_handler_t handler;
+	bool            native_seen;
 };
 static struct wc_cl_entry g_cl_mgrs[WC_MAX_MGRS];
 static struct wc_cm_entry g_cm_mgrs[WC_MAX_MGRS];
@@ -156,6 +163,7 @@ static bool g_cm_hooked, g_dm_abi_ok;
 static IMP g_orig_cl_cls_avail, g_orig_cl_inst_avail, g_orig_cl_start, g_orig_cl_stop;
 static IMP g_orig_cl_get, g_orig_cl_on_evt, g_orig_cl_dealloc;
 static IMP g_orig_cm_avail, g_orig_cm_frames, g_orig_cm_start, g_orig_cm_start_ref;
+static IMP g_orig_cm_start_q, g_orig_cm_start_ref_q;
 static IMP g_orig_cm_stop, g_orig_cm_dm, g_orig_cm_dealloc;
 
 static unsigned
@@ -324,6 +332,20 @@ wc_alloc_heading_obj(const struct waffle_cl_client_heading *ch)
 	    obj, sel_registerName("initWithClientHeading:"), *ch);
 }
 
+static id
+wc_alloc_dm_obj(const struct waffle_cm_device_motion_arg *dm,
+    const struct waffle_cm_device_motion_internal_arg *dmi)
+{
+	Class cls = objc_getClass("CMDeviceMotion");
+	if (!cls) return nil;
+	id obj = ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("alloc"));
+	if (!obj) return nil;
+	double ts_s = (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9;
+	return ((id (*)(id, SEL, struct waffle_cm_device_motion_arg,
+	    struct waffle_cm_device_motion_internal_arg, double))objc_msgSend)(
+	    obj, sel_registerName("initWithDeviceMotion:internal:timestamp:"), *dm, *dmi, ts_s);
+}
+
 static void *
 wc_reader_thread(void *arg __unused)
 {
@@ -343,6 +365,7 @@ wc_reader_thread(void *arg __unused)
 		if (fd < 0) {
 			fd = open(ANNIBALE_SENSORS_DEVICE, O_RDONLY | O_NONBLOCK);
 		}
+		bool sensor_updated = false;
 		if (fd >= 0) {
 			struct waffle_motion_snapshot_v1 snap;
 			if (ioctl(fd, ANNIBALE_SENSORS_GET_ACCEL_V1, &snap) == 0 && snap.received_at != 0) {
@@ -352,6 +375,7 @@ wc_reader_thread(void *arg __unused)
 				g_az = (double)snap.sensor_xyz_milli[2] * 0.001;
 				g_has_accel = true;
 				os_unfair_lock_unlock(&g_lock);
+				sensor_updated = true;
 			}
 			if (ioctl(fd, ANNIBALE_SENSORS_GET_GYRO_V1, &snap) == 0 && snap.received_at != 0) {
 				os_unfair_lock_lock(&g_lock);
@@ -376,12 +400,13 @@ wc_reader_thread(void *arg __unused)
 				have_h = wc_fill_heading_locked(&ch);
 				if (have_h) {
 					for (unsigned i = 0; i < WC_MAX_MGRS; i++) {
-						if (g_cl_mgrs[i].key != 0 && !g_cl_mgrs[i].native_seen && g_cl_mgrs[i].mgr != nil) {
+						if (g_cl_mgrs[i].key != 0 && g_cl_mgrs[i].mgr != nil) {
 							targets[nt++] = g_cl_mgrs[i].mgr;
 						}
 					}
 				}
 				os_unfair_lock_unlock(&g_lock);
+				sensor_updated = true;
 
 				if (have_h && nt > 0 && g_heading_abi_ok) {
 					struct waffle_cl_client_heading ch_copy = ch;
@@ -391,7 +416,7 @@ wc_reader_thread(void *arg __unused)
 							bool alive = false;
 							os_unfair_lock_lock(&g_lock);
 							for (unsigned j = 0; j < WC_MAX_MGRS; j++) {
-								if (g_cl_mgrs[j].key == (uintptr_t)mgr && !g_cl_mgrs[j].native_seen) {
+								if (g_cl_mgrs[j].key == (uintptr_t)mgr) {
 									alive = true;
 									break;
 								}
@@ -410,6 +435,68 @@ wc_reader_thread(void *arg __unused)
 						});
 					}
 				}
+			}
+		}
+
+		if (sensor_updated && g_dm_abi_ok) {
+			struct waffle_cm_device_motion_arg dm;
+			struct waffle_cm_device_motion_internal_arg dmi;
+			struct {
+				uintptr_t       key;
+				id              queue;
+				wc_dm_handler_t handler;
+			} cm_targets[WC_MAX_MGRS];
+			unsigned ncm = 0;
+			bool have_dm = false;
+
+			os_unfair_lock_lock(&g_lock);
+			have_dm = wc_fill_dm_locked(&dm, &dmi);
+			if (have_dm) {
+				for (unsigned i = 0; i < WC_MAX_MGRS; i++) {
+					if (g_cm_mgrs[i].key != 0 && g_cm_mgrs[i].handler != NULL) {
+						cm_targets[ncm].key = g_cm_mgrs[i].key;
+						cm_targets[ncm].queue = g_cm_mgrs[i].queue ?
+						    ((id (*)(id, SEL))objc_msgSend)(g_cm_mgrs[i].queue, sel_registerName("retain")) : nil;
+						cm_targets[ncm].handler = Block_copy(g_cm_mgrs[i].handler);
+						ncm++;
+					}
+				}
+			}
+			os_unfair_lock_unlock(&g_lock);
+
+			for (unsigned i = 0; i < ncm; i++) {
+				uintptr_t key = cm_targets[i].key;
+				id queue = cm_targets[i].queue;
+				wc_dm_handler_t handler = cm_targets[i].handler;
+				struct waffle_cm_device_motion_arg dm_copy = dm;
+				struct waffle_cm_device_motion_internal_arg dmi_copy = dmi;
+				void (^deliver)(void) = ^{
+					bool alive = false;
+					os_unfair_lock_lock(&g_lock);
+					for (unsigned j = 0; j < WC_MAX_MGRS; j++) {
+						if (g_cm_mgrs[j].key == key && g_cm_mgrs[j].handler != NULL) {
+							alive = true;
+							break;
+						}
+					}
+					os_unfair_lock_unlock(&g_lock);
+					if (alive && handler != NULL) {
+						id dmobj = wc_alloc_dm_obj(&dm_copy, &dmi_copy);
+						if (dmobj) {
+							handler(dmobj, nil);
+							((void (*)(id, SEL))objc_msgSend)(dmobj, sel_registerName("release"));
+						}
+					}
+				};
+				if (queue != nil &&
+				    ((BOOL (*)(id, SEL, SEL))objc_msgSend)(queue, sel_registerName("respondsToSelector:"),
+				        sel_registerName("addOperationWithBlock:"))) {
+					((void (*)(id, SEL, void (^)(void)))objc_msgSend)(queue, sel_registerName("addOperationWithBlock:"), deliver);
+				} else {
+					dispatch_async(dispatch_get_main_queue(), deliver);
+				}
+				if (handler != NULL) Block_release(handler);
+				if (queue != nil) ((void (*)(id, SEL))objc_msgSend)(queue, sel_registerName("release"));
 			}
 		}
 		usleep(50000); /* 20 Hz */
@@ -507,29 +594,24 @@ wc_cl_dealloc(id self, SEL cmd)
 static void
 wc_cl_on_evt(id self, SEL cmd, id evt)
 {
-	if (evt != nil) {
-		os_unfair_lock_lock(&g_lock);
-		for (unsigned i = 0; i < WC_MAX_MGRS; i++) {
-			if (g_cl_mgrs[i].key == (uintptr_t)self) g_cl_mgrs[i].native_seen = true;
-		}
-		os_unfair_lock_unlock(&g_lock);
-	}
+	/* Do not kill our fused heading bridge on CoreLocation's frozen 0.0° dummy events. */
 	if (g_orig_cl_on_evt) ((void (*)(id, SEL, id))g_orig_cl_on_evt)(self, cmd, evt);
 }
 
 static id
 wc_cl_get(id self, SEL cmd)
 {
-	id native = g_orig_cl_get ? ((id (*)(id, SEL))g_orig_cl_get)(self, cmd) : nil;
-	if (native != nil) return native;
-	if (!g_heading_abi_ok) return nil;
-	struct waffle_cl_client_heading ch;
-	os_unfair_lock_lock(&g_lock);
-	bool ok = wc_fill_heading_locked(&ch);
-	os_unfair_lock_unlock(&g_lock);
-	if (!ok) return nil;
-	id obj = wc_alloc_heading_obj(&ch);
-	return obj ? ((id (*)(id, SEL))objc_msgSend)(obj, sel_registerName("autorelease")) : nil;
+	if (g_heading_abi_ok) {
+		struct waffle_cl_client_heading ch;
+		os_unfair_lock_lock(&g_lock);
+		bool ok = wc_fill_heading_locked(&ch);
+		os_unfair_lock_unlock(&g_lock);
+		if (ok) {
+			id obj = wc_alloc_heading_obj(&ch);
+			if (obj) return ((id (*)(id, SEL))objc_msgSend)(obj, sel_registerName("autorelease"));
+		}
+	}
+	return g_orig_cl_get ? ((id (*)(id, SEL))g_orig_cl_get)(self, cmd) : nil;
 }
 
 /* ---- CoreMotion 9-DoF DeviceMotion hooks ---- */
@@ -549,9 +631,14 @@ wc_cm_frames(id self, SEL cmd)
 }
 
 static void
-wc_cm_track(id self)
+wc_cm_track(id self, id queue, wc_dm_handler_t handler)
 {
 	if (!g_dm_abi_ok || !self) return;
+	id new_q = queue ? ((id (*)(id, SEL))objc_msgSend)(queue, sel_registerName("retain")) : nil;
+	wc_dm_handler_t new_h = handler ? Block_copy(handler) : NULL;
+	id old_q = nil;
+	wc_dm_handler_t old_h = NULL;
+
 	os_unfair_lock_lock(&g_lock);
 	int slot = -1;
 	for (unsigned i = 0; i < WC_MAX_MGRS; i++) {
@@ -559,38 +646,74 @@ wc_cm_track(id self)
 		if (slot < 0 && g_cm_mgrs[i].key == 0) slot = (int)i;
 	}
 	if (slot >= 0) {
+		old_q = g_cm_mgrs[slot].queue;
+		old_h = g_cm_mgrs[slot].handler;
 		g_cm_mgrs[slot].key = (uintptr_t)self;
+		g_cm_mgrs[slot].queue = new_q;
+		g_cm_mgrs[slot].handler = new_h;
 		g_cm_mgrs[slot].native_seen = false;
+		new_q = nil;
+		new_h = NULL;
 	}
 	os_unfair_lock_unlock(&g_lock);
+
+	if (old_h) Block_release(old_h);
+	if (old_q) ((void (*)(id, SEL))objc_msgSend)(old_q, sel_registerName("release"));
+	if (new_h) Block_release(new_h);
+	if (new_q) ((void (*)(id, SEL))objc_msgSend)(new_q, sel_registerName("release"));
 	wc_maybe_spawn_reader();
 }
 
 static void
 wc_cm_detach(id self)
 {
+	id old_q = nil;
+	wc_dm_handler_t old_h = NULL;
+
 	os_unfair_lock_lock(&g_lock);
 	for (unsigned i = 0; i < WC_MAX_MGRS; i++) {
 		if (g_cm_mgrs[i].key == (uintptr_t)self) {
+			old_q = g_cm_mgrs[i].queue;
+			old_h = g_cm_mgrs[i].handler;
 			g_cm_mgrs[i].key = 0;
+			g_cm_mgrs[i].queue = nil;
+			g_cm_mgrs[i].handler = NULL;
 			g_cm_mgrs[i].native_seen = false;
+			break;
 		}
 	}
 	os_unfair_lock_unlock(&g_lock);
+
+	if (old_h) Block_release(old_h);
+	if (old_q) ((void (*)(id, SEL))objc_msgSend)(old_q, sel_registerName("release"));
 }
 
 static void
 wc_cm_start(id self, SEL cmd)
 {
 	if (g_orig_cm_start) ((void (*)(id, SEL))g_orig_cm_start)(self, cmd);
-	wc_cm_track(self);
+	wc_cm_track(self, nil, NULL);
 }
 
 static void
 wc_cm_start_ref(id self, SEL cmd, uint64_t ref_frame)
 {
 	if (g_orig_cm_start_ref) ((void (*)(id, SEL, uint64_t))g_orig_cm_start_ref)(self, cmd, ref_frame);
-	wc_cm_track(self);
+	wc_cm_track(self, nil, NULL);
+}
+
+static void
+wc_cm_start_q(id self, SEL cmd, id queue, wc_dm_handler_t handler)
+{
+	if (g_orig_cm_start_q) ((void (*)(id, SEL, id, wc_dm_handler_t))g_orig_cm_start_q)(self, cmd, queue, handler);
+	wc_cm_track(self, queue, handler);
+}
+
+static void
+wc_cm_start_ref_q(id self, SEL cmd, uint64_t ref_frame, id queue, wc_dm_handler_t handler)
+{
+	if (g_orig_cm_start_ref_q) ((void (*)(id, SEL, uint64_t, id, wc_dm_handler_t))g_orig_cm_start_ref_q)(self, cmd, ref_frame, queue, handler);
+	wc_cm_track(self, queue, handler);
 }
 
 static void
@@ -610,33 +733,18 @@ wc_cm_dealloc(id self, SEL cmd)
 static id
 wc_cm_dm(id self, SEL cmd)
 {
-	id native_dm = g_orig_cm_dm ? ((id (*)(id, SEL))g_orig_cm_dm)(self, cmd) : nil;
-	if (native_dm != nil) {
-		double nh = ((double (*)(id, SEL))objc_msgSend)(native_dm, sel_registerName("heading"));
-		if (isfinite(nh) && nh >= 0.0) {
-			os_unfair_lock_lock(&g_lock);
-			for (unsigned i = 0; i < WC_MAX_MGRS; i++) {
-				if (g_cm_mgrs[i].key == (uintptr_t)self) g_cm_mgrs[i].native_seen = true;
-			}
-			os_unfair_lock_unlock(&g_lock);
-			return native_dm;
+	if (g_dm_abi_ok && self) {
+		struct waffle_cm_device_motion_arg dm;
+		struct waffle_cm_device_motion_internal_arg dmi;
+		os_unfair_lock_lock(&g_lock);
+		bool ok = wc_fill_dm_locked(&dm, &dmi);
+		os_unfair_lock_unlock(&g_lock);
+		if (ok) {
+			id obj = wc_alloc_dm_obj(&dm, &dmi);
+			if (obj) return ((id (*)(id, SEL))objc_msgSend)(obj, sel_registerName("autorelease"));
 		}
 	}
-	if (!g_dm_abi_ok || !self) return native_dm;
-	struct waffle_cm_device_motion_arg dm;
-	struct waffle_cm_device_motion_internal_arg dmi;
-	os_unfair_lock_lock(&g_lock);
-	bool ok = wc_fill_dm_locked(&dm, &dmi);
-	os_unfair_lock_unlock(&g_lock);
-	if (!ok) return native_dm;
-	Class cls = objc_getClass("CMDeviceMotion");
-	id obj = cls ? ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("alloc")) : nil;
-	if (!obj) return native_dm;
-	double ts_s = (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9;
-	obj = ((id (*)(id, SEL, struct waffle_cm_device_motion_arg,
-	    struct waffle_cm_device_motion_internal_arg, double))objc_msgSend)(
-	    obj, sel_registerName("initWithDeviceMotion:internal:timestamp:"), dm, dmi, ts_s);
-	return obj ? ((id (*)(id, SEL))objc_msgSend)(obj, sel_registerName("autorelease")) : native_dm;
+	return g_orig_cm_dm ? ((id (*)(id, SEL))g_orig_cm_dm)(self, cmd) : nil;
 }
 
 static void
@@ -678,10 +786,12 @@ wc_try_hook_all(void)
 			wc_swizzle(mgr, "availableAttitudeReferenceFrames", (IMP)wc_cm_frames, &g_orig_cm_frames, true);
 			wc_swizzle(mgr, "startDeviceMotionUpdates", (IMP)wc_cm_start, &g_orig_cm_start, false);
 			wc_swizzle(mgr, "startDeviceMotionUpdatesUsingReferenceFrame:", (IMP)wc_cm_start_ref, &g_orig_cm_start_ref, false);
+			wc_swizzle(mgr, "startDeviceMotionUpdatesToQueue:withHandler:", (IMP)wc_cm_start_q, &g_orig_cm_start_q, false);
+			wc_swizzle(mgr, "startDeviceMotionUpdatesUsingReferenceFrame:toQueue:withHandler:", (IMP)wc_cm_start_ref_q, &g_orig_cm_start_ref_q, false);
 			wc_swizzle(mgr, "stopDeviceMotionUpdates", (IMP)wc_cm_stop, &g_orig_cm_stop, false);
 			wc_swizzle(mgr, "deviceMotion", (IMP)wc_cm_dm, &g_orig_cm_dm, false);
 			wc_swizzle(mgr, "dealloc", (IMP)wc_cm_dealloc, &g_orig_cm_dealloc, false);
-			wc_log("waffle_compass26: CoreMotion 9-DoF bridge armed (dm_abi)\n");
+			wc_log("waffle_compass26: CoreMotion 9-DoF bridge armed (dm_abi+push)\n");
 		}
 	}
 }
@@ -709,7 +819,8 @@ waffle_compass26_init(void)
 		}
 		return;
 	}
-	if (strcmp(prog, "Compass") != 0 && strcmp(prog, "Maps") != 0 && strcmp(prog, "Weather") != 0) {
+	if (strcmp(prog, "Compass") != 0 && strcmp(prog, "Maps") != 0 &&
+	    strcmp(prog, "Weather") != 0 && strcmp(prog, "Measure") != 0) {
 		return;
 	}
 	wc_try_hook_all();

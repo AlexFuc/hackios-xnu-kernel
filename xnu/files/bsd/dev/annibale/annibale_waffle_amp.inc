@@ -202,8 +202,8 @@ t74_configure(unsigned ch)
 	uint8_t addr = waffle_amp_addr[ch];
 	uint16_t audfs = 0, fractdel = 0;
 	/* Without NXP 0x1700b911 excursion DSP, default to nodca=1 (VBAT direct, DCA=0/TDMDCE=0/DCDIS=1/DCIE=0/LNMODE=3),
-	 * inplev=0, and clkinv=1 (invert BCK sampling edge at 3.072 MHz to eliminate MSB crackles). */
-	uint32_t nodca = 1, inplev = 0, clkinv = 1, solo = 0;
+	 * inplev=0, and clkinv=0 (standard Philips I2S rising-edge BCK sampling matching ColorOS tfa98xx.cnt). */
+	uint32_t nodca = 1, inplev = 0, clkinv = 0, solo = 0;
 	uint32_t amp_bits = 0, reach_bits = 24u, fb = 0;
 	uint32_t fspol = 0xffu, tdmdel = 0xffu, tdmadj = 0xffu, ssize = 0xffu;
 
