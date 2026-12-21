@@ -398,12 +398,20 @@
 {
 	[self ensureLimitsMaterialized];
 	NSUInteger m = __atomic_load_n(&_info.max_threads_per_group, __ATOMIC_ACQUIRE);
-	return (m == 0 || m > 1024) ? 1024 : m;
+	/* Adreno 750 (gen7, chip 0x43xxxxxx) SP register file fits at most 256 concurrent
+	 * fibers (4x wave64) when fullregfootprint approaches 47/48 (e.g. NTKFaceSnapshotService
+	 * Weave face compute kernels). Cap gen7 at 256 while keeping gen8 (1024) untouched. */
+	NSUInteger cap = rw_gpu_is_gen7 ? 256 : 1024;
+	return (m == 0 || m > cap) ? cap : m;
 }
 - (NSUInteger)threadExecutionWidth
 {
 	[self ensureLimitsMaterialized];
-	return __atomic_load_n(&_info.thread_execution_width, __ATOMIC_ACQUIRE);
+	NSUInteger w = __atomic_load_n(&_info.thread_execution_width, __ATOMIC_ACQUIRE);
+	if (rw_gpu_is_gen7) {
+		return (w == 0 || w > 64) ? 64 : w;
+	}
+	return w;
 }
 - (NSUInteger)staticThreadgroupMemoryLength { return _info.static_shared_bytes; }
 - (NSUInteger)imageblockMemoryLengthForDimensions:(MTLSize)dimensions

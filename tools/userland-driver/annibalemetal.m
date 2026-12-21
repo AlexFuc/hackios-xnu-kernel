@@ -930,6 +930,8 @@ gpu_param(io_connect_t gpu, uint32_t which, uint64_t *value)
 	return true;
 }
 
+static bool rw_gpu_is_gen7;
+
 /* The kernel's gpu interface, by the numbers its own header gives
  * (iokit/Kernel/AnnibaleGPU.cpp). */
 enum {

@@ -700,7 +700,7 @@ bb_pending_expire(void)
  */
 static uint32_t bb_usage_arg, bb_serving_changes, bb_usage_requests, bb_wds_selftest_arg;
 static struct {
-	bool known, usage_sent, ims_ind_sent;
+	bool known, usage_sent, pre_usage_sent, ims_ind_sent;
 	uint8_t reg, cs, ps, rat;
 } bb_serving[2];
 static struct {
@@ -734,6 +734,16 @@ bb_nas_serving(unsigned sub, int slot, const uint8_t *sdu, uint32_t n)
 	if (v[0] != 1u) {
 		bb_serving[sub].usage_sent = false;
 		bb_serving[sub].ims_ind_sent = false;
+		if (annibale_platform_is_waffle() && sub == 1u && bb_usage_arg == 2u &&
+		    !bb_serving[1].pre_usage_sent && (v[0] == 0u || v[0] == 2u)) {
+			/* Proactively switch secondary subscription (e.g. VoNR-only CTCC SIM 2)
+			 * to data-centric BEFORE initial registration so MPSS does not reject
+			 * 5G SA/LTE attach in voice-centric mode while searching. */
+			bb_serving[1].pre_usage_sent = true;
+			bb_usage[1].want = true;
+			bb_usage[1].node = bb_qmux.client[slot].node;
+			bb_usage[1].port = bb_qmux.client[slot].port;
+		}
 		return;
 	}
 	if (annibale_platform_is_waffle() && !bb_serving[sub].ims_ind_sent &&

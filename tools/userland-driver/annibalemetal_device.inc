@@ -104,6 +104,13 @@ rw_descriptor_integer(id object, const char *name, NSUInteger fallback)
 		rw_print("AnnibaleGPU client %s (%#x)\n",
 		         kr == KERN_SUCCESS ? "opened" : "refused", kr);
 		IOObjectRelease(gpu);
+		if (_gpu != IO_OBJECT_NULL) {
+			uint64_t chip = 0;
+			if (gpu_param(_gpu, 0x03, &chip) &&
+			    (((uint32_t)(chip & 0xffffffffu)) >> 24) == 0x43u) {
+				rw_gpu_is_gen7 = true;
+			}
+		}
 	}
 
 	/* And the compiler, if it is there. Its absence is not fatal: the device still has to

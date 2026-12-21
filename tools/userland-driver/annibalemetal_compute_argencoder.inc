@@ -257,9 +257,10 @@
 	}
 	NSUInteger gn[3] = { groups.width, groups.height, groups.depth };
 	NSUInteger gs[3] = { size.width, size.height, size.depth };
+	NSUInteger cap = rw_gpu_is_gen7 ? 256 : 1024;
 	NSUInteger maxTpg = [_pipeline maxTotalThreadsPerThreadgroup];
-	if (maxTpg == 0 || maxTpg > 1024) {
-		maxTpg = 1024;
+	if (maxTpg == 0 || maxTpg > cap) {
+		maxTpg = cap;
 	}
 	/* Adreno 750 hardware hard-hangs (EOP timeout) if local_x * local_y * local_z > 1024
 	 * (e.g. NTKFaceSnapshotService Weave face emitting 128x16x1 = 2048). Subdivide the
@@ -376,9 +377,10 @@
 	NSUInteger g[3] = { size.width, size.height, size.depth };
 
 	if (_ended) return;
-	NSUInteger maxTpg = _pipeline != nil ? [_pipeline maxTotalThreadsPerThreadgroup] : 1024;
-	if (maxTpg == 0 || maxTpg > 1024) {
-		maxTpg = 1024;
+	NSUInteger cap = rw_gpu_is_gen7 ? 256 : 1024;
+	NSUInteger maxTpg = _pipeline != nil ? [_pipeline maxTotalThreadsPerThreadgroup] : cap;
+	if (maxTpg == 0 || maxTpg > cap) {
+		maxTpg = cap;
 	}
 	if (g[0] > 0 && g[1] > 0 && g[2] > 0 &&
 	    (uint64_t)g[0] * g[1] * g[2] > (uint64_t)maxTpg) {

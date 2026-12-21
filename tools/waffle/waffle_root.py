@@ -26,7 +26,6 @@ INPUT26_OPTIONAL_DYLIBS = (
     ("lib/libannibale-compass26.dylib", "/annibale/lib/libannibale-compass26.dylib locationd Compass Maps Weather Measure"),
     ("lib/libannibale-store26.dylib", "/annibale/lib/libannibale-store26.dylib appstored AppStore Music itunesstored amsengagementd amsaccountsd accountsd akd"),
     ("lib/libannibale-oslog.dylib", "/annibale/lib/libannibale-oslog.dylib CommCenter"),
-    ("lib/libannibale-oslog-audio.dylib", "/annibale/lib/libannibale-oslog-audio.dylib audiomxd AppStore Music appstored Maps geod"),
 )
 INPUT26_OPTIONAL_BINS = (
     "waffle_probe",
@@ -165,6 +164,19 @@ def install_input26(root, artifacts, scratch):
             elif len(new_lines) != len(lines):
                 inject_changed = True
             inject_text = '\n'.join(new_lines) + ('\n' if new_lines else '')
+    if inject_node is not None:
+        retired = ("libannibale-oslog-audio.dylib",)
+        lines = inject_text.splitlines()
+        kept = [
+            ln for ln in lines
+            if not any(ln.startswith(f"/annibale/lib/{r} ") or ln == f"/annibale/lib/{r}" for r in retired)
+        ]
+        if len(kept) != len(lines):
+            inject_text = '\n'.join(kept) + ('\n' if kept else '')
+            inject_changed = True
+        if lib_dir is not None:
+            for r in retired:
+                lib_dir.children.pop(r, None)
     if inject_changed and inject_node is not None:
         staged_inj = scratch / 'inject.conf'
         staged_inj.write_text(inject_text, encoding='utf-8', newline='\n')
@@ -242,10 +254,15 @@ def rebuild(base, firmware, output, *, apfs_tools=None, input26_artifacts=None):
             fw.update(overlay.children)
         if input26_artifacts is not None:
             install_input26(root, input26_artifacts, Path(tmp))
-        # Drop foreign board and GPU blobs only with complete Waffle replacements.
+        # Drop foreign K90 board, GPU, and camera ISP tuning blobs when Waffle replacements exist.
         if all(n in fw for n in ('bdwlan.b0c', 'gen70900_sqe.fw', 'gen70900_aqe.fw', 'gmu_gen70900.bin')):
             for old in ('bdwlan.e0c', 'gen80000_aqe.fw', 'gen80000_sqe.fw', 'gen80000_gmu.bin'):
                 fw.pop(old, None)
+        if 'lyt808.tab' in fw:
+            fw.pop('camera-ovx8000.isp', None)
+        if 'imx615.tab' in fw:
+            fw.pop('camera-ov20b40.isp', None)
+            fw.pop('camera-ov20b.isp', None)
         for tab, profile, sensor in [('imx615.tab', FRONT, 2), ('lyt808.tab', BACK, 1)]:
             if tab in fw:
                 if not stat.S_ISREG(fw[tab].mode):
