@@ -344,7 +344,8 @@ bb_waffle_dms_patch_imei(struct bbq_result *r, uint8_t *frame, uint32_t room)
 	uint8_t imei[15];
 	uint32_t tlen, vlen = 0, sum = 0;
 	const uint8_t *tlvs, *res, *meid;
-	uint8_t sub = 0, other;
+	uint8_t sub = 0, idx, other;
+	bool meid_usable = false;
 
 	if (!annibale_platform_is_waffle() || r->service != 0x02u || r->len < BBQ_HDR + BBQ_SDU_HDR ||
 	    frame[BBQ_HDR] != BBQ_RESPONSE || bbq_rd16(frame + BBQ_HDR + 3) != 0x0025u) {
@@ -366,6 +367,8 @@ bb_waffle_dms_patch_imei(struct bbq_result *r, uint8_t *frame, uint32_t room)
 	    bb_waffle_dms_sub[r->slot].generation == bb_qmux.client[r->slot].generation) {
 		sub = bb_waffle_dms_sub[r->slot].subscription;
 	}
+	/* QMI DMS BindSubscription (0x0054) uses 1=PRIMARY, 2=SECONDARY (0=unbound). */
+	idx = (sub == 2u) ? 1u : ((sub == 0u && r->cid > 1u) ? 1u : 0u);
 	meid = bbq_tlv(tlvs, tlen, 0x12, &vlen);
 	if (meid != NULL && vlen >= 14u) {
 		for (uint32_t i = 0; i < 14u; i++) {
@@ -380,18 +383,34 @@ bb_waffle_dms_patch_imei(struct bbq_result *r, uint8_t *frame, uint32_t room)
 				imei[i] = '0';
 			}
 		}
-	} else {
-		memcpy(imei, "35384110000000", 14);
+		/* Reject uncalibrated/all-zero MPSS MEIDs (e.g. "00000000000000" or "00000115..."). */
+		if (!(imei[0] == '0' && imei[1] == '0' && imei[2] == '0' && imei[3] == '0')) {
+			meid_usable = true;
+		}
 	}
-	other = (sub == 0u) ? 1u : 0u;
-	if ((base_valid[other] && memcmp(imei, base_seen[other], 14) == 0) ||
-	    (sub != 0u && (meid == NULL || vlen < 14u))) {
-		imei[13] = (uint8_t)('0' + ((imei[13] - '0' + (sub != 0u ? sub : 1u)) % 10u));
+	if (!meid_usable) {
+		/* Preserve deterministic 6-digit SNR tail from MEID if non-zero, with valid GSMA TAC prefix. */
+		uint8_t tail[6] = { '1', '0', '0', '0', '0', (uint8_t)('1' + idx) };
+		if (meid != NULL && vlen >= 14u) {
+			bool any_nz = false;
+			for (uint32_t i = 0; i < 6u; i++) {
+				if (imei[8u + i] != '0') {
+					any_nz = true;
+				}
+			}
+			if (any_nz) {
+				memcpy(tail, imei + 8u, 6u);
+			}
+		}
+		memcpy(imei, "35384110", 8u);
+		memcpy(imei + 8u, tail, 6u);
 	}
-	if (sub < 2u) {
-		memcpy(base_seen[sub], imei, 14);
-		base_valid[sub] = true;
+	other = idx ^ 1u;
+	if (base_valid[other] && memcmp(imei, base_seen[other], 14) == 0) {
+		imei[13] = (uint8_t)('0' + ((imei[13] - '0' + 1u) % 10u));
 	}
+	memcpy(base_seen[idx], imei, 14);
+	base_valid[idx] = true;
 	for (uint32_t i = 0; i < 14u; i++) {
 		uint32_t d = (uint32_t)(imei[i] - '0');
 		if ((i & 1u) != 0u) {
