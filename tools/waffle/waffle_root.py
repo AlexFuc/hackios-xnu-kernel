@@ -165,41 +165,6 @@ def install_input26(root, artifacts, scratch):
         staged_inj.write_text(inject_text, encoding='utf-8', newline='\n')
         inject_node.source = staged_inj
 
-    # Enable VirtualAudio DisableOutputProcessing=True so iOS 26 routes system/Control Center/button
-    # volume directly through AnnibaleAudio.driver OBJECT_SPEAKER_VOLUME -> /dev/annibale-audio
-    # instead of the iPhone 17 SmartAmp DSP graph (while keeping linear haptic Actuator active).
-    var_dir = root.children.get('var')
-    if var_dir is not None and etc_dir is not None:
-        va_bytes = plistlib.dumps({'DisableOutputProcessing': True}, fmt=plistlib.FMT_BINARY)
-        staged_va = scratch / 'com.apple.audio.virtualaudio.plist'
-        staged_va.write_bytes(va_bytes)
-        mob_dir = var_dir.children.get('mobile')
-        lib_mob = mob_dir.children.get('Library') if mob_dir else None
-        pref_mob = lib_mob.children.get('Preferences') if lib_mob else None
-        if pref_mob is not None:
-            pref_mob.children['com.apple.audio.virtualaudio.plist'] = mkapfs.Node(
-                'com.apple.audio.virtualaudio.plist', stat.S_IFREG | 0o644, source=staged_va,
-            )
-            skel_node = etc_dir.children.get('var.skel')
-            if skel_node is not None:
-                skel_text = Path(skel_node.source).read_text(encoding='utf-8')
-                va_lines = (
-                    'f\t644\t501\t501\t/private/var/mobile/Library/Preferences/com.apple.audio.virtualaudio.plist\t/var/mobile/Library/Preferences/com.apple.audio.virtualaudio.plist',
-                    'f\t644\t0\t0\t/private/var/root/Library/Preferences/com.apple.audio.virtualaudio.plist\t/var/mobile/Library/Preferences/com.apple.audio.virtualaudio.plist',
-                    'f\t644\t0\t0\t/private/var/preferences/com.apple.audio.virtualaudio.plist\t/var/mobile/Library/Preferences/com.apple.audio.virtualaudio.plist',
-                )
-                skel_changed = False
-                for vl in va_lines:
-                    if vl not in skel_text:
-                        if skel_text and not skel_text.endswith('\n'):
-                            skel_text += '\n'
-                        skel_text += vl + '\n'
-                        skel_changed = True
-                if skel_changed:
-                    staged_skel = scratch / 'var.skel'
-                    staged_skel.write_text(skel_text, encoding='utf-8', newline='\n')
-                    skel_node.source = staged_skel
-
     # Prune K90-denied lockdownd (keep airplayd intact so VirtualAudio Speaker/Actuator routing stays healthy).
     xpc_dir = root.children.get('xpc')
     lp_node = xpc_dir.children.get('launchd.plist') if xpc_dir else None
