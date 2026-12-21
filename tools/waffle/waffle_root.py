@@ -23,7 +23,7 @@ INPUT26_MEDIA_TARGET = "lib/libannibale-media.dylib"
 INPUT26_AUDIO_TARGET = "lib/AnnibaleAudio.driver/AnnibaleAudio"
 INPUT26_OPTIONAL_DYLIBS = (
     ("lib/libannibale-compass26.dylib", "/annibale/lib/libannibale-compass26.dylib locationd Compass Maps Weather Measure"),
-    ("lib/libannibale-store26.dylib", "/annibale/lib/libannibale-store26.dylib appstored AppStore Music itunesstored amsengagementd amsaccountsd"),
+    ("lib/libannibale-store26.dylib", "/annibale/lib/libannibale-store26.dylib appstored AppStore Music itunesstored amsengagementd amsaccountsd accountsd akd"),
     ("lib/libannibale-oslog.dylib", "/annibale/lib/libannibale-oslog.dylib CommCenter"),
 )
 PRUNE_LAUNCH_DAEMONS = (
@@ -139,15 +139,66 @@ def install_input26(root, artifacts, scratch):
         staged.write_bytes(data)
         if lib_dir is not None:
             lib_dir.children[fname] = mkapfs.Node(fname, stat.S_IFREG | 0o755, source=staged)
-        if inject_node is not None and inject_line not in inject_text:
-            if inject_text and not inject_text.endswith('\n'):
-                inject_text += '\n'
-            inject_text += inject_line + '\n'
-            inject_changed = True
+        if inject_node is not None:
+            lib_prefix = f"/annibale/lib/{fname} "
+            lines = inject_text.splitlines()
+            replaced = False
+            new_lines = []
+            for ln in lines:
+                if ln.startswith(lib_prefix) or ln == f"/annibale/lib/{fname}":
+                    if not replaced:
+                        new_lines.append(inject_line)
+                        replaced = True
+                    # Drop any duplicate entries for the same dylib.
+                    if ln != inject_line:
+                        inject_changed = True
+                else:
+                    new_lines.append(ln)
+            if not replaced:
+                new_lines.append(inject_line)
+                inject_changed = True
+            elif len(new_lines) != len(lines):
+                inject_changed = True
+            inject_text = '\n'.join(new_lines) + ('\n' if new_lines else '')
     if inject_changed and inject_node is not None:
         staged_inj = scratch / 'inject.conf'
         staged_inj.write_text(inject_text, encoding='utf-8', newline='\n')
         inject_node.source = staged_inj
+
+    # Enable VirtualAudio DisableOutputProcessing=True so iOS 26 routes system/Control Center/button
+    # volume directly through AnnibaleAudio.driver OBJECT_SPEAKER_VOLUME -> /dev/annibale-audio
+    # instead of the iPhone 17 SmartAmp DSP graph (while keeping linear haptic Actuator active).
+    var_dir = root.children.get('var')
+    if var_dir is not None and etc_dir is not None:
+        va_bytes = plistlib.dumps({'DisableOutputProcessing': True}, fmt=plistlib.FMT_BINARY)
+        staged_va = scratch / 'com.apple.audio.virtualaudio.plist'
+        staged_va.write_bytes(va_bytes)
+        mob_dir = var_dir.children.get('mobile')
+        lib_mob = mob_dir.children.get('Library') if mob_dir else None
+        pref_mob = lib_mob.children.get('Preferences') if lib_mob else None
+        if pref_mob is not None:
+            pref_mob.children['com.apple.audio.virtualaudio.plist'] = mkapfs.Node(
+                'com.apple.audio.virtualaudio.plist', stat.S_IFREG | 0o644, source=staged_va,
+            )
+            skel_node = etc_dir.children.get('var.skel')
+            if skel_node is not None:
+                skel_text = Path(skel_node.source).read_text(encoding='utf-8')
+                va_lines = (
+                    'f\t644\t501\t501\t/private/var/mobile/Library/Preferences/com.apple.audio.virtualaudio.plist\t/var/mobile/Library/Preferences/com.apple.audio.virtualaudio.plist',
+                    'f\t644\t0\t0\t/private/var/root/Library/Preferences/com.apple.audio.virtualaudio.plist\t/var/mobile/Library/Preferences/com.apple.audio.virtualaudio.plist',
+                    'f\t644\t0\t0\t/private/var/preferences/com.apple.audio.virtualaudio.plist\t/var/mobile/Library/Preferences/com.apple.audio.virtualaudio.plist',
+                )
+                skel_changed = False
+                for vl in va_lines:
+                    if vl not in skel_text:
+                        if skel_text and not skel_text.endswith('\n'):
+                            skel_text += '\n'
+                        skel_text += vl + '\n'
+                        skel_changed = True
+                if skel_changed:
+                    staged_skel = scratch / 'var.skel'
+                    staged_skel.write_text(skel_text, encoding='utf-8', newline='\n')
+                    skel_node.source = staged_skel
 
     # Prune K90-denied lockdownd (keep airplayd intact so VirtualAudio Speaker/Actuator routing stays healthy).
     xpc_dir = root.children.get('xpc')

@@ -157,7 +157,7 @@ static volatile bool reach_recovering;
 static volatile bool reach_sound_wake;          /* a non-zero PCM frame arrived: keep/power the amplifiers */
 #if defined(KERNEL)
 static volatile uint32_t reach_recovery_count;
-static uint32_t reach_extra_db = 0u;            /* extra digital attenuation under iOS volume (boot-arg reach_extra_db=) */
+static uint32_t reach_extra_db = 3u;            /* extra digital attenuation under iOS volume (boot-arg reach_extra_db=) */
 #endif
 static uint32_t reach_sync_mode;
 

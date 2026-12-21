@@ -66,8 +66,8 @@
 #define T74_REG_IRQ_ENABLE      0x48u
 #define T74_PROFILE_SPEAKER     1u      /* the container's second profile */
 #define T74_TDMSPKG_DEFAULT     5u      /* vendor 'speaker' profile: +16 dB (INPLEV=0, requires NXP 0x1700b911 DSP) */
-#define T74_TDMSPKG_DEFAULT_TOP 10u     /* safe no-DSP default for 0x34 top earpiece: 0xa = +11 dB (INPLEV=0) */
-#define T74_TDMSPKG_DEFAULT_BOT 8u      /* safe no-DSP default for 0x35 bottom speaker: 0x8 = +13 dB (INPLEV=0) */
+#define T74_TDMSPKG_DEFAULT_TOP 9u      /* safe no-DSP default for 0x34 top earpiece: 0x9 = +6 dB (INPLEV=1, inside 3.8V VBAT) */
+#define T74_TDMSPKG_DEFAULT_BOT 8u      /* safe no-DSP default for 0x35 bottom speaker: 0x8 = +7 dB (INPLEV=1, inside 3.8V VBAT) */
 #define T74_TDMSPKG_MIN_GAIN    0xfu    /* maximum attenuation: +6 dB (INPLEV=0) / 0 dB (INPLEV=1) */
 
 /* tfa9874_specific(), revision 0x0c74 */
@@ -201,9 +201,10 @@ t74_configure(unsigned ch)
 {
 	uint8_t addr = waffle_amp_addr[ch];
 	uint16_t audfs = 0, fractdel = 0;
-	/* Without NXP 0x1700b911 excursion DSP, default to nodca=1 (VBAT direct, DCA=0/TDMDCE=0/DCDIS=1/DCIE=0/LNMODE=3),
-	 * inplev=0, and clkinv=0 (standard Philips I2S rising-edge BCK sampling matching ColorOS tfa98xx.cnt). */
-	uint32_t nodca = 1, inplev = 0, clkinv = 0, solo = 0;
+	/* Without NXP 0x1700b911 excursion DSP, default to nodca=1 (VBAT direct ~3.8-4.2 V rail,
+	 * DCA=0/TDMDCE=0/DCDIS=1/DCIE=0/LNMODE=3), inplev=1 (-6 dB TDM input pad so 0 dBFS peaks
+	 * stay strictly below VBAT without Class-D clipping), and clkinv=0 (standard Philips I2S). */
+	uint32_t nodca = 1, inplev = 1, clkinv = 0, solo = 0;
 	uint32_t amp_bits = 0, reach_bits = 24u, fb = 0;
 	uint32_t fspol = 0xffu, tdmdel = 0xffu, tdmadj = 0xffu, ssize = 0xffu;
 

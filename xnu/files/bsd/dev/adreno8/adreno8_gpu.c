@@ -120,7 +120,16 @@ gpu_accessible(void)
 	    !(adreno8_direct_ring ? adreno8_ordinary_ready() : adreno8_hwsched_ready()) ||
 	    !adreno8_gpu_memory_ready() || adreno8_gpu_faulted())
 		return false;
-	return GMU_PWR_GX_UP(gpu_gmu_read(GMU_PWR_CLK_STATUS));
+	if (GMU_PWR_GX_UP(gpu_gmu_read(GMU_PWR_CLK_STATUS)))
+		return true;
+	if (adreno8_gen7) {
+		for (unsigned i = 0; i < 8; i++) {
+			adreno8_sleep_us(50);
+			if (GMU_PWR_GX_UP(gpu_gmu_read(GMU_PWR_CLK_STATUS)))
+				return true;
+		}
+	}
+	return false;
 }
 
 static bool

@@ -348,6 +348,17 @@ annibale_gpu_report(const char *why)
 	adreno8_gpu_hang_dump();
 }
 
+#define GPU_RECOVER_MAX         8u
+static bool gpu_recover_busy, gpu_recover_terminal;
+static uint32_t gpu_recover_count;
+
+bool
+annibale_gpu_can_recover(void)
+{
+	return gpu_platform() && adreno8_gpu_recover_enabled && !gpu_recover_terminal &&
+	    gpu_recover_count < GPU_RECOVER_MAX;
+}
+
 static bool
 annibale_gpu_recover_abort(bool *terminal)
 {
@@ -360,23 +371,22 @@ annibale_gpu_recover_abort(bool *terminal)
 bool
 annibale_gpu_recover(void)
 {
-	static bool recover_busy, recover_terminal;
-
 	if (!gpu_platform()) {
 		return false;
 	}
-	if (!adreno8_gpu_recover_enabled || recover_busy || recover_terminal) {
-		return annibale_gpu_recover_abort(&recover_terminal);
+	if (!adreno8_gpu_recover_enabled || gpu_recover_busy || gpu_recover_terminal ||
+	    gpu_recover_count >= GPU_RECOVER_MAX) {
+		return annibale_gpu_recover_abort(&gpu_recover_terminal);
 	}
-	recover_busy = true;
+	gpu_recover_busy = true;
 	if (!adreno8_cx_ready() || adreno8_secure_lost() || !adreno8_zap_ready() ||
 	    (adreno8_secure_space.is_on && adreno8_space_faulted(&adreno8_secure_space)) ||
 	    (adreno8_gmu_space.is_on && adreno8_space_faulted(&adreno8_gmu_space)) ||
 	    (adreno8_gpu_space.is_on &&
 	    (!adreno8_space_clear_fault(&adreno8_gpu_space) || !adreno8_space_sync(&adreno8_gpu_space))) ||
 	    !adreno8_memory_reset_for_recovery()) {
-		recover_busy = false;
-		return annibale_gpu_recover_abort(&recover_terminal);
+		gpu_recover_busy = false;
+		return annibale_gpu_recover_abort(&gpu_recover_terminal);
 	}
 	adreno8_hfi_reset_for_recovery();
 	adreno8_hwsched_reset_for_recovery();
@@ -388,12 +398,14 @@ annibale_gpu_recover(void)
 	    !adreno8_gpu_memory_verify() || !adreno8_gpu_cp_init() ||
 	    !adreno8_gpu_secure_exit() || !adreno8_gpu_scratch_test() ||
 	    !adreno8_context_rebind_for_recovery() || !adreno8_bo_reset_for_recovery()) {
-		recover_busy = false;
-		return annibale_gpu_recover_abort(&recover_terminal);
+		gpu_recover_busy = false;
+		return annibale_gpu_recover_abort(&gpu_recover_terminal);
 	}
 	adreno8_hfi_irq_resume();
-	recover_busy = false;
-	adreno8_say("adreno8: GPU recovery completed; submissions resumed\n");
+	gpu_recover_count++;
+	gpu_recover_busy = false;
+	adreno8_say("adreno8: GPU recovery %u/%u completed; submissions resumed\n",
+	    gpu_recover_count, GPU_RECOVER_MAX);
 	return true;
 }
 

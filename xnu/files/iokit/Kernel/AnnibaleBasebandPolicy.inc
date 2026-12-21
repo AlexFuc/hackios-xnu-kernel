@@ -88,6 +88,100 @@ static struct {
 	uint8_t subscription;
 } bb_nas_sub[BBQ_MAX_CLIENTS];
 
+/* Waffle DSDS shared NAS port hygiene: per-port BindSubscription cache and monotonic 0x0003 indication mask. */
+static uint8_t bb_nas_port_bound[2];
+static uint32_t bb_nas_ind_mask[2][4];
+
+static void
+bb_nas_port_state_reset(unsigned m)
+{
+	if (m < 2u) {
+		bb_nas_port_bound[m] = 0u;
+		memset(bb_nas_ind_mask[m], 0, sizeof(bb_nas_ind_mask[m]));
+	}
+}
+
+/* Strip TLVs with tag >= min_tag from a QMI SDU. Returns rewritten SDU length (including BBQ_SDU_HDR when kept==0
+ * if allow_empty), or 0 if nothing needed stripping or the SDU was malformed. */
+static uint32_t
+bb_nas_strip_tlvs_ge(const uint8_t *sdu, uint32_t n, uint8_t min_tag, bool allow_empty,
+    uint8_t *out, uint32_t room, uint32_t *stripped_out, uint32_t *kept_out)
+{
+	if (n < BBQ_SDU_HDR || room < BBQ_SDU_HDR) {
+		return 0;
+	}
+	uint32_t tlen = bbq_rd16(sdu + 5);
+	if (BBQ_SDU_HDR + tlen != n) {
+		return 0;
+	}
+	const uint8_t *tlvs = sdu + BBQ_SDU_HDR;
+	uint32_t off = 0, kept = 0, stripped = 0;
+	while (tlen - off >= 3u) {
+		uint32_t len = bbq_rd16(tlvs + off + 1);
+		if (len > tlen - off - 3u) {
+			return 0;
+		}
+		if (tlvs[off] >= min_tag) {
+			stripped++;
+		} else {
+			kept += 3u + len;
+		}
+		off += 3u + len;
+	}
+	if (off != tlen || stripped == 0 || (!allow_empty && kept == 0) || BBQ_SDU_HDR + kept > room) {
+		return 0;
+	}
+	memcpy(out, sdu, BBQ_SDU_HDR);
+	uint32_t w = BBQ_SDU_HDR;
+	for (off = 0; off < tlen;) {
+		uint32_t len = bbq_rd16(tlvs + off + 1);
+		if (tlvs[off] < min_tag) {
+			memcpy(out + w, tlvs + off, 3u + len);
+			w += 3u + len;
+		}
+		off += 3u + len;
+	}
+	bbq_wr16(out + 5, kept);
+	if (stripped_out != NULL) {
+		*stripped_out = stripped;
+	}
+	if (kept_out != NULL) {
+		*kept_out = kept;
+	}
+	return w;
+}
+
+static void
+bb_nas_merge_ind_mask(unsigned sub, uint8_t *sdu, uint32_t n)
+{
+	if (sub >= 2u || n < BBQ_SDU_HDR) {
+		return;
+	}
+	uint32_t tlen = bbq_rd16(sdu + 5);
+	if (BBQ_SDU_HDR + tlen > n) {
+		return;
+	}
+	uint8_t *tlvs = sdu + BBQ_SDU_HDR;
+	uint32_t off = 0;
+	while (tlen - off >= 3u) {
+		uint8_t t = tlvs[off];
+		uint32_t len = bbq_rd16(tlvs + off + 1);
+		if (len > tlen - off - 3u) {
+			break;
+		}
+		if (t < 0x80u && len == 1u) {
+			uint32_t wi = (uint32_t)t >> 5;
+			uint32_t bit = 1u << ((uint32_t)t & 31u);
+			if (tlvs[off + 3u] != 0u) {
+				bb_nas_ind_mask[sub][wi] |= bit;
+			} else if ((bb_nas_ind_mask[sub][wi] & bit) != 0u) {
+				tlvs[off + 3u] = 1u;
+			}
+		}
+		off += 3u + len;
+	}
+}
+
 /* Whether a request has TLVs and all of them are Apple's. */
 static bool
 bb_apple_tlvs_only(const uint8_t *tlvs, uint32_t n)
@@ -181,7 +275,22 @@ bb_nas_sub_local(uint32_t channel, struct bbq_result &r, const uint8_t *sdu)
 		bb_nas_sub[r.slot].generation = generation;
 		bb_nas_sub[r.slot].subscription = v[0];
 		if (annibale_platform_is_waffle()) {
-			bbq_mux_set_secondary(&bb_qmux, (unsigned)r.slot, v[0] == 1u ? 1u : 0u);
+			unsigned sub = v[0] == 1u ? 1u : 0u;
+			bbq_mux_set_secondary(&bb_qmux, (unsigned)r.slot, sub);
+			if (v[0] <= 1u) {
+				/* Cache BindSubscription per shared port so multiple CommCenter clients never
+				 * repeatedly re-bind and stall svc 0x3[sub 1] on SM8650 MPSS. */
+				if (bb_nas_port_bound[sub] == 2u) {
+					n = bbq_service_message(BBQ_RESPONSE, bbq_rd16(sdu + 1), message, r.service,
+					    r.cid, 0, NULL, 0, bb_out, sizeof(bb_out));
+					if (n != 0) {
+						bb_push(channel, bb_out, n);
+					}
+					return true;
+				}
+				bb_nas_port_bound[sub] = 1u;
+				return false;
+			}
 		}
 		if (v[0] == 0) {
 			return false;
@@ -189,6 +298,44 @@ bb_nas_sub_local(uint32_t channel, struct bbq_result &r, const uint8_t *sdu)
 		if (annibale_platform_is_waffle() && v[0] == 1u) {
 			return false;
 		}
+	} else if (annibale_platform_is_waffle() && (message == 0x03u || message == 0x6cu)) {
+		/* Strip Apple extension TLVs (>=0x80) from NAS RegisterIndications (0x0003) and ConfigSigInfo2 (0x006C).
+		 * An emptied 0x0003 is answered OK locally (fixes MPSS err=0x11 on cid 18/19), and non-empty 0x0003
+		 * requests OR-merge 1B boolean flags monotonically per subscription. */
+		unsigned sub = (bb_nas_sub[r.slot].generation == generation && bb_nas_sub[r.slot].subscription == 1u) ? 1u : 0u;
+		uint32_t stripped = 0, kept = 0;
+		uint32_t new_len = bb_nas_strip_tlvs_ge(sdu, r.len, 0x80u, message == 0x03u,
+		    bb_out + BBQ_HDR, (uint32_t)(sizeof(bb_out) - BBQ_HDR), &stripped, &kept);
+		if (new_len != 0) {
+			if (message == 0x03u && kept == 0u) {
+				n = bbq_service_message(BBQ_RESPONSE, bbq_rd16(sdu + 1), message, r.service,
+				    r.cid, 0, NULL, 0, bb_out, sizeof(bb_out));
+				if (n != 0) {
+					bb_push(channel, bb_out, n);
+				}
+				if (logged_apple++ < 16u) {
+					IOLog("annibale-bb: NAS 0x03 cid=%u sub=%u Apple-only (%u TLVs) answered OK locally\n",
+					    r.cid, sub, stripped);
+				}
+				return true;
+			}
+			r.len = new_len;
+			r.rewritten = 1;
+			if (message == 0x03u) {
+				bb_nas_merge_ind_mask(sub, bb_out + BBQ_HDR, r.len);
+			}
+			if (logged_strip++ < 16u) {
+				IOLog("annibale-bb: NAS 0x%x cid=%u sub=%u stripped %u Apple TLV(s)\n",
+				    message, r.cid, sub, stripped);
+			}
+			return false;
+		}
+		if (message == 0x03u && r.len <= sizeof(bb_out) - BBQ_HDR) {
+			memcpy(bb_out + BBQ_HDR, sdu, r.len);
+			bb_nas_merge_ind_mask(sub, bb_out + BBQ_HDR, r.len);
+			r.rewritten = 1;
+		}
+		return false;
 	} else if (message != 0x33u) {
 		return false;
 	} else if (bb_nas_sub[r.slot].generation != generation || bb_nas_sub[r.slot].subscription == 0 ||
@@ -293,6 +440,8 @@ bb_waffle_std_local(uint32_t channel, const struct bbq_result &r, const uint8_t 
 		}
 	} else if (r.service == 0x03u && (message == 0x00ebu || message == 0x00ecu)) {
 		err = BBQ_ERR_NOT_SUPPORTED;
+	} else if (r.service == 0x03u && message == 0x010bu) {
+		err = 0u;
 	} else if (r.service == BBQ_SERVICE_DSD && message >= 0x5550u && message <= 0x5553u) {
 		err = BBQ_ERR_NOT_SUPPORTED;
 	} else {
@@ -551,7 +700,7 @@ bb_pending_expire(void)
  */
 static uint32_t bb_usage_arg, bb_serving_changes, bb_usage_requests, bb_wds_selftest_arg;
 static struct {
-	bool known, usage_sent;
+	bool known, usage_sent, ims_ind_sent;
 	uint8_t reg, cs, ps, rat;
 } bb_serving[2];
 static struct {
@@ -584,7 +733,36 @@ bb_nas_serving(unsigned sub, int slot, const uint8_t *sdu, uint32_t n)
 	}
 	if (v[0] != 1u) {
 		bb_serving[sub].usage_sent = false;
+		bb_serving[sub].ims_ind_sent = false;
 		return;
+	}
+	if (annibale_platform_is_waffle() && !bb_serving[sub].ims_ind_sent &&
+	    (rat == 0x08u || rat == 0x0cu)) {
+		/* Synthesize a NAS 0x0074 IMS IpPrefInfo indication (Voice|SMS) once per LTE/NR5G registration
+		 * so CommCenter SignalStrengthController / tm.mgr.ssm never stays in kNotRegistered on CS-detached
+		 * 5G SA subscriptions (e.g. CTCC SIM 2) when MPSS omits 0x0074 or answers 0x0073 with 0x03/0x4a. */
+		uint8_t pref9[9] = { rat, 0x03u, 0, 0, 0, 0, 0, 0, 0 };
+		uint8_t tlv[12];
+		uint8_t ind_frame[64];
+		uint32_t tl = bb_tlv(tlv, 0x01u, pref9, sizeof(pref9));
+		uint32_t sent_cids = 0;
+		for (unsigned i = 0; i < BBQ_MAX_CLIENTS; i++) {
+			const struct bbq_client *c = &bb_qmux.client[i];
+			if (c->state == BBQ_OPEN && c->service == 0x03u &&
+			    bbq_client_mux_index(c) == (int)sub) {
+				uint32_t fn = bbq_service_message(BBQ_INDICATION, 0, 0x0074u, 0x03u, c->cid,
+				    0, tlv, tl, ind_frame, sizeof(ind_frame));
+				if (fn != 0) {
+					bb_push(bb_qmux_channel(c->channel), ind_frame, fn, (int)i);
+					sent_cids++;
+				}
+			}
+		}
+		if (sent_cids > 0) {
+			bb_serving[sub].ims_ind_sent = true;
+			IOLog("annibale-bb: waffle NAS 0x0074 sub=%u synthesized IMS Voice|SMS ind (rat=0x%x, cids=%u)\n",
+			    sub, rat, sent_cids);
+		}
 	}
 	if (bb_usage_arg != 2u || bb_serving[sub].usage_sent) {
 		return;

@@ -245,7 +245,7 @@ AnnibaleGPUUserClient::submit(struct msm_gem_submit * request, struct gpu_io_sta
 			if (xprocSyncMode == 0) {
 				break;
 			}
-			if (gGPUReported || !annibale_gpu_ready()) {
+			if (!gpuEnsureReady("submit-xproc")) {
 				ioUnlock(io, acq);
 				ret = kIOReturnNotReady;
 				goto out;
@@ -262,7 +262,7 @@ AnnibaleGPUUserClient::submit(struct msm_gem_submit * request, struct gpu_io_sta
 			}
 		}
 	}
-	if (gGPUReported || !annibale_gpu_context_healthy(slot)) {
+	if (!gpuEnsureReady("submit") || !annibale_gpu_context_healthy(slot)) {
 		ioUnlock(io, acq);
 		ret = kIOReturnNotReady;
 		goto out;

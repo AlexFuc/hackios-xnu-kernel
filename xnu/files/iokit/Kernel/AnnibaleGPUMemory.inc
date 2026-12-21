@@ -59,8 +59,10 @@ gpuGarbageFlush(struct gpu_garbage * garbage)
 static bool
 gpuReleaseMapping(uint64_t address, uint64_t size)
 {
-	if (gGPUReported || !annibale_gpu_ready() || !annibale_gpu_unmap(address, size)) {
-		gGPUReported = true;
+	if (!gpuEnsureReady("unmap") || !annibale_gpu_unmap(address, size)) {
+		if (!annibale_gpu_can_recover()) {
+			gGPUReported = true;
+		}
 		return false;
 	}
 	annibale_gpu_address_free(address, size);
@@ -115,7 +117,9 @@ AnnibaleGPUUserClient::freeBuffer(struct gpu_buffer * b, struct gpu_garbage * ga
 		    keep(b->memory, b->address, b->size, b->flags, garbage)) {
 			b->memory = NULL;
 		} else if (busy || !gpuReleaseMapping(b->address, b->size)) {
-			gGPUReported = true;
+			if (!annibale_gpu_can_recover()) {
+				gGPUReported = true;
+			}
 			IOLog("AnnibaleGPU: retaining %llu bytes until reset after unconfirmed completion or unmap\n", b->size);
 			return;
 		}
@@ -506,7 +510,7 @@ AnnibaleGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uin
 	struct gpu_buffer * b = NULL;
 	bool mapped = true;
 
-	if (gGPUReported || !annibale_gpu_ready()) {
+	if (!gpuEnsureReady("new-buffer")) {
 		*error = kIOReturnNotReady;
 		return NULL;
 	}

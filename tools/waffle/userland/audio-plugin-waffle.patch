@@ -1,6 +1,122 @@
 --- a/userland/src/services/audio_plugin.c
 +++ b/userland/src/services/audio_plugin.c
-@@ -624,6 +624,37 @@
+@@ -188,7 +188,9 @@
+ 	kAudioControlPropertyScope = 'cscp', kAudioControlPropertyElement = 'celm',
+ 	kAudioLevelControlPropertyScalarValue = 'lcsv', kAudioLevelControlPropertyDecibelValue = 'lcdv',
+ 	kAudioLevelControlPropertyDecibelRange = 'lcdr', kAudioLevelControlPropertyConvertScalarToDecibels = 'lcsd',
+ 	kAudioLevelControlPropertyConvertDecibelsToScalar = 'lcds',
++	kAudioBooleanControlClassID = 'togl', kAudioMuteControlClassID = 'mute',
++	kAudioBooleanControlPropertyValue = 'bcvl',
+ };
+ 
+ /* ---- the devices ---------------------------------------------------------------------------------- */
+@@ -205,7 +207,9 @@
+ 	OBJECT_CODEC, OBJECT_CODEC_INPUT,
+ 	OBJECT_SPEAKER_VOLUME,          /* the speaker output's volume control */
+ 	OBJECT_CODEC_SOURCE,            /* the codec input's data source control: its microphones */
+-	OBJECT_LAST = OBJECT_CODEC_SOURCE
++	OBJECT_SPEAKER_MUTE,            /* the speaker output's mute control */
++	OBJECT_SPEAKER_SOURCE,          /* the speaker output's data source control ('spkr') */
++	OBJECT_LAST = OBJECT_SPEAKER_SOURCE
+ };
+ 
+ #define VOLUME_RANGE_DB         48.0    /* from the loudest the kernel allows down to the quietest step above 0 */
+@@ -479,6 +483,65 @@
+ 		}
+ 		return v;
+ 	}
++	if (object == OBJECT_SPEAKER_MUTE) {
++		switch (selector) {
++		case kAudioObjectPropertyBaseClass:
++			WORD(kAudioBooleanControlClassID);
++			break;
++		case kAudioObjectPropertyClass:
++			WORD(kAudioMuteControlClassID);
++			break;
++		case kAudioObjectPropertyOwner:
++			WORD(OBJECT_SPEAKER);
++			break;
++		case kAudioObjectPropertyOwnedObjects:
++			v.empty = true;
++			break;
++		case kAudioControlPropertyScope:
++			WORD(kAudioObjectPropertyScopeOutput);
++			break;
++		case kAudioControlPropertyElement:
++			WORD(0);
++			break;
++		case kAudioBooleanControlPropertyValue:
++			WORD(speaker_muted);
++			break;
++		}
++		return v;
++	}
++	if (object == OBJECT_SPEAKER_SOURCE) {
++		switch (selector) {
++		case kAudioObjectPropertyBaseClass:
++			WORD(kAudioSelectorControlClassID);
++			break;
++		case kAudioObjectPropertyClass:
++			WORD(kAudioDataSourceControlClassID);
++			break;
++		case kAudioObjectPropertyOwner:
++			WORD(OBJECT_SPEAKER);
++			break;
++		case kAudioObjectPropertyOwnedObjects:
++			v.empty = true;
++			break;
++		case kAudioControlPropertyScope:
++			WORD(kAudioObjectPropertyScopeOutput);
++			break;
++		case kAudioControlPropertyElement:
++			WORD(0);
++			break;
++		case kAudioSelectorControlPropertyCurrentItem:
++		case kAudioSelectorControlPropertyAvailableItems:
++			WORD('spkr');
++			break;
++		case kAudioSelectorControlPropertyItemName:
++			STRING(CFSTR("Speaker"));
++			break;
++		case kAudioSelectorControlPropertyItemKind:
++			WORD(0);
++			break;
++		}
++		return v;
++	}
+ 	if (object == OBJECT_CODEC_SOURCE) {
+ 		codec_control_property(selector, qualifier_size, qualifier, &v);
+ 		return v;
+@@ -591,22 +654,26 @@
+ 			if (scope != kAudioObjectPropertyScopeOutput && d->input != 0) {
+ 				LIST(d->input);
+ 			}
+-			if (selector == kAudioObjectPropertyOwnedObjects && d->object == OBJECT_SPEAKER) {
++			if (selector == kAudioObjectPropertyOwnedObjects && d->object == OBJECT_SPEAKER && scope != kAudioObjectPropertyScopeInput) {
+ 				LIST(OBJECT_SPEAKER_VOLUME);
++				LIST(OBJECT_SPEAKER_MUTE);
++				LIST(OBJECT_SPEAKER_SOURCE);
+ 			}
+ 			if (selector == kAudioObjectPropertyOwnedObjects && d->object == OBJECT_CODEC && scope != kAudioObjectPropertyScopeOutput) {
+ 				LIST(OBJECT_CODEC_SOURCE);
+ 			}
+ 			v.empty = v.size == 0;
+ 			break;
+ 		case kAudioObjectPropertyControlList:
+-			if (d->object == OBJECT_SPEAKER) {
++			if (d->object == OBJECT_SPEAKER && scope != kAudioObjectPropertyScopeInput) {
+ 				LIST(OBJECT_SPEAKER_VOLUME);
++				LIST(OBJECT_SPEAKER_MUTE);
++				LIST(OBJECT_SPEAKER_SOURCE);
+ 			}
+ 			if (d->object == OBJECT_CODEC) {
+ 				LIST(OBJECT_CODEC_SOURCE);
+ 			}
+ 			v.empty = v.size == 0;
+ 			break;
+ 		case kAudioDevicePropertyNominalSampleRate:
+ 			v.u.number = ANNIBALE_AUDIO_RATE;
+@@ -624,7 +691,38 @@
  		case kAudioDevicePropertyZeroTimeStampPeriod:
  			WORD(TIMESTAMP_PERIOD);
  			break;
@@ -38,7 +154,20 @@
  		}
  		if (v.size == 0 && !v.empty && d->object == OBJECT_ACTUATOR) {
  			(void)actuator_device_property(address, &v);
-@@ -739,7 +775,8 @@
+ 		}
+@@ -728,7 +826,11 @@
+ 	if (object == OBJECT_SPEAKER_VOLUME) {
+ 		*settable = address->mSelector == kAudioLevelControlPropertyScalarValue ||
+ 		    address->mSelector == kAudioLevelControlPropertyDecibelValue;
++	} else if (object == OBJECT_SPEAKER_MUTE) {
++		*settable = address->mSelector == kAudioBooleanControlPropertyValue;
++	} else if (object == OBJECT_SPEAKER_SOURCE) {
++		*settable = address->mSelector == kAudioSelectorControlPropertyCurrentItem;
+ 	} else if (object == OBJECT_CODEC_SOURCE) {
+ 		*settable = address->mSelector == kAudioSelectorControlPropertyCurrentItem;
+ 	} else if (object == OBJECT_PLUGIN) {
+ 		*settable = false;
+@@ -739,7 +841,8 @@
  			    (address->mSelector == kAudioDevicePropertyVolumeScalar ||
  			    address->mSelector == PROP_VIRTUAL_MASTER_VOL ||
  			    address->mSelector == kAudioDevicePropertyVolumeDecibels ||
@@ -48,20 +177,51 @@
  			    (d->object == OBJECT_CODEC && address->mSelector == kAudioDevicePropertyDataSource);
  		}
  	} else {
-@@ -853,6 +890,12 @@
+@@ -786,7 +889,9 @@
+ 	if (v.size > room) {
+ 		/* a list may be asked for in part; anything else must fit */
+ 		if (address->mSelector != kAudioObjectPropertyOwnedObjects && address->mSelector != kAudioDevicePropertyStreams &&
+-		    address->mSelector != kAudioPlugInPropertyDeviceList) {
++		    address->mSelector != kAudioPlugInPropertyDeviceList && address->mSelector != kAudioObjectPropertyControlList &&
++		    address->mSelector != kAudioDevicePropertyDataSources &&
++		    address->mSelector != kAudioSelectorControlPropertyAvailableItems) {
+ 			pthread_mutex_unlock(&lock);
+ 			return kAudioHardwareBadPropertySizeError;
+ 		}
+@@ -853,20 +958,31 @@
  		}
  		return 0;
  	}
-+	if (object == OBJECT_SPEAKER && address->mSelector == kAudioDevicePropertyDataSource) {
+-	if (object == OBJECT_SPEAKER && address->mSelector == kAudioDevicePropertyMute) {
++	if (object == OBJECT_SPEAKER_SOURCE ||
++	    (object == OBJECT_SPEAKER && address->mSelector == kAudioDevicePropertyDataSource)) {
 +		if (size != sizeof(UInt32)) {
 +			return kAudioHardwareBadPropertySizeError;
 +		}
 +		return 0;
 +	}
- 	if (object == OBJECT_SPEAKER && address->mSelector == kAudioDevicePropertyMute) {
++	if (object == OBJECT_SPEAKER_MUTE || (object == OBJECT_SPEAKER && address->mSelector == kAudioDevicePropertyMute)) {
  		AudioObjectPropertyAddress mute_changed = {
  			kAudioDevicePropertyMute, kAudioObjectPropertyScopeOutput, 0
-@@ -906,6 +949,7 @@
+ 		};
++		AudioObjectPropertyAddress ctrl_changed = {
++			kAudioBooleanControlPropertyValue, kAudioObjectPropertyScopeGlobal, 0
++		};
+ 
+ 		if (size != sizeof(UInt32)) {
+ 			return kAudioHardwareBadPropertySizeError;
+ 		}
+ 		pthread_mutex_lock(&lock);
+ 		speaker_muted = *(const UInt32 *)data != 0 ? 1u : 0u;
+ 		volume_to_kernel();
+ 		pthread_mutex_unlock(&lock);
+ 		if (host != NULL) {
++			host->PropertiesChanged(host, OBJECT_SPEAKER_MUTE, 1, &ctrl_changed);
+ 			host->PropertiesChanged(host, OBJECT_SPEAKER, 1, &mute_changed);
+ 		}
+ 		return 0;
+ 	}
+@@ -906,20 +1022,24 @@
  	if (d == NULL || object != d->object) {
  		return kAudioHardwareBadObjectError;
  	}
@@ -69,7 +229,10 @@
  	pthread_mutex_lock(&lock);
  	if (d->running++ == 0) {
  		d->anchor = mach_absolute_time();
-@@ -916,10 +960,13 @@
+ 		d->periods = 0;
+ 		d->seed++;
+ 		if (d->object == OBJECT_SPEAKER) {
+ 			written = refused = 0;
  			say("annibale: audio: playing\n");
  		}
  		if (d->object == OBJECT_CODEC) {
@@ -84,7 +247,7 @@
  	return 0;
  }
  
-@@ -931,16 +978,20 @@
+@@ -931,15 +1051,19 @@
  	if (d == NULL || object != d->object) {
  		return kAudioHardwareBadObjectError;
  	}
@@ -105,8 +268,6 @@
 +	}
  	return 0;
  }
- 
-
 --- a/userland/src/services/audio_plugin_codec.inc
 +++ b/userland/src/services/audio_plugin_codec.inc
 @@ -194,29 +194,59 @@

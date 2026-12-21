@@ -790,8 +790,10 @@ direct_start(uint8_t amp)
 		broken = true;
 		return false;
 	}
+	uint8_t play_val = (uint8_t)(HAP_PLAY | HAP_SRC_DIRECT | (HAP_WAFFLE ? HAP_BRAKE_EN : 0u));
+
 	if (!hap_put(HAP_PATTERN, HAP_PTN_DIRECT_PLAY, amp, true) ||
-	    !hap_put(HAP_DRIVER, HAP_CFG_SPMI_PLAY, HAP_PLAY | HAP_SRC_DIRECT, true)) {
+	    !hap_put(HAP_DRIVER, HAP_CFG_SPMI_PLAY, play_val, true)) {
 		return false;
 	}
 	playing = true;
@@ -912,8 +914,8 @@ serve(void)
 		}
 		lck_spin_unlock(&stream_lock);
 
-		/* a long burst's held part at its carrier: the period changes with the play on, before its amplitude */
-		if (amp != 0 && period_us != driving_us) {
+		/* a long burst's held part at its carrier: on waffle (HAP rev 4), avoid mutating TLRA while HAP_PLAY is asserted */
+		if (amp != 0 && period_us != driving_us && (!HAP_WAFFLE || state != PLAYING)) {
 			if (!set_period(period_us)) {
 				break;
 			}

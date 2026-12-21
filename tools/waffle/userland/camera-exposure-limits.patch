@@ -6,8 +6,8 @@
   * lamp or a window in it does not darken the rest as it would a mean's. The exposure, longest first:
 - * the frame's lines at the shortest frame, then gain to 16x, then frames up to max_frame_lines, then
 - * gain to the most; beyond that, digital gain (up to 4x).
-+ * the frame's lines at the shortest frame, then gain up to 16x and within the sensor's range,
-+ * then longer frames and the remaining analog gain. Beyond that, digital gain is limited to 4x.
++ * the frame's lines at the shortest frame, then gain up to 4x and within the sensor's range,
++ * then longer frames before raising analog gain further. Beyond that, digital gain is capped at 2x.
   */
  bool
  isp_ae(struct isp *isp, const struct annibale_camera_frame *f, const struct isp_stats *s, struct annibale_camera_command *c)
@@ -23,7 +23,7 @@
 +		longest = f->frame_lines_min;
 +	}
 +	double max_gain = (double)f->gain_max / f->gain_unity;
-+	double preferred_gain = fmin(16.0, max_gain);
++	double preferred_gain = fmin(4.0, max_gain);
  	uint32_t lines, gain, frame_lines = 0;
  	double digital = 1, drc;
  
@@ -47,7 +47,7 @@
 -			digital = digital > 4 ? 4 : digital;
 -			g = (double)f->gain_max / f->gain_unity;
 +		if (g > max_gain) {
-+			digital = fmin(4, g / max_gain);
++			digital = fmin(2.0, g / max_gain);
 +			g = max_gain;
  		}
  		gain = (uint32_t)(g * f->gain_unity);
@@ -64,3 +64,43 @@
 +		return 5000;
 +	}
  	on_reference_line(t, 1 / isp->wb[0], 1 / isp->wb[2], &i, &u);
+@@ -825,6 +833,24 @@
+ 	}
+ }
+ 
++/* Lightweight 3-tap horizontal [1 2 1]/4 chroma denoise on one NV12 UV row (preserves Y sharpness). */
++static void
++smooth_uv_row(uint8_t *uv, uint32_t width)
++{
++	if (width < 6) {
++		return;
++	}
++	uint32_t pairs = width / 2;
++	uint32_t prev_u = uv[0], prev_v = uv[1];
++	for (uint32_t i = 1; i + 1 < pairs; i++) {
++		uint32_t cur_u = uv[2 * i], cur_v = uv[2 * i + 1];
++		uv[2 * i] = (uint8_t)((prev_u + 2u * cur_u + uv[2 * (i + 1)] + 2u) >> 2);
++		uv[2 * i + 1] = (uint8_t)((prev_v + 2u * cur_v + uv[2 * (i + 1) + 1] + 2u) >> 2);
++		prev_u = cur_u;
++		prev_v = cur_v;
++	}
++}
++
+ void
+ isp_render_nv12(const struct isp *isp, const struct annibale_camera_frame *f, const uint8_t *raw, uint8_t *y, size_t y_stride,
+     uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row, bool video_range)
+@@ -837,11 +863,13 @@
+ 	struct cell_lines lines = thread_cell_lines(isp, f, width, height);
+ 	for (uint32_t row = first_row & ~1u; row < end_row && row < height; row += 2) {
+ 		bool second = row + 1 < height;
++		uint8_t *uv_row = uv + (size_t)(row / 2) * uv_stride;
+ 
+ 		render_line(isp, f, raw, width, height, row, line[0], &lines);
+ 		render_line(isp, f, raw, width, height, second ? row + 1 : row, line[1], &lines);
+ 		nv12_pair(line[0], line[1], width, y + (size_t)row * y_stride, second ? y + (size_t)(row + 1) * y_stride : NULL,
+-		    uv + (size_t)(row / 2) * uv_stride, video_range);
++		    uv_row, video_range);
++		smooth_uv_row(uv_row, width);
+ 	}
+ }
+

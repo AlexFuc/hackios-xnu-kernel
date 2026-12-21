@@ -73,7 +73,7 @@ gpuWait(uint32_t fence, uint64_t milliseconds)
 	if (stallSlot >= 1 && wasSlotHealthy && !gGPUReported && annibale_gpu_ready() &&
 	    !annibale_gpu_context_healthy((int32_t)stallSlot)) {
 		*st = {};
-	} else if (wasReady && !gGPUReported && !annibale_gpu_ready()) {
+	} else if ((wasReady || annibale_gpu_can_recover()) && !gGPUReported && !annibale_gpu_ready()) {
 		annibale_gpu_report("faulted");
 		gGPUReported = !annibale_gpu_recover();
 		*st = {};

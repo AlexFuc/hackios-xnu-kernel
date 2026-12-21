@@ -138,6 +138,7 @@ jobs:
             src/services/camera_isp.c -o ../../out/libannibale-media.dylib
           codesign --force --sign - ../../out/libannibale-media.dylib
           codesign --verify --strict ../../out/libannibale-media.dylib
+          strings ../../out/libannibale-media.dylib | grep -q "AudioRemixSubscriber"
           shasum -a 256 ../../out/libannibale-media.dylib | tee ../../out/libannibale-media.dylib.sha256
 
       - name: AnnibaleAudio HAL bundle
@@ -175,7 +176,7 @@ jobs:
 
           xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 \
             -dynamiclib -install_name /annibale/lib/libannibale-store26.dylib \
-            -Os -fblocks -Wall -Wextra -Werror -framework CoreFoundation -lobjc \
+            -Os -fblocks -Wall -Wextra -Werror -framework CoreFoundation -framework Security -lobjc \
             "$SRC/waffle_store26.c" -o out/libannibale-store26.dylib
           codesign --force --sign - out/libannibale-store26.dylib
           codesign --verify --strict out/libannibale-store26.dylib

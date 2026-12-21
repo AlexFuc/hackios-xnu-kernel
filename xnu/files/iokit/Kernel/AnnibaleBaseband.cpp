@@ -746,18 +746,24 @@ bb_qrtr_receive(void *context, uint32_t node, uint32_t port, const void *data, s
  * An indication is traced once, under its first client: one line per copy would spend the trace budget some 19 times faster.
  */
 /*
- * Waffle SM8650 Fix-B: Restore IMS Voice bit (0x01) in 9-byte NAS IpPrefInfo TLV
- * (NAS 0x0074 IND TLV 0x01 / NAS 0x0073 RESP TLV 0x10) when sys_mode is LTE (0x08)
- * or NR5G (0x0C) and MPSS reports non-zero IMS support with Voice cleared (e.g. SMS-only).
- * Prevents CommCenter SignalStrengthController from clamping bars to 0 on data-centric 5G SA.
+ * Waffle SM8650 IMS Voice/SMS restoration on NAS 0x0074 IND (TLV 0x01) and NAS 0x0073 RESP (TLV 0x10):
+ *   1. If MPSS reports LTE (0x08) or NR5G (0x0C) with Voice bit (0x01) cleared (including m64 == 0 when
+ *      no modem IMS task is active), set Voice|SMS (0x03).
+ *   2. If NAS 0x0073 (GetImsPref) returns QMI error 0x0003 (INTERNAL) or 0x004a (INFO_UNAVAILABLE) while
+ *      the subscription is registered on LTE/NR5G, rewrite the reply to err=0 with a 9-byte TLV 0x10.
  */
 static void
-bb_nas_patch_ims_voice_pref(uint8_t *sdu, uint32_t len, bool log_once)
+bb_nas_patch_ims_voice_pref(unsigned sub, struct bbq_result *r, uint8_t *frame, uint32_t room, bool log_once)
 {
-	if (!annibale_platform_is_waffle() || len < BBQ_SDU_HDR) {
+	static uint32_t logged_patch, logged_synth;
+
+	if (!annibale_platform_is_waffle() || r->len < BBQ_HDR + BBQ_SDU_HDR) {
 		return;
 	}
+	uint8_t *sdu = frame + BBQ_HDR;
+	uint32_t len = r->len - BBQ_HDR;
 	uint8_t type = sdu[0];
+	uint16_t txn = bbq_rd16(sdu + 1);
 	uint16_t msg = bbq_rd16(sdu + 3);
 	uint16_t tlen = bbq_rd16(sdu + 5);
 	uint8_t target_tlv = 0;
@@ -773,6 +779,29 @@ bb_nas_patch_ims_voice_pref(uint8_t *sdu, uint32_t len, bool log_once)
 		return;
 	}
 	uint8_t *tlvs = sdu + BBQ_SDU_HDR;
+	if (type == BBQ_RESPONSE && msg == 0x0073u) {
+		uint32_t rlen = 0;
+		const uint8_t *res = bbq_tlv(tlvs, tlen, 0x02u, &rlen);
+		if (res != NULL && rlen == 4u && bbq_rd16(res) != 0u) {
+			uint16_t qerr = bbq_rd16(res + 2u);
+			if ((qerr == 0x0003u || qerr == 0x004au) && sub < 2u &&
+			    (bb_serving[sub].rat == 0x08u || bb_serving[sub].rat == 0x0cu)) {
+				uint8_t pref9[9] = { bb_serving[sub].rat, 0x03u, 0, 0, 0, 0, 0, 0, 0 };
+				uint8_t extra[12];
+				uint32_t elen = bb_tlv(extra, 0x10u, pref9, sizeof(pref9));
+				uint32_t n = bbq_service_message(BBQ_RESPONSE, txn, msg, 0x03u, r->cid,
+				    0, extra, elen, frame, room);
+				if (n != 0) {
+					r->len = n;
+					if (log_once && logged_synth++ < 16u) {
+						IOLog("annibale-bb: NAS 0x73 sub=%u err=0x%x synthesized IpPrefInfo (rat=0x%x, mask=0x03)\n",
+						    sub, qerr, bb_serving[sub].rat);
+					}
+				}
+			}
+			return;
+		}
+	}
 	uint32_t pos = 0;
 	while (pos + 3u <= tlen) {
 		uint8_t t = tlvs[pos];
@@ -785,11 +814,11 @@ bb_nas_patch_ims_voice_pref(uint8_t *sdu, uint32_t len, bool log_once)
 			uint8_t sm = v[0];
 			if (sm == 0x08u || sm == 0x0cu) {
 				uint64_t m64 = (uint64_t)bbq_rd32(v + 1u) | ((uint64_t)bbq_rd32(v + 5u) << 32);
-				if (m64 != 0ULL && (m64 & 0x01ULL) == 0ULL) {
-					v[1] |= 0x01u;
-					if (log_once) {
-						IOLog("annibale-bb: NAS 0x%x IpPrefInfo sys_mode=0x%x patched IMS voice bit (0x%02x)\n",
-						    msg, sm, v[1]);
+				if ((m64 & 0x01ULL) == 0ULL) {
+					v[1] |= 0x03u;
+					if (log_once && logged_patch++ < 16u) {
+						IOLog("annibale-bb: NAS 0x%x sub=%u IpPrefInfo sys_mode=0x%x patched IMS voice|sms (m64=0x%llx -> 0x%02x)\n",
+						    msg, sub, sm, (unsigned long long)m64, v[1]);
 					}
 				}
 			}
@@ -809,6 +838,16 @@ bb_qrtr_mux_receive(void *context, uint32_t node, uint32_t port, const void *dat
 		return;
 	}
 	IOLockLock(bb_lock);
+	if (annibale_platform_is_waffle() && m < 2u && length >= BBQ_SDU_HDR &&
+	    sdu[0] == BBQ_RESPONSE && bbq_rd16(sdu + 3) == 0x0045u) {
+		uint32_t rlen = 0;
+		const uint8_t *res = bbq_tlv(sdu + BBQ_SDU_HDR, bbq_rd16(sdu + 5), 0x02u, &rlen);
+		if (res != NULL && rlen == 4u && bbq_rd16(res) == 0u && bbq_rd16(res + 2u) == 0u) {
+			bb_nas_port_bound[m] = 2u;
+		} else if (bb_nas_port_bound[m] == 1u) {
+			bb_nas_port_bound[m] = 0u;
+		}
+	}
 	for (unsigned next = 0, copies = 0;; copies++) {
 		struct bbq_result r = bbq_mux_modem(&bb_qmux, m, node, port, sdu, (uint32_t)length, &next, bb_out, sizeof(bb_out));
 		if (r.action != BBQ_REPLY) {
@@ -824,7 +863,7 @@ bb_qrtr_mux_receive(void *context, uint32_t node, uint32_t port, const void *dat
 			continue;
 		}
 		if (r.service == 0x03u && r.len > BBQ_HDR) {
-			bb_nas_patch_ims_voice_pref(bb_out + BBQ_HDR, r.len - BBQ_HDR, copies == 0);
+			bb_nas_patch_ims_voice_pref(m < 2u ? m : 0u, &r, bb_out, sizeof(bb_out), copies == 0);
 		}
 		if (copies == 0) {
 			bb_trace("modem", r.channel + 1u, r.service, r.cid, bb_out + BBQ_HDR, r.len - BBQ_HDR);
@@ -905,6 +944,7 @@ annibale_bb_poll(void)
 			port = bb_mux_port[m];
 			bb_mux_port[m] = NULL;
 			bbq_mux_closed(&bb_qmux, m);
+			bb_nas_port_state_reset(m);
 		}
 		IOLockUnlock(bb_lock);
 		if (port != NULL) {
@@ -1066,6 +1106,7 @@ annibale_bb_modem_reset(void)
 	for (unsigned sub = 0; sub < 2u; sub++) {
 		bb_usage[sub].want = false;
 		bb_usage[sub].close = true;
+		bb_nas_port_state_reset(sub);
 	}
 	bb_mpss_stops++;
 	bb_recent_dump();

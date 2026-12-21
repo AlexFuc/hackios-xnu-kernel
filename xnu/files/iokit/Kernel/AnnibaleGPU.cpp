@@ -76,6 +76,7 @@ void annibale_gpu_worked(uint64_t * microseconds, uint32_t * submissions, uint32
 void annibale_gpu_speed(uint32_t * mhz, uint32_t * changes);
 void annibale_gpu_speed_idle(void);
 void annibale_gpu_report(const char * why);
+bool annibale_gpu_can_recover(void);
 bool annibale_gpu_recover(void);
 void annibale_gpu_stop(void);
 
@@ -348,6 +349,27 @@ static struct {
 	uint32_t expire_drop;                   /* pool entries gemNew's scan let go for being kept GPU_KEPT_SECONDS */
 } gGPUStat;
 static uint32_t gGPUIrqsSeen;                   /* annibale_gpu_irqs() at the last statistics */
+
+/* With gGPULock held: recover a faulted GPU once recovery is armed instead of leaving all clients wedged. */
+static bool
+gpuEnsureReady(const char * why)
+{
+	if (gGPUReported) {
+		return false;
+	}
+	if (annibale_gpu_ready()) {
+		return true;
+	}
+	if (!annibale_gpu_can_recover()) {
+		return false;
+	}
+	annibale_gpu_report(why);
+	if (annibale_gpu_recover()) {
+		return annibale_gpu_ready();
+	}
+	gGPUReported = true;
+	return false;
+}
 
 #include "AnnibaleGPUWait.inc"
 
@@ -903,7 +925,7 @@ AnnibaleGPUUserClient::start(IOService * provider)
 	}
 	if (gGPULock == NULL) return false;
 	IOLockLock(gGPULock);
-	bool available = !gGPUReported && annibale_gpu_ready();
+	bool available = gpuEnsureReady("client-start");
 	IOLockUnlock(gGPULock);
 	if (!available || !IOUserClient::start(provider)) {
 		return false;
@@ -1082,7 +1104,8 @@ AnnibaleGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArgumen
 	 * GPU.
 	 */
 	if (selector != kAnnibaleShow &&
-	    (gGPULock == NULL || __atomic_load_n(&gGPUReported, __ATOMIC_RELAXED) || !annibale_gpu_accepting())) {
+	    (gGPULock == NULL || __atomic_load_n(&gGPUReported, __ATOMIC_RELAXED) ||
+	    (!annibale_gpu_accepting() && !annibale_gpu_can_recover()))) {
 		return kIOReturnNotReady;
 	}
 	bzero(&r, sizeof(r));
@@ -1091,7 +1114,11 @@ AnnibaleGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArgumen
 	switch (selector) {
 	case kMsmGetParam:
 		gpuLockIoctl(kMsmGetParam);
-		ret = annibale_gpu_parameter(r.param.param, &r.param.value) ? kIOReturnSuccess : kIOReturnBadArgument;
+		if (!gpuEnsureReady("get-param")) {
+			ret = kIOReturnNotReady;
+		} else {
+			ret = annibale_gpu_parameter(r.param.param, &r.param.value) ? kIOReturnSuccess : kIOReturnBadArgument;
+		}
 		IOLockUnlock(gGPULock);
 		break;
 	case kMsmSetParam:
