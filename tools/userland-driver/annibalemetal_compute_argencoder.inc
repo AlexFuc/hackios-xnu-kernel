@@ -255,6 +255,23 @@
 		         _pipeline == nil ? "no pipeline state" : "a binding this driver refused");
 		return;
 	}
+	if (rw_gpu_is_gen7 && [_pipeline respondsToSelector:sel_registerName("annibaleKernelName")]) {
+		NSString *kn = ((id (*)(id, SEL))objc_msgSend)(
+		    _pipeline, sel_registerName("annibaleKernelName"));
+		if ([kn isKindOfClass:[NSString class]] &&
+		    ([kn isEqualToString:@"sortBoundaryIntersections"] ||
+		     [kn isEqualToString:@"computeBoundaryIntersections"])) {
+			/* NTKFaceSnapshotService Weave face computes boundary intersections and feeds
+			 * an indirect draw (which AnnibaleMetal declines); on Adreno 750 gen7 (48 full
+			 * regs) sortBoundaryIntersections hard-hangs the GPU (EOP timeout -> 5s freeze). */
+			static unsigned weave_dropped;
+			if (__atomic_fetch_add(&weave_dropped, 1, __ATOMIC_RELAXED) < 4) {
+				rw_print("compute: gen7 skipping known-hanging Watch face kernel %s\n",
+				         [kn UTF8String]);
+			}
+			return;
+		}
+	}
 	NSUInteger gn[3] = { groups.width, groups.height, groups.depth };
 	NSUInteger gs[3] = { size.width, size.height, size.depth };
 	NSUInteger cap = rw_gpu_is_gen7 ? 256 : 1024;

@@ -1,3 +1,24 @@
+--- a/userland/src/services/camera_formats_ios26.inc
++++ b/userland/src/services/camera_formats_ios26.inc
+@@ -84,14 +84,12 @@
+ output_info(int width, int height, double max_fps)
+ {
+ 	CFMutableDictionaryRef o = (CFMutableDictionaryRef)new_dict();
+-	CFNumberRef pf[6] = {
+-		number_i(PF_420F), number_i(PF_420V),
+-		number_i(PF_X420), number_i(PF_X422),
+-		number_i(PF_XF20), number_i(PF_BGRA)
++	CFNumberRef pf[3] = {
++		number_i(PF_420F), number_i(PF_420V), number_i(PF_BGRA)
+ 	};
+-	CFArrayRef pfs = CFArrayCreate(NULL, (const void **)pf, 6, &kCFTypeArrayCallBacks);
++	CFArrayRef pfs = CFArrayCreate(NULL, (const void **)pf, 3, &kCFTypeArrayCallBacks);
+ 
+-	for (int i = 0; i < 6; i++) {
++	for (int i = 0; i < 3; i++) {
+ 		CFRelease(pf[i]);
+ 	}
+ 	put(o, "SupportedPixelFormats", pfs);
 --- a/userland/src/services/camera_device_stream.inc
 +++ b/userland/src/services/camera_device_stream.inc
 @@ -858,6 +858,28 @@

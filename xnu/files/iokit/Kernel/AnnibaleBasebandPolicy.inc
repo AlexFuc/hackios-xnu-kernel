@@ -289,6 +289,12 @@ bb_nas_sub_local(uint32_t channel, struct bbq_result &r, const uint8_t *sdu)
 					return true;
 				}
 				bb_nas_port_bound[sub] = 1u;
+				if (sub == 1u && bb_usage_arg == 2u && !bb_serving[1].pre_usage_sent) {
+					bb_serving[1].pre_usage_sent = true;
+					bb_usage[1].want = true;
+					bb_usage[1].node = bb_qmux.client[r.slot].node;
+					bb_usage[1].port = bb_qmux.client[r.slot].port;
+				}
 				return false;
 			}
 		}
@@ -720,8 +726,10 @@ bb_nas_serving(unsigned sub, int slot, const uint8_t *sdu, uint32_t n)
 		return;
 	}
 	uint8_t rat = vlen > 5u && v[4] != 0 ? v[5] : 0;
-	if (!bb_serving[sub].known || v[0] != bb_serving[sub].reg || v[1] != bb_serving[sub].cs ||
-	    v[2] != bb_serving[sub].ps || rat != bb_serving[sub].rat) {
+	bool changed = !bb_serving[sub].known || v[0] != bb_serving[sub].reg ||
+	    v[1] != bb_serving[sub].cs || v[2] != bb_serving[sub].ps || rat != bb_serving[sub].rat;
+	bool rat_changed = bb_serving[sub].known && rat != bb_serving[sub].rat;
+	if (changed) {
 		IOLog("annibale-bb: NAS serving system%s: registration %u, CS %u, PS %u, radio %u\n",
 		    sub == 0u ? "" : " (sub 1)", v[0], v[1], v[2], rat);
 		bb_serving_changes++;
@@ -746,11 +754,14 @@ bb_nas_serving(unsigned sub, int slot, const uint8_t *sdu, uint32_t n)
 		}
 		return;
 	}
+	if (rat_changed) {
+		bb_serving[sub].ims_ind_sent = false;
+	}
 	if (annibale_platform_is_waffle() && !bb_serving[sub].ims_ind_sent &&
 	    (rat == 0x08u || rat == 0x0cu)) {
 		/* Synthesize a NAS 0x0074 IMS IpPrefInfo indication (Voice|SMS) once per LTE/NR5G registration
 		 * so CommCenter SignalStrengthController / tm.mgr.ssm never stays in kNotRegistered on CS-detached
-		 * 5G SA subscriptions (e.g. CTCC SIM 2) when MPSS omits 0x0074 or answers 0x0073 with 0x03/0x4a. */
+		 * 5G SA/LTE subscriptions (e.g. CTCC SIM 2) when MPSS omits 0x0074 or answers 0x0073 with 0x03/0x4a. */
 		uint8_t pref9[9] = { rat, 0x03u, 0, 0, 0, 0, 0, 0, 0 };
 		uint8_t tlv[12];
 		uint8_t ind_frame[64];
