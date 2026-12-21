@@ -472,6 +472,9 @@ bring_up(void)
 		}
 		printf(TOUCH_BUS_NAME ": the bus at %u Hz or less\n", spi_hz);
 		problem = geni_spi_init(spi_hz);
+		if (problem == NULL && (rd(GENI_IF_DISABLE_RO) & 1u) != 0u) {
+			problem = "serial engine FIFO interface disabled (GSI-only)";
+		}
 	}
 	if (problem == NULL) {
 		use_engine_pins();

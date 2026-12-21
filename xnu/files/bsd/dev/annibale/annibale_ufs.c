@@ -939,12 +939,31 @@ annibale_ufs_init(void)
 		    ufs_part_bytes(i) >= NVRAM_KLOG_AT + NVRAM_KLOG_MAX) {
 			ufs_darwin_nvram_part = (int)i;
 		}
-		snprintf(name, sizeof(name), "ufs_%s", ufs_page->part[i].name);
+		const char *part_name = (const char *)ufs_page->part[i].name;
+		bool dup_name = false;
+		if (annibale_platform_is_waffle()) {
+			for (uint32_t j = 0; j < i; j++) {
+				if ((ufs_page->part[j].flags & BLOCK_PART_UNIT) == 0u &&
+				    strcmp((const char *)ufs_page->part[j].name, part_name) == 0) {
+					dup_name = true;
+					break;
+				}
+			}
+		}
+		if (dup_name) {
+			snprintf(name, sizeof(name), "ufs_%s_u%u", part_name, (unsigned)ufs_page->part[i].unit);
+		} else {
+			snprintf(name, sizeof(name), "ufs_%s", part_name);
+		}
 		if (devfs_make_node(makedev(ufs_bmajor, i), DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640, "%s", name) == NULL) {
 			printf("ufs: no node for %s (the same name twice?)\n", name);
 			continue;
 		}
-		snprintf(name, sizeof(name), "rufs_%s", ufs_page->part[i].name);
+		if (dup_name) {
+			snprintf(name, sizeof(name), "rufs_%s_u%u", part_name, (unsigned)ufs_page->part[i].unit);
+		} else {
+			snprintf(name, sizeof(name), "rufs_%s", part_name);
+		}
 		(void)devfs_make_node(makedev(ufs_cmajor, i), DEVFS_CHAR, UID_ROOT, GID_OPERATOR, 0640, "%s", name);
 		made++;
 	}
