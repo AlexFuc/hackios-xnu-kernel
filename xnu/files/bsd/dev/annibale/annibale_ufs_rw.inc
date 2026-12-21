@@ -835,7 +835,7 @@ extern void clock_initialize_calendar(void);
 static bool
 ufs_spmi_rtc_seconds(uint32_t *seconds)
 {
-	if (!annibale_platform_is_annibale()) return false;
+	if (!annibale_platform_is_annibale() && !annibale_platform_is_waffle()) return false;
 	vm_offset_t core = ml_io_map(0x0c400000UL, 0x3000UL);
 	vm_offset_t obsrv = ml_io_map(0x0c440000UL, 0x80000UL);
 	if (core == 0 || obsrv == 0) return false;

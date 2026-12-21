@@ -56,6 +56,7 @@
 #define APPS_STD_OP_MKDIR           29u
 #define APPS_STD_OP_EXT             31u
 #define APPS_STD_EXT_STAT           31u
+#define APPS_STD_EXT_FRENAME        33u
 #define APPS_STD_EXT_FOPEN_ENV_FD   36u
 
 #define APPS_STD_SEARCH_PATH        ";/vendor/lib/rfsa/adsp;/odm/lib/rfsa/adsp;/vendor/dsp;"
@@ -884,6 +885,50 @@ adsp_apps_std_fopen_env_fd(uint32_t handle, struct adsp_fastrpc_rev_arg *pra, ui
 	return err;
 }
 
+static int32_t
+adsp_apps_std_frename(struct adsp_fastrpc_rev_arg *pra, uint32_t nin, uint32_t nout)
+{
+	const char *oldname = adsp_sbuf_str(pra, 1u, 1u);
+	const char *newname = adsp_sbuf_str(pra, 2u, 2u);
+	char *old_local = adsp_apps_std_buf.local;
+	char *new_local = adsp_apps_std_buf.cand;
+	bool old_w = false, new_w = false;
+	uint8_t *data = NULL;
+	uint64_t size = 0;
+	int32_t err;
+
+	if (nin != 3u || nout != 0u || oldname == NULL || newname == NULL) {
+		return EINVAL;
+	}
+	err = adsp_apps_std_map(oldname, old_local, APPS_STD_PATH_MAX, &old_w);
+	if (err == 0) {
+		err = adsp_apps_std_map(newname, new_local, APPS_STD_PATH_MAX, &new_w);
+	}
+	if (err == 0 && (!old_w || !new_w)) {
+		err = EROFS;
+	}
+	if (err == 0) {
+		if (strcmp(old_local, new_local) == 0) {
+			err = adsp_apps_std_vfs_stat(old_local, &adsp_apps_std_buf.st);
+		} else {
+			err = adsp_apps_std_vfs_load(old_local, &data, &size);
+			if (err == 0) {
+				err = adsp_apps_std_vfs_write(new_local, data, size, 0, false, true, true);
+				if (data != NULL && size > 0) {
+					kfree_data(data, (size_t)size);
+				}
+				if (err == 0) {
+					err = adsp_apps_std_vfs_unlink(old_local);
+				}
+			}
+		}
+	}
+	if (err != 0) {
+		adsp_fastrpc_log_missing("frename", oldname, err);
+	}
+	return err;
+}
+
 /* Name-based methods: fopen, fopen_with_env, fileExists, fremove, mkdir, stat. */
 static int32_t
 adsp_apps_std_name_op(uint32_t op, struct adsp_fastrpc_rev_arg *pra, uint32_t nin, uint32_t nout)
@@ -974,6 +1019,9 @@ adsp_fastrpc_handle_apps_std(uint32_t handle, uint32_t sc, struct adsp_fastrpc_r
 	case APPS_STD_OP_EXT:
 		if (mid == APPS_STD_EXT_STAT) {
 			return adsp_apps_std_name_op(op, pra, nin, nout);
+		}
+		if (mid == APPS_STD_EXT_FRENAME) {
+			return adsp_apps_std_frename(pra, nin, nout);
 		}
 		if (mid == APPS_STD_EXT_FOPEN_ENV_FD) {
 			return adsp_apps_std_fopen_env_fd(handle, pra, nin, nout);

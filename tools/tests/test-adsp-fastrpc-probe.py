@@ -795,12 +795,46 @@ int main(void) {
             assert(rv_fd(R, APPS_STD_OP_FCLOSE, first, 0u, 0u, NULL) == 0);
         }
 
+        /* apps_std_frename (method 31, ext 33): atomic copy+unlink inside writable persist only. */
+        {
+            const char *src_p = "/mnt/vendor/persist/sensors/registry/registry/tmp.cfg";
+            const char *dst_p = "/mnt/vendor/persist/sensors/registry/registry/final.cfg";
+            struct fs_node *sn = fs_add(VOL "/persist/sensors/registry/registry/tmp.cfg", false, "cal=42\n", 7u);
+            assert(sn != NULL);
+            uint32_t rp[3] = { APPS_STD_EXT_FRENAME, SL(src_p), SL(dst_p) };
+            const void *ri[3] = { rp, src_p, dst_p };
+            uint32_t rl[3] = { 12u, rp[1], rp[2] };
+            assert(rv(R, ADSP_FASTRPC_REV_APPS_STD, APPS_STD_OP_EXT, 3u, ri, rl, 0u, NULL, NULL) == 0);
+            assert(fs_find(VOL "/persist/sensors/registry/registry/tmp.cfg") == NULL);
+            struct fs_node *dn2 = fs_find(VOL "/persist/sensors/registry/registry/final.cfg");
+            assert(dn2 != NULL && dn2->size == 7u && memcmp(dn2->data, "cal=42\n", 7u) == 0);
+
+            /* Same-path rename succeeds if present; missing source returns ENOENT. */
+            uint32_t sp[3] = { APPS_STD_EXT_FRENAME, SL(dst_p), SL(dst_p) };
+            const void *si[3] = { sp, dst_p, dst_p };
+            uint32_t sl2[3] = { 12u, sp[1], sp[2] };
+            assert(rv(R, ADSP_FASTRPC_REV_APPS_STD, APPS_STD_OP_EXT, 3u, si, sl2, 0u, NULL, NULL) == 0);
+            assert(rv(R, ADSP_FASTRPC_REV_APPS_STD, APPS_STD_OP_EXT, 3u, ri, rl, 0u, NULL, NULL) == ENOENT);
+
+            /* Read-only destination or source -> EROFS; path traversal -> EACCES. */
+            uint32_t rop[3] = { APPS_STD_EXT_FRENAME, SL(dst_p), SL(sfile) };
+            const void *roi[3] = { rop, dst_p, sfile };
+            uint32_t rol[3] = { 12u, rop[1], rop[2] };
+            assert(rv(R, ADSP_FASTRPC_REV_APPS_STD, APPS_STD_OP_EXT, 3u, roi, rol, 0u, NULL, NULL) == EROFS);
+            const char *esc = "/mnt/vendor/persist/../etc/passwd";
+            uint32_t ep[3] = { APPS_STD_EXT_FRENAME, SL(dst_p), SL(esc) };
+            const void *ei[3] = { ep, dst_p, esc };
+            uint32_t el[3] = { 12u, ep[1], ep[2] };
+            assert(rv(R, ADSP_FASTRPC_REV_APPS_STD, APPS_STD_OP_EXT, 3u, ei, el, 0u, NULL, NULL) == EACCES);
+            assert(rv_name(R, APPS_STD_OP_EXT, APPS_STD_EXT_FRENAME, SL("x"), 8u, "x", 0u, NULL) == EINVAL);
+        }
+
         /* Methods without a server here say which handle and method went unanswered. */
         mark = g_log_count;
         assert(rv_name(R, 20u, SL("x"), 0u, 4u, "x", 0u, NULL) == ENOSYS);
-        assert(rv_name(R, APPS_STD_OP_EXT, 33u, SL("x"), 8u, "x", 0u, NULL) == ENOSYS);
+        assert(rv_name(R, APPS_STD_OP_EXT, 34u, SL("x"), 8u, "x", 0u, NULL) == ENOSYS);
         assert(rv(R, 0x22u, 3u, 0u, NULL, NULL, 0u, NULL, NULL) == ENOENT);
-        assert(log_since(mark, "apps_std handle 0x10 method 20") && log_since(mark, "method 31 (ext 33)"));
+        assert(log_since(mark, "apps_std handle 0x10 method 20") && log_since(mark, "method 31 (ext 34)"));
         assert(log_since(mark, "reverse handle 0x22 method 3 not served"));
     }
 

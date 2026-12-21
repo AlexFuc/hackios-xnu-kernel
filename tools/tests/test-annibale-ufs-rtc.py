@@ -91,7 +91,10 @@ typedef uintptr_t vm_offset_t;
 static uint32_t arb_core[0x3000 / 4], arb_obsrv[0x40 / 4];
 static unsigned spmi_reads;
 
-static bool annibale_platform_is_annibale(void) { return true; }
+static bool platform_annibale = true;
+static bool platform_waffle = false;
+static bool annibale_platform_is_annibale(void) { return platform_annibale; }
+static bool annibale_platform_is_waffle(void) { return platform_waffle; }
 
 static vm_offset_t ml_io_map(vm_offset_t addr, size_t size)
 {
@@ -171,6 +174,17 @@ int main(void)
     arb_obsrv[(0x20 + 0x08) / 4] = 5; /* command done with error */
     expect(NULL, 1, 0, 2, 1, 0);
     arb_core[0x2000 / 4] = arb_core[0x2004 / 4] = 0; /* channel missing */
+    expect(NULL, 1, 0, 2, 0, 0);
+
+    /* Waffle (SM8650) shares the same PMK8550 SPMI RTC path; unknown platforms stay rejected */
+    arb_core[0x2000 / 4] = 0x06000;
+    arb_core[0x2004 / 4] = 0x06100;
+    arb_obsrv[(0x20 + 0x08) / 4] = 1;
+    arb_obsrv[(0x20 + 0x18) / 4] = 120;
+    platform_annibale = false;
+    platform_waffle = true;
+    expect(NULL, 1800000120UL, 123000, 2, 1, 1);
+    platform_waffle = false;
     expect(NULL, 1, 0, 2, 0, 0);
     return 0;
 }

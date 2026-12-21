@@ -3663,7 +3663,22 @@ annibale_waffle_camera_return_quiesce(void)
 	if (wcam_dev_cap.state == ANNIBALE_CAM_CAPTURE_HELD || wcam_reset_failed || wcam_smmu_sync_failed) {
 		return false;
 	}
+	/* Hold active sensors in reset and gate sensor MCLKs before resetting CSID/WM0 so in-flight
+	 * MIPI packets cannot stall the CSID reset or WM0 FIFO drain on a mid-stream return. */
+	if (tlmm != 0) {
+		wr(GPIO_IO(PIN_RESET), 0u);
+		if (wcam_rear_pins) {
+			wr(GPIO_IO(wcam_rear_sensors[0].reset_pin), 0u);
+		}
+	}
+	if (camcc != 0 && gcc != 0 && (wcam_rd(gcc, GCC_CAMERA_AHB_CBCR) & (1u << 31)) == 0u) {
+		if (wcam_rear_pins) {
+			wcam_wr(camcc, WCAM_CC_MCLK1_CBCR, wcam_rd(camcc, WCAM_CC_MCLK1_CBCR) & ~1u);
+		}
+		wcam_wr(camcc, CAMCC_MCLK4_CBCR, wcam_rd(camcc, CAMCC_MCLK4_CBCR) & ~1u);
+	}
 	if (wcam_submitted || wcam_path_configured) {
+		wcam_spin_us(2000u);
 		if (wcam_csid == 0 || !wcam_csid_clks_on) {
 			return false;
 		}
@@ -3732,17 +3747,7 @@ annibale_waffle_camera_return_quiesce(void)
 			return false;
 		}
 	}
-	if (tlmm != 0) {
-		wr(GPIO_IO(PIN_RESET), 0u);
-		if (wcam_rear_pins) {
-			wr(GPIO_IO(wcam_rear_sensors[0].reset_pin), 0u);
-		}
-	}
 	if (camcc != 0 && gcc != 0 && (wcam_rd(gcc, GCC_CAMERA_AHB_CBCR) & (1u << 31)) == 0u) {
-		if (wcam_rear_pins) {
-			wcam_wr(camcc, WCAM_CC_MCLK1_CBCR, wcam_rd(camcc, WCAM_CC_MCLK1_CBCR) & ~1u);
-		}
-		wcam_wr(camcc, CAMCC_MCLK4_CBCR, wcam_rd(camcc, CAMCC_MCLK4_CBCR) & ~1u);
 		wcam_wr(camcc, CAMCC_TITAN_TOP_GDSCR, wcam_rd(camcc, CAMCC_TITAN_TOP_GDSCR) | 1u);
 	}
 	wcam_dev_open_flag = false;
