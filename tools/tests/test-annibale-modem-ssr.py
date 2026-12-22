@@ -289,7 +289,7 @@ static unsigned crash_reason_logs;
 static void modem_log_crash_reason(void) {{ crash_reason_logs++; }}
 
 static struct {{ bool queried; }} qmi_slots[SLOT_COUNT];
-static bool loc_rev_done, loc_reg_sent, loc_reg_ok, loc_min_retried, loc_probe_started, loc_probe_stopped, loc_demand_started;
+static bool loc_rev_done, loc_reg_sent, loc_reg_ok, loc_min_retried, loc_probe_started, loc_probe_stopped, loc_demand_started, loc_waffle_inited;
 static uint32_t loc_demand_until_tick;
 static uint16_t dms_pending_txn;
 static uint8_t dms_retry_count;

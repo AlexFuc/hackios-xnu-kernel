@@ -182,10 +182,47 @@ minisurfCanMap(minisurf_abi surface, minisurf_abi client)
         (surface == MINISURF_UNCLAIMED || surface == client);
 }
 
+static inline uint32_t
+minisurfValueHeaderSize(minisurf_abi abi)
+{
+    return abi == MINISURF_ABI26 ? 12u : 8u;
+}
+
 static inline uint8_t *
 minisurfAttachments(void * shared, minisurf_abi abi)
 {
     return (uint8_t *) shared + (abi == MINISURF_ABI26 ? 0x34 : 0x30);
+}
+
+static inline const uint8_t *
+minisurfAttachmentsConst(const void * shared, minisurf_abi abi)
+{
+    return (const uint8_t *) shared + (abi == MINISURF_ABI26 ? 0x34 : 0x30);
+}
+
+static inline bool
+minisurfHasBulk(const void * shared, minisurf_abi abi)
+{
+    static const struct { uint8_t from, to; } fields[] = {
+        {0x00, 0x20}, {0x20, 0x30}, {0x30, 0x38}, {0x38, 0x39}, {0x39, 0x3a},
+        {0x3a, 0x3b}, {0x3b, 0x3c}, {0x3c, 0x3d}, {0x3d, 0x3e}, {0x3e, 0x3f},
+        {0x3f, 0x40}, {0x40, 0x58}, {0x58, 0x5c}, {0x5c, 0x64}, {0x64, 0x65},
+        {0x68, 0x70}, {0x70, 0x74}, {0x65, 0x66}, {0x66, 0x67}, {0x74, 0x80},
+        {0x80, 0x82}, {0x82, 0x84},
+    };
+    if (shared == NULL) {
+        return false;
+    }
+    const uint8_t * in = minisurfAttachmentsConst(shared, abi);
+    unsigned count = abi == MINISURF_ABI26 ? 22 : 15;
+    for (unsigned i = 0; i < count; ++i) {
+        for (unsigned j = fields[i].from; j < fields[i].to; ++j) {
+            if (in[j] != 0) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 static inline void

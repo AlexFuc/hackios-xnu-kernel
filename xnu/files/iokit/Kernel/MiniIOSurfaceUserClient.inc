@@ -410,6 +410,7 @@ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		ref = findRef((uint32_t) args->scalarInput[0], false);
 		if (ref != NULL) {
 			minisurfSetYCbCrMatrix(ref->surface->shared(), fABI, (uint32_t) args->scalarInput[1]);
+			ref->surface->updateValuesSizeOnly();
 		}
 		IOLockUnlock(gSurfaceLock);
 		return ref ? kIOReturnSuccess : kIOReturnNotFound;

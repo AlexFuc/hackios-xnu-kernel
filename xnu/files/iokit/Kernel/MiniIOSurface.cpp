@@ -336,18 +336,32 @@ void
 MiniIOSurface::updateValuesState(void)
 {
 	struct minisurf_shared * sh = shared();
+
+	updateValuesSizeOnly();
+	sh->valuesSeed = (sh->valuesSeed + 2) | 1;
+}
+
+/*
+ * Update shared->valuesSize without touching valuesSeed (used when bulk attachments change).
+ * In 23G90 IOSurfaceClientCopyAllValues returns NULL immediately if shared->valuesSize == 0
+ * without reading bulk attachments (+0x34), which crashes QuartzCore's HDR tonemapper.
+ */
+void
+MiniIOSurface::updateValuesSizeOnly(void)
+{
+	struct minisurf_shared * sh = shared();
+	uint32_t hdr = minisurfValueHeaderSize(sharedABI);
 	uint32_t size = 0;
 
-	if (values != NULL && values->getCount() != 0) {
+	if (values != NULL && (values->getCount() != 0 || minisurfHasBulk(sh, sharedABI))) {
 		OSSerialize * s = OSSerialize::binaryWithCapacity(4096);
 		if (s != NULL) {
 			if (values->serialize(s)) {
-				size = s->getLength() + 8;
+				size = s->getLength() + hdr;
 			}
 			s->release();
 		}
 	}
-	sh->valuesSeed = (sh->valuesSeed + 2) | 1;
 	sh->valuesSize = size;
 }
 

@@ -91,6 +91,7 @@ static struct {
 /* Waffle DSDS shared NAS port hygiene: per-port BindSubscription cache and monotonic 0x0003 indication mask. */
 static uint8_t bb_nas_port_bound[2];
 static uint32_t bb_nas_ind_mask[2][4];
+static bool bb_waffle_dms_online_req;
 static void bb_usage_pre_request_sub1(int slot);
 
 static void
@@ -99,6 +100,9 @@ bb_nas_port_state_reset(unsigned m)
 	if (m < 2u) {
 		bb_nas_port_bound[m] = 0u;
 		memset(bb_nas_ind_mask[m], 0, sizeof(bb_nas_ind_mask[m]));
+		if (m == 0u) {
+			bb_waffle_dms_online_req = false;
+		}
 	}
 }
 
@@ -414,6 +418,9 @@ bb_waffle_std_local(uint32_t channel, const struct bbq_result &r, const uint8_t 
 					    v[0], r.cid);
 				}
 			} else {
+				if (v != NULL && vlen >= 1u && v[0] == 0u) {
+					bb_waffle_dms_online_req = true;
+				}
 				return false;
 			}
 		} else if (message == 0x555cu) {
@@ -724,6 +731,30 @@ bb_usage_pre_request_sub1(int slot)
 	bb_usage[1].want = true;
 	bb_usage[1].node = bb_qmux.client[slot].node;
 	bb_usage[1].port = bb_qmux.client[slot].port;
+}
+
+static void
+bb_waffle_dms_online_reply(const struct bbq_result &r, const uint8_t *sdu, uint32_t n)
+{
+	uint32_t vlen = 0;
+	const uint8_t *res;
+
+	if (!annibale_platform_is_waffle() || !bb_waffle_dms_online_req || r.service != 0x02u ||
+	    n < BBQ_SDU_HDR || sdu[0] != BBQ_RESPONSE || bbq_rd16(sdu + 3) != 0x002eu ||
+	    BBQ_SDU_HDR + bbq_rd16(sdu + 5) > n) {
+		return;
+	}
+	res = bbq_tlv(sdu + BBQ_SDU_HDR, bbq_rd16(sdu + 5), 0x02u, &vlen);
+	if (res == NULL || vlen != 4u || bbq_rd16(res) != 0u || bbq_rd16(res + 2) != 0u) {
+		return;
+	}
+	bb_waffle_dms_online_req = false;
+	bb_serving[1].pre_usage_sent = false;
+	if (bb_usage_arg == 2u && bb_usage[1].port != 0u) {
+		bb_serving[1].pre_usage_sent = true;
+		bb_usage[1].want = true;
+		IOLog("annibale-bb: waffle DMS ONLINE succeeded — re-arming sub 1 data-centric usage preference\n");
+	}
 }
 
 static void

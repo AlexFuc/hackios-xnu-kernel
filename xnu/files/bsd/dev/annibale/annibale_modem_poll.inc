@@ -456,6 +456,43 @@ modem_wds_poll(void)
 	}
 }
 
+/*
+ * OnePlus 12 (waffle / SM8650) GNSS engine initialization once QMI_LOC REG_EVENTS succeeds:
+ *   - QMI_LOC_SET_ENGINE_LOCK (0x003a): TLV 0x01 = 1 (eQMI_LOC_LOCK_NONE_V02)
+ *   - QMI_LOC_SET_OPERATION_MODE (0x004a): TLV 0x01 = 4 (eQMI_LOC_OPER_MODE_STANDALONE_V02)
+ *   - QMI_LOC_INJECT_UTC_TIME (0x0038): TLV 0x01 = UTC ms (uint64), TLV 0x02 = timeUnc 2000 ms (uint32)
+ * Strictly integer arithmetic (FP_ARITH=0); never logs coordinates.
+ */
+#if defined(KERNEL) || defined(ANNIBALE_MODEM_WAFFLE_TEST)
+static void
+modem_waffle_loc_init(void)
+{
+	if (!modem_is_waffle() || loc_waffle_inited || !qmi_slots[SLOT_LOC].online || !loc_reg_ok) {
+		return;
+	}
+	static const uint8_t lock_none_tlv[] = { 0x01, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00 };
+	static const uint8_t mode_standalone_tlv[] = { 0x01, 0x04, 0x00, 0x04, 0x00, 0x00, 0x00 };
+	int e_lock = modem_qmi_send(SLOT_LOC, QMI_LOC_SET_ENGINE_LOCK, lock_none_tlv, sizeof(lock_none_tlv));
+	int e_mode = modem_qmi_send(SLOT_LOC, QMI_LOC_SET_OPERATION_MODE, mode_standalone_tlv, sizeof(mode_standalone_tlv));
+	int e_utc = -1;
+	clock_sec_t sec = 0;
+	clock_usec_t usec = 0;
+	clock_get_calendar_microtime(&sec, &usec);
+	if ((uint64_t)sec >= 1700000000ULL) {
+		uint64_t utc_ms = (uint64_t)sec * 1000ULL + (uint64_t)(usec / 1000u);
+		uint32_t unc_ms = 2000u;
+		uint8_t utc_tlvs[18];
+		utc_tlvs[0] = 0x01u; utc_tlvs[1] = 0x08u; utc_tlvs[2] = 0x00u;
+		memcpy(utc_tlvs + 3, &utc_ms, 8u);
+		utc_tlvs[11] = 0x02u; utc_tlvs[12] = 0x04u; utc_tlvs[13] = 0x00u;
+		memcpy(utc_tlvs + 14, &unc_ms, 4u);
+		e_utc = modem_qmi_send(SLOT_LOC, QMI_LOC_INJECT_UTC_TIME, utc_tlvs, sizeof(utc_tlvs));
+	}
+	loc_waffle_inited = true;
+	printf("annibale-modem: QMI LOC waffle init sent (lock_none=%d standalone=%d utc=%d)\n", e_lock, e_mode, e_utc);
+}
+#endif
+
 static void
 modem_qmi_poll_services(void)
 {
@@ -492,6 +529,9 @@ loc:
 			printf("annibale-modem: QMI LOC querying msgs/fields(0x21) + INFORM_CLIENT_REV=2\n");
 		}
 	}
+#if defined(KERNEL) || defined(ANNIBALE_MODEM_WAFFLE_TEST)
+	modem_waffle_loc_init();
+#endif
 	if (modem_loc_probe_arg == 1 && qmi_slots[SLOT_LOC].online && loc_reg_ok && !loc_probe_started) {
 		const uint8_t *start_tlvs = modem_is_waffle() ? loc_start_tlvs_high : loc_start_tlvs;
 		uint16_t start_len = (uint16_t)(modem_is_waffle() ? sizeof(loc_start_tlvs_high) : sizeof(loc_start_tlvs));
@@ -502,13 +542,14 @@ loc:
 		}
 	}
 	if (modem_is_waffle() && qmi_slots[SLOT_LOC].online && loc_reg_ok) {
+		bool probe_active = (loc_probe_started && !loc_probe_stopped);
 		bool wanted = (loc_demand_until_tick != 0u && modem_tick < loc_demand_until_tick);
-		if (wanted && !loc_demand_started && !loc_probe_started) {
+		if (wanted && !loc_demand_started && !probe_active) {
 			if (modem_qmi_send(SLOT_LOC, QMI_LOC_START, loc_start_tlvs_high, sizeof(loc_start_tlvs_high)) == 0) {
 				loc_demand_started = true;
 				printf("annibale-modem: QMI LOC on-demand START (waffle high-accuracy)\n");
 			}
-		} else if (!wanted && loc_demand_started && modem_loc_probe_arg == 0) {
+		} else if (!wanted && loc_demand_started && !probe_active) {
 			if (modem_qmi_send(SLOT_LOC, QMI_LOC_STOP, loc_stop_tlvs, sizeof(loc_stop_tlvs)) == 0) {
 				loc_demand_started = false;
 				printf("annibale-modem: QMI LOC on-demand auto-STOP (waffle)\n");

@@ -646,13 +646,19 @@ ufs_fat16_lookup(const char *part, uint32_t fat_off, uint32_t root_off, uint32_t
  */
 typedef bool (*annibale_fat16_sink_t)(void *ctx, uint64_t offset, const uint8_t *data, uint32_t len);
 
+static bool ufs_modem_slot_b;
+
 static bool
 ufs_fat16_path_read_impl(const char *path, uint64_t *size_out, volatile void *dst_buf, uint64_t dst_cap,
     annibale_fat16_sink_t sink, void *sink_ctx)
 {
-	static const char *const parts[4] = {
+	static const char *const parts_a[4] = {
 		"modem_a", "modemfirmware_a", "modem_b", "modemfirmware_b"
 	};
+	static const char *const parts_b[4] = {
+		"modem_b", "modemfirmware_b", "modem_a", "modemfirmware_a"
+	};
+	const char *const *parts = ufs_modem_slot_b ? parts_b : parts_a;
 
 	uint8_t *sec = kalloc_data(8192, Z_WAITOK);
 	if (sec == NULL) return false;

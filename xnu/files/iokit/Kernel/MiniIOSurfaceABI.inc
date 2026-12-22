@@ -50,6 +50,7 @@ IOSurfaceRootUserClient::methodSetBulkAttachments(const uint8_t * in, size_t inS
 	ref = findRef(sid, false);
 	if (ref != NULL) {
 		minisurfApplyBulk(ref->surface->shared(), fABI, in, size, mask);
+		ref->surface->updateValuesSizeOnly();
 		ret = kIOReturnSuccess;
 	}
 	IOLockUnlock(gSurfaceLock);

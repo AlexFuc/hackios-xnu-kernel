@@ -86,10 +86,12 @@ struct minisurf_shared {
     uint8_t before[0x20]; uint32_t valuesSeed; uint32_t pad; uint32_t valuesSize; uint8_t after[0xc0-0x2c];
 };
 struct MiniIOSurface {
+    minisurf_abi sharedABI=MINISURF_ABI26;
     minisurf_shared page={}; OSDictionary dictionary; OSDictionary *values=&dictionary;
     MiniIOSurface() { page.valuesSeed=1; }
     minisurf_shared *shared() { return &page; }
     void updateValuesState();
+    void updateValuesSizeOnly();
 };
 struct minisurf_client_ref { MiniIOSurface *surface; };
 struct IOUserClient { void free() {} };
@@ -155,10 +157,13 @@ int main() {
     seed=0xdeadbeef; assert(remove(a,&seed,0)==kIOReturnBadArgument && seed==0xdeadbeef);
     assert(remove(a,nullptr)==EFAULT); assert(remove(a,(uint32_t *)1)==EFAULT);
     auto bytes=minisurfAttachments(&page,MINISURF_ABI26); bytes[0x3b]=9; bytes[0x3c]=7;
-    assert(bulk(a,1ULL<<6)==0 && bytes[0x3b]==0 && bytes[0x3c]==7 && page.valuesSeed==5);
+    assert(bulk(a,1ULL<<6)==0 && bytes[0x3b]==0 && bytes[0x3c]==7 && page.valuesSeed==5 && page.valuesSize!=0);
     assert(bulk(a,(1ULL<<63)|(1ULL<<7))==kIOReturnBadArgument && bytes[0x3c]==7);
     assert(bulk(a,0)==0 && bytes[0x3c]==7);
-    assert(bulk(a,MINISURF_BULK_MASK26)==0 && bytes[0x3c]==0 && page.valuesSeed==5);
+    values.clear();
+    surface.updateValuesSizeOnly();
+    assert(page.valuesSize==12 && page.valuesSeed==5);
+    assert(bulk(a,MINISURF_BULK_MASK26)==0 && bytes[0x3c]==0 && page.valuesSeed==5 && page.valuesSize==0);
     b.fABI=MINISURF_ABI16;
     assert(set(b,full)==kIOReturnUnsupported && remove(b,&seed)==kIOReturnUnsupported);
     assert(bulk(b,1)==kIOReturnUnsupported);

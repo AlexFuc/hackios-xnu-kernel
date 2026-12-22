@@ -169,8 +169,19 @@ static void test_bulk(void)
         minisurfSetYCbCrMatrix(shared, abi, 7);
         if (abi == MINISURF_ABI26) {
             assert(shared[0x6e] == 7 && read(shared, 0x24, 4) == 0xa5a5a5a5);
+            assert(minisurfValueHeaderSize(abi) == 12u);
         } else {
             assert(read(shared, 0x24, 4) == 7 && shared[0x6e] == 0xa5);
+            assert(minisurfValueHeaderSize(abi) == 8u);
+        }
+        memset(shared, 0, sizeof(shared));
+        assert(!minisurfHasBulk(shared, abi));
+        shared[base + 0x3b] = 1;
+        assert(minisurfHasBulk(shared, abi));
+        shared[base + 0x3b] = 0;
+        if (abi == MINISURF_ABI26) {
+            shared[base + 0x67] = 0x99; /* unused gap byte must not trigger */
+            assert(!minisurfHasBulk(shared, abi));
         }
     }
 }

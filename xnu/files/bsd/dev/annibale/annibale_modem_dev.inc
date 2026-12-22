@@ -72,6 +72,9 @@ modem_dev_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 	} else if (strncmp(cmd, "answer", 6) == 0) {
 		err = modem_voice_text_action(QMI_VOICE_ANSWER_CALL);
 	} else if (strncmp(cmd, "gps_start", 9) == 0) {
+#if defined(KERNEL) || defined(ANNIBALE_MODEM_WAFFLE_TEST)
+		modem_waffle_loc_init();
+#endif
 		const uint8_t *start_tlvs = modem_is_waffle() ? loc_start_tlvs_high : loc_start_tlvs;
 		uint16_t start_len = (uint16_t)(modem_is_waffle() ? sizeof(loc_start_tlvs_high) : sizeof(loc_start_tlvs));
 		modem_qmi_send(SLOT_LOC, QMI_LOC_START, start_tlvs, start_len);
@@ -151,6 +154,7 @@ modem_dev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, int fflag, __unuse
 		out->loc_online = qmi_slots[SLOT_LOC].online ? 1u : 0u;
 		out->loc_reg_ok = loc_reg_ok ? 1u : 0u;
 		out->session_active = (loc_demand_started || (loc_probe_started && !loc_probe_stopped)) ? 1u : 0u;
+		out->tech_mask = modem_loc_fix.tech_mask;
 		out->lat_bits = modem_loc_fix.lat_bits;
 		out->lon_bits = modem_loc_fix.lon_bits;
 		out->alt_bits = modem_loc_fix.alt_bits;
@@ -160,8 +164,12 @@ modem_dev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, int fflag, __unuse
 		out->heading_bits = modem_loc_fix.heading_bits;
 		out->timestamp_utc_ms = modem_loc_fix.timestamp_utc_ms;
 		if (modem_is_waffle()) {
+			bool probe_active = (loc_probe_started && !loc_probe_stopped);
 			loc_demand_until_tick = modem_tick + 1200u;
-			if (qmi_slots[SLOT_LOC].online && loc_reg_ok && !loc_demand_started && !loc_probe_started) {
+#if defined(KERNEL) || defined(ANNIBALE_MODEM_WAFFLE_TEST)
+			modem_waffle_loc_init();
+#endif
+			if (qmi_slots[SLOT_LOC].online && loc_reg_ok && !loc_demand_started && !probe_active) {
 				if (modem_qmi_send(SLOT_LOC, QMI_LOC_START, loc_start_tlvs_high, sizeof(loc_start_tlvs_high)) == 0) {
 					loc_demand_started = true;
 					out->session_active = 1u;

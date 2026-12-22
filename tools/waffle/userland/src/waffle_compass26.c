@@ -66,7 +66,7 @@ struct waffle_modem_location {
 	uint32_t loc_online;
 	uint32_t loc_reg_ok;
 	uint32_t session_active;
-	uint32_t _pad0;
+	uint32_t tech_mask;
 	uint64_t lat_bits;
 	uint64_t lon_bits;
 	uint32_t alt_bits;
@@ -255,8 +255,7 @@ static int g_acc_abi_kind, g_gyr_abi_kind;
 static IMP g_orig_cl_cls_avail, g_orig_cl_inst_avail, g_orig_cl_start, g_orig_cl_stop;
 static IMP g_orig_cl_get, g_orig_cl_on_evt, g_orig_cl_dealloc;
 static IMP g_orig_cl_start_loc, g_orig_cl_start_loc_prompt, g_orig_cl_stop_loc, g_orig_cl_req_loc, g_orig_cl_loc;
-static IMP g_orig_cl_loc_enabled, g_orig_cl_auth_inst, g_orig_cl_auth_cls, g_orig_cl_acc_auth, g_orig_cl_loc_err;
-static IMP g_orig_cl_req_wiu, g_orig_cl_req_always;
+static IMP g_orig_cl_loc_enabled, g_orig_cl_loc_err, g_orig_cl_on_loc_evt;
 static IMP g_orig_cl_init_bid_q, g_orig_cl_init_bpath_q, g_orig_cl_init_bundle_q, g_orig_cl_init_silo;
 
 static IMP g_orig_cm_avail, g_orig_cm_frames, g_orig_cm_start, g_orig_cm_start_ref;
@@ -561,43 +560,46 @@ wc_alloc_gyro_obj(double gx_rads, double gy_rads, double gz_rads, uint64_t ts_ti
 	return ((id (*)(id, SEL, struct waffle_cm_vec3d, double))objc_msgSend)(obj, s, g, ts_s);
 }
 
+/*
+ * Strict GNSS acceptance gate: only accept genuine satellite fixes (sv_used >= 3 or SATELLITE tech bit 0x1)
+ * with valid horizontal accuracy <= 2000 m. Never inject country-centroid or coarse CellID guesses
+ * (e.g. tech=0x2, sv_used=0, h_acc=1,634 km); let native iOS locationd handle Wi-Fi WPS / Cell indoors.
+ */
+static bool
+wc_loc_is_acceptable(const struct waffle_modem_location *loc, float *hacc_out)
+{
+	if (!loc || loc->magic != ANNIBALE_MODEM_MAGIC || (loc->valid & 1u) == 0u || loc->seq == 0u) {
+		return false;
+	}
+	double lat = 0.0, lon = 0.0;
+	memcpy(&lat, &loc->lat_bits, sizeof(lat));
+	memcpy(&lon, &loc->lon_bits, sizeof(lon));
+	if (!isfinite(lat) || !isfinite(lon) || lat < -90.0 || lat > 90.0 || lon < -180.0 || lon > 180.0 ||
+	    (lat == 0.0 && lon == 0.0)) {
+		return false;
+	}
+	float hacc_f = -1.0f;
+	if ((loc->valid & (1u << 2)) != 0u) {
+		memcpy(&hacc_f, &loc->h_acc_bits, sizeof(hacc_f));
+	}
+	if (hacc_out) *hacc_out = hacc_f;
+	bool has_sat = (loc->sv_used >= 3u) || ((loc->tech_mask & 1u) != 0u);
+	bool acc_ok = isfinite(hacc_f) && hacc_f > 0.0f && hacc_f <= 2000.0f;
+	return has_sat && acc_ok;
+}
+
 static id
 wc_alloc_location_obj(const struct waffle_modem_location *loc)
 {
-	if (!loc || loc->magic != ANNIBALE_MODEM_MAGIC || (loc->valid & 1u) == 0u) return nil;
+	float hacc_f = -1.0f;
+	if (!wc_loc_is_acceptable(loc, &hacc_f)) return nil;
 	double lat = 0.0, lon = 0.0;
-	float alt_f = 0.0f, hacc_f = 15.0f, vacc_f = -1.0f, spd_f = -1.0f, hdg_f = -1.0f;
+	float alt_f = 0.0f, vacc_f = -1.0f, spd_f = -1.0f, hdg_f = -1.0f;
 	memcpy(&lat, &loc->lat_bits, sizeof(lat));
 	memcpy(&lon, &loc->lon_bits, sizeof(lon));
-	if (!isfinite(lat) || !isfinite(lon) || lat < -90.0 || lat > 90.0 || lon < -180.0 || lon > 180.0) {
-		return nil;
-	}
 	if ((loc->valid & (1u << 1)) != 0u) {
 		memcpy(&alt_f, &loc->alt_bits, sizeof(alt_f));
 		if (!isfinite(alt_f)) alt_f = 0.0f;
-	}
-	if ((loc->valid & (1u << 2)) != 0u) {
-		memcpy(&hacc_f, &loc->h_acc_bits, sizeof(hacc_f));
-		if (!isfinite(hacc_f) || hacc_f <= 0.0f) hacc_f = 15.0f;
-	}
-	/*
-	 * Reject coarse country-centroid CellID guesses (status=IN_PROGRESS, sv_used=0, h_acc > 50 km)
-	 * so Weather/Maps are never poisoned by MCC-level fallback coordinates before GNSS locks.
-	 */
-	bool reject_coarse = (loc->status != 0u && loc->sv_used == 0u &&
-	    (loc->valid & (1u << 2)) != 0u && hacc_f > 50000.0f);
-	static uint32_t s_logged_seq;
-	if (loc->seq != s_logged_seq) {
-		s_logged_seq = loc->seq;
-		char buf[160];
-		snprintf(buf, sizeof(buf),
-		    "waffle-compass26(%s): loc seq=%u status=%u sv_used=%u h_acc_m=%d %s",
-		    g_prog, loc->seq, loc->status, loc->sv_used, (int)hacc_f,
-		    reject_coarse ? "REJECT(coarse)" : "ACCEPT");
-		wc_log(buf);
-	}
-	if (reject_coarse) {
-		return nil;
 	}
 	if ((loc->valid & (1u << 3)) != 0u) {
 		memcpy(&vacc_f, &loc->v_acc_bits, sizeof(vacc_f));
@@ -673,28 +675,6 @@ wc_dispatch_loc_to_mgr(id mgr, const struct waffle_modem_location *loc)
 						((void (*)(id, SEL))objc_msgSend)(lobj, sel_registerName("release"));
 					}
 				}
-			}
-		}
-		((void (*)(id, SEL))objc_msgSend)(mgr, sel_registerName("release"));
-	});
-	dispatch_release(q);
-}
-
-static void
-wc_dispatch_auth_to_mgr(id mgr)
-{
-	if (!mgr) return;
-	dispatch_queue_t q = wc_cl_queue_copy(mgr);
-	((id (*)(id, SEL))objc_msgSend)(mgr, sel_registerName("retain"));
-	dispatch_async(q, ^{
-		id del = ((id (*)(id, SEL))objc_msgSend)(mgr, sel_registerName("delegate"));
-		if (del) {
-			SEL cb_new = sel_registerName("locationManagerDidChangeAuthorization:");
-			SEL cb_old = sel_registerName("locationManager:didChangeAuthorizationStatus:");
-			if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(del, sel_registerName("respondsToSelector:"), cb_new)) {
-				((void (*)(id, SEL, id))objc_msgSend)(del, cb_new, mgr);
-			} else if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(del, sel_registerName("respondsToSelector:"), cb_old)) {
-				((void (*)(id, SEL, id, int))objc_msgSend)(del, cb_old, mgr, 4);
 			}
 		}
 		((void (*)(id, SEL))objc_msgSend)(mgr, sel_registerName("release"));
@@ -795,24 +775,39 @@ wc_reader_thread(void *arg __unused)
 				    mloc.magic == ANNIBALE_MODEM_MAGIC &&
 				    (mloc.valid & 1u) != 0u &&
 				    mloc.seq != 0u) {
-					id ltargets[WC_MAX_MGRS];
-					unsigned nlt = 0;
-					os_unfair_lock_lock(&g_lock);
-					g_last_loc = mloc;
-					g_has_loc = true;
-					for (unsigned i = 0; i < WC_MAX_MGRS; i++) {
-						if (g_cl_loc_mgrs[i].key != 0 && g_cl_loc_mgrs[i].mgr != nil &&
-						    !g_cl_loc_mgrs[i].native_seen &&
-						    g_cl_loc_mgrs[i].delivered_seq != mloc.seq) {
-							g_cl_loc_mgrs[i].delivered_seq = mloc.seq;
-							ltargets[nlt++] = ((id (*)(id, SEL))objc_msgSend)(
-							    g_cl_loc_mgrs[i].mgr, sel_registerName("retain"));
-						}
+					static uint32_t s_seen_seq;
+					float hacc_f = -1.0f;
+					bool accept = wc_loc_is_acceptable(&mloc, &hacc_f);
+					if (mloc.seq != s_seen_seq) {
+						s_seen_seq = mloc.seq;
+						char buf[160];
+						snprintf(buf, sizeof(buf),
+						    "waffle-compass26(%s): loc seq=%u status=%u tech=%#x sv_used=%u h_acc_m=%d %s\n",
+						    g_prog, mloc.seq, mloc.status, mloc.tech_mask, mloc.sv_used,
+						    isfinite(hacc_f) ? (int)hacc_f : -1,
+						    accept ? "ACCEPT(gnss)" : "REJECT(non-gnss/coarse)");
+						wc_log(buf);
 					}
-					os_unfair_lock_unlock(&g_lock);
-					for (unsigned i = 0; i < nlt; i++) {
-						wc_dispatch_loc_to_mgr(ltargets[i], &mloc);
-						((void (*)(id, SEL))objc_msgSend)(ltargets[i], sel_registerName("release"));
+					if (accept) {
+						id ltargets[WC_MAX_MGRS];
+						unsigned nlt = 0;
+						os_unfair_lock_lock(&g_lock);
+						g_last_loc = mloc;
+						g_has_loc = true;
+						for (unsigned i = 0; i < WC_MAX_MGRS; i++) {
+							if (g_cl_loc_mgrs[i].key != 0 && g_cl_loc_mgrs[i].mgr != nil &&
+							    !g_cl_loc_mgrs[i].native_seen &&
+							    g_cl_loc_mgrs[i].delivered_seq != mloc.seq) {
+								g_cl_loc_mgrs[i].delivered_seq = mloc.seq;
+								ltargets[nlt++] = ((id (*)(id, SEL))objc_msgSend)(
+								    g_cl_loc_mgrs[i].mgr, sel_registerName("retain"));
+							}
+						}
+						os_unfair_lock_unlock(&g_lock);
+						for (unsigned i = 0; i < nlt; i++) {
+							wc_dispatch_loc_to_mgr(ltargets[i], &mloc);
+							((void (*)(id, SEL))objc_msgSend)(ltargets[i], sel_registerName("release"));
+						}
 					}
 				}
 			}
@@ -1147,49 +1142,28 @@ wc_cl_loc_enabled(id self, SEL cmd)
 	return access(ANNIBALE_MODEM_DEVICE, R_OK) == 0 ? YES : NO;
 }
 
-static int
-wc_cl_auth_inst(id self, SEL cmd)
-{
-	int st = g_orig_cl_auth_inst ? ((int (*)(id, SEL))g_orig_cl_auth_inst)(self, cmd) : 0;
-	if ((st == 0 || st == 2) && access(ANNIBALE_MODEM_DEVICE, R_OK) == 0) {
-		return 4; /* kCLAuthorizationStatusAuthorizedWhenInUse */
-	}
-	return st;
-}
-
-static int
-wc_cl_auth_cls(id self, SEL cmd)
-{
-	int st = g_orig_cl_auth_cls ? ((int (*)(id, SEL))g_orig_cl_auth_cls)(self, cmd) : 0;
-	if ((st == 0 || st == 2) && access(ANNIBALE_MODEM_DEVICE, R_OK) == 0) {
-		return 4; /* kCLAuthorizationStatusAuthorizedWhenInUse */
-	}
-	return st;
-}
-
-static long
-wc_cl_acc_auth(id self, SEL cmd)
-{
-	(void)self;
-	(void)cmd;
-	return 0; /* CLAccuracyAuthorizationFullAccuracy */
-}
-
 static void
-wc_cl_req_wiu(id self, SEL cmd)
+wc_cl_on_loc_evt(id self, SEL cmd, id evt, BOOL force_mm, unsigned long type)
 {
-	if (g_orig_cl_req_wiu) ((void (*)(id, SEL))g_orig_cl_req_wiu)(self, cmd);
-	if (access(ANNIBALE_MODEM_DEVICE, R_OK) == 0) {
-		wc_dispatch_auth_to_mgr(self);
+	static bool s_logged_native;
+	if (self) {
+		os_unfair_lock_lock(&g_lock);
+		for (unsigned i = 0; i < WC_MAX_MGRS; i++) {
+			if (g_cl_loc_mgrs[i].key == (uintptr_t)self) {
+				g_cl_loc_mgrs[i].native_seen = true;
+			}
+		}
+		os_unfair_lock_unlock(&g_lock);
+		if (!s_logged_native) {
+			s_logged_native = true;
+			char buf[128];
+			snprintf(buf, sizeof(buf),
+			    "waffle-compass26(%s): native locationd fix received — yielding GNSS bridge\n", g_prog);
+			wc_log(buf);
+		}
 	}
-}
-
-static void
-wc_cl_req_always(id self, SEL cmd)
-{
-	if (g_orig_cl_req_always) ((void (*)(id, SEL))g_orig_cl_req_always)(self, cmd);
-	if (access(ANNIBALE_MODEM_DEVICE, R_OK) == 0) {
-		wc_dispatch_auth_to_mgr(self);
+	if (g_orig_cl_on_loc_evt) {
+		((void (*)(id, SEL, id, BOOL, unsigned long))g_orig_cl_on_loc_evt)(self, cmd, evt, force_mm, type);
 	}
 }
 
@@ -1508,22 +1482,18 @@ wc_try_hook_all(void)
 		    class_getInstanceMethod(loc, sel_registerName("initWithCoordinate:altitude:horizontalAccuracy:verticalAccuracy:course:speed:timestamp:"))) {
 			g_loc_hooked = true;
 			wc_swizzle(cl_mgr, "locationServicesEnabled", (IMP)wc_cl_loc_enabled, &g_orig_cl_loc_enabled, true);
-			wc_swizzle(cl_mgr, "authorizationStatus", (IMP)wc_cl_auth_inst, &g_orig_cl_auth_inst, false);
-			wc_swizzle(cl_mgr, "authorizationStatus", (IMP)wc_cl_auth_cls, &g_orig_cl_auth_cls, true);
-			wc_swizzle(cl_mgr, "accuracyAuthorization", (IMP)wc_cl_acc_auth, &g_orig_cl_acc_auth, false);
-			wc_swizzle(cl_mgr, "requestWhenInUseAuthorization", (IMP)wc_cl_req_wiu, &g_orig_cl_req_wiu, false);
-			wc_swizzle(cl_mgr, "requestAlwaysAuthorization", (IMP)wc_cl_req_always, &g_orig_cl_req_always, false);
 			wc_swizzle(cl_mgr, "startUpdatingLocation", (IMP)wc_cl_start_loc, &g_orig_cl_start_loc, false);
 			wc_swizzle(cl_mgr, "startUpdatingLocationWithPrompt", (IMP)wc_cl_start_loc_prompt, &g_orig_cl_start_loc_prompt, false);
 			wc_swizzle(cl_mgr, "stopUpdatingLocation", (IMP)wc_cl_stop_loc, &g_orig_cl_stop_loc, false);
 			wc_swizzle(cl_mgr, "requestLocation", (IMP)wc_cl_req_loc, &g_orig_cl_req_loc, false);
 			wc_swizzle(cl_mgr, "location", (IMP)wc_cl_loc_get, &g_orig_cl_loc, false);
+			wc_swizzle(cl_mgr, "onClientEventLocation:forceMapMatching:type:", (IMP)wc_cl_on_loc_evt, &g_orig_cl_on_loc_evt, false);
 			wc_swizzle(cl_mgr, "onClientEventLocationError:", (IMP)wc_cl_on_loc_err, &g_orig_cl_loc_err, false);
 			if (!g_cl_hooked) {
 				wc_swizzle(cl_mgr, "dealloc", (IMP)wc_cl_dealloc, &g_orig_cl_dealloc, false);
 			}
 			char msg[128];
-			snprintf(msg, sizeof(msg), "waffle_compass26(%s): CoreLocation GNSS bridge armed (onQueue+auth)\n", g_prog);
+			snprintf(msg, sizeof(msg), "waffle_compass26(%s): CoreLocation GNSS bridge armed (native-yielding, real-auth)\n", g_prog);
 			wc_log(msg);
 		}
 	}
@@ -1584,17 +1554,34 @@ waffle_compass26_init(void)
 		(void)mkdir("/private/var/root/Library/Caches/locationd", 0755);
 		(void)mkdir("/private/var/db/locationd", 0755);
 		(void)mkdir("/private/var/mobile/Library/locationd", 0755);
-		CFPropertyListRef cur = CFPreferencesCopyValue(CFSTR("LocationServicesEnabledIn8.0"),
+		/* 23G90 locationd reads LocationServicesEnabledIn8.0 on kCFPreferencesCurrentHost (0x100512d1c);
+		 * seed both CurrentHost and AnyHost when unset without overriding an explicit user false. */
+		bool seeded_cur = false, seeded_any = false;
+		CFPropertyListRef cur_h = CFPreferencesCopyValue(CFSTR("LocationServicesEnabledIn8.0"),
+		    CFSTR("com.apple.locationd"), CFSTR("mobile"), kCFPreferencesCurrentHost);
+		if (!cur_h) {
+			CFPreferencesSetValue(CFSTR("LocationServicesEnabledIn8.0"), kCFBooleanTrue,
+			    CFSTR("com.apple.locationd"), CFSTR("mobile"), kCFPreferencesCurrentHost);
+			CFPreferencesSynchronize(CFSTR("com.apple.locationd"), CFSTR("mobile"), kCFPreferencesCurrentHost);
+			seeded_cur = true;
+		} else {
+			CFRelease(cur_h);
+		}
+		CFPropertyListRef any_h = CFPreferencesCopyValue(CFSTR("LocationServicesEnabledIn8.0"),
 		    CFSTR("com.apple.locationd"), CFSTR("mobile"), kCFPreferencesAnyHost);
-		if (!cur) {
+		if (!any_h) {
 			CFPreferencesSetValue(CFSTR("LocationServicesEnabledIn8.0"), kCFBooleanTrue,
 			    CFSTR("com.apple.locationd"), CFSTR("mobile"), kCFPreferencesAnyHost);
 			CFPreferencesSynchronize(CFSTR("com.apple.locationd"), CFSTR("mobile"), kCFPreferencesAnyHost);
-			wc_log("waffle_compass26: locationd initialized LocationServicesEnabledIn8.0=true\n");
+			seeded_any = true;
 		} else {
-			wc_log("waffle_compass26: locationd active (LocationServicesEnabledIn8.0 present)\n");
-			CFRelease(cur);
+			CFRelease(any_h);
 		}
+		char buf[128];
+		snprintf(buf, sizeof(buf),
+		    "waffle_compass26: locationd active (LocationServicesEnabledIn8.0 seeded cur=%d any=%d)\n",
+		    seeded_cur ? 1 : 0, seeded_any ? 1 : 0);
+		wc_log(buf);
 		return;
 	}
 	if (strcmp(prog, "Compass") != 0 && strcmp(prog, "Maps") != 0 &&

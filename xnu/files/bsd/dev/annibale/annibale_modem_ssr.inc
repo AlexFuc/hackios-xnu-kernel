@@ -60,7 +60,7 @@ modem_ssr_forget_clients(void)
 	for (unsigned i = 0; i < SLOT_COUNT; i++) {
 		qmi_slots[i].queried = false;
 	}
-	loc_rev_done = loc_reg_sent = loc_reg_ok = loc_min_retried = loc_probe_started = loc_probe_stopped = loc_demand_started = false;
+	loc_rev_done = loc_reg_sent = loc_reg_ok = loc_min_retried = loc_probe_started = loc_probe_stopped = loc_demand_started = loc_waffle_inited = false;
 	loc_demand_until_tick = 0u;
 	bzero(&modem_loc_fix, sizeof(modem_loc_fix));
 	dms_retry_count = 0;

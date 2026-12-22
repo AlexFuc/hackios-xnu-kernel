@@ -886,6 +886,107 @@ SYSCTL_QUAD(_kern_annibale, OID_AUTO, ufs_native_fallbacks, CTLFLAG_RD | CTLFLAG
 
 /* ---- bringing it up ---- */
 
+static bool
+ufs_gpt_name_eq(const uint8_t *utf16, const char *ascii)
+{
+	unsigned i = 0;
+
+	while (i < 36u && ascii[i] != '\0') {
+		uint16_t ch = (uint16_t)(utf16[i * 2u] | ((uint16_t)utf16[i * 2u + 1u] << 8));
+		if (ch != (uint8_t)ascii[i]) {
+			return false;
+		}
+		i++;
+	}
+	if (i >= 36u) {
+		return ascii[i] == '\0';
+	}
+	return utf16[i * 2u] == 0 && utf16[i * 2u + 1u] == 0;
+}
+
+/*
+ * OnePlus 12 (waffle) is an Android A/B device whose active firmware slot (_a vs _b) is stored
+ * in the GPT entry attributes of modem_a / modem_b on LUN4 (Qualcomm/AOSP gpt-utils bit layout:
+ * bit 50 = active, bit 55 = unbootable, bits 48..49 = priority). Read the LUN GPT read-only once
+ * at boot so MPSS/ADSP/CDSP/IPA/TFTP load firmware from the active slot matching modemst1/modemst2.
+ */
+static void
+ufs_detect_active_modem_slot(void)
+{
+	uint32_t part_a, part_b, unit_part = BLOCK_MAX_PARTS, bsz, num_ents, ent_sz;
+	uint64_t part_lba, attrs_a = 0, attrs_b = 0;
+	bool found_a = false, found_b = false;
+	uint8_t *buf;
+
+	if (!annibale_platform_is_waffle() || !ufs_ready) {
+		return;
+	}
+	part_a = ufs_entry("modem_a");
+	part_b = ufs_entry("modem_b");
+	if (part_a >= BLOCK_MAX_PARTS || part_b >= BLOCK_MAX_PARTS ||
+	    ufs_page->part[part_a].unit != ufs_page->part[part_b].unit) {
+		return;
+	}
+	for (uint32_t i = 0; i < ufs_parts; i++) {
+		if ((ufs_page->part[i].flags & BLOCK_PART_UNIT) != 0 &&
+		    ufs_page->part[i].unit == ufs_page->part[part_a].unit) {
+			unit_part = i;
+			break;
+		}
+	}
+	if (unit_part >= BLOCK_MAX_PARTS) {
+		return;
+	}
+	bsz = ufs_page->part[unit_part].block_size;
+	if (bsz != 512u && bsz != 4096u) {
+		return;
+	}
+	buf = kalloc_data(4096, Z_WAITOK);
+	if (buf == NULL) {
+		return;
+	}
+	if (ufs_read(unit_part, bsz, buf, bsz) != 0 || memcmp(buf, "EFI PART", 8) != 0) {
+		kfree_data(buf, 4096);
+		return;
+	}
+	memcpy(&part_lba, buf + 72, sizeof(part_lba));
+	memcpy(&num_ents, buf + 80, sizeof(num_ents));
+	memcpy(&ent_sz, buf + 84, sizeof(ent_sz));
+	if (part_lba < 2u || num_ents == 0 || num_ents > 256u || ent_sz < 128u || ent_sz > 512u || (4096u % ent_sz) != 0) {
+		kfree_data(buf, 4096);
+		return;
+	}
+	uint64_t tbl_off = part_lba * (uint64_t)bsz;
+	uint32_t total = num_ents * ent_sz;
+	for (uint32_t off = 0; off < total && !(found_a && found_b); off += 4096u) {
+		uint32_t ask = (total - off > 4096u) ? 4096u : (total - off);
+		if (ufs_read(unit_part, tbl_off + off, buf, ask) != 0) {
+			break;
+		}
+		for (uint32_t e = 0; e + ent_sz <= ask; e += ent_sz) {
+			if (ufs_gpt_name_eq(buf + e + 56, "modem_a")) {
+				memcpy(&attrs_a, buf + e + 48, sizeof(attrs_a));
+				found_a = true;
+			} else if (ufs_gpt_name_eq(buf + e + 56, "modem_b")) {
+				memcpy(&attrs_b, buf + e + 48, sizeof(attrs_b));
+				found_b = true;
+			}
+		}
+	}
+	kfree_data(buf, 4096);
+	if (!found_a || !found_b) {
+		return;
+	}
+	uint32_t act_a = (uint32_t)((attrs_a >> 50) & 1u), act_b = (uint32_t)((attrs_b >> 50) & 1u);
+	uint32_t unb_a = (uint32_t)((attrs_a >> 55) & 1u), unb_b = (uint32_t)((attrs_b >> 55) & 1u);
+	uint32_t prio_a = (uint32_t)((attrs_a >> 48) & 3u), prio_b = (uint32_t)((attrs_b >> 48) & 3u);
+	bool prefer_b = (act_b != act_a) ? (act_b != 0u) :
+	    (unb_b != unb_a) ? (unb_b == 0u) : (prio_b > prio_a);
+	ufs_modem_slot_b = prefer_b;
+	printf("ufs: active modem A/B slot _%c (modem_a active=%u unboot=%u prio=%u, modem_b active=%u unboot=%u prio=%u)\n",
+	    prefer_b ? 'b' : 'a', act_a, unb_a, prio_a, act_b, unb_b, prio_b);
+}
+
 void
 annibale_ufs_init(void)
 {
@@ -1032,6 +1133,7 @@ annibale_ufs_init(void)
 			printf("ufs: this kernel's own UFS driver is not used: through the loader\n");
 		}
 	}
+	ufs_detect_active_modem_slot();
 	annibale_ufs_sync_rtc();
 	var_probe();
 	var_panic_report();

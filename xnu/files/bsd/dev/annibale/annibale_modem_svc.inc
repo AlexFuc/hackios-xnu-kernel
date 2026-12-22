@@ -624,6 +624,7 @@ static struct {
 	uint32_t status;
 	uint32_t sv_used;
 	uint32_t fix_count;
+	uint32_t tech_mask;
 	uint64_t lat_bits;
 	uint64_t lon_bits;
 	uint32_t alt_bits;
@@ -867,6 +868,7 @@ modem_loc_handle_rx(uint8_t qmi_flags, uint16_t txn_id, uint16_t msg_id, const u
 			modem_loc_fix.status = st;
 			modem_loc_fix.sv_used = sv_used;
 			modem_loc_fix.fix_count = fix_cnt;
+			modem_loc_fix.tech_mask = tech;
 			modem_loc_fix.valid = vmask;
 			modem_loc_fix.seq++;
 		}
@@ -914,6 +916,16 @@ modem_loc_handle_rx(uint8_t qmi_flags, uint16_t txn_id, uint16_t msg_id, const u
 		if (v_ss != NULL && l_ss >= 4u) memcpy(&ss, v_ss, 4u);
 		modem_loc_diag.loc_fix = ss;
 		printf("annibale-modem: QMI LOC fix_session_state=%u\n", ss);
+		break;
+	}
+	case 0x0038u: /* QMI_LOC_INJECT_UTC_TIME_IND */
+	case 0x003au: /* QMI_LOC_SET_ENGINE_LOCK_IND */
+	case 0x004au: { /* QMI_LOC_SET_OPERATION_MODE_IND */
+		uint16_t l_st = 0;
+		const uint8_t *v_st = annibale_qmi_find_tlv(tlvs, tlv_len, 0x01u, &l_st);
+		uint32_t st = 0xffu;
+		if (v_st != NULL && l_st >= 4u) memcpy(&st, v_st, 4u);
+		printf("annibale-modem: QMI LOC cfg_ind msg=%#04x status=%u\n", msg_id, st);
 		break;
 	}
 	default:

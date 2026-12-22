@@ -35,9 +35,10 @@
         svc_tlv_put_u32(tlvs, sizeof(tlvs), &tp, 0x19u, 0x3fc00000u); /* speed = 1.5f */
         svc_tlv_put_u32(tlvs, sizeof(tlvs), &tp, 0x1bu, 0x42b40000u); /* heading = 90.0f */
         svc_tlv_put_u64(tlvs, sizeof(tlvs), &tp, 0x22u, 1734739200000ULL);
+        svc_tlv_put_u32(tlvs, sizeof(tlvs), &tp, 0x23u, 1u);
         svc_tlv_put_u8(tlvs, sizeof(tlvs), &tp, 0x2cu, 9u);
         modem_loc_handle_rx(0x04u, 0u, 0x0024u, tlvs, (uint16_t)tp, NULL, &reg_ok, NULL);
-        assert(modem_loc_fix.seq == 1u && modem_loc_fix.valid == 0x7fu && modem_loc_fix.sv_used == 9u);
+        assert(modem_loc_fix.seq == 1u && modem_loc_fix.valid == 0x7fu && modem_loc_fix.sv_used == 9u && modem_loc_fix.tech_mask == 1u);
         assert(modem_loc_fix.lat_bits == 0x4042c00000000000ULL && modem_loc_fix.lon_bits == 0x405e000000000000ULL);
         assert(modem_loc_fix.alt_bits == 0x42480000u && modem_loc_fix.h_acc_bits == 0x41200000u);
         assert(modem_loc_fix.timestamp_utc_ms == 1734739200000ULL);

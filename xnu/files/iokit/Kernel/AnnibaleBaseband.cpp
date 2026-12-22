@@ -724,6 +724,7 @@ bb_qrtr_receive(void *context, uint32_t node, uint32_t port, const void *data, s
 	}
 	if (r.action == BBQ_REPLY) {
 		bb_waffle_dms_patch_imei(&r, bb_out, sizeof(bb_out));
+		bb_waffle_dms_online_reply(r, sdu, (uint32_t)length);
 		if (r.service == BBQ_SERVICE_WDS && sdu[0] == BBQ_RESPONSE &&
 		    bbq_rd16(sdu + 3) == BBQ_WDS_START_NETWORK) {
 			uint32_t result = 0, error = 0;

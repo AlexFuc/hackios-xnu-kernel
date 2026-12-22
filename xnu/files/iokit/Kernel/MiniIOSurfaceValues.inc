@@ -12,17 +12,17 @@ returnSeed(IOExternalMethodArguments * args, uint32_t seed)
 IOReturn
 IOSurfaceRootUserClient::methodSetValue(IOExternalMethodArguments * args, const uint8_t * in, size_t inSize)
 {
-	uint32_t sid, seed = 0;
+	uint32_t sid, seed = 0, hdr = minisurfValueHeaderSize(fABI);
 	OSObject * obj;
 	OSArray * array;
 	struct minisurf_client_ref * ref;
 	IOReturn ret = kIOReturnBadArgument;
 
-	if (inSize < 12) {
+	if (inSize < hdr + 4u) {
 		return kIOReturnBadArgument;
 	}
 	memcpy(&sid, in, sizeof(sid));
-	obj = unserialize(in + 8, inSize - 8);
+	obj = unserialize(in + hdr, inSize - hdr);
 	array = OSDynamicCast(OSArray, obj);
 	if (array == NULL) {
 		OSSafeReleaseNULL(obj);
@@ -57,11 +57,11 @@ IOSurfaceRootUserClient::methodSetValue(IOExternalMethodArguments * args, const 
 IOReturn
 IOSurfaceRootUserClient::methodRemoveValue(IOExternalMethodArguments * args, const uint8_t * in, size_t inSize)
 {
-	uint32_t sid, seed = 0;
+	uint32_t sid, seed = 0, hdr = minisurfValueHeaderSize(fABI);
 	struct minisurf_client_ref * ref;
 	IOReturn ret = kIOReturnNotFound;
 
-	if (inSize < 9 || in[inSize - 1] != 0) {
+	if (inSize < hdr + 1u || in[inSize - 1] != 0) {
 		return kIOReturnBadArgument;
 	}
 	memcpy(&sid, in, sizeof(sid));
@@ -69,7 +69,7 @@ IOSurfaceRootUserClient::methodRemoveValue(IOExternalMethodArguments * args, con
 	ref = findRef(sid, false);
 	if (ref != NULL && ref->surface->values != NULL) {
 		MiniIOSurface * s = ref->surface;
-		const char * key = (const char *) in + 8;
+		const char * key = (const char *) in + hdr;
 
 		if (key[0] == 0) {
 			s->values->flushCollection();
@@ -84,29 +84,30 @@ IOSurfaceRootUserClient::methodRemoveValue(IOExternalMethodArguments * args, con
 	return ret == kIOReturnSuccess ? returnSeed(args, seed) : ret;
 }
 
-/* The reply: 4 bytes unused, the seed, then the serialized value (a dictionary when all were asked for). */
+/* The reply: 4 bytes unused, the seed, optional 4-byte ABI26 pad, then the serialized value. */
 IOReturn
 IOSurfaceRootUserClient::methodCopyValue(IOExternalMethodArguments * args, const uint8_t * in, size_t inSize)
 {
-	uint32_t sid, header[2] = { 0, 0 };
+	uint32_t sid, header[3] = { 0, 0, 0 }, hdr = minisurfValueHeaderSize(fABI);
 	struct minisurf_client_ref * ref;
 	OSSerialize * s = NULL;
 	IOReturn ret = kIOReturnNotFound;
 	uint32_t length = 0, total;
 
-	if (inSize < 9 || in[inSize - 1] != 0) {
+	if (inSize < hdr + 1u || in[inSize - 1] != 0) {
 		return kIOReturnBadArgument;
 	}
 	memcpy(&sid, in, sizeof(sid));
 	IOLockLock(gSurfaceLock);
 	ref = findRef(sid, false);
 	if (ref != NULL && ref->surface->values != NULL) {
-		const char * key = (const char *) in + 8;
+		const char * key = (const char *) in + hdr;
 		OSObject * value = key[0] ? ref->surface->values->getObject(key) : ref->surface->values;
 
 		header[1] = ref->surface->shared()->valuesSeed;
 		ret = kIOReturnSuccess;
-		if (value != NULL && (key[0] != 0 || ref->surface->values->getCount() != 0)) {
+		if (value != NULL && (key[0] != 0 || ref->surface->values->getCount() != 0 ||
+		    minisurfHasBulk(ref->surface->shared(), fABI))) {
 			s = OSSerialize::binaryWithCapacity(4096);
 			if (s == NULL || !value->serialize(s)) {
 				ret = kIOReturnNoMemory;
@@ -117,7 +118,7 @@ IOSurfaceRootUserClient::methodCopyValue(IOExternalMethodArguments * args, const
 	}
 	IOLockUnlock(gSurfaceLock);
 
-	total = (uint32_t) sizeof(header) + length;
+	total = hdr + length;
 	if (ret == kIOReturnSuccess) {
 		if (args->structureOutputDescriptor != NULL) {
 			IOMemoryDescriptor * out = args->structureOutputDescriptor;
@@ -125,9 +126,9 @@ IOSurfaceRootUserClient::methodCopyValue(IOExternalMethodArguments * args, const
 			if (out->getLength() < total) {
 				ret = kIOReturnNoSpace;
 			} else if ((ret = out->prepare()) == kIOReturnSuccess) {
-				out->writeBytes(0, header, sizeof(header));
+				out->writeBytes(0, header, hdr);
 				if (length != 0) {
-					out->writeBytes(sizeof(header), s->text(), length);
+					out->writeBytes(hdr, s->text(), length);
 				}
 				out->complete();
 				args->structureOutputDescriptorSize = total;
@@ -135,9 +136,9 @@ IOSurfaceRootUserClient::methodCopyValue(IOExternalMethodArguments * args, const
 		} else if (args->structureOutput == NULL || args->structureOutputSize < total) {
 			ret = kIOReturnNoSpace;
 		} else {
-			memcpy(args->structureOutput, header, sizeof(header));
+			memcpy(args->structureOutput, header, hdr);
 			if (length != 0) {
-				memcpy((uint8_t *) args->structureOutput + sizeof(header), s->text(), length);
+				memcpy((uint8_t *) args->structureOutput + hdr, s->text(), length);
 			}
 			args->structureOutputSize = total;
 		}
@@ -204,6 +205,7 @@ IOSurfaceRootUserClient::trapRemoveCoreVideoBridgedValues(void * p1, void * p2,
 	}
 	/* Bulk fields have no dictionary seed; a dictionary no-op returns zero. */
 	minisurfClearBulk(s->shared(), fABI, MINISURF_BULK_MASK26);
+	s->updateValuesSizeOnly();
 	IOLockUnlock(gSurfaceLock);
 	return copyout(&seed, (user_addr_t) (uintptr_t) p2, sizeof(seed));
 }
@@ -219,6 +221,9 @@ IOSurfaceRootUserClient::trapRemoveBulkAttachments(void * p1, void * p2,
 	}
 	struct minisurf_client_ref * ref = findRef((uint32_t) (uintptr_t) p1, false);
 	bool valid = ref != NULL && minisurfClearBulk(ref->surface->shared(), fABI, (uint64_t) (uintptr_t) p2);
+	if (valid) {
+		ref->surface->updateValuesSizeOnly();
+	}
 	IOLockUnlock(gSurfaceLock);
 	return valid ? kIOReturnSuccess : kIOReturnBadArgument;
 }

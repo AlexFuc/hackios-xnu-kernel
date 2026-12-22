@@ -117,6 +117,7 @@ public:
 		return kpixels + info.offset;
 	}
 	void updateValuesState(void);
+	void updateValuesSizeOnly(void);
 };
 
 /*

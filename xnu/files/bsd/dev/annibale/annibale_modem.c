@@ -151,6 +151,9 @@ extern bool annibale_aoss_send_msg(const char *msg);
 #define QMI_LOC_REG_EVENTS              0x0021u
 #define QMI_LOC_START                   0x0022u
 #define QMI_LOC_STOP                    0x0023u
+#define QMI_LOC_INJECT_UTC_TIME         0x0038u
+#define QMI_LOC_SET_ENGINE_LOCK         0x003au
+#define QMI_LOC_SET_OPERATION_MODE      0x004au
 #define QMI_WDS_START_NET_IF            0x0020u
 #define QMI_WDS_STOP_NET_IF             0x0021u
 #define QMI_WDS_GET_RUNTIME_SETTINGS    0x002du
@@ -212,7 +215,7 @@ struct annibale_modem_location {
 	uint32_t loc_online;
 	uint32_t loc_reg_ok;
 	uint32_t session_active;
-	uint32_t _pad0;
+	uint32_t tech_mask;
 	uint64_t lat_bits;
 	uint64_t lon_bits;
 	uint32_t alt_bits;
@@ -370,12 +373,17 @@ static uint32_t modem_wds_manual_arg, modem_loc_probe_arg;
 static uint8_t dms_retry_count;
 static uint32_t modem_tick, dms_retry_at_tick, loc_stop_tick, loc_demand_until_tick;
 static uint16_t dms_pending_txn, dms_pending_message;
-static bool loc_rev_done, loc_reg_sent, loc_reg_ok, loc_min_retried, loc_probe_started, loc_probe_stopped, loc_demand_started;
+static bool loc_rev_done, loc_reg_sent, loc_reg_ok, loc_min_retried, loc_probe_started, loc_probe_stopped, loc_demand_started, loc_waffle_inited;
 static const uint8_t loc_start_tlvs[] = { 0x01, 0x01, 0x00, 0x01, 0x10, 0x04, 0x00, 0x01, 0, 0, 0,
     0x12, 0x04, 0x00, 0x01, 0, 0, 0, 0x13, 0x04, 0x00, 0xe8, 0x03, 0, 0 };
-/* OnePlus 12 (waffle): TLV 0x12 = 3 (eQMI_LOC_ACCURACY_HIGH) so MPSS runs GNSS instead of coarse CellID. */
-static const uint8_t loc_start_tlvs_high[] = { 0x01, 0x01, 0x00, 0x01, 0x10, 0x04, 0x00, 0x01, 0, 0, 0,
-    0x12, 0x04, 0x00, 0x03, 0, 0, 0, 0x13, 0x04, 0x00, 0xe8, 0x03, 0, 0 };
+/* OnePlus 12 (waffle): TLV 0x11 = 3 (eQMI_LOC_ACCURACY_HIGH), TLV 0x12 = 1 (INTERMEDIATE_ON). */
+static const uint8_t loc_start_tlvs_high[] = {
+    0x01, 0x01, 0x00, 0x01,
+    0x10, 0x04, 0x00, 0x01, 0, 0, 0,
+    0x11, 0x04, 0x00, 0x03, 0, 0, 0,
+    0x12, 0x04, 0x00, 0x01, 0, 0, 0,
+    0x13, 0x04, 0x00, 0xe8, 0x03, 0, 0
+};
 static const uint8_t loc_stop_tlvs[] = { 0x01, 0x01, 0x00, 0x01 };
 /* ---- Low-level MMIO & SMEM helpers ----------------------------------------------------------------- */
 static inline void modem_sleep_ms(uint32_t ms) { delay_for_interval(ms, NSEC_PER_MSEC); }
@@ -1064,10 +1072,15 @@ static void modem_worker_thread(__unused void *arg, __unused wait_result_t wres)
 			modem_nas_subscription_poll();
 			modem_pdc_poll();
 		}
-		if (is_open && loc_probe_started && !loc_probe_stopped && tick >= loc_stop_tick &&
-		    modem_qmi_send(SLOT_LOC, QMI_LOC_STOP, loc_stop_tlvs, sizeof(loc_stop_tlvs)) == 0) {
-			loc_probe_stopped = true;
-			printf("annibale-modem: QMI LOC probe auto-STOP\n");
+		if (is_open && loc_probe_started && !loc_probe_stopped && tick >= loc_stop_tick) {
+			if (modem_is_waffle() && loc_demand_until_tick > tick) {
+				loc_probe_stopped = true;
+				loc_demand_started = true;
+				printf("annibale-modem: QMI LOC probe handed over to on-demand session (waffle)\n");
+			} else if (modem_qmi_send(SLOT_LOC, QMI_LOC_STOP, loc_stop_tlvs, sizeof(loc_stop_tlvs)) == 0) {
+				loc_probe_stopped = true;
+				printf("annibale-modem: QMI LOC probe auto-STOP\n");
+			}
 		}
 		lck_mtx_unlock(&modem_lock);
 		modem_nas_subscription_close(false);
