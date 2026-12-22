@@ -64,8 +64,9 @@ ipa_wan_rx_feed(struct ipa_wan_rx *rx, const uint8_t *data, size_t len)
 			if (status[6] >= rx->endpoint_count || status[30] >= rx->endpoint_count) {
 				return EPROTO;
 			}
+			uint16_t status_len = (uint16_t)status[4] | ((uint16_t)status[5] << 8);
 			/* Empty packet status marks the end of an aggregate. */
-			if (status[4] == 0 && status[5] == 0) {
+			if (status_len == 0) {
 				continue;
 			}
 			if (status[30] != rx->endpoint) {
@@ -81,6 +82,37 @@ ipa_wan_rx_feed(struct ipa_wan_rx *rx, const uint8_t *data, size_t len)
 				return EMSGSIZE;
 			}
 			size_t framed = hdr_len + ((size_t)data[2] << 8 | data[3]);
+			/*
+			 * If MPSS aggregated multiple QMAP frames under one IPA 5.5 status header,
+			 * status_len covers the full aggregate payload (> framed). Validate frame
+			 * boundaries cleanly so annibale_ipa_rx_qmap() can deliver every packet.
+			 */
+			if (status_len > framed && status_len <= rx->capacity && status_len <= len) {
+				size_t off = framed;
+				bool valid_aggr = true;
+				while (off < status_len) {
+					if (status_len - off < QMAP_HDR_LEN) {
+						valid_aggr = false;
+						break;
+					}
+					size_t nh = QMAP_HDR_LEN +
+					    ((data[off] & QMAP_NEXT_HEADER) ? QMAP_V5_CSUM_LEN : 0);
+					if (status_len - off < nh) {
+						valid_aggr = false;
+						break;
+					}
+					size_t qlen = ((size_t)data[off + 2] << 8 | data[off + 3]);
+					size_t step = nh + qlen;
+					if (qlen == 0 || off + step > status_len) {
+						valid_aggr = false;
+						break;
+					}
+					off += step;
+				}
+				if (valid_aggr && off == status_len) {
+					framed = status_len;
+				}
+			}
 			if (framed > rx->capacity) {
 				return EMSGSIZE;
 			}

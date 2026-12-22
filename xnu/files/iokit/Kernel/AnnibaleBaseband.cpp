@@ -342,7 +342,7 @@ bb_find_server(void *context, uint32_t service, uint32_t *node, uint32_t *port)
 	return annibale_qrtr_mpss_server_find(service, node, port);
 }
 
-static void
+static bool
 bb_queue_tx(const struct bbq_result &r, const uint8_t *sdu)
 {
 	uint8_t *copy = static_cast<uint8_t *>(IOMallocData(r.len));
@@ -352,12 +352,13 @@ bb_queue_tx(const struct bbq_result &r, const uint8_t *sdu)
 			IOFreeData(copy, r.len);
 		}
 		bb_tx_dropped++;
-		return;
+		return false;
 	}
 	memcpy(copy, sdu, r.len);
 	bb_txq[(bb_tx_head + bb_tx_count++) % BB_TX] = {
 		(uint32_t)r.slot, r.node, r.port, r.len, 0, r.cid, r.service, bb_qmux.client[r.slot].generation, copy,
 	};
+	return true;
 }
 
 /*
@@ -395,6 +396,7 @@ static struct {
 	uint16_t txn, file;
 } bb_sim_reads[8];
 static uint32_t bb_sim_next;
+static bool bb_usage_arm_sub1(const char *reason);
 
 static void
 bb_activation_indicate(void)
@@ -484,6 +486,9 @@ bb_sim_answer(const struct bbq_result &r, const uint8_t *sdu, uint32_t n)
 		memcpy(have, value, size);
 		*known = true;
 		bb_activation_indicate();
+		if (annibale_platform_is_waffle() && q.sim_slot == 1u) {
+			bb_usage_arm_sub1(iccid ? "Slot 2 ICCID" : "Slot 2 IMSI");
+		}
 		return;
 	}
 }
@@ -632,15 +637,28 @@ bb_host_qmux(uint32_t channel, const uint8_t *data, uint32_t len)
 		}
 		bb_push(channel, bb_out, r.len);
 		break;
-	case BBQ_FORWARD:
+	case BBQ_FORWARD: {
+		int8_t nas_bind_sub = -1;
+		bool nas_cell_added = false;
 		if (bb_pdc_local(channel, r, data + BBQ_HDR) || bb_coex_local(channel, r, data + BBQ_HDR) ||
-		    bb_nas_sub_local(channel, r, data + BBQ_HDR) || bb_waffle_std_local(channel, r, data + BBQ_HDR)) {
+		    bb_nas_sub_local(channel, r, data + BBQ_HDR, &nas_bind_sub, &nas_cell_added) ||
+		    bb_waffle_std_local(channel, r, data + BBQ_HDR)) {
 			break;
 		}
 		bb_waffle_dms_track_sub(r, data + BBQ_HDR);
 		bb_sim_request(qmux, r, data + BBQ_HDR);
-		bb_queue_tx(r, (r.rewritten ? bb_out : data) + BBQ_HDR);
+		const uint8_t *tx_sdu = (r.rewritten ? bb_out : data) + BBQ_HDR;
+		if (!bb_queue_tx(r, tx_sdu) && annibale_platform_is_waffle() && r.service == 0x03u) {
+			if (nas_bind_sub >= 0) {
+				bb_nas_port_bind_failed((uint8_t)nas_bind_sub);
+			}
+			if (nas_cell_added && r.slot >= 0) {
+				bb_nas_cell_trans_clear((uint32_t)r.slot, bb_qmux.client[r.slot].generation,
+				    (uint16_t)bbq_rd16(tx_sdu + 1));
+			}
+		}
 		break;
+	}
 	case BBQ_PRIVATE:
 		bb_private(channel, r, data + BBQ_HDR);
 		break;
@@ -840,21 +858,47 @@ bb_qrtr_mux_receive(void *context, uint32_t node, uint32_t port, const void *dat
 	}
 	IOLockLock(bb_lock);
 	if (annibale_platform_is_waffle() && m < 2u && length >= BBQ_SDU_HDR &&
+	    BBQ_SDU_HDR + bbq_rd16(sdu + 5) == length &&
 	    sdu[0] == BBQ_RESPONSE && bbq_rd16(sdu + 3) == 0x0045u) {
+		uint16_t rx_txn = (uint16_t)bbq_rd16(sdu + 1);
+		bool bridge_rebind = bb_nas_port_rebind_inflight[m] && rx_txn == (uint16_t)(0xfff0u | m) &&
+		    bbq_mux_find(&bb_qmux.mux[m], rx_txn) == BBQ_NULL;
+		bool stale_rebind = !bridge_rebind && rx_txn == (uint16_t)(0xfff0u | m) &&
+		    bbq_mux_find(&bb_qmux.mux[m], rx_txn) == BBQ_NULL;
 		uint32_t rlen = 0;
 		const uint8_t *res = bbq_tlv(sdu + BBQ_SDU_HDR, bbq_rd16(sdu + 5), 0x02u, &rlen);
-		if (res != NULL && rlen == 4u && bbq_rd16(res) == 0u && bbq_rd16(res + 2u) == 0u) {
+		if (bridge_rebind) {
+			bb_nas_port_rebind_inflight[m] = false;
+			bb_nas_port_rebind_due[m] = 0u;
+		}
+		if (res != NULL && rlen == 4u &&
+		    ((bbq_rd16(res) == 0u && bbq_rd16(res + 2u) == 0u) || bbq_rd16(res + 2u) == 0x001au)) {
 			bb_nas_port_bound[m] = 2u;
-		} else if (bb_nas_port_bound[m] == 1u) {
-			bb_nas_port_bound[m] = 0u;
+			bb_nas_port_bind_dedup[m] = false;
+			bb_nas_port_rebind_want[m] = false;
+			bb_nas_port_rebind_tries[m] = 0u;
+			bb_nas_port_rebind_inflight[m] = false;
+			bb_nas_port_rebind_due[m] = 0u;
+		} else if (bb_nas_port_bound[m] == 1u && !stale_rebind &&
+		    (bridge_rebind || !bb_nas_port_rebind_inflight[m])) {
+			bb_nas_port_bind_failed((uint8_t)m);
+		}
+		if (bridge_rebind || stale_rebind) {
+			IOLockUnlock(bb_lock);
+			return;
 		}
 	}
+	int serving_slot = -1;
 	for (unsigned next = 0, copies = 0;; copies++) {
 		struct bbq_result r = bbq_mux_modem(&bb_qmux, m, node, port, sdu, (uint32_t)length, &next, bb_out, sizeof(bb_out));
 		if (r.action != BBQ_REPLY) {
 			break;
 		}
 		if (bb_out[BBQ_HDR] == BBQ_RESPONSE && bb_pending_answered(r.slot, bbq_rd16(bb_out + BBQ_HDR + 1))) {
+			if (annibale_platform_is_waffle() && r.service == 0x03u && r.slot >= 0) {
+				bb_nas_cell_trans_clear((uint32_t)r.slot, bb_qmux.client[r.slot].generation,
+				    (uint16_t)bbq_rd16(bb_out + BBQ_HDR + 1));
+			}
 			continue;
 		}
 		if (!annibale_platform_is_waffle() && r.service == 0x03u && bb_out[BBQ_HDR] == BBQ_INDICATION &&
@@ -864,17 +908,23 @@ bb_qrtr_mux_receive(void *context, uint32_t node, uint32_t port, const void *dat
 			continue;
 		}
 		if (r.service == 0x03u && r.len > BBQ_HDR) {
+			bb_waffle_nas_translate_0043_to_5556(&r, bb_out, sizeof(bb_out));
 			bb_nas_patch_ims_voice_pref(m < 2u ? m : 0u, &r, bb_out, sizeof(bb_out), copies == 0);
 		}
 		if (copies == 0) {
 			bb_trace("modem", r.channel + 1u, r.service, r.cid, bb_out + BBQ_HDR, r.len - BBQ_HDR);
-			if (r.service == 0x03u && m == BBQ_MUX_NAS_PRIMARY) {
+			if (annibale_platform_is_waffle()) {
+				if (r.service == 0x03u && m < 2u) {
+					serving_slot = r.slot;
+				}
+			} else if (r.service == 0x03u && m == BBQ_MUX_NAS_PRIMARY) {
 				bb_nas_serving(0u, r.slot, sdu, (uint32_t)length);
-			} else if (annibale_platform_is_waffle() && r.service == 0x03u && m == BBQ_MUX_NAS_SECONDARY) {
-				bb_nas_serving(1u, r.slot, sdu, (uint32_t)length);
 			}
 		}
 		bb_push(bb_qmux_channel(r.channel), bb_out, r.len, r.slot);
+	}
+	if (annibale_platform_is_waffle() && serving_slot >= 0) {
+		bb_nas_serving(m, serving_slot, sdu, (uint32_t)length);
 	}
 	IOLockUnlock(bb_lock);
 }
@@ -903,9 +953,69 @@ annibale_bb_pending(void)
 		return 0;
 	}
 	IOLockLock(bb_lock);
-	pending = bb_tx_count != 0 || bbq_next_closing(&bb_qmux) >= 0;
+	pending = bb_tx_count != 0 || bbq_next_closing(&bb_qmux) >= 0 ||
+	    (annibale_platform_is_waffle() && (bb_nas_port_rebind_want[0] || bb_nas_port_rebind_want[1]));
 	IOLockUnlock(bb_lock);
 	return pending;
+}
+
+static void
+bb_nas_rebind_poll(void)
+{
+	if (!annibale_platform_is_waffle()) {
+		return;
+	}
+	for (unsigned m = 0; m < 2u; m++) {
+		struct annibale_qrtr_port *port = NULL;
+		uint32_t node = 0u, to = 0u;
+		uint16_t txn = (uint16_t)(0xfff0u | m);
+		uint8_t try_num = 0u;
+		bool send_now = false;
+
+		IOLockLock(bb_lock);
+		if (bb_nas_port_rebind_want[m] && bb_nas_port_bound[m] == 0u && !bbq_mux_idle(&bb_qmux, m)) {
+			if (bbq_mux_find(&bb_qmux.mux[m], txn) == BBQ_NULL &&
+			    annibale_qrtr_mpss_server_find(0x03u, &node, &to) != 0u && to != 0u) {
+				port = bb_mux_port[m];
+				bb_nas_port_bound[m] = 1u;
+				try_num = ++bb_nas_port_rebind_tries[m];
+				bb_nas_port_rebind_want[m] = false;
+				bb_nas_port_rebind_inflight[m] = true;
+				clock_interval_to_deadline(BB_ANSWER_SECONDS, kSecondScale, &bb_nas_port_rebind_due[m]);
+				send_now = true;
+			}
+		} else {
+			bb_nas_port_rebind_want[m] = false;
+		}
+		IOLockUnlock(bb_lock);
+		if (!send_now) {
+			continue;
+		}
+		if (port == NULL) {
+			port = annibale_qrtr.open(bb_qrtr_mux_receive, NULL, (void *)(uintptr_t)(m + 1u));
+			IOLockLock(bb_lock);
+			bb_mux_port[m] = port;
+			IOLockUnlock(bb_lock);
+		}
+		uint8_t sdu[BBQ_SDU_HDR + 4u] = {
+			BBQ_REQUEST, (uint8_t)(txn & 0xffu), (uint8_t)(txn >> 8),
+			0x45u, 0x00u, 0x04u, 0x00u,
+			0x01u, 0x01u, 0x00u, (uint8_t)m,
+		};
+		int error = port == NULL ? ENOSPC : annibale_qrtr.send(port, node, to, sdu, sizeof(sdu));
+		if (error != 0) {
+			IOLockLock(bb_lock);
+			bb_nas_port_rebind_inflight[m] = false;
+			bb_nas_port_rebind_due[m] = 0u;
+			if (bb_nas_port_bound[m] == 1u) {
+				bb_nas_port_bind_failed((uint8_t)m);
+			}
+			IOLockUnlock(bb_lock);
+			IOLog("annibale-bb: waffle NAS sub %u recovery bind send error %d\n", m, error);
+		} else {
+			IOLog("annibale-bb: waffle NAS sub %u recovery bind sent (try %u)\n", m, try_num);
+		}
+	}
 }
 
 void
@@ -945,7 +1055,9 @@ annibale_bb_poll(void)
 			port = bb_mux_port[m];
 			bb_mux_port[m] = NULL;
 			bbq_mux_closed(&bb_qmux, m);
-			bb_nas_port_state_reset(m);
+			if (annibale_platform_is_waffle() && (port != NULL || bbq_mux_idle(&bb_qmux, m))) {
+				bb_nas_port_state_reset(m);
+			}
 		}
 		IOLockUnlock(bb_lock);
 		if (port != NULL) {
@@ -1067,6 +1179,22 @@ annibale_bb_poll(void)
 			IOLockUnlock(bb_lock);
 			break;
 		}
+		if (annibale_platform_is_waffle() && (error != 0 || !live) && tx.service == 0x03u &&
+		    tx.len >= BBQ_SDU_HDR && tx.data[0] == BBQ_REQUEST) {
+			uint16_t tx_msg = (uint16_t)bbq_rd16(tx.data + 3);
+			if (tx_msg == 0x0045u && BBQ_SDU_HDR + bbq_rd16(tx.data + 5) <= tx.len) {
+				uint32_t vlen = 0;
+				const uint8_t *v = bbq_tlv(tx.data + BBQ_SDU_HDR, bbq_rd16(tx.data + 5), 0x01u, &vlen);
+				if (v != NULL && vlen >= 1u && v[0] <= 1u) {
+					uint8_t sub = v[0];
+					if (bb_nas_port_bound[sub] == 1u) {
+						bb_nas_port_bind_failed(sub);
+					}
+				}
+			} else if (tx_msg == 0x0043u) {
+				bb_nas_cell_trans_clear(tx.slot, tx.generation, (uint16_t)bbq_rd16(tx.data + 1));
+			}
+		}
 		if (error != 0) {
 			bb_tx_dropped++;
 			IOLog("annibale-bb: request svc 0x%x for %u:%u not sent (error %d)\n", tx.service, tx.node, tx.port, error);
@@ -1085,6 +1213,7 @@ annibale_bb_poll(void)
 	}
 	bb_pending_expire();
 	IOLockUnlock(bb_lock);
+	bb_nas_rebind_poll();
 	bb_wds_format_step();
 }
 
@@ -1107,8 +1236,16 @@ annibale_bb_modem_reset(void)
 	for (unsigned sub = 0; sub < 2u; sub++) {
 		bb_usage[sub].want = false;
 		bb_usage[sub].close = true;
+		bb_usage[sub].node = 0u;
+		bb_usage[sub].port = 0u;
+		bb_usage[sub].send_tries = 0u;
+		bb_usage[sub].qmi_retries = 0u;
+		bb_usage[sub].retry_after = 0u;
 		bb_nas_port_state_reset(sub);
 	}
+	bb_waffle_dms_online_req = false;
+	memset(bb_nas_cell_trans, 0, sizeof(bb_nas_cell_trans));
+	bb_nas_cell_trans_order = 0u;
 	bb_mpss_stops++;
 	bb_recent_dump();
 	n = bbq_restart(&bb_qmux, bb_out, sizeof(bb_out));

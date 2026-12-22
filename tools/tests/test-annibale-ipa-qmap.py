@@ -392,6 +392,51 @@ static void test_wan_rx_status(void)
     memcpy(v5 + 40, ip, sizeof(ip));
     assert(ipa_wan_rx_feed(&rx, v5, sizeof(v5)) == 0);
     assert(received == before + 1 && ipa_wan_rx_finish(&rx) == 0);
+
+    /* Multi-QMAP aggregate under one IPA 5.5 status header: 2-frame and 3-frame aggregates. */
+    {
+        uint8_t agg_scratch[256];
+        struct ipa_wan_rx agg_rx = { 0 };
+        assert(ipa_wan_rx_init(&agg_rx, IPA_WAN_RX_STATUS_55_QMAP, agg_scratch,
+            sizeof(agg_scratch), 24, 36) == 0);
+
+        uint8_t agg2[32 + 2 * sizeof(wire)];
+        memset(agg2, 0, sizeof(agg2));
+        agg2[0] = 0x01;
+        agg2[4] = (uint8_t)(2 * sizeof(wire));
+        agg2[6] = 24; agg2[30] = 24;
+        memcpy(agg2 + 32, wire, sizeof(wire));
+        memcpy(agg2 + 32 + sizeof(wire), wire, sizeof(wire));
+        before = received;
+        assert(ipa_wan_rx_feed(&agg_rx, agg2, sizeof(agg2)) == 0);
+        assert(received == before + 2 && ipa_wan_rx_finish(&agg_rx) == 0);
+
+        uint8_t agg3[32 + 3 * sizeof(wire)];
+        memset(agg3, 0, sizeof(agg3));
+        agg3[0] = 0x01;
+        agg3[4] = (uint8_t)(3 * sizeof(wire));
+        agg3[6] = 24; agg3[30] = 24;
+        for (unsigned k = 0; k < 3u; k++) {
+            memcpy(agg3 + 32 + k * sizeof(wire), wire, sizeof(wire));
+        }
+        before = received;
+        assert(ipa_wan_rx_feed(&agg_rx, agg3, sizeof(agg3)) == 0);
+        assert(received == before + 3 && ipa_wan_rx_finish(&agg_rx) == 0);
+
+        /* Sub-frame with qlen == 0 must fail aggregate validation and not consume as a valid aggregate. */
+        uint8_t bad_agg[32 + sizeof(wire) + QMAP_HDR_LEN];
+        memset(bad_agg, 0, sizeof(bad_agg));
+        bad_agg[0] = 0x01;
+        bad_agg[4] = (uint8_t)(sizeof(wire) + QMAP_HDR_LEN);
+        bad_agg[6] = 24; bad_agg[30] = 24;
+        memcpy(bad_agg + 32, wire, sizeof(wire));
+        /* Trailing QMAP header has pkt_len == 0 (bytes 2..3 are 0): validator must reject aggregate. */
+        bad_agg[32 + sizeof(wire) + 1] = wire[1];
+        before = received;
+        int bad_rc = ipa_wan_rx_feed(&agg_rx, bad_agg, sizeof(bad_agg));
+        assert(bad_rc == EMSGSIZE && received == before + 1);
+        assert(ipa_wan_rx_finish(&agg_rx) == 0);
+    }
 }
 static uint8_t var_wire[256];
 static size_t var_wire_len;

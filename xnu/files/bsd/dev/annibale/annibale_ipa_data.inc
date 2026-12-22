@@ -25,6 +25,12 @@
 #define IPA_TX_BUF_COUNT        16u
 #define IPA_TX_BUF_CAP          (IPA_FRAME_MAX + QMAP_HDR_LEN + 4u)
 #define IPA_TX_BUF_STRIDE       0x840u
+/* OnePlus 12 (waffle) 512 KiB GSI arena: 64 RX + 128 TX DMA buffers to absorb 5G/HTTPS bursts. */
+#define IPA_WAFFLE_GSI_RING_MEM_SIZE 0x00080000u
+#define IPA_WAFFLE_RX_POOL_OFF  0x10000u
+#define IPA_WAFFLE_RX_BUF_COUNT 64u
+#define IPA_WAFFLE_TX_POOL_OFF  0x38000u
+#define IPA_WAFFLE_TX_BUF_COUNT 128u
 /* Temporary APPS_CMD_PROD ring and table-image scratch inside the unused 0xd200..0xffff gap. */
 #define IPA_GSI_CMD_RING_OFF    0xd400u
 #define IPA_GSI_CMD_RING_LEN    0x0100u
@@ -44,6 +50,9 @@ _Static_assert(IPA_GSI_EVT_RING_OFF + IPA_GSI_EVT_RING_LEN <= IPA_GSI_RX_POOL_OF
 _Static_assert(IPA_GSI_RX_POOL_OFF + IPA_RX_BUF_COUNT * IPA_RX_BUF_STRIDE <= IPA_GSI_CMD_RING_OFF, "RX overlaps CMD");
 _Static_assert(IPA_GSI_CMD_IMG_OFF + IPA_GSI_CMD_IMG_CAP <= IPA_GSI_TX_POOL_OFF, "CMD scratch overlaps TX");
 _Static_assert(IPA_GSI_TX_POOL_OFF + IPA_TX_BUF_COUNT * IPA_TX_BUF_STRIDE <= IPA_GSI_RING_MEM_SIZE, "TX exceeds allocation");
+_Static_assert(IPA_GSI_CMD_IMG_OFF + IPA_GSI_CMD_IMG_CAP <= IPA_WAFFLE_RX_POOL_OFF, "waffle CMD overlaps RX");
+_Static_assert(IPA_WAFFLE_RX_POOL_OFF + IPA_WAFFLE_RX_BUF_COUNT * IPA_RX_BUF_STRIDE <= IPA_WAFFLE_TX_POOL_OFF, "waffle RX overlaps TX");
+_Static_assert(IPA_WAFFLE_TX_POOL_OFF + IPA_WAFFLE_TX_BUF_COUNT * IPA_TX_BUF_STRIDE <= IPA_WAFFLE_GSI_RING_MEM_SIZE, "waffle TX exceeds allocation");
 
 extern lck_mtx_t annibale_smem_alloc_lock;
 extern void annibale_qrtr_fresh(void);
@@ -57,6 +66,7 @@ static void waffle_ipa_init(void);
 #endif
 
 static LCK_MTX_DECLARE(ipa_bringup_lock, &ipa_lck_grp);
+static LCK_MTX_DECLARE(ipa_evt_lock, &ipa_lck_grp);
 static struct ipa_bringup ipa_bringup_state;
 static struct ipa_sram_info ipa_sram_cfg;
 static bool ipa_data_requested, ipa_hold_active, ipa_pas15_authed, ipa_gsi_ring_from_lowdma;
@@ -67,15 +77,17 @@ static unsigned ipa_smmu_last_slot, ipa_smmu_last_bank, ipa_smmu_uc_slot, ipa_sm
 static vm_offset_t ipa_reg_vbase, ipa_gsi_ring_va, ipa_smem_vbase, ipa_tcsr_mutex3_vbase;
 static struct annibale_qrtr_port *ipa_diag_port;
 static uint64_t ipa_gsi_ring_pa;
+static uint32_t ipa_gsi_ring_size;
+static uint64_t ipa_last_activity_abs;
 /* WAN receive framing state and the GSI receive/transmit rings (storage lives in the contiguous region). */
 static struct ipa_wan_rx ipa_wan_rx;
 static uint8_t ipa_wan_rx_frame[IPA_FRAME_MAX];
 static struct ipa_rx_ring ipa_rx_ring;
 static uint16_t ipa_rx_slot_buf[IPA_GSI_XFER_RING_LEN / IPA_RX_ELEM];
-static bool ipa_rx_buf_busy[IPA_RX_BUF_COUNT];
+static bool ipa_rx_buf_busy[IPA_WAFFLE_RX_BUF_COUNT];
 static struct ipa_tx_ring ipa_tx_ring;
 static uint16_t ipa_tx_slot_buf[IPA_GSI_XFER_RING_LEN / IPA_TX_ELEM];
-static bool ipa_tx_buf_busy[IPA_TX_BUF_COUNT];
+static bool ipa_tx_buf_busy[IPA_WAFFLE_TX_BUF_COUNT];
 /* Loader return can run after the other CPUs stop, including during power-up or a panic. */
 static bool ipa_power_started;
 static bool ipa_gsi_dma_active;
@@ -321,7 +333,7 @@ ipa_data_pas_load(void)
 	int64_t auth_rc = annibale_tz_pas_auth_reset_detail(IPA_PAS_ID, &res1, &terminal);
 	if (auth_rc != 0 || res1 != 0) {
 		printf("annibale-ipa: PAS_AUTH_AND_RESET(ipa_fws, pas=%u) failed rc=%lld res1=%#llx\n",
-		    IPA_PAS_ID, auth_rc, res1);
+		    IPA_PAS_ID, (long long)auth_rc, (unsigned long long)res1);
 		return EIO;
 	}
 	ipa_pas15_authed = true;
@@ -430,16 +442,36 @@ ipa_data_rx_feed(const uint8_t *data, size_t len)
 	}
 	return rc;
 }
-/* GSI transmit callback: copy the borrowed QMAP frame into transport DMA storage and post it. */
-static int
-ipa_gsi_tx_submit(const uint8_t *frame, size_t len)
+static void
+ipa_note_activity(void)
 {
-	/* Multiple ifnets submit on the same channel; completion runs on the modem worker. */
-	lck_mtx_lock(&ipa_lock);
-	int rc = ipa_tx_submit(&ipa_tx_ring, frame, len);
-	lck_mtx_unlock(&ipa_lock);
-	return rc;
+#ifdef KERNEL
+	__atomic_store_n(&ipa_last_activity_abs, mach_absolute_time(), __ATOMIC_RELAXED);
+#endif
 }
+
+bool
+annibale_ipa_busy(void)
+{
+	if (!__atomic_load_n(&ipa_data_is_ready, __ATOMIC_ACQUIRE)) {
+		return false;
+	}
+#ifdef KERNEL
+	if (__atomic_load_n(&ipa_tx_ring.inflight, __ATOMIC_RELAXED) != 0u) {
+		return true;
+	}
+	uint64_t last = __atomic_load_n(&ipa_last_activity_abs, __ATOMIC_RELAXED);
+	if (last != 0u) {
+		uint64_t now = mach_absolute_time(), win = 0;
+		nanoseconds_to_absolutetime(100ULL * NSEC_PER_MSEC, &win);
+		if (now >= last && now - last < win) {
+			return true;
+		}
+	}
+#endif
+	return false;
+}
+
 /* Shared event-ring dispatch: a TX completion recycles its transport buffer. */
 static void
 ipa_data_tx_complete(void *ctx, uint64_t xfer_ptr)
@@ -454,6 +486,49 @@ static const struct ipa_evt_dispatch ipa_data_dispatch = {
 	IPA_GSI_WAN_TX_CH, ipa_data_tx_complete, NULL,
 };
 
+/* GSI transmit callback: copy the borrowed QMAP frame into transport DMA storage and post it. */
+static int
+ipa_gsi_tx_submit(const uint8_t *frame, size_t len)
+{
+	/* Multiple ifnets submit on the same channel; completion runs on the modem worker. */
+	lck_mtx_lock(&ipa_lock);
+	int rc = ipa_tx_submit(&ipa_tx_ring, frame, len);
+	lck_mtx_unlock(&ipa_lock);
+#ifdef KERNEL
+	if (rc == EBUSY && annibale_platform_is_waffle()) {
+		/* Reclaim completed TX buffers without blocking or self-deadlocking on ipa_evt_lock. */
+		for (unsigned attempt = 0; attempt < 4u && rc == EBUSY &&
+		    __atomic_load_n(&ipa_data_is_ready, __ATOMIC_ACQUIRE); attempt++) {
+			bool polled_rx = false;
+			if (lck_mtx_try_lock(&ipa_evt_lock)) {
+				if (__atomic_load_n(&ipa_data_is_ready, __ATOMIC_ACQUIRE)) {
+					struct ipa_rx_batch rx_batch = { 0 };
+					ipa_rx_active_batch = &rx_batch;
+					(void)ipa_gsi_evt_poll(&ipa_rx_ring, ipa_data_rx_feed, &ipa_data_dispatch);
+					ipa_rx_active_batch = NULL;
+					polled_rx = ipa_rx_pending_enqueue(&rx_batch);
+				}
+				lck_mtx_unlock(&ipa_evt_lock);
+			}
+			if (polled_rx) {
+				ipa_note_activity();
+				ipa_rx_pending_flush(true);
+			}
+			lck_mtx_lock(&ipa_lock);
+			rc = ipa_tx_submit(&ipa_tx_ring, frame, len);
+			lck_mtx_unlock(&ipa_lock);
+			if (rc == EBUSY && attempt + 1u < 4u) {
+				delay_for_interval(200, NSEC_PER_USEC);
+			}
+		}
+	}
+#endif
+	if (rc == 0) {
+		ipa_note_activity();
+	}
+	return rc;
+}
+
 /*
  * Unified GSI & endpoint stop sequence shared by mid-setup failure unwind and normal/SSR teardown.
  * Drains TX completions without reposting RX buffers, holds IPA endpoints, tears down all GSI
@@ -465,11 +540,16 @@ ipa_data_gsi_teardown(bool free_ring_if_stopped)
 {
 	__atomic_store_n(&ipa_data_is_ready, false, __ATOMIC_RELEASE);
 	annibale_ipa_set_tx_handler(NULL, 0);
+	lck_mtx_lock(&ipa_evt_lock);
 	unsigned left = ipa_tx_ring.xfer_va != NULL ? ipa_tx_stop(&ipa_tx_ring) : 0u;
-	if (ipa_rx_ring.evt_va != NULL && ipa_gsi_vbase != 0) {
+	bool can_drain = ipa_rx_ring.evt_va != NULL && ipa_gsi_vbase != 0;
+	lck_mtx_unlock(&ipa_evt_lock);
+	if (can_drain) {
 		for (unsigned i = 0; i < 2000u && left != 0; i++) {
+			lck_mtx_lock(&ipa_evt_lock);
 			(void)ipa_gsi_evt_drain(&ipa_rx_ring, &ipa_data_dispatch);
-			left = ipa_tx_ring.inflight;
+			left = __atomic_load_n(&ipa_tx_ring.inflight, __ATOMIC_RELAXED);
+			lck_mtx_unlock(&ipa_evt_lock);
 			if (left != 0) {
 				delay_for_interval(1, NSEC_PER_MSEC);
 			}
@@ -484,6 +564,9 @@ ipa_data_gsi_teardown(bool free_ring_if_stopped)
 	if (ipa_wan_rx_finish(&ipa_wan_rx) != 0) {
 		printf("annibale-ipa: rx stop discarded a retained fragment\n");
 	}
+#ifdef KERNEL
+	ipa_rx_pending_discard();
+#endif
 	bool stopped = left == 0;
 	if (ipa_gsi_vbase != 0) {
 		int rc_tx = annibale_gsi_channel_teardown(IPA_GSI_WAN_TX_CH);
@@ -514,16 +597,18 @@ ipa_data_gsi_teardown(bool free_ring_if_stopped)
 	__atomic_store_n(&ipa_gsi_dma_active, false, __ATOMIC_RELEASE);
 	if (free_ring_if_stopped && ipa_gsi_ring_va != 0) {
 		vm_offset_t va = ipa_gsi_ring_va;
+		uint32_t rsz = ipa_gsi_ring_size != 0 ? ipa_gsi_ring_size : IPA_GSI_RING_MEM_SIZE;
 		bool from_lowdma = ipa_gsi_ring_from_lowdma;
 		ipa_gsi_ring_va = 0;
 		ipa_gsi_ring_pa = 0;
+		ipa_gsi_ring_size = 0;
 		ipa_gsi_ring_from_lowdma = false;
 		ipa_rx_ring = (struct ipa_rx_ring){ 0 };
 		ipa_tx_ring = (struct ipa_tx_ring){ 0 };
 		if (from_lowdma) {
-			ml_io_unmap(va, IPA_GSI_RING_MEM_SIZE);
+			ml_io_unmap(va, rsz);
 		} else {
-			kmem_free(kernel_map, va, IPA_GSI_RING_MEM_SIZE);
+			kmem_free(kernel_map, va, rsz);
 		}
 	}
 }
@@ -881,13 +966,33 @@ annibale_ipa_modem_step(void)
 			return;
 		}
 		(void)ipa_qmi_flush_tx();
-		/* Drain up to 4 GSI event batches per step to maximize 5G/4G throughput without starving. */
-		for (unsigned batch = 0; batch < 4u; batch++) {
-			if (ipa_gsi_evt_poll(&ipa_rx_ring, ipa_data_rx_feed, &ipa_data_dispatch) == 0u) {
+		/* Drain GSI event batches (up to 16 on waffle, 4 on K90) under ipa_evt_lock, then deliver serialized. */
+		unsigned max_batches = annibale_platform_is_waffle() ? 16u : 4u;
+		unsigned drained = 0;
+		lck_mtx_lock(&ipa_evt_lock);
+#ifdef KERNEL
+		struct ipa_rx_batch rx_batch = { 0 };
+		ipa_rx_active_batch = &rx_batch;
+#endif
+		for (unsigned batch = 0; batch < max_batches; batch++) {
+			unsigned n = ipa_gsi_evt_poll(&ipa_rx_ring, ipa_data_rx_feed, &ipa_data_dispatch);
+			if (n == 0u) {
 				break;
 			}
+			drained += n;
+		}
+#ifdef KERNEL
+		ipa_rx_active_batch = NULL;
+		(void)ipa_rx_pending_enqueue(&rx_batch);
+#endif
+		lck_mtx_unlock(&ipa_evt_lock);
+		if (drained != 0u) {
+			ipa_note_activity();
 		}
 		lck_mtx_unlock(&ipa_bringup_lock);
+#ifdef KERNEL
+		ipa_rx_pending_flush(false);
+#endif
 		return;
 	}
 	if (ipa_bringup_state.stage == IPA_BRINGUP_IDLE) {
@@ -1009,7 +1114,8 @@ annibale_ipa_status_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1
 	    ipa_sram_cfg.smem_sz, ipa_sram_cfg.smem_restr_bytes,
 	    ipa_gsi_hw_info & 0xffffu, ipa_gsi_hw_info >> 16,
 	    (unsigned long long)ipa_state.tx_pkts, (unsigned long long)ipa_state.tx_drops,
-	    (unsigned long long)ipa_state.rx_pkts, (unsigned long long)ipa_state.rx_drops,
+	    (unsigned long long)__atomic_load_n(&ipa_state.rx_pkts, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&ipa_state.rx_drops, __ATOMIC_RELAXED),
 	    (unsigned long long)ipa_tx_cmpl_cnt,
 	    (unsigned long long)ipa_rx_evt_cnt, (unsigned long long)ipa_rx_err_cnt);
 	lck_mtx_unlock(&ipa_bringup_lock);

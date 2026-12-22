@@ -13,9 +13,10 @@
  * VM pages sit above 4 GiB.
  */
 static inline bool
-ipa_gsi_lowdma_pick(uint64_t low, uint64_t mb, uint64_t *pa_out)
+ipa_gsi_lowdma_pick_sz(uint64_t low, uint64_t mb, uint32_t ring_sz, uint64_t *pa_out)
 {
-	if (pa_out == NULL || low < 0x80000000ULL || mb < 64ULL || mb > 1024ULL) {
+	if (pa_out == NULL || low < 0x80000000ULL || mb < 64ULL || mb > 1024ULL ||
+	    ring_sz < IPA_GSI_RING_MEM_SIZE || (ring_sz & (ring_sz - 1u)) != 0u) {
 		return false;
 	}
 	uint64_t low_end = low + (mb << 20);
@@ -24,19 +25,29 @@ ipa_gsi_lowdma_pick(uint64_t low, uint64_t mb, uint64_t *pa_out)
 	}
 	uint64_t arena_top = (low_end - 0x0012c000ULL) & ~0xfffffULL;
 	uint64_t tz_hdr_base = low_end - (uint64_t)IPA_TZ_HDR_SLOTS * IPA_TZ_HDR_SLOT_SZ;
-	if (tz_hdr_base < arena_top + IPA_GSI_RING_MEM_SIZE) {
+	if (tz_hdr_base < arena_top + ring_sz) {
 		return false;
 	}
-	uint64_t pa = (tz_hdr_base - IPA_GSI_RING_MEM_SIZE) & ~(uint64_t)(IPA_GSI_RING_MEM_SIZE - 1u);
-	uint64_t end = pa + IPA_GSI_RING_MEM_SIZE;
 	uint64_t aud_alt = low + ((mb - 1ULL) << 20);
-	if (pa < arena_top || end > tz_hdr_base ||
-	    (pa < 0xcf67f000ULL && end > 0xcf66f000ULL) ||
-	    (pa < aud_alt + 0x10000ULL && end > aud_alt)) {
-		return false;
+	uint64_t aligns[2] = { (uint64_t)ring_sz, (uint64_t)IPA_GSI_RING_MEM_SIZE };
+	unsigned align_n = ring_sz > IPA_GSI_RING_MEM_SIZE ? 2u : 1u;
+	for (unsigned i = 0; i < align_n; i++) {
+		uint64_t pa = (tz_hdr_base - ring_sz) & ~(aligns[i] - 1ULL);
+		uint64_t end = pa + ring_sz;
+		if (pa >= arena_top && end <= tz_hdr_base &&
+		    !(pa < 0xcf67f000ULL && end > 0xcf66f000ULL) &&
+		    !(pa < aud_alt + 0x10000ULL && end > aud_alt)) {
+			*pa_out = pa;
+			return true;
+		}
 	}
-	*pa_out = pa;
-	return true;
+	return false;
+}
+
+static inline bool
+ipa_gsi_lowdma_pick(uint64_t low, uint64_t mb, uint64_t *pa_out)
+{
+	return ipa_gsi_lowdma_pick_sz(low, mb, IPA_GSI_RING_MEM_SIZE, pa_out);
 }
 
 static inline void
@@ -429,6 +440,11 @@ ipa_data_gsi_prep(void)
 	uint64_t pa = 0, low = 0, mb = 0;
 	bool from_lowdma = false;
 
+	bool is_waffle = annibale_platform_is_waffle();
+	uint32_t want_ring_sz = is_waffle ? IPA_WAFFLE_GSI_RING_MEM_SIZE : IPA_GSI_RING_MEM_SIZE;
+	uint32_t rx_pool_off = is_waffle ? IPA_WAFFLE_RX_POOL_OFF : IPA_GSI_RX_POOL_OFF;
+	unsigned rx_buf_count = is_waffle ? IPA_WAFFLE_RX_BUF_COUNT : IPA_RX_BUF_COUNT;
+
 	printf("annibale-ipa: step GSI prep starting\n");
 	if (ipa_gsi_vbase == 0) {
 		ipa_gsi_vbase = ml_io_map_unmappable((vm_offset_t)IPA_GSI_PHYS,
@@ -438,15 +454,22 @@ ipa_data_gsi_prep(void)
 		}
 	}
 	if (ipa_gsi_ring_va == 0) {
+		uint32_t alloc_sz = want_ring_sz;
 		if (PE_parse_boot_argn("lowdma", &low, sizeof(low)) &&
-		    PE_parse_boot_argn("lowdma_mb", &mb, sizeof(mb)) &&
-		    ipa_gsi_lowdma_pick(low, mb, &pa)) {
-			/* Keep Write-Back Cacheable (VM_WIMG_DEFAULT) so bzero/dc zva does not Alignment-Fault. */
-			va = ml_io_map_unmappable((vm_offset_t)pa, IPA_GSI_RING_MEM_SIZE, VM_WIMG_DEFAULT);
-			from_lowdma = va != 0;
+		    PE_parse_boot_argn("lowdma_mb", &mb, sizeof(mb))) {
+			if (!ipa_gsi_lowdma_pick_sz(low, mb, alloc_sz, &pa) && alloc_sz != IPA_GSI_RING_MEM_SIZE) {
+				alloc_sz = IPA_GSI_RING_MEM_SIZE;
+				(void)ipa_gsi_lowdma_pick_sz(low, mb, alloc_sz, &pa);
+			}
+			if (pa != 0) {
+				/* Keep Write-Back Cacheable (VM_WIMG_DEFAULT) so bzero/dc zva does not Alignment-Fault. */
+				va = ml_io_map_unmappable((vm_offset_t)pa, alloc_sz, VM_WIMG_DEFAULT);
+				from_lowdma = va != 0;
+			}
 		}
 		if (va == 0) {
-			if (kmem_alloc_contig(kernel_map, &va, IPA_GSI_RING_MEM_SIZE, PAGE_MASK, max_pnum_4g,
+			alloc_sz = want_ring_sz;
+			if (kmem_alloc_contig(kernel_map, &va, alloc_sz, PAGE_MASK, max_pnum_4g,
 			    0, KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 				return EIO;
 			}
@@ -454,18 +477,24 @@ ipa_data_gsi_prep(void)
 		}
 		if (pa == 0 || !ipa_gsi_ring_valid(pa, IPA_GSI_XFER_RING_LEN)) {
 			if (from_lowdma) {
-				ml_io_unmap(va, IPA_GSI_RING_MEM_SIZE);
+				ml_io_unmap(va, alloc_sz);
 			} else {
-				kmem_free(kernel_map, va, IPA_GSI_RING_MEM_SIZE);
+				kmem_free(kernel_map, va, alloc_sz);
 			}
 			return EIO;
 		}
 		ipa_gsi_ring_va = va;
 		ipa_gsi_ring_pa = pa;
+		ipa_gsi_ring_size = alloc_sz;
 		ipa_gsi_ring_from_lowdma = from_lowdma;
 	}
-	bzero((void *)ipa_gsi_ring_va, IPA_GSI_RING_MEM_SIZE);
-	ipa_gsi_cache_flush_inv((uintptr_t)ipa_gsi_ring_va, IPA_GSI_RING_MEM_SIZE);
+	uint32_t ring_sz = ipa_gsi_ring_size != 0 ? ipa_gsi_ring_size : IPA_GSI_RING_MEM_SIZE;
+	if (ring_sz < IPA_WAFFLE_GSI_RING_MEM_SIZE) {
+		rx_pool_off = IPA_GSI_RX_POOL_OFF;
+		rx_buf_count = IPA_RX_BUF_COUNT;
+	}
+	bzero((void *)ipa_gsi_ring_va, ring_sz);
+	ipa_gsi_cache_flush_inv((uintptr_t)ipa_gsi_ring_va, ring_sz);
 
 	__atomic_store_n(&ipa_gsi_dma_active, true, __ATOMIC_RELEASE);
 	if (annibale_gsi_evt_ring_alloc(IPA_GSI_WAN_EVT_RING,
@@ -483,10 +512,10 @@ ipa_data_gsi_prep(void)
 		.xfer_va = (uint8_t *)ipa_gsi_ring_va + IPA_GSI_RX_RING_OFF,
 		.xfer_pa = ipa_gsi_ring_pa + IPA_GSI_RX_RING_OFF,
 		.xfer_len = IPA_GSI_XFER_RING_LEN, .ch_id = IPA_GSI_WAN_RX_CH,
-		.pool_va = (uint8_t *)ipa_gsi_ring_va + IPA_GSI_RX_POOL_OFF,
-		.pool_pa = ipa_gsi_ring_pa + IPA_GSI_RX_POOL_OFF,
+		.pool_va = (uint8_t *)ipa_gsi_ring_va + rx_pool_off,
+		.pool_pa = ipa_gsi_ring_pa + rx_pool_off,
 		.buf_stride = IPA_RX_BUF_STRIDE, .buf_cap = IPA_RX_BUF_CAP,
-		.buf_count = IPA_RX_BUF_COUNT,
+		.buf_count = rx_buf_count,
 		.slot_buf = ipa_rx_slot_buf, .buf_busy = ipa_rx_buf_busy,
 	};
 	if (ipa_rx_ring_reset(&ipa_rx_ring) != 0) {
@@ -499,8 +528,9 @@ ipa_data_gsi_prep(void)
 			goto fail;
 		}
 	}
-	printf("annibale-ipa: step GSI prep ok (%s ring_pa=%#llx)\n",
-	    ipa_gsi_ring_from_lowdma ? "lowdma" : "kmem", (unsigned long long)ipa_gsi_ring_pa);
+	printf("annibale-ipa: step GSI prep ok (%s ring_pa=%#llx sz=%#x rx_bufs=%u)\n",
+	    ipa_gsi_ring_from_lowdma ? "lowdma" : "kmem",
+	    (unsigned long long)ipa_gsi_ring_pa, ring_sz, rx_buf_count);
 	return 0;
 
 fail:
@@ -533,20 +563,23 @@ ipa_data_gsi_imm_setup(void)
 		goto fail;
 	}
 	(void)ipa_rx_post_initial(&ipa_rx_ring);
+	bool use_waffle_tx = ipa_gsi_ring_size >= IPA_WAFFLE_GSI_RING_MEM_SIZE;
+	uint32_t tx_pool_off = use_waffle_tx ? IPA_WAFFLE_TX_POOL_OFF : IPA_GSI_TX_POOL_OFF;
+	unsigned tx_buf_count = use_waffle_tx ? IPA_WAFFLE_TX_BUF_COUNT : IPA_TX_BUF_COUNT;
 	ipa_tx_ring = (struct ipa_tx_ring){
 		.xfer_va = (uint8_t *)ipa_gsi_ring_va + IPA_GSI_TX_RING_OFF,
 		.xfer_pa = ipa_gsi_ring_pa + IPA_GSI_TX_RING_OFF,
 		.xfer_len = IPA_GSI_XFER_RING_LEN, .ch_id = IPA_GSI_WAN_TX_CH,
-		.pool_va = (uint8_t *)ipa_gsi_ring_va + IPA_GSI_TX_POOL_OFF,
-		.pool_pa = ipa_gsi_ring_pa + IPA_GSI_TX_POOL_OFF,
+		.pool_va = (uint8_t *)ipa_gsi_ring_va + tx_pool_off,
+		.pool_pa = ipa_gsi_ring_pa + tx_pool_off,
 		.buf_stride = IPA_TX_BUF_STRIDE, .buf_cap = IPA_TX_BUF_CAP,
-		.buf_count = IPA_TX_BUF_COUNT,
+		.buf_count = tx_buf_count,
 		.slot_buf = ipa_tx_slot_buf, .buf_busy = ipa_tx_buf_busy,
 	};
 	if (ipa_tx_ring_reset(&ipa_tx_ring) != 0) {
 		goto fail;
 	}
-	printf("annibale-ipa: step GSI imm+wan ok (stats_pa=%#x)\n", ipa_per_stats_smem_pa);
+	printf("annibale-ipa: step GSI imm+wan ok (stats_pa=%#x tx_bufs=%u)\n", ipa_per_stats_smem_pa, tx_buf_count);
 	return 0;
 
 fail:

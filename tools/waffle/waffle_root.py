@@ -24,15 +24,36 @@ INPUT26_AUDIO_TARGET = "lib/AnnibaleAudio.driver/AnnibaleAudio"
 INPUT26_OPTIONAL_DYLIBS = (
     ("lib/libannibale-audiomxd26.dylib", "/annibale/lib/libannibale-audiomxd26.dylib audiomxd"),
     ("lib/libannibale-compass26.dylib", "/annibale/lib/libannibale-compass26.dylib locationd Compass Maps Weather Measure"),
-    ("lib/libannibale-store26.dylib", "/annibale/lib/libannibale-store26.dylib appstored AppStore Music itunesstored amsengagementd amsaccountsd accountsd akd"),
+    ("lib/libannibale-store26.dylib", "/annibale/lib/libannibale-store26.dylib appstored AppStore Music itunesstored amsengagementd amsaccountsd accountsd akd Preferences appleaccountd"),
     ("lib/libannibale-oslog.dylib", "/annibale/lib/libannibale-oslog.dylib CommCenter"),
 )
 INPUT26_OPTIONAL_BINS = (
     "waffle_probe",
+    "waffle_anisetted",
 )
 PRUNE_LAUNCH_DAEMONS = (
     "/System/Library/LaunchDaemons/com.apple.mobile.lockdown.plist",
 )
+ANISETTED_LAUNCH_DAEMON_KEY = "/System/Library/LaunchDaemons/com.annibale.waffle-anisetted.plist"
+ANISETTED_LAUNCH_DAEMON = {
+    "Label": "com.annibale.waffle-anisetted",
+    "ProgramArguments": ["/annibale/bin/waffle_anisetted"],
+    "RunAtLoad": True,
+    "KeepAlive": True,
+    "EnablePressuredExit": False,
+    "ExitTimeOut": 3,
+    "ThrottleInterval": 2,
+    "ProcessType": "Adaptive",
+    "UserName": "root",
+    "JetsamProperties": {
+        "ActiveSoftMemoryLimit": 48,
+        "InactiveHardMemoryLimit": 32,
+        "JetsamMemoryLimit": 48,
+        "JetsamPriority": 100,
+    },
+    "StandardOutPath": "/private/var/tmp/waffle_anisetted.log",
+    "StandardErrorPath": "/private/var/tmp/waffle_anisetted.log",
+}
 
 
 class RawImage:
@@ -183,6 +204,7 @@ def install_input26(root, artifacts, scratch):
         inject_node.source = staged_inj
 
     bin_dir = root.children.get('bin')
+    installed_bins = set()
     if bin_dir is not None:
         for bname in INPUT26_OPTIONAL_BINS:
             artifact = artifacts / bname
@@ -195,16 +217,25 @@ def install_input26(root, artifacts, scratch):
             staged = scratch / ('input26-' + bname)
             staged.write_bytes(data)
             bin_dir.children[bname] = mkapfs.Node(bname, stat.S_IFREG | 0o755, source=staged)
+            installed_bins.add(bname)
 
-    # Prune K90-denied lockdownd (keep airplayd intact so VirtualAudio Speaker/Actuator routing stays healthy).
+    # Prune K90-denied lockdownd (keep airplayd intact so VirtualAudio Speaker/Actuator routing stays healthy)
+    # and register waffle_anisetted LaunchDaemon when the binary is staged.
     xpc_dir = root.children.get('xpc')
     lp_node = xpc_dir.children.get('launchd.plist') if xpc_dir else None
-    if lp_node is not None and PRUNE_LAUNCH_DAEMONS:
+    if lp_node is not None:
         pl = plistlib.loads(Path(lp_node.source).read_bytes())
         ld = pl.get('LaunchDaemons')
         if isinstance(ld, dict):
-            removed = [k for k in PRUNE_LAUNCH_DAEMONS if ld.pop(k, None) is not None]
-            if removed:
+            lp_changed = False
+            for k in PRUNE_LAUNCH_DAEMONS:
+                if ld.pop(k, None) is not None:
+                    lp_changed = True
+            if 'waffle_anisetted' in installed_bins:
+                if ld.get(ANISETTED_LAUNCH_DAEMON_KEY) != ANISETTED_LAUNCH_DAEMON:
+                    ld[ANISETTED_LAUNCH_DAEMON_KEY] = dict(ANISETTED_LAUNCH_DAEMON)
+                    lp_changed = True
+            if lp_changed:
                 staged_lp = scratch / 'launchd.plist'
                 staged_lp.write_bytes(plistlib.dumps(pl, fmt=plistlib.FMT_BINARY))
                 lp_node.source = staged_lp

@@ -159,6 +159,7 @@ void annibale_ipa_modem_step(void);
 void annibale_ipa_modem_stop(void);
 bool annibale_ipa_return_safe(void);
 bool annibale_ipa_data_ready(void);
+bool annibale_ipa_busy(void);
 int annibale_ipa_set_wan_format(uint8_t ul_hdr_len, uint8_t dl_hdr_len,
     bool ul_deaggr, uint8_t dl_agg_byte_kb, uint8_t dl_agg_pkt_limit);
 
@@ -292,6 +293,156 @@ ipa_attach_proto(ifnet_t ifp, protocol_family_t protocol)
 	errno_t err = ifnet_attach_protocol(ifp, protocol, &proto);
 	return err == EEXIST ? 0 : err;
 }
+#ifdef KERNEL
+/*
+ * Shared per-PDP FIFO RX queue populated while ipa_evt_lock is held and delivered in strict FIFO
+ * order under ipa_rx_flush_lock (after releasing ipa_evt_lock and ipa_bringup_lock).
+ * Lock order: ipa_bringup_lock -> ipa_evt_lock -> ipa_rx_q_lock, and independently
+ * ipa_rx_flush_lock -> ipa_rx_q_lock (never hold ipa_evt_lock or ipa_bringup_lock while acquiring
+ * ipa_rx_flush_lock or calling ifnet_input).
+ */
+struct ipa_rx_batch {
+	mbuf_t head[IPA_PDP_COUNT];
+	mbuf_t tail[IPA_PDP_COUNT];
+};
+
+static LCK_MTX_DECLARE(ipa_rx_q_lock, &ipa_lck_grp);
+static LCK_MTX_DECLARE(ipa_rx_flush_lock, &ipa_lck_grp);
+static struct ipa_rx_batch ipa_rx_pending;
+static struct ipa_rx_batch *ipa_rx_active_batch;
+
+static bool
+ipa_rx_batch_empty(const struct ipa_rx_batch *batch)
+{
+	for (unsigned i = 0; i < IPA_PDP_COUNT; i++) {
+		if (batch->head[i] != NULL) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static void
+ipa_rx_batch_splice(struct ipa_rx_batch *dst, struct ipa_rx_batch *src)
+{
+	for (unsigned i = 0; i < IPA_PDP_COUNT; i++) {
+		if (src->head[i] == NULL) {
+			continue;
+		}
+		if (dst->tail[i] != NULL) {
+			mbuf_setnextpkt(dst->tail[i], src->head[i]);
+		} else {
+			dst->head[i] = src->head[i];
+		}
+		dst->tail[i] = src->tail[i];
+		src->head[i] = NULL;
+		src->tail[i] = NULL;
+	}
+}
+
+static bool
+ipa_rx_pending_enqueue(struct ipa_rx_batch *batch)
+{
+	if (batch == NULL || ipa_rx_batch_empty(batch)) {
+		return false;
+	}
+	lck_mtx_lock(&ipa_rx_q_lock);
+	ipa_rx_batch_splice(&ipa_rx_pending, batch);
+	lck_mtx_unlock(&ipa_rx_q_lock);
+	return true;
+}
+
+static void
+ipa_rx_batch_flush(struct ipa_rx_batch *batch)
+{
+	if (batch == NULL) {
+		return;
+	}
+	for (unsigned i = 0; i < IPA_PDP_COUNT; i++) {
+		mbuf_t m = batch->head[i];
+		batch->head[i] = NULL;
+		batch->tail[i] = NULL;
+		if (m == NULL) {
+			continue;
+		}
+		struct ipa_pdp_ctx *ctx = &ipa_pdp[i];
+		ifnet_t ifp = ctx->ifp;
+		while (m != NULL) {
+			mbuf_t next = mbuf_nextpkt(m);
+			mbuf_setnextpkt(m, NULL);
+			if (ifp == NULL || ipa_pdp_is_blocked(ctx)) {
+				mbuf_freem(m);
+				__atomic_fetch_add(&ipa_state.rx_drops, 1u, __ATOMIC_RELAXED);
+			} else {
+				size_t ip_len = mbuf_pkthdr_len(m);
+				struct ifnet_stat_increment_param stats = {
+					.packets_in = 1,
+					.bytes_in = (uint32_t)ip_len,
+				};
+				bpf_tap_in(ifp, DLT_RAW, m, NULL, 0);
+				__atomic_fetch_add(&ipa_state.rx_pkts, 1u, __ATOMIC_RELAXED);
+				__atomic_fetch_add(&ipa_state.rx_bytes, ip_len, __ATOMIC_RELAXED);
+				ifnet_input(ifp, m, &stats);
+			}
+			m = next;
+		}
+	}
+}
+
+static void
+ipa_rx_pending_flush(bool try_only)
+{
+	for (;;) {
+		if (try_only) {
+			if (!lck_mtx_try_lock(&ipa_rx_flush_lock)) {
+				return;
+			}
+		} else {
+			lck_mtx_lock(&ipa_rx_flush_lock);
+		}
+		for (;;) {
+			struct ipa_rx_batch batch;
+			lck_mtx_lock(&ipa_rx_q_lock);
+			batch = ipa_rx_pending;
+			ipa_rx_pending = (struct ipa_rx_batch){ 0 };
+			lck_mtx_unlock(&ipa_rx_q_lock);
+			if (ipa_rx_batch_empty(&batch)) {
+				break;
+			}
+			ipa_rx_batch_flush(&batch);
+		}
+		lck_mtx_unlock(&ipa_rx_flush_lock);
+		lck_mtx_lock(&ipa_rx_q_lock);
+		bool empty = ipa_rx_batch_empty(&ipa_rx_pending);
+		lck_mtx_unlock(&ipa_rx_q_lock);
+		if (empty) {
+			return;
+		}
+		try_only = true;
+	}
+}
+
+static void
+ipa_rx_pending_discard(void)
+{
+	struct ipa_rx_batch batch;
+	lck_mtx_lock(&ipa_rx_q_lock);
+	batch = ipa_rx_pending;
+	ipa_rx_pending = (struct ipa_rx_batch){ 0 };
+	lck_mtx_unlock(&ipa_rx_q_lock);
+	for (unsigned i = 0; i < IPA_PDP_COUNT; i++) {
+		mbuf_t m = batch.head[i];
+		while (m != NULL) {
+			mbuf_t next = mbuf_nextpkt(m);
+			mbuf_setnextpkt(m, NULL);
+			mbuf_freem(m);
+			__atomic_fetch_add(&ipa_state.rx_drops, 1u, __ATOMIC_RELAXED);
+			m = next;
+		}
+	}
+}
+#endif
+
 /* Receive a raw IPv4/IPv6 packet from MPSS/IPA and deliver it to the given PDP. */
 static void
 ipa_rx_ip_to(struct ipa_pdp_ctx *ctx, const uint8_t *ip_pkt, size_t ip_len)
@@ -301,28 +452,44 @@ ipa_rx_ip_to(struct ipa_pdp_ctx *ctx, const uint8_t *ip_pkt, size_t ip_len)
 	mbuf_t packet = NULL;
 	uint8_t ver;
 	if (ctx == NULL || ctx->ifp == NULL || ip_pkt == NULL || ip_len < 20 || ip_len > IPA_FRAME_MAX) {
-		ipa_state.rx_drops++;
+		__atomic_fetch_add(&ipa_state.rx_drops, 1u, __ATOMIC_RELAXED);
 		return;
 	}
 	ver = ip_pkt[0] >> 4;
 	if (ver != 4 && ver != 6) {
-		ipa_state.rx_drops++;
+		__atomic_fetch_add(&ipa_state.rx_drops, 1u, __ATOMIC_RELAXED);
 		return;
 	}
 	if (mbuf_allocpacket(MBUF_DONTWAIT, ip_len, &chunks, &packet) != 0) {
-		ipa_state.rx_drops++;
+		__atomic_fetch_add(&ipa_state.rx_drops, 1u, __ATOMIC_RELAXED);
 		return;
 	}
 	if (mbuf_copyback(packet, 0, ip_len, ip_pkt, MBUF_DONTWAIT) != 0) {
 		mbuf_freem(packet);
-		ipa_state.rx_drops++;
+		__atomic_fetch_add(&ipa_state.rx_drops, 1u, __ATOMIC_RELAXED);
 		return;
 	}
 	mbuf_pkthdr_setrcvif(packet, ctx->ifp);
 	mbuf_pkthdr_setheader(packet, mbuf_data(packet));
+#ifdef KERNEL
+	struct ipa_rx_batch *batch = ipa_rx_active_batch;
+	if (batch != NULL) {
+		unsigned idx = (unsigned)(ctx - ipa_pdp);
+		if (idx < IPA_PDP_COUNT) {
+			mbuf_setnextpkt(packet, NULL);
+			if (batch->tail[idx] != NULL) {
+				mbuf_setnextpkt(batch->tail[idx], packet);
+			} else {
+				batch->head[idx] = packet;
+			}
+			batch->tail[idx] = packet;
+			return;
+		}
+	}
+#endif
 	bpf_tap_in(ctx->ifp, DLT_RAW, packet, NULL, 0);
-	ipa_state.rx_pkts++;
-	ipa_state.rx_bytes += ip_len;
+	__atomic_fetch_add(&ipa_state.rx_pkts, 1u, __ATOMIC_RELAXED);
+	__atomic_fetch_add(&ipa_state.rx_bytes, ip_len, __ATOMIC_RELAXED);
 	ifnet_input(ctx->ifp, packet, &stats);
 }
 
@@ -371,11 +538,19 @@ annibale_ipa_rx_qmap(const uint8_t *data, size_t len)
 					break;
 				}
 			}
+#ifdef KERNEL
+			if (ctx != NULL && (ipa_rx_active_batch != NULL || !ipa_pdp_is_blocked(ctx))) {
+				ipa_rx_ip_to(ctx, data + off, pkt_len - pad);
+			} else {
+				__atomic_fetch_add(&ipa_state.rx_drops, 1u, __ATOMIC_RELAXED);
+			}
+#else
 			if (ctx != NULL && !ipa_pdp_is_blocked(ctx)) {
 				ipa_rx_ip_to(ctx, data + off, pkt_len - pad);
 			} else {
-				ipa_state.rx_drops++;
+				__atomic_fetch_add(&ipa_state.rx_drops, 1u, __ATOMIC_RELAXED);
 			}
+#endif
 		}
 		off += pkt_len;
 	}

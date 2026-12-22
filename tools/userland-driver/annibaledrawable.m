@@ -375,6 +375,7 @@ struct ann_format {
 };
 
 static const struct ann_format ann_formats[] = {
+	{   1, 'A008', 1, 0, "MTLPixelFormatA8Unorm" },
 	{  10, 'A008', 1, 0, "MTLPixelFormatR8Unorm" },
 	{  11, 'A008', 1, 0, "MTLPixelFormatR8Unorm_sRGB" },
 	{  12, 'A008', 1, 0, "MTLPixelFormatR8Snorm" },

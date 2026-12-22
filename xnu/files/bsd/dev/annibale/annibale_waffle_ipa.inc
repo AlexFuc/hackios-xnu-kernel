@@ -400,7 +400,7 @@ waffle_ipa_probe_stage1(void)
 	bool memmap_ok = waffle_ipa_check_memmap();
 	bool lowdma_ok = PE_parse_boot_argn("lowdma", &low, sizeof(low)) &&
 	    PE_parse_boot_argn("lowdma_mb", &mb, sizeof(mb)) &&
-	    ipa_gsi_lowdma_pick(low, mb, &gsi_pa);
+	    ipa_gsi_lowdma_pick_sz(low, mb, IPA_WAFFLE_GSI_RING_MEM_SIZE, &gsi_pa);
 
 	for (unsigned i = 0; i < sizeof(probe_bcms) / sizeof(probe_bcms[0]); i++) {
 		waffle_ipa_log_cmd_db_bcm(probe_bcms[i]);

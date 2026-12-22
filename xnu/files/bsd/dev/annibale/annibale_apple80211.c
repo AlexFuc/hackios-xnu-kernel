@@ -87,6 +87,10 @@ _Static_assert(sizeof(struct apple80211_channels_info) == 10016 && offsetof(stru
 _Static_assert(sizeof(struct apple80211_scan_request) == 5456 && offsetof(struct apple80211_scan_request, channels) == 0x48 &&
     offsetof(struct apple80211_scan_request, flags) == 0x1308 && offsetof(struct apple80211_scan_request, names) == 0x1318,
     "the scan request as iOS 16.5 has it");
+_Static_assert(sizeof(struct apple80211_scan_request) >= SCAN_MULT_MAX_LEN &&
+    SCAN_MULT_SSIDS + SCAN_MULT_SSID_MAX * SCAN_MULT_SSID_ENTRY <= SCAN_MULT_MIN_LEN &&
+    SCAN_MULT_CHANNELS + 400u * sizeof(struct apple80211_channel) <= SCAN_MULT_MAX_LEN,
+    "SCAN_REQ_MULTIPLE layout fits scan buffer");
 _Static_assert(sizeof(struct apple80211_scan_result) == 1164 && offsetof(struct apple80211_scan_result, ssid_length) == 0x60 &&
     offsetof(struct apple80211_scan_result, age_ms) == 0x84 && offsetof(struct apple80211_scan_result, elements) == 0x8c,
     "a scan's result as iOS 16.5 has it");
@@ -265,6 +269,9 @@ give_network(const struct apple80211req *request, const struct annibale_sta_bss 
 		uint64_t age_ns = (uint64_t)bss->age_ms * NSEC_PER_MSEC;
 		*(uint64_t *)((char *)result + 0x8d0) = heard_at > age_ns ? heard_at - age_ns : heard_at;
 	}
+	if (annibale_platform_is_waffle() && request->req_data != USER_ADDR_NULL && size >= 0x8cc) {
+		(void)copyin(request->req_data + 0x88c, (uint8_t *)result + 0x88c, 64);
+	}
 	result->elements_length = (uint16_t)(bss->elements_length <= room ? bss->elements_length : 0);
 	memcpy(result->elements, bss->elements, result->elements_length);
 	/* the rates it says it has (elements 1 and 50: units of 500 kbit/s, the top bit marks the ones everybody must have) */
@@ -312,6 +319,10 @@ get(struct apple80211req *request)
 		static const uint8_t has[] = { 2, 3, 6, 9, 10, 14, 17, 19 };
 		for (unsigned i = 0; i < sizeof(has); i++) {
 			bits[has[i] / 8] |= (uint8_t)(1u << (has[i] % 8));
+		}
+		if (annibale_platform_is_waffle()) {
+			bits[22 / 8] |= (uint8_t)(1u << (22 % 8));
+			bits[46 / 8] |= (uint8_t)(1u << (46 % 8));
 		}
 		if (lx_os_awdl_address()) {
 			bits[32 / 8] |= 1;
@@ -551,44 +562,119 @@ get(struct apple80211req *request)
 static int
 set_scan(const struct apple80211req *request, char *said, size_t said_size)
 {
-	struct apple80211_scan_request *asked;
-	struct annibale_sta_scan *what;
-	unsigned unknown = 0;
-	int error;
+	bool waffle = annibale_platform_is_waffle();
+	bool mult = request->req_type == 86;
+	size_t raw_cap = sizeof(struct apple80211_scan_request);
+	size_t min_len = mult ? SCAN_MULT_MIN_LEN : (waffle ? offsetof(struct apple80211_scan_request, channels) : raw_cap);
+	size_t max_copy = mult ? SCAN_MULT_MAX_LEN : raw_cap;
+	size_t to_copy, chan_off;
+	uint8_t *raw = NULL;
+	struct annibale_sta_scan *what = NULL;
+	uint32_t scan_type = 0, chan_count = 0, name_count = 0;
+	uint64_t flags = 0;
+	unsigned unknown = 0, supported = 0;
+	int error = 0;
 
-	if (request->req_len < sizeof(*asked)) {
+	if (mult && !waffle) {
+		return EOPNOTSUPP;
+	}
+	if (request->req_data == USER_ADDR_NULL || request->req_len < min_len) {
 		return EINVAL;
 	}
 	if (!annibale_sta_present()) {
 		return EBUSY;                   /* (the radio is still being brought up: the framework tries again) */
 	}
-	asked = kalloc_data(sizeof(*asked), Z_WAITOK);
+	to_copy = request->req_len < max_copy ? request->req_len : max_copy;
+	raw = kalloc_data(raw_cap, Z_WAITOK | Z_ZERO);
 	what = kalloc_data(sizeof(*what), Z_WAITOK | Z_ZERO);
-	if (asked == NULL || what == NULL || (error = copyin(request->req_data, asked, sizeof(*asked))) != 0) {
-		error = asked == NULL || what == NULL ? ENOMEM : error;
+	if (raw == NULL || what == NULL || (error = copyin(request->req_data, raw, to_copy)) != 0) {
+		error = raw == NULL || what == NULL ? ENOMEM : error;
 		goto out;
 	}
-	if (asked->ssid_length <= sizeof(what->ssid)) {
-		what->ssid_length = (uint8_t)asked->ssid_length;
-		memcpy(what->ssid, asked->ssid, asked->ssid_length);
-	}
-	what->passive = asked->scan_type == 2;
-	what->dwell_ms = asked->dwell_ms;
-	/* (more channels than there is room to name: every channel) */
-	for (unsigned i = 0; i < asked->channel_count && i < 400 && asked->channel_count <= 64; i++) {
-		unsigned frequency = channel_frequency(&asked->channels[i]);
+	if (mult) {
+		error = scan_parse_multiple(raw, what, &scan_type, &chan_count, &name_count);
+		if (error != 0) {
+			goto out;
+		}
+		chan_off = SCAN_MULT_CHANNELS;
+	} else {
+		const struct apple80211_scan_request *asked = (const struct apple80211_scan_request *)(const void *)raw;
 
-		if (frequency != 0) {
-			what->frequencies[what->frequency_count++] = (uint16_t)frequency;
-		} else {
-			unknown++;
+		if (asked->ssid_length <= sizeof(what->ssid)) {
+			what->ssid_length = (uint8_t)asked->ssid_length;
+			memcpy(what->ssid, asked->ssid, asked->ssid_length);
+		}
+		scan_type = asked->scan_type;
+		what->dwell_ms = asked->dwell_ms;
+		chan_count = asked->channel_count;
+		chan_off = offsetof(struct apple80211_scan_request, channels);
+		name_count = asked->name_count;
+		flags = asked->flags;
+	}
+	what->passive = scan_type == 2;
+	if (waffle) {
+		bool overflow = false;
+
+		if (chan_count > 400u || (size_t)chan_count * sizeof(struct apple80211_channel) > to_copy - chan_off) {
+			error = EINVAL;
+			goto out;
+		}
+		for (uint32_t i = 0; i < chan_count; i++) {
+			struct apple80211_channel ch;
+			unsigned frequency;
+			bool dup = false;
+
+			memcpy(&ch, raw + chan_off + (size_t)i * sizeof(ch), sizeof(ch));
+			frequency = channel_frequency(&ch);
+			if (frequency == 0) {
+				unknown++;
+				continue;
+			}
+			supported++;
+			for (unsigned j = 0; j < what->frequency_count; j++) {
+				if (what->frequencies[j] == (uint16_t)frequency) {
+					dup = true;
+					break;
+				}
+			}
+			if (dup) {
+				continue;
+			}
+			if (what->frequency_count < 64) {
+				what->frequencies[what->frequency_count++] = (uint16_t)frequency;
+			} else {
+				overflow = true;
+			}
+		}
+		if (overflow) {
+			what->frequency_count = 0;
+		}
+	} else {
+		const struct apple80211_scan_request *asked = (const struct apple80211_scan_request *)(const void *)raw;
+		/* (more channels than there is room to name: every channel) */
+		for (unsigned i = 0; i < chan_count && i < 400 && chan_count <= 64; i++) {
+			unsigned frequency = channel_frequency(&asked->channels[i]);
+
+			if (frequency != 0) {
+				what->frequencies[what->frequency_count++] = (uint16_t)frequency;
+			} else {
+				unknown++;
+			}
 		}
 	}
-	snprintf(said, said_size, " (a scan: type %u, %u channels of which %u are not the radio's, %u ms on each, a name of %u bytes, "
-	    "%u more names, flags %#llx)", asked->scan_type, asked->channel_count, unknown, asked->dwell_ms, asked->ssid_length,
-	    asked->name_count, asked->flags);
-	if (asked->channel_count != 0 && asked->channel_count <= 64 && what->frequency_count == 0) {
-		error = EINVAL;                 /* (nothing of what is asked for is a channel of this radio's) */
+	snprintf(said, said_size, " (a scan%s: type %u, %u channels of which %u are not the radio's, %u ms on each, a name of %u bytes, "
+	    "%u more names, flags %#llx)", mult ? "_mult" : "", scan_type, chan_count, unknown, what->dwell_ms, what->ssid_length,
+	    name_count, (unsigned long long)flags);
+	if (waffle && scan_type == SCAN_TYPE_CACHED) {
+		lck_mtx_lock(&apple80211_lock);
+		bzero(result_readers, sizeof(result_readers));
+		lck_mtx_unlock(&apple80211_lock);
+		error = 0;
+	} else if (waffle && chan_count != 0 && supported == 0) {
+		annibale_apple80211_event(ANNIBALE_STA_SCAN_DONE, 0);
+		error = 0;
+	} else if (!waffle && chan_count != 0 && what->frequency_count == 0 && chan_count <= 64) {
+		error = EINVAL;         /* (nothing of what is asked for is a channel of this radio's) */
 	} else {
 		lck_mtx_lock(&apple80211_lock);
 		error = annibale_sta_ask_scan(what);
@@ -598,7 +684,7 @@ set_scan(const struct apple80211req *request, char *said, size_t said_size)
 		lck_mtx_unlock(&apple80211_lock);
 	}
 out:
-	if (asked != NULL) kfree_data(asked, sizeof(*asked));
+	if (raw != NULL) kfree_data(raw, raw_cap);
 	if (what != NULL) kfree_data(what, sizeof(*what));
 	return error;
 }
@@ -773,8 +859,25 @@ set(const struct apple80211req *request, char *said, size_t said_size)
 		snprintf(said, said_size, " (RSN IE %uB)", request->req_len);
 		return 0;
 	}
+	case 47: {                              /* BACKGROUND_SCAN */
+		uint32_t ver = 0;
+		if (!annibale_platform_is_waffle()) {
+			return EOPNOTSUPP;
+		}
+		if (request->req_len < sizeof(ver) || request->req_data == USER_ADDR_NULL) {
+			return EINVAL;
+		}
+		int error = copyin(request->req_data, &ver, sizeof(ver));
+		if (error != 0) {
+			return error;
+		}
+		snprintf(said, said_size, " (bgscan: v%u, %uB)", ver, request->req_len);
+		return 0;
+	}
 	case 10:
 		return set_scan(request, said, said_size);
+	case 86:                                /* SCAN_REQ_MULTIPLE */
+		return annibale_platform_is_waffle() ? set_scan(request, said, said_size) : EOPNOTSUPP;
 	case 564: {                             /* Apple80211FilterMonitoringEvent (32-byte event mask) */
 		struct annibale_sta_state *state;
 		uint8_t mask[32];

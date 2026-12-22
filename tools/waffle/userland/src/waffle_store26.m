@@ -1,0 +1,3131 @@
+/*
+ * libannibale-store26.dylib (tools/waffle/userland/src/waffle_store26.m):
+ * AppleMediaServices storefront, promise-ABI, direct-HTTPS, non-SEP Keychain,
+ * and Stage A on-device Anisette (127.0.0.1:6969) compatibility bridge for
+ * OnePlus 12 (waffle / SM8650) on iOS 26.6.2 (23G90).
+ *
+ * Strictly process-gated via getprogname() to:
+ *   Store processes: appstored, AppStore, Music, itunesstored, amsengagementd, amsaccountsd
+ *   Account/Auth/Settings daemons: accountsd, akd, Preferences, appleaccountd
+ *
+ * Public frameworks only (Foundation, CoreFoundation, Security, libobjc); zero PrivateFrameworks.
+ */
+#import <Foundation/Foundation.h>
+#include <CoreFoundation/CoreFoundation.h>
+#include <Security/Security.h>
+#include <dispatch/dispatch.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <mach-o/dyld.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
+#include <os/lock.h>
+#include <os/log.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/sysctl.h>
+#include <time.h>
+#include <unistd.h>
+
+#define WS_DEFAULT_STOREFRONT         "143465-19,29"
+#define WS_FALLBACK_FP_DEVTYPE        "iPhone"
+#define WS_AMS_REVERSE_PUSH_DISABLED  2L
+#define WS_ANISETTE_DEFAULT_URL       "http://127.0.0.1:6969"
+#define WS_ANISETTE_URL_PATH          "/private/var/waffle_anisetted/anisette_url.txt"
+#define WS_ANISETTE_DEFAULT_RINFO     17106176ULL
+
+static NSString *g_storefront = nil;
+static NSString *g_fp_devtype = nil;
+static os_unfair_lock g_lock = OS_UNFAIR_LOCK_INIT;
+static const char *g_prog = "store";
+static bool g_is_store_proc = false;
+static bool g_is_accountsd = false;
+static bool g_is_akd = false;
+static bool g_is_preferences = false;
+static bool g_is_appleaccountd = false;
+static bool g_needs_kc_compat = false;
+
+static volatile uint32_t g_late_image_epoch = 0u;
+static volatile int g_in_add_image_register = 0;
+static volatile int g_late_retry_armed = 0;
+static _Thread_local int t_in_bundle_rehook = 0;
+
+/* ARC-safe alloc/init function pointer typedefs */
+typedef id (*ws_objc_alloc_fn_t)(id, SEL) __attribute__((ns_returns_retained));
+typedef id (*ws_objc_init_fn_t)(__attribute__((ns_consumed)) id, SEL) __attribute__((ns_returns_retained));
+typedef id (*ws_objc_init1_fn_t)(__attribute__((ns_consumed)) id, SEL, id) __attribute__((ns_returns_retained));
+typedef id (*ws_mreq_init_fn_t)(__attribute__((ns_consumed)) id, SEL, NSURL *,
+    NSURLRequestCachePolicy, NSTimeInterval) __attribute__((ns_returns_retained));
+
+/* Atomic acquire load for saved original IMPs (paired with release store before swizzle) */
+#define WS_LOAD_ORIG(var) __atomic_load_n(&(var), __ATOMIC_ACQUIRE)
+
+static void
+ws_log(const char *msg)
+{
+	if (msg == NULL || msg[0] == '\0') return;
+	os_log(OS_LOG_DEFAULT, "%{public}s", msg);
+	size_t len = strlen(msg);
+	if (len > 0u) {
+		(void)sysctlbyname("kern.annibale.say", NULL, NULL, (void *)msg, len);
+	}
+}
+
+static int64_t
+ws_monotonic_ms(void)
+{
+	struct timespec ts;
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0) {
+		return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000L);
+	}
+	return (int64_t)time(NULL) * 1000LL;
+}
+
+static int
+ws_open_retry(const char *path, int flags, mode_t mode)
+{
+	int fd;
+	do {
+		fd = open(path, flags, mode);
+	} while (fd < 0 && errno == EINTR);
+	return fd;
+}
+
+static int
+ws_ascii_tolower(int c)
+{
+	return (c >= 'A' && c <= 'Z') ? (c + ('a' - 'A')) : c;
+}
+
+static bool
+ws_nonempty_str(id obj)
+{
+	return [obj isKindOfClass:[NSString class]] && [(NSString *)obj length] > 0;
+}
+
+/* ============================================================================
+ * Pure-C Policy & URL Helpers
+ * ============================================================================ */
+
+static bool
+ws_anisette_sanitize_url(const char *raw, char *out, size_t cap, bool *explicit_off_out)
+{
+	if (explicit_off_out != NULL) *explicit_off_out = false;
+	if (out != NULL && cap > 0u) out[0] = '\0';
+	if (raw == NULL || out == NULL || cap < 16u) return false;
+
+	const char *s = raw;
+	while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n') s++;
+	if (*s == '\0' || *s == '#') return false;
+
+	size_t len = 0u;
+	while (s[len] != '\0' && s[len] != '\r' && s[len] != '\n') len++;
+	while (len > 0u && (s[len - 1u] == ' ' || s[len - 1u] == '\t')) len--;
+	if (len == 0u || len >= cap) return false;
+
+	if (len == 3u && (s[0] == 'o' || s[0] == 'O') &&
+	    (s[1] == 'f' || s[1] == 'F') && (s[2] == 'f' || s[2] == 'F')) {
+		if (explicit_off_out != NULL) *explicit_off_out = true;
+		return false;
+	}
+
+	bool is_http = (len >= 10u && strncmp(s, "http://", 7u) == 0);
+	bool is_https = (len >= 11u && strncmp(s, "https://", 8u) == 0);
+	if (!is_http && !is_https) return false;
+
+	size_t host_off = is_https ? 8u : 7u;
+	if (host_off >= len || s[host_off] == '/' || s[host_off] == ' ') return false;
+
+	for (size_t i = 0u; i < len; i++) {
+		unsigned char ch = (unsigned char)s[i];
+		if (ch <= 0x20u || ch >= 0x7fu) return false;
+	}
+
+	memcpy(out, s, len);
+	out[len] = '\0';
+	return true;
+}
+
+static bool
+ws_anisette_is_loopback_url(const char *url)
+{
+	if (url == NULL) return false;
+	return strncmp(url, "http://127.0.0.1:", 17u) == 0 ||
+	       strncmp(url, "http://localhost:", 17u) == 0;
+}
+
+static uint64_t
+ws_anisette_parse_rinfo(const char *s)
+{
+	if (s == NULL || *s == '\0') return WS_ANISETTE_DEFAULT_RINFO;
+	while (*s == ' ' || *s == '\t') s++;
+	if (*s < '0' || *s > '9') return WS_ANISETTE_DEFAULT_RINFO;
+	uint64_t val = 0ULL;
+	while (*s >= '0' && *s <= '9') {
+		uint64_t d = (uint64_t)(*s - '0');
+		if (val > (UINT64_MAX - d) / 10ULL) return WS_ANISETTE_DEFAULT_RINFO;
+		val = val * 10ULL + d;
+		s++;
+	}
+	return val > 0ULL ? val : WS_ANISETTE_DEFAULT_RINFO;
+}
+
+static bool
+ws_parse_u64_strict(const char *s, uint64_t *out)
+{
+	if (out != NULL) *out = 0ULL;
+	if (s == NULL || *s < '0' || *s > '9') return false;
+	uint64_t val = 0ULL;
+	while (*s >= '0' && *s <= '9') {
+		uint64_t d = (uint64_t)(*s - '0');
+		if (val > (UINT64_MAX - d) / 10ULL) return false;
+		val = val * 10ULL + d;
+		s++;
+	}
+	if (*s != '\0' || val == 0ULL) return false;
+	if (out != NULL) *out = val;
+	return true;
+}
+
+static bool
+ws_hdr_is_waffle_internal(const char *key)
+{
+	static const char k_pfx[] = "x-waffle-";
+	if (key == NULL) return false;
+	for (size_t i = 0u; i < sizeof(k_pfx) - 1u; i++) {
+		if (key[i] == '\0' || ws_ascii_tolower((unsigned char)key[i]) != (unsigned char)k_pfx[i]) {
+			return false;
+		}
+	}
+	return true;
+}
+
+static bool
+ws_gsa_prov_headers_valid(const char *ci, const char *did)
+{
+	if (ci == NULL || did == NULL || ci[0] == '\0' || did[0] == '\0') return false;
+	for (size_t i = 0u; ci[i] != '\0'; i++) {
+		unsigned char c = (unsigned char)ci[i];
+		if (i >= 256u || c < 0x20u || c >= 0x7fu) return false;
+	}
+	if (strstr(ci, "<macOS;") != NULL) return false;
+	for (size_t i = 0u; did[i] != '\0'; i++) {
+		unsigned char c = (unsigned char)did[i];
+		if (i >= 128u || c <= 0x20u || c >= 0x7fu) return false;
+	}
+	return true;
+}
+
+static bool
+ws_url_is_gsa_host(const char *url)
+{
+	if (url == NULL || url[0] == '\0') return false;
+	size_t len = 0u;
+	for (; url[len] != '\0'; len++) {
+		unsigned char c = (unsigned char)url[len];
+		if (len >= 2048u || c <= 0x20u || c >= 0x7fu || c == '\\' || c == '@' || c == '#') {
+			return false;
+		}
+	}
+	static const char k_scheme[] = "https://";
+	const size_t slen = sizeof(k_scheme) - 1u;
+	if (len < slen + 13u) return false;
+	for (size_t i = 0u; i < slen; i++) {
+		if (ws_ascii_tolower((unsigned char)url[i]) != (unsigned char)k_scheme[i]) {
+			return false;
+		}
+	}
+	const char *p = url + slen;
+	static const char *const k_hosts[] = { "gsa.apple.com", "gsas.apple.com", "idmsa.apple.com" };
+	for (size_t hi = 0u; hi < sizeof(k_hosts) / sizeof(k_hosts[0]); hi++) {
+		size_t hlen = strlen(k_hosts[hi]);
+		if (len < slen + hlen) continue;
+		bool eq = true;
+		for (size_t i = 0u; i < hlen; i++) {
+			if (ws_ascii_tolower((unsigned char)p[i]) != (unsigned char)k_hosts[hi][i]) {
+				eq = false;
+				break;
+			}
+		}
+		if (eq) {
+			const char *after = p + hlen;
+			if (after[0] == ':' && after[1] == '4' && after[2] == '4' && after[3] == '3') {
+				after += 4;
+			}
+			if (after[0] == '/' || after[0] == '?' || after[0] == '\0') {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+static bool
+ws_url_is_icloud_host(const char *url)
+{
+	if (url == NULL || url[0] == '\0') return false;
+	static const char k_https[] = "https://";
+	const size_t slen = sizeof(k_https) - 1u;
+	for (size_t i = 0u; i < slen; i++) {
+		if (url[i] == '\0' || ws_ascii_tolower((unsigned char)url[i]) != (unsigned char)k_https[i]) {
+			return false;
+		}
+	}
+	const char *p = url + slen;
+	size_t hlen = 0u;
+	char host[128];
+	while (p[hlen] != '\0' && p[hlen] != '/' && p[hlen] != '?' && p[hlen] != ':') {
+		unsigned char c = (unsigned char)p[hlen];
+		if (hlen + 1u >= sizeof(host)) return false;
+		bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+		          (c >= '0' && c <= '9') || c == '.' || c == '-';
+		if (!ok) return false;
+		host[hlen++] = (char)ws_ascii_tolower(c);
+	}
+	host[hlen] = '\0';
+	if (hlen < 10u || host[0] == '.' || host[0] == '-' ||
+	    host[hlen - 1u] == '.' || host[hlen - 1u] == '-') {
+		return false;
+	}
+	for (size_t i = 1u; i < hlen; i++) {
+		if (host[i] == '.' && host[i - 1u] == '.') return false;
+	}
+	const char *rest = p + hlen;
+	if (rest[0] == ':') {
+		if (strncmp(rest, ":443", 4u) != 0) return false;
+		rest += 4;
+	}
+	if (rest[0] != '\0' && rest[0] != '/' && rest[0] != '?') return false;
+	for (size_t i = 0u; rest[i] != '\0'; i++) {
+		unsigned char c = (unsigned char)rest[i];
+		if (i >= 2048u || c <= 0x20u || c >= 0x7fu || c == '\\' || c == '#') return false;
+	}
+	if (strcmp(host, "icloud.com") == 0) return true;
+	static const char k_suf[] = ".icloud.com";
+	const size_t suflen = sizeof(k_suf) - 1u;
+	return hlen > suflen && strcmp(host + (hlen - suflen), k_suf) == 0;
+}
+
+static bool
+ws_url_is_aa_token_exchange(const char *url)
+{
+	if (url == NULL || url[0] == '\0') return false;
+	size_t len = 0u;
+	for (; url[len] != '\0'; len++) {
+		unsigned char c = (unsigned char)url[len];
+		if (len >= 2048u || c <= 0x20u || c >= 0x7fu || c == '\\' || c == '@' || c == '#') {
+			return false;
+		}
+	}
+	static const char k_pfx[] = "https://setup.icloud.com";
+	const size_t plen = sizeof(k_pfx) - 1u;
+	if (len < plen + 20u) return false;
+	for (size_t i = 0u; i < plen; i++) {
+		if (ws_ascii_tolower((unsigned char)url[i]) != (unsigned char)k_pfx[i]) return false;
+	}
+	const char *p = url + plen;
+	if (p[0] == ':' && p[1] == '4' && p[2] == '4' && p[3] == '3') p += 4;
+	static const char *const k_paths[] = {
+		"/setup/iosbuddy/loginDelegates",
+		"/setup/signin/v2/login",
+		"/setup/login_or_create_account",
+	};
+	for (size_t i = 0u; i < sizeof(k_paths) / sizeof(k_paths[0]); i++) {
+		size_t klen = strlen(k_paths[i]);
+		if (strncmp(p, k_paths[i], klen) == 0 &&
+		    (p[klen] == '\0' || p[klen] == '?' || p[klen] == '/')) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool
+ws_proc_wants_baa_hooks(void)
+{
+	return g_is_akd || g_is_preferences || g_is_appleaccountd || g_is_accountsd;
+}
+
+static bool
+ws_proc_wants_aa_hooks(void)
+{
+	return g_is_preferences || g_is_appleaccountd || g_is_accountsd;
+}
+
+static bool
+ws_url_wants_aligned_identity(const char *url)
+{
+	if (url == NULL || url[0] == '\0') return false;
+	if (ws_url_is_gsa_host(url)) return true;
+	return ws_proc_wants_aa_hooks() && ws_url_is_icloud_host(url);
+}
+
+/* ============================================================================
+ * Backoff Circuit Breaker & Loopback HTTP Client
+ * ============================================================================ */
+
+typedef struct {
+	uint32_t fail_streak;
+	int64_t  until_ms;
+} ws_cb_t;
+
+static pthread_mutex_t g_ani_cb_mu = PTHREAD_MUTEX_INITIALIZER;
+static ws_cb_t g_ani_cb = { 0u, 0LL };
+static pthread_mutex_t g_fp_cb_mu = PTHREAD_MUTEX_INITIALIZER;
+static ws_cb_t g_fp_cb = { 0u, 0LL };
+static pthread_mutex_t g_sync_http_mu = PTHREAD_MUTEX_INITIALIZER;
+static _Thread_local int t_in_anisette_fetch = 0;
+
+static bool
+ws_cb_is_open(pthread_mutex_t *mu, const ws_cb_t *cb)
+{
+	int64_t now_ms = ws_monotonic_ms();
+	pthread_mutex_lock(mu);
+	bool open = (cb->fail_streak > 0u && cb->until_ms > 0LL && now_ms < cb->until_ms);
+	pthread_mutex_unlock(mu);
+	return open;
+}
+
+static void
+ws_cb_fail(pthread_mutex_t *mu, ws_cb_t *cb, int64_t base_ms, int64_t max_ms)
+{
+	int64_t now_ms = ws_monotonic_ms();
+	pthread_mutex_lock(mu);
+	if (cb->fail_streak < 16u) cb->fail_streak++;
+	int64_t delay = base_ms;
+	for (uint32_t i = 1u; i < cb->fail_streak; i++) {
+		if (delay >= max_ms / 2LL) {
+			delay = max_ms;
+			break;
+		}
+		delay *= 2LL;
+	}
+	if (delay > max_ms) delay = max_ms;
+	cb->until_ms = (now_ms <= INT64_MAX - delay) ? (now_ms + delay) : INT64_MAX;
+	pthread_mutex_unlock(mu);
+}
+
+static void
+ws_cb_ok(pthread_mutex_t *mu, ws_cb_t *cb)
+{
+	pthread_mutex_lock(mu);
+	cb->fail_streak = 0u;
+	cb->until_ms = 0LL;
+	pthread_mutex_unlock(mu);
+}
+
+static NSURLSession *
+ws_loopback_session(void)
+{
+	static NSURLSession *session = nil;
+	static dispatch_once_t onceToken;
+	dispatch_once(&onceToken, ^{
+		NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+		cfg.timeoutIntervalForRequest = 16.0;
+		cfg.timeoutIntervalForResource = 20.0;
+		cfg.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+		cfg.HTTPShouldUsePipelining = NO;
+		cfg.HTTPShouldSetCookies = NO;
+		cfg.HTTPCookieStorage = nil;
+		cfg.URLCache = nil;
+		cfg.HTTPMaximumConnectionsPerHost = 8;
+		session = [NSURLSession sessionWithConfiguration:cfg];
+	});
+	return session;
+}
+
+static NSData *
+ws_sync_http_request(NSURLSession *sess, NSURLRequest *req, int64_t timeout_sec,
+    size_t max_body, long *status_out)
+{
+	if (status_out != NULL) *status_out = 0;
+	if (sess == nil || req == nil || timeout_sec <= 0 || max_body == 0u) return nil;
+	int64_t eff_timeout = (pthread_main_np() != 0 && timeout_sec > 6LL) ? 6LL : timeout_sec;
+
+	__block NSData *respData = nil;
+	__block long respStatus = 0;
+	__block bool timedOut = false;
+	dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+	NSURLSessionDataTask *task = [sess dataTaskWithRequest:req
+	    completionHandler:^(NSData *body, NSURLResponse *resp, NSError *err) {
+		(void)err;
+		long st = 0;
+		if ([resp isKindOfClass:[NSHTTPURLResponse class]]) {
+			st = [(NSHTTPURLResponse *)resp statusCode];
+		}
+		NSData *kept = (body.length > 0 && body.length <= max_body) ? [body copy] : nil;
+		pthread_mutex_lock(&g_sync_http_mu);
+		if (!timedOut) {
+			respStatus = st;
+			respData = kept;
+		}
+		pthread_mutex_unlock(&g_sync_http_mu);
+		dispatch_semaphore_signal(sem);
+	}];
+	if (task == nil) return nil;
+	[task resume];
+	long waited = dispatch_semaphore_wait(sem,
+	    dispatch_time(DISPATCH_TIME_NOW, eff_timeout * NSEC_PER_SEC));
+	NSData *outData = nil;
+	long outStatus = 0;
+	pthread_mutex_lock(&g_sync_http_mu);
+	if (waited != 0) {
+		timedOut = true;
+		respData = nil;
+	} else {
+		outData = respData;
+		outStatus = respStatus;
+	}
+	pthread_mutex_unlock(&g_sync_http_mu);
+	if (waited != 0) {
+		[task cancel];
+		return nil;
+	}
+	if (status_out != NULL) *status_out = outStatus;
+	return outData;
+}
+
+static NSString *
+ws_anisette_configured_url(void)
+{
+	char raw[320] = "";
+	char clean[320] = "";
+	int fd = ws_open_retry(WS_ANISETTE_URL_PATH, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0);
+	if (fd < 0) {
+		return @WS_ANISETTE_DEFAULT_URL;
+	}
+	struct stat st;
+	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+		close(fd);
+		return @WS_ANISETTE_DEFAULT_URL;
+	}
+	ssize_t n;
+	do {
+		n = read(fd, raw, sizeof(raw) - 1u);
+	} while (n < 0 && errno == EINTR);
+	close(fd);
+	if (n <= 0) {
+		return @WS_ANISETTE_DEFAULT_URL;
+	}
+	raw[n] = '\0';
+	bool explicit_off = false;
+	if (!ws_anisette_sanitize_url(raw, clean, sizeof(clean), &explicit_off)) {
+		return explicit_off ? nil : @WS_ANISETTE_DEFAULT_URL;
+	}
+	NSString *ns = [NSString stringWithUTF8String:clean];
+	return ns != nil ? ns : @WS_ANISETTE_DEFAULT_URL;
+}
+
+static NSData *
+ws_anisette_loopback_req(NSString *method, NSString *pathSuffix, NSString *contentType,
+    NSData *reqBody, long *statusOut)
+{
+	if (statusOut != NULL) *statusOut = 0;
+	if (t_in_anisette_fetch > 0 || method == nil || pathSuffix == nil) return nil;
+	if (ws_cb_is_open(&g_ani_cb_mu, &g_ani_cb) && [method isEqualToString:@"GET"]) {
+		return nil;
+	}
+	NSString *baseStr = ws_anisette_configured_url();
+	if (baseStr == nil || !ws_anisette_is_loopback_url(baseStr.UTF8String)) {
+		return nil;
+	}
+	NSString *trimmed = [baseStr hasSuffix:@"/"] ? [baseStr substringToIndex:baseStr.length - 1] : baseStr;
+	NSURL *url = [NSURL URLWithString:[trimmed stringByAppendingString:pathSuffix]];
+	if (url == nil) return nil;
+
+	t_in_anisette_fetch++;
+	NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
+	req.HTTPMethod = method;
+	[req setValue:@"WaffleAnisette/1.0" forHTTPHeaderField:@"User-Agent"];
+	[req setValue:@"application/json" forHTTPHeaderField:@"Accept"];
+	if (contentType != nil) {
+		[req setValue:contentType forHTTPHeaderField:@"Content-Type"];
+	}
+	if (reqBody != nil) {
+		req.HTTPBody = reqBody;
+	}
+
+	long respStatus = 0;
+	NSData *respData = nil;
+	int max_attempts = pthread_main_np() ? 1 : 3;
+	if (![method isEqualToString:@"GET"]) max_attempts = 1;
+	for (int attempt = 0; attempt < max_attempts; attempt++) {
+		respStatus = 0;
+		respData = ws_sync_http_request(ws_loopback_session(), req, 18, 65536u, &respStatus);
+		if (respStatus != 0) {
+			break;
+		}
+		if (attempt + 1 < max_attempts) usleep(150000);
+	}
+	t_in_anisette_fetch--;
+
+	if (respStatus == 0 || respStatus == 503) {
+		ws_cb_fail(&g_ani_cb_mu, &g_ani_cb, 2000LL, 16000LL);
+	} else {
+		ws_cb_ok(&g_ani_cb_mu, &g_ani_cb);
+	}
+	if (statusOut != NULL) *statusOut = respStatus;
+	return respData;
+}
+
+static NSDictionary *
+ws_fetch_anisette_headers_ex(bool include_gsa_meta)
+{
+	if (t_in_anisette_fetch > 0 || ws_cb_is_open(&g_ani_cb_mu, &g_ani_cb)) {
+		return nil;
+	}
+	NSString *urlStr = ws_anisette_configured_url();
+	if (urlStr == nil) return nil;
+	NSURL *url = [NSURL URLWithString:urlStr];
+	if (url == nil) return nil;
+
+	t_in_anisette_fetch++;
+	NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
+	req.HTTPMethod = @"GET";
+	[req setValue:@"WaffleAnisette/1.0" forHTTPHeaderField:@"User-Agent"];
+	[req setValue:@"application/json" forHTTPHeaderField:@"Accept"];
+
+	bool is_loopback = ws_anisette_is_loopback_url(urlStr.UTF8String);
+	int max_attempts = is_loopback ? (pthread_main_np() ? 1 : 3) : 1;
+	long status = 0;
+	NSData *respData = nil;
+	for (int attempt = 0; attempt < max_attempts; attempt++) {
+		status = 0;
+		respData = ws_sync_http_request(ws_loopback_session(), req, 18, 65536u, &status);
+		if (status != 0) break;
+		if (attempt + 1 < max_attempts) usleep(150000);
+	}
+	t_in_anisette_fetch--;
+
+	if (status == 0 || status == 503) {
+		ws_cb_fail(&g_ani_cb_mu, &g_ani_cb, 2000LL, 16000LL);
+		return nil;
+	}
+	ws_cb_ok(&g_ani_cb_mu, &g_ani_cb);
+	if (status != 200 || respData == nil) return nil;
+
+	id parsed = [NSJSONSerialization JSONObjectWithData:respData options:0 error:nil];
+	if (![parsed isKindOfClass:[NSDictionary class]]) return nil;
+	NSDictionary *dict = (NSDictionary *)parsed;
+	id otp = dict[@"X-Apple-I-MD"];
+	id mid = dict[@"X-Apple-I-MD-M"];
+	if (!ws_nonempty_str(otp) || !ws_nonempty_str(mid)) return nil;
+
+	NSMutableDictionary *out = [NSMutableDictionary dictionaryWithCapacity:12];
+	static NSString *const kCopyKeys[] = {
+		@"X-Apple-I-MD", @"X-Apple-I-MD-M", @"X-Apple-I-MD-RINFO",
+		@"X-Apple-I-MD-LU", @"X-Apple-I-SRL-NO",
+		@"X-Apple-I-Client-Time", @"X-Apple-I-TimeZone", @"X-Apple-Locale",
+	};
+	for (size_t i = 0u; i < sizeof(kCopyKeys) / sizeof(kCopyKeys[0]); i++) {
+		id v = dict[kCopyKeys[i]];
+		if (ws_nonempty_str(v)) {
+			out[kCopyKeys[i]] = v;
+		} else if ([v isKindOfClass:[NSNumber class]]) {
+			out[kCopyKeys[i]] = [(NSNumber *)v stringValue];
+		}
+	}
+	id ci = dict[@"X-MMe-Client-Info"];
+	id devId = dict[@"X-Mme-Device-Id"];
+	if (ws_nonempty_str(ci) && ws_nonempty_str(devId) &&
+	    ![(NSString *)ci containsString:@"<macOS;"]) {
+		out[@"X-MMe-Client-Info"] = ci;
+		out[@"X-Mme-Device-Id"] = devId;
+	}
+	if (include_gsa_meta) {
+		id gsaCi = dict[@"X-Waffle-GSA-Client-Info"];
+		id gsaDevId = dict[@"X-Waffle-GSA-Device-Id"];
+		if ([gsaCi isKindOfClass:[NSString class]] && [gsaDevId isKindOfClass:[NSString class]] &&
+		    ws_gsa_prov_headers_valid([(NSString *)gsaCi UTF8String], [(NSString *)gsaDevId UTF8String])) {
+			out[@"X-Waffle-GSA-Client-Info"] = gsaCi;
+			out[@"X-Waffle-GSA-Device-Id"] = gsaDevId;
+		}
+	}
+	if (out[@"X-Apple-I-MD-RINFO"] == nil) {
+		out[@"X-Apple-I-MD-RINFO"] = [NSString stringWithFormat:@"%llu", (unsigned long long)WS_ANISETTE_DEFAULT_RINFO];
+	}
+	return out;
+}
+
+static NSDictionary *
+ws_fetch_anisette_headers(void)
+{
+	return ws_fetch_anisette_headers_ex(false);
+}
+
+static NSDictionary *
+ws_fetch_store_amd_headers(void)
+{
+	if (t_in_anisette_fetch > 0 || ws_cb_is_open(&g_ani_cb_mu, &g_ani_cb)) {
+		return nil;
+	}
+	NSString *baseStr = ws_anisette_configured_url();
+	if (baseStr == nil) return nil;
+	if (!ws_anisette_is_loopback_url(baseStr.UTF8String)) {
+		return ws_fetch_anisette_headers();
+	}
+	long status = 0;
+	NSData *respData = ws_anisette_loopback_req(@"GET", @"/store", nil, nil, &status);
+	if (status != 200 || respData == nil) return nil;
+
+	id parsed = [NSJSONSerialization JSONObjectWithData:respData options:0 error:nil];
+	if (![parsed isKindOfClass:[NSDictionary class]]) return nil;
+	NSDictionary *dict = (NSDictionary *)parsed;
+	id otp = dict[@"X-Apple-AMD"];
+	id mid = dict[@"X-Apple-AMD-M"];
+	if (!ws_nonempty_str(otp) || !ws_nonempty_str(mid)) return nil;
+	/* Stock 23G90 +[AMSAnisette _headersForRequest:account:type:] (type == 2) emits ONLY X-Apple-AMD and X-Apple-AMD-M. */
+	return @{
+		@"X-Apple-AMD": otp,
+		@"X-Apple-AMD-M": mid,
+	};
+}
+
+/* ============================================================================
+ * PART 1: Wave 22 Storefront, Promise-ABI, Cookie, RemoteSigning, RP, HTTP/3
+ * ============================================================================ */
+
+static id (*orig_ams_storefront)(id, SEL);
+static id (*orig_ams_storefront_media)(id, SEL, id);
+static id (*orig_copy_storefront)(id, SEL, id);
+static id (*orig_cached_storefront)(id, SEL);
+static id (*orig_bag_sf_fixed)(id, SEL, id);
+static id (*orig_bag_sf_active)(id, SEL, id);
+static id (*orig_acct_for_media)(id, SEL, id, BOOL);
+static id (*orig_update_sf)(id, SEL, id);
+static void (*orig_add_cookies4)(id, SEL, id, id, id, BOOL);
+static id (*orig_fp_devtype)(id, SEL);
+static BOOL (*orig_no_remote_signing_cls)(id, SEL);
+static BOOL (*orig_no_remote_signing_inst)(id, SEL);
+static long (*orig_reverse_push_enabled)(id, SEL);
+static id (*orig_should_enable_rp)(id, SEL, id);
+static ws_mreq_init_fn_t orig_mreq_init_url;
+static void (*orig_mreq_set_url)(id, SEL, NSURL *);
+
+static id
+ws_account_continue_block(id self, SEL cmd, id block)
+{
+	(void)cmd;
+	if (block != nil) {
+		void (^cb)(id, id) = (void (^)(id, id))block;
+		cb(self, nil);
+	}
+	Class promiseCls = objc_getClass("AMSPromise");
+	if (promiseCls != Nil) {
+		return ((id (*)(id, SEL, id))objc_msgSend)(
+		    (id)promiseCls, sel_registerName("promiseWithResult:"), nil);
+	}
+	return nil;
+}
+
+static void
+ws_teach_account_promise(void)
+{
+	static int done = 0;
+	if (__atomic_load_n(&done, __ATOMIC_ACQUIRE)) return;
+	Class acctCls = objc_getClass("ACAccount");
+	if (acctCls == Nil) return;
+	if (__atomic_exchange_n(&done, 1, __ATOMIC_ACQ_REL) != 0) return;
+	if (class_getInstanceMethod(acctCls, sel_registerName("continueWithBlock:")) == NULL) {
+		class_addMethod(acctCls, sel_registerName("continueWithBlock:"), (IMP)ws_account_continue_block, "@@:@?");
+	}
+	if (class_getInstanceMethod(acctCls, sel_registerName("thenWithBlock:")) == NULL) {
+		class_addMethod(acctCls, sel_registerName("thenWithBlock:"), (IMP)ws_account_continue_block, "@@:@?");
+	}
+}
+
+static id
+hook_ams_storefront(id self, SEL cmd)
+{
+	__typeof__(orig_ams_storefront) orig = WS_LOAD_ORIG(orig_ams_storefront);
+	id was = orig ? orig(self, cmd) : nil;
+	return ws_nonempty_str(was) ? was : g_storefront;
+}
+
+static id
+hook_ams_storefront_media(id self, SEL cmd, id media_type)
+{
+	__typeof__(orig_ams_storefront_media) orig = WS_LOAD_ORIG(orig_ams_storefront_media);
+	id was = orig ? orig(self, cmd, media_type) : nil;
+	return ws_nonempty_str(was) ? was : g_storefront;
+}
+
+static id
+hook_copy_storefront(id self, SEL cmd, id account)
+{
+	__typeof__(orig_copy_storefront) orig = WS_LOAD_ORIG(orig_copy_storefront);
+	id was = orig ? orig(self, cmd, account) : nil;
+	return ws_nonempty_str(was) ? was : g_storefront;
+}
+
+static id
+hook_cached_storefront(id self, SEL cmd)
+{
+	__typeof__(orig_cached_storefront) orig = WS_LOAD_ORIG(orig_cached_storefront);
+	id was = orig ? orig(self, cmd) : nil;
+	return ws_nonempty_str(was) ? was : g_storefront;
+}
+
+static id
+hook_bag_sf_fixed(id self, SEL cmd, id media_type)
+{
+	__typeof__(orig_bag_sf_fixed) orig = WS_LOAD_ORIG(orig_bag_sf_fixed);
+	id was = orig ? orig(self, cmd, media_type) : nil;
+	return ws_nonempty_str(was) ? was : g_storefront;
+}
+
+static id
+hook_bag_sf_active(id self, SEL cmd, id media_type)
+{
+	__typeof__(orig_bag_sf_active) orig = WS_LOAD_ORIG(orig_bag_sf_active);
+	id was = orig ? orig(self, cmd, media_type) : nil;
+	return ws_nonempty_str(was) ? was : g_storefront;
+}
+
+static id
+hook_acct_for_media(id self, SEL cmd, id media_type, BOOL update_sf)
+{
+	ws_teach_account_promise();
+	SEL local_sel = sel_registerName("ams_localiTunesAccount");
+	id local = (self != nil && [self respondsToSelector:local_sel])
+	    ? ((id (*)(id, SEL))objc_msgSend)(self, local_sel) : nil;
+	Class promiseCls = objc_getClass("AMSPromise");
+	if (local != nil && promiseCls != Nil) {
+		return ((id (*)(id, SEL, id))objc_msgSend)(
+		    (id)promiseCls, sel_registerName("promiseWithResult:"), local);
+	}
+	__typeof__(orig_acct_for_media) orig = WS_LOAD_ORIG(orig_acct_for_media);
+	return orig ? orig(self, cmd, media_type, update_sf) : nil;
+}
+
+static id
+hook_update_sf(id self, SEL cmd, id account)
+{
+	Class bpCls = objc_getClass("AMSBinaryPromise");
+	if (bpCls != Nil) {
+		return ((id (*)(id, SEL))objc_msgSend)((id)bpCls, sel_registerName("promiseWithSuccess"));
+	}
+	__typeof__(orig_update_sf) orig = WS_LOAD_ORIG(orig_update_sf);
+	return orig ? orig(self, cmd, account) : nil;
+}
+
+static void
+hook_add_cookies4(id self, SEL cmd, id account, id client, id bag, BOOL cleanup)
+{
+	if (account == nil) return;
+	SEL local_sel = sel_registerName("ams_isLocalAccount");
+	if ([account respondsToSelector:local_sel] &&
+	    ((BOOL (*)(id, SEL))objc_msgSend)(account, local_sel)) {
+		return;
+	}
+	__typeof__(orig_add_cookies4) orig = WS_LOAD_ORIG(orig_add_cookies4);
+	if (orig != NULL) {
+		orig(self, cmd, account, client, bag, cleanup);
+	}
+}
+
+static id
+hook_fp_devtype(id self, SEL cmd)
+{
+	(void)self;
+	(void)cmd;
+	return g_is_accountsd ? nil : g_fp_devtype;
+}
+
+static BOOL
+hook_no_remote_signing(id self, SEL cmd)
+{
+	(void)self;
+	(void)cmd;
+	return NO;
+}
+
+static long
+hook_reverse_push_enabled(id self, SEL cmd)
+{
+	(void)self;
+	(void)cmd;
+	return WS_AMS_REVERSE_PUSH_DISABLED;
+}
+
+static id
+hook_should_enable_rp(id self, SEL cmd, id task)
+{
+	Class promiseCls = objc_getClass("AMSPromise");
+	Class boolCls = objc_getClass("AMSBoolean");
+	if (promiseCls != Nil && boolCls != Nil) {
+		id noObj = ((id (*)(id, SEL, BOOL))objc_msgSend)(
+		    (id)boolCls, sel_registerName("booleanWithBool:"), NO);
+		if (noObj != nil) {
+			id p = ((id (*)(id, SEL, id))objc_msgSend)(
+			    (id)promiseCls, sel_registerName("promiseWithResult:"), noObj);
+			if (p != nil) return p;
+		}
+	}
+	__typeof__(orig_should_enable_rp) orig = WS_LOAD_ORIG(orig_should_enable_rp);
+	return orig ? orig(self, cmd, task) : nil;
+}
+
+static void
+ws_apply_request_flags(id req, NSURL *url)
+{
+	if (req == nil) return;
+	SEL sso_sel = sel_registerName("set_preventsAppSSO:");
+	if ([req respondsToSelector:sso_sel]) {
+		((void (*)(id, SEL, BOOL))objc_msgSend)(req, sso_sel, YES);
+	}
+	NSString *host = url.host;
+	if (host != nil && ([host containsString:@"amp-api"] || [host containsString:@"mzstatic.com"])) {
+		SEL h3_sel = sel_registerName("setAssumesHTTP3Capable:");
+		if ([req respondsToSelector:h3_sel]) {
+			((void (*)(id, SEL, BOOL))objc_msgSend)(req, h3_sel, NO);
+		}
+	}
+}
+
+__attribute__((ns_returns_retained))
+static id
+hook_mreq_init_url(__attribute__((ns_consumed)) id self, SEL cmd, NSURL *url,
+    NSURLRequestCachePolicy policy, NSTimeInterval timeout)
+{
+	ws_mreq_init_fn_t orig = WS_LOAD_ORIG(orig_mreq_init_url);
+	id r = orig ? orig(self, cmd, url, policy, timeout) : nil;
+	if (r != nil) {
+		ws_apply_request_flags(r, url);
+	}
+	return r;
+}
+
+static void
+hook_mreq_set_url(id self, SEL cmd, NSURL *url)
+{
+	__typeof__(orig_mreq_set_url) orig = WS_LOAD_ORIG(orig_mreq_set_url);
+	if (orig) {
+		orig(self, cmd, url);
+	}
+	ws_apply_request_flags(self, url);
+}
+
+/* Negative cache for AMSFairPlayContext -fairplayContextIDWithError: (eliminates fairplayd lookup storms) */
+static unsigned int (*orig_ams_fp_ctx_id)(id, SEL, NSError *__autoreleasing *);
+static unsigned int
+hook_ams_fp_ctx_id(id self, SEL cmd, NSError *__autoreleasing *error)
+{
+	if (ws_cb_is_open(&g_fp_cb_mu, &g_fp_cb)) {
+		if (error != NULL) {
+			*error = [NSError errorWithDomain:@"AMSErrorDomain"
+			                             code:505
+			                         userInfo:@{ NSLocalizedDescriptionKey: @"FairPlay context unavailable" }];
+		}
+		return 0u;
+	}
+	__typeof__(orig_ams_fp_ctx_id) orig = WS_LOAD_ORIG(orig_ams_fp_ctx_id);
+	if (orig == NULL) return 0u;
+	unsigned int ctx = orig(self, cmd, error);
+	if (ctx != 0u) {
+		ws_cb_ok(&g_fp_cb_mu, &g_fp_cb);
+	} else {
+		ws_cb_fail(&g_fp_cb_mu, &g_fp_cb, 15000LL, 120000LL);
+	}
+	return ctx;
+}
+
+/* ============================================================================
+ * PART 2: Non-SEP Keychain akpu/SecAccessControl -> cku Compatibility Interpose
+ * ============================================================================ */
+
+#define WS_DYLD_INTERPOSE(_replacement, _replacee) \
+	__attribute__((used)) static struct { const void *replacement; const void *replacee; } \
+	_ws_interpose_##_replacee __attribute__((section("__DATA,__interpose"))) = { \
+		(const void *)(unsigned long)&_replacement, \
+		(const void *)(unsigned long)&_replacee \
+	};
+
+static _Thread_local int t_in_sec_item = 0;
+
+static CFDictionaryRef
+ws_adjust_kc_dict(CFDictionaryRef dict)
+{
+	if (dict == NULL || CFGetTypeID(dict) != CFDictionaryGetTypeID()) {
+		return NULL;
+	}
+	CFTypeRef ac = CFDictionaryGetValue(dict, kSecAttrAccessControl);
+	CFTypeRef acc = CFDictionaryGetValue(dict, kSecAttrAccessible);
+	if (ac != NULL) {
+		CFMutableDictionaryRef copy = CFDictionaryCreateMutableCopy(NULL, 0, dict);
+		if (copy != NULL) {
+			CFDictionaryRemoveValue(copy, kSecAttrAccessControl);
+			CFDictionarySetValue(copy, kSecAttrAccessible, kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly);
+		}
+		return copy;
+	}
+	if (acc != NULL && CFGetTypeID(acc) == CFStringGetTypeID() &&
+	    CFEqual(acc, kSecAttrAccessibleWhenPasscodeSetThisDeviceOnly)) {
+		CFMutableDictionaryRef copy = CFDictionaryCreateMutableCopy(NULL, 0, dict);
+		if (copy != NULL) {
+			CFDictionarySetValue(copy, kSecAttrAccessible, kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly);
+		}
+		return copy;
+	}
+	return NULL;
+}
+
+static OSStatus
+ws_hook_SecItemAdd(CFDictionaryRef attrs, CFTypeRef *result)
+{
+	if (!g_needs_kc_compat || t_in_sec_item > 0) {
+		return SecItemAdd(attrs, result);
+	}
+	t_in_sec_item++;
+	CFDictionaryRef adj = ws_adjust_kc_dict(attrs);
+	OSStatus st = adj != NULL ? SecItemAdd(adj, result) : SecItemAdd(attrs, result);
+	if (adj != NULL) CFRelease(adj);
+	t_in_sec_item--;
+	return st;
+}
+
+static OSStatus
+ws_hook_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attrs)
+{
+	if (!g_needs_kc_compat || t_in_sec_item > 0) {
+		return SecItemUpdate(query, attrs);
+	}
+	t_in_sec_item++;
+	CFDictionaryRef adj = ws_adjust_kc_dict(attrs);
+	OSStatus st = adj != NULL ? SecItemUpdate(query, adj) : SecItemUpdate(query, attrs);
+	if (adj != NULL) CFRelease(adj);
+	t_in_sec_item--;
+	return st;
+}
+
+WS_DYLD_INTERPOSE(ws_hook_SecItemAdd, SecItemAdd)
+WS_DYLD_INTERPOSE(ws_hook_SecItemUpdate, SecItemUpdate)
+
+/* ============================================================================
+ * PART 3: Stage A AuthKit / AppleAccount / AMSAnisette Hooks
+ * ============================================================================ */
+
+static id
+ws_build_ak_anisette_data(NSDictionary *hdrs)
+{
+	if (hdrs == nil) return nil;
+	Class cls = objc_getClass("AKAnisetteData");
+	if (cls == Nil) return nil;
+	id allocObj = ((ws_objc_alloc_fn_t)objc_msgSend)((id)cls, sel_registerName("alloc"));
+	id data = allocObj != nil ? ((ws_objc_init_fn_t)objc_msgSend)(allocObj, sel_registerName("init")) : nil;
+	if (data == nil) return nil;
+
+	NSString *mid = hdrs[@"X-Apple-I-MD-M"];
+	NSString *otp = hdrs[@"X-Apple-I-MD"];
+	NSString *rinfoStr = hdrs[@"X-Apple-I-MD-RINFO"];
+	uint64_t rinfo = ws_anisette_parse_rinfo(rinfoStr != nil ? rinfoStr.UTF8String : NULL);
+
+	((void (*)(id, SEL, id))objc_msgSend)(data, sel_registerName("setMachineID:"), mid);
+	((void (*)(id, SEL, id))objc_msgSend)(data, sel_registerName("setOneTimePassword:"), otp);
+	((void (*)(id, SEL, uint64_t))objc_msgSend)(data, sel_registerName("setRoutingInfo:"), rinfo);
+	return data;
+}
+
+static id
+ws_build_ak_attestation_data(NSDictionary *hdrs)
+{
+	if (hdrs == nil) return nil;
+	Class cls = objc_getClass("AKAttestationData");
+	if (cls == Nil) return nil;
+	NSMutableDictionary *attDict = [NSMutableDictionary dictionaryWithCapacity:4];
+	static NSString *const kAttKeys[] = {
+		@"X-Apple-I-MD", @"X-Apple-I-MD-M", @"X-Apple-I-MD-RINFO", @"X-Apple-I-MD-LU"
+	};
+	for (size_t i = 0u; i < sizeof(kAttKeys) / sizeof(kAttKeys[0]); i++) {
+		id v = hdrs[kAttKeys[i]];
+		if (ws_nonempty_str(v)) attDict[kAttKeys[i]] = v;
+	}
+	if (attDict[@"X-Apple-I-MD"] == nil || attDict[@"X-Apple-I-MD-M"] == nil) return nil;
+	id allocObj = ((ws_objc_alloc_fn_t)objc_msgSend)((id)cls, sel_registerName("alloc"));
+	return allocObj != nil
+	    ? ((ws_objc_init1_fn_t)objc_msgSend)(allocObj, sel_registerName("initWithDictionary:"), attDict)
+	    : nil;
+}
+
+static id
+ws_build_ak_baa_attestation_data(NSDictionary *hdrs)
+{
+	id akd = ws_build_ak_anisette_data(hdrs);
+	if (akd == nil) return nil;
+	Class cls = objc_getClass("AKBAAAttestationData");
+	if (cls == Nil) return nil;
+	id allocObj = ((ws_objc_alloc_fn_t)objc_msgSend)((id)cls, sel_registerName("alloc"));
+	id baa = allocObj != nil ? ((ws_objc_init_fn_t)objc_msgSend)(allocObj, sel_registerName("init")) : nil;
+	if (baa == nil) return nil;
+
+	SEL updSel = sel_registerName("updateFromAnisetteData:");
+	if ([baa respondsToSelector:updSel]) {
+		((void (*)(id, SEL, id))objc_msgSend)(baa, updSel, akd);
+	} else {
+		NSString *mid = hdrs[@"X-Apple-I-MD-M"];
+		NSString *otp = hdrs[@"X-Apple-I-MD"];
+		NSString *rinfoStr = hdrs[@"X-Apple-I-MD-RINFO"];
+		uint64_t rinfo = ws_anisette_parse_rinfo(rinfoStr != nil ? rinfoStr.UTF8String : NULL);
+		((void (*)(id, SEL, id))objc_msgSend)(baa, sel_registerName("setMachineID:"), mid);
+		((void (*)(id, SEL, id))objc_msgSend)(baa, sel_registerName("setOneTimePassword:"), otp);
+		((void (*)(id, SEL, uint64_t))objc_msgSend)(baa, sel_registerName("setRoutingInfo:"), rinfo);
+	}
+	SEL exclSel = sel_registerName("setClientOrHostExcludesBAA:");
+	if ([baa respondsToSelector:exclSel]) {
+		((void (*)(id, SEL, BOOL))objc_msgSend)(baa, exclSel, YES);
+	}
+	return baa;
+}
+
+/* Cached GSA provisioning identity for request alignment */
+static pthread_mutex_t g_gsa_id_mu = PTHREAD_MUTEX_INITIALIZER;
+static int64_t g_gsa_id_cache_ts_ms = 0LL;
+static NSString *g_gsa_cached_ci = nil;
+static NSString *g_gsa_cached_did = nil;
+static NSString *g_gsa_cached_lu = nil;
+static int64_t g_ani_reprov_last_ms = 0LL;
+
+static bool
+ws_trigger_anisette_reprovision(void)
+{
+	int64_t now_ms = ws_monotonic_ms();
+	int64_t last_ms = __atomic_load_n(&g_ani_reprov_last_ms, __ATOMIC_ACQUIRE);
+	if (last_ms > 0LL && now_ms >= last_ms && (now_ms - last_ms) < 15000LL) {
+		return ws_fetch_anisette_headers() != nil;
+	}
+	if (!__atomic_compare_exchange_n(&g_ani_reprov_last_ms, &last_ms, now_ms,
+	        false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+		return ws_fetch_anisette_headers() != nil;
+	}
+	/* Reset stale GET circuit breaker so explicit AuthKit erase/reset recovery is never suppressed. */
+	ws_cb_ok(&g_ani_cb_mu, &g_ani_cb);
+	long st = 0;
+	NSData *resp = ws_anisette_loopback_req(@"GET", @"/reprovision", nil, nil, &st);
+	bool ok = (st == 200 && resp != nil && resp.length > 0);
+	__atomic_store_n(&g_gsa_id_cache_ts_ms, 0LL, __ATOMIC_RELEASE);
+	return ok || (ws_fetch_anisette_headers() != nil);
+}
+
+static bool
+ws_get_cached_gsa_identity(NSString *__autoreleasing *ciOut, NSString *__autoreleasing *didOut,
+    NSString *__autoreleasing *luOut)
+{
+	int64_t now_ms = ws_monotonic_ms();
+	int64_t cached_ts = __atomic_load_n(&g_gsa_id_cache_ts_ms, __ATOMIC_ACQUIRE);
+	if (cached_ts > 0LL && (now_ms - cached_ts) >= 0LL && (now_ms - cached_ts) < 60000LL) {
+		pthread_mutex_lock(&g_gsa_id_mu);
+		NSString *ci = g_gsa_cached_ci;
+		NSString *did = g_gsa_cached_did;
+		NSString *lu = g_gsa_cached_lu;
+		pthread_mutex_unlock(&g_gsa_id_mu);
+		if (ci.length > 0 && did.length > 0) {
+			if (ciOut != NULL) *ciOut = ci;
+			if (didOut != NULL) *didOut = did;
+			if (luOut != NULL) *luOut = lu;
+			return true;
+		}
+	}
+	NSDictionary *hdrs = ws_fetch_anisette_headers_ex(true);
+	id ciObj = hdrs[@"X-Waffle-GSA-Client-Info"];
+	id didObj = hdrs[@"X-Waffle-GSA-Device-Id"];
+	id luObj = hdrs[@"X-Apple-I-MD-LU"];
+	if (!ws_nonempty_str(ciObj) || !ws_nonempty_str(didObj)) return false;
+
+	NSString *ciStr = [(NSString *)ciObj copy];
+	NSString *didStr = [(NSString *)didObj copy];
+	NSString *luStr = ws_nonempty_str(luObj) ? [(NSString *)luObj copy] : nil;
+	pthread_mutex_lock(&g_gsa_id_mu);
+	g_gsa_cached_ci = ciStr;
+	g_gsa_cached_did = didStr;
+	g_gsa_cached_lu = luStr;
+	pthread_mutex_unlock(&g_gsa_id_mu);
+	__atomic_store_n(&g_gsa_id_cache_ts_ms, now_ms, __ATOMIC_RELEASE);
+	if (ciOut != NULL) *ciOut = ciStr;
+	if (didOut != NULL) *didOut = didStr;
+	if (luOut != NULL) *luOut = luStr;
+	return true;
+}
+
+static void
+ws_dict_set_key_ci(NSMutableDictionary *dict, NSString *key, id val)
+{
+	if (dict == nil || key == nil) return;
+	NSMutableArray<NSString *> *dups = nil;
+	for (id ek in dict) {
+		if ([ek isKindOfClass:[NSString class]] &&
+		    [(NSString *)ek caseInsensitiveCompare:key] == NSOrderedSame &&
+		    ![(NSString *)ek isEqualToString:key]) {
+			if (dups == nil) dups = [NSMutableArray arrayWithCapacity:2];
+			[dups addObject:(NSString *)ek];
+		}
+	}
+	for (NSString *dk in dups) {
+		[dict removeObjectForKey:dk];
+	}
+	if (val != nil) dict[key] = val;
+}
+
+static id
+ws_dict_get_key_ci(NSDictionary *dict, NSString *key)
+{
+	if (dict == nil || key == nil) return nil;
+	id direct = dict[key];
+	if (direct != nil) return direct;
+	for (id ek in dict) {
+		if ([ek isKindOfClass:[NSString class]] &&
+		    [(NSString *)ek caseInsensitiveCompare:key] == NSOrderedSame) {
+			return dict[ek];
+		}
+	}
+	return nil;
+}
+
+static void
+ws_apply_gsa_identity_to_mreq(NSMutableURLRequest *mreq, NSDictionary *hdrs)
+{
+	if (mreq == nil) return;
+	NSString *reqUrlStr = mreq.URL.absoluteString;
+	if (reqUrlStr == nil || !ws_url_wants_aligned_identity(reqUrlStr.UTF8String)) return;
+
+	bool isIcloud = ws_url_is_icloud_host(reqUrlStr.UTF8String);
+	NSString *gsaCi = nil;
+	NSString *gsaDevId = nil;
+	NSString *gsaLu = nil;
+	if (hdrs != nil) {
+		if (ws_nonempty_str(hdrs[@"X-Waffle-GSA-Client-Info"])) gsaCi = hdrs[@"X-Waffle-GSA-Client-Info"];
+		if (ws_nonempty_str(hdrs[@"X-Waffle-GSA-Device-Id"])) gsaDevId = hdrs[@"X-Waffle-GSA-Device-Id"];
+		if (ws_nonempty_str(hdrs[@"X-Apple-I-MD-LU"])) gsaLu = hdrs[@"X-Apple-I-MD-LU"];
+	}
+	if (gsaCi == nil || gsaDevId == nil) {
+		(void)ws_get_cached_gsa_identity(&gsaCi, &gsaDevId, &gsaLu);
+	}
+	if (gsaCi.length > 0 && gsaDevId.length > 0) {
+		[mreq setValue:gsaCi forHTTPHeaderField:@"X-MMe-Client-Info"];
+		[mreq setValue:gsaDevId forHTTPHeaderField:@"X-Mme-Device-Id"];
+		[mreq setValue:gsaDevId forHTTPHeaderField:@"X-Apple-I-Provisioning-Device-Id"];
+		if (isIcloud) {
+			[mreq setValue:gsaDevId forHTTPHeaderField:@"Device-UDID"];
+			[mreq setValue:gsaDevId forHTTPHeaderField:@"X-Apple-Device-Id"];
+			if ([mreq valueForHTTPHeaderField:@"X-Client-UDID"] != nil) {
+				[mreq setValue:gsaDevId forHTTPHeaderField:@"X-Client-UDID"];
+			}
+		}
+		if (gsaLu.length > 0) {
+			[mreq setValue:gsaLu forHTTPHeaderField:@"X-Apple-I-MD-LU"];
+		}
+	}
+}
+
+/* ---- BAA Exclusion & AKBAAAttestationData hooks ---- */
+
+static _Thread_local int t_in_baa_hook = 0;
+
+static bool
+ws_baa_has_mid_otp(id obj)
+{
+	if (obj == nil) return false;
+	SEL midSel = sel_registerName("machineID");
+	SEL otpSel = sel_registerName("oneTimePassword");
+	if (![obj respondsToSelector:midSel] || ![obj respondsToSelector:otpSel]) return false;
+	id mid = ((id (*)(id, SEL))objc_msgSend)(obj, midSel);
+	id otp = ((id (*)(id, SEL))objc_msgSend)(obj, otpSel);
+	return ws_nonempty_str(mid) && ws_nonempty_str(otp);
+}
+
+static void
+ws_baa_fill_from_hdrs(id baa, NSDictionary *hdrs)
+{
+	if (baa == nil || hdrs == nil) return;
+	id midObj = hdrs[@"X-Apple-I-MD-M"];
+	id otpObj = hdrs[@"X-Apple-I-MD"];
+	if (!ws_nonempty_str(midObj) || !ws_nonempty_str(otpObj)) return;
+	NSString *rinfoStr = [hdrs[@"X-Apple-I-MD-RINFO"] isKindOfClass:[NSString class]]
+	    ? (NSString *)hdrs[@"X-Apple-I-MD-RINFO"] : nil;
+	uint64_t rinfo = ws_anisette_parse_rinfo(rinfoStr != nil ? rinfoStr.UTF8String : NULL);
+
+	SEL setMid = sel_registerName("setMachineID:");
+	SEL setOtp = sel_registerName("setOneTimePassword:");
+	SEL setRi = sel_registerName("setRoutingInfo:");
+	SEL setExcl = sel_registerName("setClientOrHostExcludesBAA:");
+	if ([baa respondsToSelector:setMid]) ((void (*)(id, SEL, id))objc_msgSend)(baa, setMid, midObj);
+	if ([baa respondsToSelector:setOtp]) ((void (*)(id, SEL, id))objc_msgSend)(baa, setOtp, otpObj);
+	if ([baa respondsToSelector:setRi]) ((void (*)(id, SEL, uint64_t))objc_msgSend)(baa, setRi, rinfo);
+	if ([baa respondsToSelector:setExcl]) ((void (*)(id, SEL, BOOL))objc_msgSend)(baa, setExcl, YES);
+}
+
+static BOOL (*orig_ak_device_strong_id)(id, SEL);
+static BOOL
+hook_ak_device_strong_id(id self, SEL cmd)
+{
+	if (ws_proc_wants_baa_hooks() && ws_anisette_configured_url() != nil) {
+		return NO;
+	}
+	__typeof__(orig_ak_device_strong_id) orig = WS_LOAD_ORIG(orig_ak_device_strong_id);
+	return orig ? orig(self, cmd) : NO;
+}
+
+static void (*orig_ak_should_exclude_baa)(id, SEL, id, id, void (^)(BOOL, NSError *));
+static void
+hook_ak_should_exclude_baa(id self, SEL cmd, id procName, id hostName, void (^completion)(BOOL, NSError *))
+{
+	if (ws_proc_wants_baa_hooks() && ws_anisette_configured_url() != nil) {
+		if (completion != nil) {
+			void (^cb)(BOOL, NSError *) = [completion copy];
+			dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+				cb(YES, nil);
+			});
+		}
+		return;
+	}
+	__typeof__(orig_ak_should_exclude_baa) orig = WS_LOAD_ORIG(orig_ak_should_exclude_baa);
+	if (orig) {
+		orig(self, cmd, procName, hostName, completion);
+	}
+}
+
+static BOOL (*orig_nat_vm_baa_exempt)(id, SEL);
+static BOOL
+hook_nat_vm_baa_exempt(id self, SEL cmd)
+{
+	if (ws_proc_wants_baa_hooks() && ws_anisette_configured_url() != nil) {
+		return YES;
+	}
+	__typeof__(orig_nat_vm_baa_exempt) orig = WS_LOAD_ORIG(orig_nat_vm_baa_exempt);
+	return orig ? orig(self, cmd) : NO;
+}
+
+static void (*orig_baa_update_from_anisette)(id, SEL, id);
+static void
+hook_baa_update_from_anisette(id self, SEL cmd, id anisetteData)
+{
+	__typeof__(orig_baa_update_from_anisette) orig = WS_LOAD_ORIG(orig_baa_update_from_anisette);
+	if (t_in_baa_hook > 0 || !ws_proc_wants_baa_hooks() || ws_anisette_configured_url() == nil) {
+		if (orig) orig(self, cmd, anisetteData);
+		return;
+	}
+	t_in_baa_hook++;
+	NSDictionary *hdrs = nil;
+	id useData = anisetteData;
+	if (!ws_baa_has_mid_otp(useData)) {
+		hdrs = ws_fetch_anisette_headers();
+		id made = ws_build_ak_anisette_data(hdrs);
+		if (made != nil) useData = made;
+	}
+	if (orig) orig(self, cmd, useData);
+	if (!ws_baa_has_mid_otp(self)) {
+		if (hdrs == nil) hdrs = ws_fetch_anisette_headers();
+		ws_baa_fill_from_hdrs(self, hdrs);
+	}
+	t_in_baa_hook--;
+}
+
+static void (*orig_baa_encode_with_coder)(id, SEL, id);
+static void
+hook_baa_encode_with_coder(id self, SEL cmd, id coder)
+{
+	if (t_in_baa_hook == 0 && ws_proc_wants_baa_hooks() && ws_anisette_configured_url() != nil) {
+		t_in_baa_hook++;
+		if (!ws_baa_has_mid_otp(self)) {
+			ws_baa_fill_from_hdrs(self, ws_fetch_anisette_headers());
+		}
+		t_in_baa_hook--;
+	}
+	__typeof__(orig_baa_encode_with_coder) orig = WS_LOAD_ORIG(orig_baa_encode_with_coder);
+	if (orig) orig(self, cmd, coder);
+}
+
+static NSDictionary *(*orig_baa_all_headers)(id, SEL);
+static NSDictionary *
+hook_baa_all_headers(id self, SEL cmd)
+{
+	__typeof__(orig_baa_all_headers) orig = WS_LOAD_ORIG(orig_baa_all_headers);
+	if (t_in_baa_hook > 0 || !ws_proc_wants_baa_hooks() || ws_anisette_configured_url() == nil) {
+		return orig ? orig(self, cmd) : nil;
+	}
+	t_in_baa_hook++;
+	NSDictionary *hdrs = nil;
+	if (!ws_baa_has_mid_otp(self)) {
+		hdrs = ws_fetch_anisette_headers();
+		ws_baa_fill_from_hdrs(self, hdrs);
+	}
+	NSDictionary *origDict = orig ? orig(self, cmd) : nil;
+	bool origIsDict = [origDict isKindOfClass:[NSDictionary class]];
+	bool origHasMd = origIsDict && ws_nonempty_str(origDict[@"X-Apple-I-MD"]);
+	bool origHasMdm = origIsDict && ws_nonempty_str(origDict[@"X-Apple-I-MD-M"]);
+	bool origHasRinfo = origIsDict &&
+	    (ws_nonempty_str(origDict[@"X-Apple-I-MD-RINFO"]) ||
+	     [origDict[@"X-Apple-I-MD-RINFO"] isKindOfClass:[NSNumber class]]);
+
+	NSDictionary *result = origDict;
+	if (!origIsDict || !origHasMd || !origHasMdm || !origHasRinfo) {
+		if (hdrs == nil) hdrs = ws_fetch_anisette_headers();
+		if (hdrs != nil) {
+			NSMutableDictionary *merged = origIsDict
+			    ? [NSMutableDictionary dictionaryWithDictionary:origDict]
+			    : [NSMutableDictionary dictionaryWithCapacity:hdrs.count];
+			for (NSString *k in hdrs) {
+				if (![k isKindOfClass:[NSString class]] || ws_hdr_is_waffle_internal(k.UTF8String)) {
+					continue;
+				}
+				id v = hdrs[k];
+				if (ws_nonempty_str(v)) merged[k] = v;
+			}
+			result = [merged copy];
+		}
+	}
+	t_in_baa_hook--;
+	return result;
+}
+
+/* ---- AKNativeAnisetteService hooks (akd) ---- */
+
+static void (*orig_nat_fetch)(id, SEL, BOOL, void (^)(id, NSError *));
+static void
+hook_nat_fetch(id self, SEL cmd, BOOL prov, void (^completion)(id, NSError *))
+{
+	__typeof__(orig_nat_fetch) orig = WS_LOAD_ORIG(orig_nat_fetch);
+	if (completion != nil && ws_anisette_configured_url() != nil) {
+		void (^cb)(id, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			id akd = ws_build_ak_anisette_data(ws_fetch_anisette_headers());
+			if (akd != nil) {
+				cb(akd, nil);
+				return;
+			}
+			if (orig) orig(self, cmd, prov, cb);
+			else cb(nil, nil);
+		});
+		return;
+	}
+	if (orig) orig(self, cmd, prov, completion);
+}
+
+static void (*orig_nat_prov)(id, SEL, void (^)(BOOL, NSError *));
+static void
+hook_nat_prov(id self, SEL cmd, void (^completion)(BOOL, NSError *))
+{
+	__typeof__(orig_nat_prov) orig = WS_LOAD_ORIG(orig_nat_prov);
+	if (completion != nil && ws_anisette_configured_url() != nil) {
+		void (^cb)(BOOL, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			if (ws_fetch_anisette_headers() != nil) {
+				cb(YES, nil);
+				return;
+			}
+			if (orig) orig(self, cmd, cb);
+			else cb(NO, nil);
+		});
+		return;
+	}
+	if (orig) orig(self, cmd, completion);
+}
+
+static void (*orig_nat_sync)(id, SEL, id, void (^)(BOOL, NSError *));
+static void
+hook_nat_sync(id self, SEL cmd, id simData, void (^completion)(BOOL, NSError *))
+{
+	__typeof__(orig_nat_sync) orig = WS_LOAD_ORIG(orig_nat_sync);
+	if (completion != nil && ws_anisette_configured_url() != nil) {
+		void (^cb)(BOOL, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			if (ws_fetch_anisette_headers() != nil) {
+				cb(YES, nil);
+				return;
+			}
+			if (orig) orig(self, cmd, simData, cb);
+			else cb(NO, nil);
+		});
+		return;
+	}
+	if (orig) orig(self, cmd, simData, completion);
+}
+
+static void (*orig_nat_erase)(id, SEL, void (^)(BOOL, NSError *));
+static void
+hook_nat_erase(id self, SEL cmd, void (^completion)(BOOL, NSError *))
+{
+	__typeof__(orig_nat_erase) orig = WS_LOAD_ORIG(orig_nat_erase);
+	if (completion != nil && ws_anisette_configured_url() != nil) {
+		void (^cb)(BOOL, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			if (ws_trigger_anisette_reprovision()) {
+				cb(YES, nil);
+				return;
+			}
+			if (orig) orig(self, cmd, cb);
+			else cb(NO, nil);
+		});
+		return;
+	}
+	if (orig) orig(self, cmd, completion);
+}
+
+static void (*orig_nat_legacy)(id, SEL, id, void (^)(id, NSError *));
+static void
+hook_nat_legacy(id self, SEL cmd, id dsid, void (^completion)(id, NSError *))
+{
+	__typeof__(orig_nat_legacy) orig = WS_LOAD_ORIG(orig_nat_legacy);
+	if (completion != nil && ws_anisette_configured_url() != nil) {
+		void (^cb)(id, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			id akd = ws_build_ak_anisette_data(ws_fetch_anisette_headers());
+			if (akd != nil) {
+				cb(akd, nil);
+				return;
+			}
+			if (orig) orig(self, cmd, dsid, cb);
+			else cb(nil, nil);
+		});
+		return;
+	}
+	if (orig) orig(self, cmd, dsid, completion);
+}
+
+static void (*orig_nat_att_req)(id, SEL, id, void (^)(id, NSError *));
+static void
+hook_nat_att_req(id self, SEL cmd, id reqData, void (^completion)(id, NSError *))
+{
+	__typeof__(orig_nat_att_req) orig = WS_LOAD_ORIG(orig_nat_att_req);
+	if (completion != nil && ws_anisette_configured_url() != nil) {
+		void (^cb)(id, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			id baa = ws_build_ak_baa_attestation_data(ws_fetch_anisette_headers());
+			if (baa != nil) {
+				cb(baa, nil);
+				return;
+			}
+			if (orig) orig(self, cmd, reqData, cb);
+			else cb(nil, nil);
+		});
+		return;
+	}
+	if (orig) orig(self, cmd, reqData, completion);
+}
+
+/* ---- AKAnisetteProvisioningService XPC Daemon hooks (14 methods, 23G90 ABI) ---- */
+
+static void (*orig_svc_fetch)(id, SEL, id, BOOL, void (^)(id, NSError *));
+static void
+hook_svc_fetch(id self, SEL cmd, id ctx, BOOL prov, void (^completion)(id, NSError *))
+{
+	__typeof__(orig_svc_fetch) orig = WS_LOAD_ORIG(orig_svc_fetch);
+	if (completion != nil && ws_anisette_configured_url() != nil) {
+		void (^cb)(id, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			id akd = ws_build_ak_anisette_data(ws_fetch_anisette_headers());
+			if (akd != nil) {
+				cb(akd, nil);
+				return;
+			}
+			if (orig) orig(self, cmd, ctx, prov, cb);
+			else cb(nil, nil);
+		});
+		return;
+	}
+	if (orig) orig(self, cmd, ctx, prov, completion);
+}
+
+static void (*orig_svc_prov)(id, SEL, id, void (^)(BOOL, NSError *));
+static void
+hook_svc_prov(id self, SEL cmd, id ctx, void (^completion)(BOOL, NSError *))
+{
+	__typeof__(orig_svc_prov) orig = WS_LOAD_ORIG(orig_svc_prov);
+	if (completion != nil && ws_anisette_configured_url() != nil) {
+		void (^cb)(BOOL, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			if (ws_fetch_anisette_headers() != nil) {
+				cb(YES, nil);
+				return;
+			}
+			if (orig) orig(self, cmd, ctx, cb);
+			else cb(NO, nil);
+		});
+		return;
+	}
+	if (orig) orig(self, cmd, ctx, completion);
+}
+
+static void (*orig_svc_sync)(id, SEL, id, id, void (^)(BOOL, NSError *));
+static void
+hook_svc_sync(id self, SEL cmd, id ctx, id simData, void (^completion)(BOOL, NSError *))
+{
+	__typeof__(orig_svc_sync) orig = WS_LOAD_ORIG(orig_svc_sync);
+	if (completion != nil && ws_anisette_configured_url() != nil) {
+		void (^cb)(BOOL, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			if (ws_fetch_anisette_headers() != nil) {
+				cb(YES, nil);
+				return;
+			}
+			if (orig) orig(self, cmd, ctx, simData, cb);
+			else cb(NO, nil);
+		});
+		return;
+	}
+	if (orig) orig(self, cmd, ctx, simData, completion);
+}
+
+static void (*orig_svc_fetch_dev)(id, SEL, BOOL, id, void (^)(id, NSError *));
+static void
+hook_svc_fetch_dev(id self, SEL cmd, BOOL prov, id device, void (^completion)(id, NSError *))
+{
+	__typeof__(orig_svc_fetch_dev) orig = WS_LOAD_ORIG(orig_svc_fetch_dev);
+	if (completion != nil && ws_anisette_configured_url() != nil) {
+		void (^cb)(id, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			id akd = ws_build_ak_anisette_data(ws_fetch_anisette_headers());
+			if (akd != nil) {
+				cb(akd, nil);
+				return;
+			}
+			if (orig) orig(self, cmd, prov, device, cb);
+			else cb(nil, nil);
+		});
+		return;
+	}
+	if (orig) orig(self, cmd, prov, device, completion);
+}
+
+static void (*orig_svc_prov_dev)(id, SEL, id, void (^)(BOOL, NSError *));
+static void
+hook_svc_prov_dev(id self, SEL cmd, id device, void (^completion)(BOOL, NSError *))
+{
+	__typeof__(orig_svc_prov_dev) orig = WS_LOAD_ORIG(orig_svc_prov_dev);
+	if (completion != nil && ws_anisette_configured_url() != nil) {
+		void (^cb)(BOOL, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			if (ws_fetch_anisette_headers() != nil) {
+				cb(YES, nil);
+				return;
+			}
+			if (orig) orig(self, cmd, device, cb);
+			else cb(NO, nil);
+		});
+		return;
+	}
+	if (orig) orig(self, cmd, device, completion);
+}
+
+static void (*orig_svc_sync_dev)(id, SEL, id, id, void (^)(BOOL, NSError *));
+static void
+hook_svc_sync_dev(id self, SEL cmd, id simData, id device, void (^completion)(BOOL, NSError *))
+{
+	__typeof__(orig_svc_sync_dev) orig = WS_LOAD_ORIG(orig_svc_sync_dev);
+	if (completion != nil && ws_anisette_configured_url() != nil) {
+		void (^cb)(BOOL, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			if (ws_fetch_anisette_headers() != nil) {
+				cb(YES, nil);
+				return;
+			}
+			if (orig) orig(self, cmd, simData, device, cb);
+			else cb(NO, nil);
+		});
+		return;
+	}
+	if (orig) orig(self, cmd, simData, device, completion);
+}
+
+static void (*orig_svc_erase_dev)(id, SEL, id, void (^)(BOOL, NSError *));
+static void
+hook_svc_erase_dev(id self, SEL cmd, id device, void (^completion)(BOOL, NSError *))
+{
+	__typeof__(orig_svc_erase_dev) orig = WS_LOAD_ORIG(orig_svc_erase_dev);
+	if (completion != nil && ws_anisette_configured_url() != nil) {
+		void (^cb)(BOOL, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			if (ws_trigger_anisette_reprovision()) {
+				cb(YES, nil);
+				return;
+			}
+			if (orig) orig(self, cmd, device, cb);
+			else cb(NO, nil);
+		});
+		return;
+	}
+	if (orig) orig(self, cmd, device, completion);
+}
+
+static void (*orig_svc_reset_id)(id, SEL, void (^)(NSError *));
+static void
+hook_svc_reset_id(id self, SEL cmd, void (^completion)(NSError *))
+{
+	__typeof__(orig_svc_reset_id) orig = WS_LOAD_ORIG(orig_svc_reset_id);
+	if (completion != nil && ws_anisette_configured_url() != nil) {
+		void (^cb)(NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			if (ws_trigger_anisette_reprovision()) {
+				cb(nil);
+				return;
+			}
+			if (orig) orig(self, cmd, cb);
+			else cb(nil);
+		});
+		return;
+	}
+	if (orig) orig(self, cmd, completion);
+}
+
+/* 23G90 AKAnisetteProvisioningDaemonProtocol: void (^)(uint64_t, NSError *) */
+static void (*orig_svc_set_time_adj)(id, SEL, id, void (^)(uint64_t, NSError *));
+static void
+hook_svc_set_time_adj(id self, SEL cmd, id serverTime, void (^completion)(uint64_t, NSError *))
+{
+	if (completion != nil && ws_anisette_configured_url() != nil) {
+		void (^cb)(uint64_t, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			cb(1ULL, nil);
+		});
+		return;
+	}
+	__typeof__(orig_svc_set_time_adj) orig = WS_LOAD_ORIG(orig_svc_set_time_adj);
+	if (orig) orig(self, cmd, serverTime, completion);
+}
+
+static void (*orig_svc_refresh_baa)(id, SEL, void (^)(NSError *));
+static void
+hook_svc_refresh_baa(id self, SEL cmd, void (^completion)(NSError *))
+{
+	if (completion != nil && ws_anisette_configured_url() != nil) {
+		void (^cb)(NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			cb(nil);
+		});
+		return;
+	}
+	__typeof__(orig_svc_refresh_baa) orig = WS_LOAD_ORIG(orig_svc_refresh_baa);
+	if (orig) orig(self, cmd, completion);
+}
+
+static void (*orig_svc_legacy_dev)(id, SEL, id, id, void (^)(id, NSError *));
+static void
+hook_svc_legacy_dev(id self, SEL cmd, id dsid, id device, void (^completion)(id, NSError *))
+{
+	__typeof__(orig_svc_legacy_dev) orig = WS_LOAD_ORIG(orig_svc_legacy_dev);
+	if (completion != nil && ws_anisette_configured_url() != nil) {
+		void (^cb)(id, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			id akd = ws_build_ak_anisette_data(ws_fetch_anisette_headers());
+			if (akd != nil) {
+				cb(akd, nil);
+				return;
+			}
+			if (orig) orig(self, cmd, dsid, device, cb);
+			else cb(nil, nil);
+		});
+		return;
+	}
+	if (orig) orig(self, cmd, dsid, device, completion);
+}
+
+static void (*orig_svc_legacy_ctx)(id, SEL, id, id, void (^)(id, NSError *));
+static void
+hook_svc_legacy_ctx(id self, SEL cmd, id ctx, id dsid, void (^completion)(id, NSError *))
+{
+	__typeof__(orig_svc_legacy_ctx) orig = WS_LOAD_ORIG(orig_svc_legacy_ctx);
+	if (completion != nil && ws_anisette_configured_url() != nil) {
+		void (^cb)(id, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			id akd = ws_build_ak_anisette_data(ws_fetch_anisette_headers());
+			if (akd != nil) {
+				cb(akd, nil);
+				return;
+			}
+			if (orig) orig(self, cmd, ctx, dsid, cb);
+			else cb(nil, nil);
+		});
+		return;
+	}
+	if (orig) orig(self, cmd, ctx, dsid, completion);
+}
+
+static void (*orig_svc_att_req)(id, SEL, id, void (^)(id, NSError *));
+static void
+hook_svc_att_req(id self, SEL cmd, id reqData, void (^completion)(id, NSError *))
+{
+	__typeof__(orig_svc_att_req) orig = WS_LOAD_ORIG(orig_svc_att_req);
+	if (completion != nil && ws_anisette_configured_url() != nil) {
+		void (^cb)(id, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			id baa = ws_build_ak_baa_attestation_data(ws_fetch_anisette_headers());
+			if (baa != nil) {
+				cb(baa, nil);
+				return;
+			}
+			if (orig) orig(self, cmd, reqData, cb);
+			else cb(nil, nil);
+		});
+		return;
+	}
+	if (orig) orig(self, cmd, reqData, completion);
+}
+
+static void (*orig_svc_att_dev)(id, SEL, id, id, void (^)(id, NSError *));
+static void
+hook_svc_att_dev(id self, SEL cmd, id device, id req, void (^completion)(id, NSError *))
+{
+	__typeof__(orig_svc_att_dev) orig = WS_LOAD_ORIG(orig_svc_att_dev);
+	if (completion != nil && ws_anisette_configured_url() != nil) {
+		void (^cb)(id, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			id att = ws_build_ak_attestation_data(ws_fetch_anisette_headers());
+			if (att != nil) {
+				cb(att, nil);
+				return;
+			}
+			if (orig) orig(self, cmd, device, req, cb);
+			else cb(nil, nil);
+		});
+		return;
+	}
+	if (orig) orig(self, cmd, device, req, completion);
+}
+
+/* ---- AKAnisetteProvisioningController hooks (15 client methods) ---- */
+
+static id (*orig_apc_data_err)(id, SEL, NSError *__autoreleasing *);
+static id
+hook_apc_data_err(id self, SEL cmd, NSError *__autoreleasing *error)
+{
+	if (ws_anisette_configured_url() != nil) {
+		id akd = ws_build_ak_anisette_data(ws_fetch_anisette_headers());
+		if (akd != nil) {
+			if (error != NULL) *error = nil;
+			return akd;
+		}
+	}
+	__typeof__(orig_apc_data_err) orig = WS_LOAD_ORIG(orig_apc_data_err);
+	return orig ? orig(self, cmd, error) : nil;
+}
+
+static void (*orig_apc_data_comp)(id, SEL, void (^)(id, NSError *));
+static void
+hook_apc_data_comp(id self, SEL cmd, void (^completion)(id, NSError *))
+{
+	__typeof__(orig_apc_data_comp) orig = WS_LOAD_ORIG(orig_apc_data_comp);
+	if (completion != nil && ws_anisette_configured_url() != nil) {
+		void (^cb)(id, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			id akd = ws_build_ak_anisette_data(ws_fetch_anisette_headers());
+			if (akd != nil) {
+				cb(akd, nil);
+				return;
+			}
+			if (orig) orig(self, cmd, cb);
+			else cb(nil, nil);
+		});
+		return;
+	}
+	if (orig) orig(self, cmd, completion);
+}
+
+static id (*orig_apc_req_err)(id, SEL, id, NSError *__autoreleasing *);
+static id
+hook_apc_req_err(id self, SEL cmd, id req, NSError *__autoreleasing *error)
+{
+	if (ws_anisette_configured_url() != nil) {
+		id akd = ws_build_ak_anisette_data(ws_fetch_anisette_headers());
+		if (akd != nil) {
+			if (error != NULL) *error = nil;
+			return akd;
+		}
+	}
+	__typeof__(orig_apc_req_err) orig = WS_LOAD_ORIG(orig_apc_req_err);
+	return orig ? orig(self, cmd, req, error) : nil;
+}
+
+static void (*orig_apc_req_comp)(id, SEL, id, void (^)(id, NSError *));
+static void
+hook_apc_req_comp(id self, SEL cmd, id req, void (^completion)(id, NSError *))
+{
+	__typeof__(orig_apc_req_comp) orig = WS_LOAD_ORIG(orig_apc_req_comp);
+	if (completion != nil && ws_anisette_configured_url() != nil) {
+		void (^cb)(id, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			id akd = ws_build_ak_anisette_data(ws_fetch_anisette_headers());
+			if (akd != nil) {
+				cb(akd, nil);
+				return;
+			}
+			if (orig) orig(self, cmd, req, cb);
+			else cb(nil, nil);
+		});
+		return;
+	}
+	if (orig) orig(self, cmd, req, completion);
+}
+
+static id (*orig_apc_fetch_err)(id, SEL, BOOL, NSError *__autoreleasing *);
+static id
+hook_apc_fetch_err(id self, SEL cmd, BOOL prov, NSError *__autoreleasing *error)
+{
+	if (ws_anisette_configured_url() != nil) {
+		id akd = ws_build_ak_anisette_data(ws_fetch_anisette_headers());
+		if (akd != nil) {
+			if (error != NULL) *error = nil;
+			return akd;
+		}
+	}
+	__typeof__(orig_apc_fetch_err) orig = WS_LOAD_ORIG(orig_apc_fetch_err);
+	return orig ? orig(self, cmd, prov, error) : nil;
+}
+
+static void (*orig_apc_fetch_comp)(id, SEL, BOOL, void (^)(id, NSError *));
+static void
+hook_apc_fetch_comp(id self, SEL cmd, BOOL prov, void (^completion)(id, NSError *))
+{
+	__typeof__(orig_apc_fetch_comp) orig = WS_LOAD_ORIG(orig_apc_fetch_comp);
+	if (completion != nil && ws_anisette_configured_url() != nil) {
+		void (^cb)(id, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			id akd = ws_build_ak_anisette_data(ws_fetch_anisette_headers());
+			if (akd != nil) {
+				cb(akd, nil);
+				return;
+			}
+			if (orig) orig(self, cmd, prov, cb);
+			else cb(nil, nil);
+		});
+		return;
+	}
+	if (orig) orig(self, cmd, prov, completion);
+}
+
+static id (*orig_apc_ifetch_err)(id, SEL, BOOL, NSError *__autoreleasing *);
+static id
+hook_apc_ifetch_err(id self, SEL cmd, BOOL prov, NSError *__autoreleasing *error)
+{
+	if (ws_anisette_configured_url() != nil) {
+		id akd = ws_build_ak_anisette_data(ws_fetch_anisette_headers());
+		if (akd != nil) {
+			if (error != NULL) *error = nil;
+			return akd;
+		}
+	}
+	__typeof__(orig_apc_ifetch_err) orig = WS_LOAD_ORIG(orig_apc_ifetch_err);
+	return orig ? orig(self, cmd, prov, error) : nil;
+}
+
+static void (*orig_apc_ifetch_comp)(id, SEL, BOOL, void (^)(id, NSError *));
+static void
+hook_apc_ifetch_comp(id self, SEL cmd, BOOL prov, void (^completion)(id, NSError *))
+{
+	__typeof__(orig_apc_ifetch_comp) orig = WS_LOAD_ORIG(orig_apc_ifetch_comp);
+	if (completion != nil && ws_anisette_configured_url() != nil) {
+		void (^cb)(id, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			id akd = ws_build_ak_anisette_data(ws_fetch_anisette_headers());
+			if (akd != nil) {
+				cb(akd, nil);
+				return;
+			}
+			if (orig) orig(self, cmd, prov, cb);
+			else cb(nil, nil);
+		});
+		return;
+	}
+	if (orig) orig(self, cmd, prov, completion);
+}
+
+static void (*orig_apc_legacy_comp)(id, SEL, id, void (^)(id, NSError *));
+static void
+hook_apc_legacy_comp(id self, SEL cmd, id dsid, void (^completion)(id, NSError *))
+{
+	__typeof__(orig_apc_legacy_comp) orig = WS_LOAD_ORIG(orig_apc_legacy_comp);
+	if (completion != nil && ws_anisette_configured_url() != nil) {
+		void (^cb)(id, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			id akd = ws_build_ak_anisette_data(ws_fetch_anisette_headers());
+			if (akd != nil) {
+				cb(akd, nil);
+				return;
+			}
+			if (orig) orig(self, cmd, dsid, cb);
+			else cb(nil, nil);
+		});
+		return;
+	}
+	if (orig) orig(self, cmd, dsid, completion);
+}
+
+static void (*orig_apc_sync_comp)(id, SEL, id, void (^)(BOOL, NSError *));
+static void
+hook_apc_sync_comp(id self, SEL cmd, id simData, void (^completion)(BOOL, NSError *))
+{
+	__typeof__(orig_apc_sync_comp) orig = WS_LOAD_ORIG(orig_apc_sync_comp);
+	if (completion != nil && ws_anisette_configured_url() != nil) {
+		void (^cb)(BOOL, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			if (ws_fetch_anisette_headers() != nil) {
+				cb(YES, nil);
+				return;
+			}
+			if (orig) orig(self, cmd, simData, cb);
+			else cb(NO, nil);
+		});
+		return;
+	}
+	if (orig) orig(self, cmd, simData, completion);
+}
+
+static void (*orig_apc_erase_comp)(id, SEL, void (^)(BOOL, NSError *));
+static void
+hook_apc_erase_comp(id self, SEL cmd, void (^completion)(BOOL, NSError *))
+{
+	__typeof__(orig_apc_erase_comp) orig = WS_LOAD_ORIG(orig_apc_erase_comp);
+	if (completion != nil && ws_anisette_configured_url() != nil) {
+		void (^cb)(BOOL, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			if (ws_trigger_anisette_reprovision()) {
+				cb(YES, nil);
+				return;
+			}
+			if (orig) orig(self, cmd, cb);
+			else cb(NO, nil);
+		});
+		return;
+	}
+	if (orig) orig(self, cmd, completion);
+}
+
+static void (*orig_apc_reset_id)(id, SEL, void (^)(NSError *));
+static void
+hook_apc_reset_id(id self, SEL cmd, void (^completion)(NSError *))
+{
+	__typeof__(orig_apc_reset_id) orig = WS_LOAD_ORIG(orig_apc_reset_id);
+	if (completion != nil && ws_anisette_configured_url() != nil) {
+		void (^cb)(NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			if (ws_trigger_anisette_reprovision()) {
+				cb(nil);
+				return;
+			}
+			if (orig) orig(self, cmd, cb);
+			else cb(nil);
+		});
+		return;
+	}
+	if (orig) orig(self, cmd, completion);
+}
+
+/* 23G90 AKAnisetteProvisioningController client-side block signature is void (^)(NSError *) */
+static void (*orig_apc_set_time_adj)(id, SEL, id, void (^)(NSError *));
+static void
+hook_apc_set_time_adj(id self, SEL cmd, id serverTime, void (^completion)(NSError *))
+{
+	if (completion != nil && ws_anisette_configured_url() != nil) {
+		void (^cb)(NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			cb(nil);
+		});
+		return;
+	}
+	__typeof__(orig_apc_set_time_adj) orig = WS_LOAD_ORIG(orig_apc_set_time_adj);
+	if (orig) orig(self, cmd, serverTime, completion);
+}
+
+static void (*orig_apc_refresh_baa)(id, SEL, void (^)(NSError *));
+static void
+hook_apc_refresh_baa(id self, SEL cmd, void (^completion)(NSError *))
+{
+	if (completion != nil && ws_anisette_configured_url() != nil) {
+		void (^cb)(NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			cb(nil);
+		});
+		return;
+	}
+	__typeof__(orig_apc_refresh_baa) orig = WS_LOAD_ORIG(orig_apc_refresh_baa);
+	if (orig) orig(self, cmd, completion);
+}
+
+static void (*orig_apc_prov_comp)(id, SEL, void (^)(BOOL, NSError *));
+static void
+hook_apc_prov_comp(id self, SEL cmd, void (^completion)(BOOL, NSError *))
+{
+	__typeof__(orig_apc_prov_comp) orig = WS_LOAD_ORIG(orig_apc_prov_comp);
+	if (completion != nil && ws_anisette_configured_url() != nil) {
+		void (^cb)(BOOL, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			if (ws_fetch_anisette_headers() != nil) {
+				cb(YES, nil);
+				return;
+			}
+			if (orig) orig(self, cmd, cb);
+			else cb(NO, nil);
+		});
+		return;
+	}
+	if (orig) orig(self, cmd, completion);
+}
+
+/* ---- NSMutableURLRequest (AuthKit) Header Hooks ---- */
+
+static void (*orig_ak_add_anisette_hdrs)(id, SEL);
+static void
+hook_ak_add_anisette_hdrs(id self, SEL cmd)
+{
+	if (ws_anisette_configured_url() != nil && [self isKindOfClass:[NSMutableURLRequest class]]) {
+		NSMutableURLRequest *mreq = (NSMutableURLRequest *)self;
+		NSString *reqUrlStr = mreq.URL.absoluteString;
+		bool wantAlign = (reqUrlStr != nil && ws_url_wants_aligned_identity(reqUrlStr.UTF8String));
+		NSDictionary *hdrs = ws_fetch_anisette_headers_ex(wantAlign);
+		if (hdrs != nil) {
+			for (NSString *k in hdrs) {
+				if (![k isKindOfClass:[NSString class]] || ws_hdr_is_waffle_internal(k.UTF8String)) {
+					continue;
+				}
+				id v = hdrs[k];
+				if (ws_nonempty_str(v)) {
+					[mreq setValue:(NSString *)v forHTTPHeaderField:k];
+				}
+			}
+			if (wantAlign) {
+				ws_apply_gsa_identity_to_mreq(mreq, hdrs);
+			}
+			return;
+		}
+	}
+	__typeof__(orig_ak_add_anisette_hdrs) orig = WS_LOAD_ORIG(orig_ak_add_anisette_hdrs);
+	if (orig) orig(self, cmd);
+}
+
+static void (*orig_ak_add_attest_hdrs)(id, SEL);
+static void
+hook_ak_add_attest_hdrs(id self, SEL cmd)
+{
+	__typeof__(orig_ak_add_attest_hdrs) orig = WS_LOAD_ORIG(orig_ak_add_attest_hdrs);
+	if (orig) orig(self, cmd);
+	if (ws_anisette_configured_url() != nil && [self isKindOfClass:[NSMutableURLRequest class]]) {
+		NSMutableURLRequest *mreq = (NSMutableURLRequest *)self;
+		NSString *reqUrlStr = mreq.URL.absoluteString;
+		if (reqUrlStr != nil && ws_url_wants_aligned_identity(reqUrlStr.UTF8String)) {
+			NSDictionary *hdrs = ws_fetch_anisette_headers_ex(true);
+			if (hdrs != nil) {
+				static NSString *const kAttAniKeys[] = {
+					@"X-Apple-I-MD", @"X-Apple-I-MD-M",
+					@"X-Apple-I-MD-RINFO", @"X-Apple-I-MD-LU",
+				};
+				for (size_t i = 0u; i < sizeof(kAttAniKeys) / sizeof(kAttAniKeys[0]); i++) {
+					id v = hdrs[kAttAniKeys[i]];
+					if (ws_nonempty_str(v)) {
+						[mreq setValue:(NSString *)v forHTTPHeaderField:kAttAniKeys[i]];
+					}
+				}
+				ws_apply_gsa_identity_to_mreq(mreq, hdrs);
+			}
+		}
+	}
+}
+
+static void (*orig_ak_add_client_info_hdr)(id, SEL);
+static void
+hook_ak_add_client_info_hdr(id self, SEL cmd)
+{
+	__typeof__(orig_ak_add_client_info_hdr) orig = WS_LOAD_ORIG(orig_ak_add_client_info_hdr);
+	if (orig) orig(self, cmd);
+	if (ws_anisette_configured_url() != nil && [self isKindOfClass:[NSMutableURLRequest class]]) {
+		NSMutableURLRequest *mreq = (NSMutableURLRequest *)self;
+		NSString *reqUrlStr = mreq.URL.absoluteString;
+		if (reqUrlStr != nil && ws_url_wants_aligned_identity(reqUrlStr.UTF8String)) {
+			NSString *gsaCi = nil;
+			if (ws_get_cached_gsa_identity(&gsaCi, NULL, NULL) && gsaCi.length > 0) {
+				[mreq setValue:gsaCi forHTTPHeaderField:@"X-MMe-Client-Info"];
+			}
+		}
+	}
+}
+
+static void (*orig_ak_add_device_udid_hdr)(id, SEL);
+static void
+hook_ak_add_device_udid_hdr(id self, SEL cmd)
+{
+	__typeof__(orig_ak_add_device_udid_hdr) orig = WS_LOAD_ORIG(orig_ak_add_device_udid_hdr);
+	if (orig) orig(self, cmd);
+	if (ws_anisette_configured_url() != nil && [self isKindOfClass:[NSMutableURLRequest class]]) {
+		NSMutableURLRequest *mreq = (NSMutableURLRequest *)self;
+		NSString *reqUrlStr = mreq.URL.absoluteString;
+		if (reqUrlStr != nil && ws_url_wants_aligned_identity(reqUrlStr.UTF8String)) {
+			ws_apply_gsa_identity_to_mreq(mreq, nil);
+		}
+	}
+}
+
+static void (*orig_ak_add_prov_udid_hdr)(id, SEL);
+static void
+hook_ak_add_prov_udid_hdr(id self, SEL cmd)
+{
+	__typeof__(orig_ak_add_prov_udid_hdr) orig = WS_LOAD_ORIG(orig_ak_add_prov_udid_hdr);
+	if (orig) orig(self, cmd);
+	if (ws_anisette_configured_url() != nil && [self isKindOfClass:[NSMutableURLRequest class]]) {
+		NSMutableURLRequest *mreq = (NSMutableURLRequest *)self;
+		NSString *reqUrlStr = mreq.URL.absoluteString;
+		if (reqUrlStr != nil && ws_url_wants_aligned_identity(reqUrlStr.UTF8String)) {
+			NSString *gsaDevId = nil;
+			if (ws_get_cached_gsa_identity(NULL, &gsaDevId, NULL) && gsaDevId.length > 0) {
+				[mreq setValue:gsaDevId forHTTPHeaderField:@"X-Apple-I-Provisioning-Device-Id"];
+			}
+		}
+	}
+}
+
+/* ---- AIASSession GSA Identity Alignment & AKAppleIDPushHelperService Guards (akd only) ---- */
+
+static id (*orig_aias_req_with_url)(id, SEL, id, id, id, id, id, id, id, id);
+static _Thread_local int t_in_aias_hook = 0;
+
+static id
+hook_aias_request_with_url(id self, SEL cmd, id url, id data, id clientInfo,
+    id proxiedClientInfo, id companionClientInfo, id teamId, id clientId, id additionalHeaders)
+{
+	id effData = data;
+	id effClientInfo = clientInfo;
+	id effAddHdrs = additionalHeaders;
+
+	if (t_in_aias_hook == 0 && g_is_akd && ws_anisette_configured_url() != nil &&
+	    [url isKindOfClass:[NSURL class]]) {
+		NSString *urlStr = [(NSURL *)url absoluteString];
+		if (urlStr != nil && ws_url_is_gsa_host(urlStr.UTF8String)) {
+			t_in_aias_hook++;
+			NSDictionary *hdrs = ws_fetch_anisette_headers_ex(true);
+			id gsaCi = hdrs[@"X-Waffle-GSA-Client-Info"];
+			id gsaDevId = hdrs[@"X-Waffle-GSA-Device-Id"];
+			if (ws_nonempty_str(gsaCi) && ws_nonempty_str(gsaDevId)) {
+				effClientInfo = gsaCi;
+				NSMutableDictionary *mHdrs = [additionalHeaders isKindOfClass:[NSDictionary class]]
+				    ? [(NSDictionary *)additionalHeaders mutableCopy]
+				    : [NSMutableDictionary dictionaryWithCapacity:8];
+				ws_dict_set_key_ci(mHdrs, @"X-MMe-Client-Info", gsaCi);
+				ws_dict_set_key_ci(mHdrs, @"X-Mme-Device-Id", gsaDevId);
+				if (mHdrs[@"X-Apple-I-Provisioning-Device-Id"] != nil) {
+					ws_dict_set_key_ci(mHdrs, @"X-Apple-I-Provisioning-Device-Id", gsaDevId);
+				}
+				static NSString *const kGsaAniKeys[] = {
+					@"X-Apple-I-MD", @"X-Apple-I-MD-M",
+					@"X-Apple-I-MD-RINFO", @"X-Apple-I-MD-LU",
+				};
+				for (size_t i = 0u; i < sizeof(kGsaAniKeys) / sizeof(kGsaAniKeys[0]); i++) {
+					id v = hdrs[kGsaAniKeys[i]];
+					if (ws_nonempty_str(v)) {
+						ws_dict_set_key_ci(mHdrs, kGsaAniKeys[i], v);
+					}
+				}
+				effAddHdrs = [mHdrs copy];
+
+				if ([data isKindOfClass:[NSDictionary class]]) {
+					NSDictionary *dataDict = (NSDictionary *)data;
+					id cpdObj = dataDict[@"cpd"];
+					if ([cpdObj isKindOfClass:[NSDictionary class]]) {
+						NSMutableDictionary *mData = [dataDict mutableCopy];
+						NSMutableDictionary *mCpd = [(NSDictionary *)cpdObj mutableCopy];
+						ws_dict_set_key_ci(mCpd, @"X-Mme-Device-Id", gsaDevId);
+						if (mCpd[@"X-MMe-Client-Info"] != nil) {
+							ws_dict_set_key_ci(mCpd, @"X-MMe-Client-Info", gsaCi);
+						}
+						if (mCpd[@"X-Apple-I-Provisioning-Device-Id"] != nil) {
+							ws_dict_set_key_ci(mCpd, @"X-Apple-I-Provisioning-Device-Id", gsaDevId);
+						}
+						for (size_t i = 0u; i < sizeof(kGsaAniKeys) / sizeof(kGsaAniKeys[0]); i++) {
+							NSString *k = kGsaAniKeys[i];
+							id v = hdrs[k];
+							if (!ws_nonempty_str(v)) continue;
+							if ([k isEqualToString:@"X-Apple-I-MD-RINFO"] &&
+							    [mCpd[k] isKindOfClass:[NSNumber class]]) {
+								uint64_t rv = ws_anisette_parse_rinfo([(NSString *)v UTF8String]);
+								ws_dict_set_key_ci(mCpd, k, @(rv));
+							} else {
+								ws_dict_set_key_ci(mCpd, k, v);
+							}
+						}
+						mData[@"cpd"] = [mCpd copy];
+						effData = [mData copy];
+					}
+				}
+			}
+			t_in_aias_hook--;
+		}
+	}
+	__typeof__(orig_aias_req_with_url) orig = WS_LOAD_ORIG(orig_aias_req_with_url);
+	return orig
+	    ? orig(self, cmd, url, effData, effClientInfo, proxiedClientInfo,
+	          companionClientInfo, teamId, clientId, effAddHdrs)
+	    : nil;
+}
+
+static NSData *(*orig_ak_public_aps_token)(id, SEL);
+static _Thread_local int t_in_ak_aps_probe = 0;
+
+static NSData *
+hook_ak_public_aps_token(id self, SEL cmd)
+{
+	__typeof__(orig_ak_public_aps_token) orig = WS_LOAD_ORIG(orig_ak_public_aps_token);
+	if (t_in_ak_aps_probe > 0 || self == nil) {
+		return orig ? orig(self, cmd) : nil;
+	}
+	Class cls = object_getClass(self);
+	Ivar q_ivar = cls != Nil ? class_getInstanceVariable(cls, "_pushServiceQueue") : NULL;
+	Ivar conn_ivar = cls != Nil ? class_getInstanceVariable(cls, "_apsConnection") : NULL;
+	if (q_ivar == NULL || conn_ivar == NULL ||
+	    ivar_getOffset(q_ivar) <= 0 || ivar_getOffset(conn_ivar) <= 0) {
+		return orig ? orig(self, cmd) : nil;
+	}
+	id q_obj = object_getIvar(self, q_ivar);
+	if (q_obj == nil) {
+		return orig ? orig(self, cmd) : nil;
+	}
+	dispatch_queue_t q = (dispatch_queue_t)q_obj;
+	__block bool has_conn = false;
+	__block bool has_tok = false;
+	SEL pub_sel = sel_registerName("publicToken");
+
+	t_in_ak_aps_probe++;
+	const char *cur_lbl = dispatch_queue_get_label(DISPATCH_CURRENT_QUEUE_LABEL);
+	const char *q_lbl = dispatch_queue_get_label(q);
+	if (cur_lbl != NULL && q_lbl != NULL && q_lbl[0] != '\0' && strcmp(cur_lbl, q_lbl) == 0) {
+		id conn = object_getIvar(self, conn_ivar);
+		has_conn = (conn != nil);
+		if (conn != nil && [conn respondsToSelector:pub_sel]) {
+			NSData *tok = ((NSData *(*)(id, SEL))objc_msgSend)(conn, pub_sel);
+			has_tok = (tok != nil);
+		}
+	} else {
+		dispatch_sync(q, ^{
+			id conn = object_getIvar(self, conn_ivar);
+			has_conn = (conn != nil);
+			if (conn != nil && [conn respondsToSelector:pub_sel]) {
+				NSData *tok = ((NSData *(*)(id, SEL))objc_msgSend)(conn, pub_sel);
+				has_tok = (tok != nil);
+			}
+		});
+	}
+	t_in_ak_aps_probe--;
+
+	if (has_conn && has_tok) {
+		return orig ? orig(self, cmd) : nil;
+	}
+	return nil;
+}
+
+static BOOL (*orig_ak_should_process_push)(id, SEL, id, id);
+static BOOL
+hook_ak_should_process_push(id self, SEL cmd, id message, id account)
+{
+	if (g_is_akd && message != nil && ws_anisette_configured_url() != nil) {
+		SEL cmd_sel = sel_registerName("command");
+		if ([message respondsToSelector:cmd_sel]) {
+			uint64_t pushCmd = ((NSUInteger (*)(id, SEL))objc_msgSend)(message, cmd_sel);
+			/* Command 100 (AKPushMessageCommandShowLoginCode) requires SEP adid OTP */
+			if (pushCmd == 100ULL) {
+				return NO;
+			}
+		}
+	}
+	__typeof__(orig_ak_should_process_push) orig = WS_LOAD_ORIG(orig_ak_should_process_push);
+	return orig ? orig(self, cmd, message, account) : NO;
+}
+
+/* ---- AppleAccount Hooks (Preferences / appleaccountd / accountsd) ---- */
+
+static NSDictionary *(*orig_aa_dev_prov_info)(id, SEL);
+static NSDictionary *
+hook_aa_dev_prov_info(id self, SEL cmd)
+{
+	__typeof__(orig_aa_dev_prov_info) orig = WS_LOAD_ORIG(orig_aa_dev_prov_info);
+	if (ws_anisette_configured_url() == nil) {
+		return orig ? orig(self, cmd) : nil;
+	}
+	Class cls = object_getClass(self);
+	Ivar dsid_ivar = cls != Nil ? class_getInstanceVariable(cls, "_dsid") : NULL;
+	if (dsid_ivar != NULL && ivar_getOffset(dsid_ivar) > 0 && object_getIvar(self, dsid_ivar) == nil) {
+		return nil;
+	}
+	NSDictionary *hdrs = ws_fetch_anisette_headers();
+	NSString *mid = ws_nonempty_str(hdrs[@"X-Apple-I-MD-M"]) ? hdrs[@"X-Apple-I-MD-M"] : nil;
+	NSString *otp = ws_nonempty_str(hdrs[@"X-Apple-I-MD"]) ? hdrs[@"X-Apple-I-MD"] : nil;
+	if (mid != nil && otp != nil) {
+		return @{ @"mid_data": mid, @"otp_data": otp };
+	}
+	return orig ? orig(self, cmd) : nil;
+}
+
+static void (*orig_aa_absinthe_hdrs)(id, SEL, id, id, void (^)(NSDictionary *, NSError *));
+static void
+hook_aa_absinthe_hdrs(id self, SEL cmd, id data, id flowID, void (^completion)(NSDictionary *, NSError *))
+{
+	if (ws_anisette_configured_url() != nil && completion != nil) {
+		void (^cb)(NSDictionary *, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			cb(nil, nil);
+		});
+		return;
+	}
+	__typeof__(orig_aa_absinthe_hdrs) orig = WS_LOAD_ORIG(orig_aa_absinthe_hdrs);
+	if (orig) orig(self, cmd, data, flowID, completion);
+}
+
+static id
+ws_align_aa_token_exchange_req(id reqObj)
+{
+	if (reqObj == nil || !ws_proc_wants_aa_hooks() ||
+	    ws_anisette_configured_url() == nil || ![reqObj isKindOfClass:[NSURLRequest class]]) {
+		return reqObj;
+	}
+	NSString *reqUrlStr = [(NSURLRequest *)reqObj URL].absoluteString;
+	if (reqUrlStr == nil || !ws_url_is_aa_token_exchange(reqUrlStr.UTF8String)) {
+		return reqObj;
+	}
+	NSDictionary *hdrs = ws_fetch_anisette_headers_ex(true);
+	id ciObj = hdrs[@"X-Waffle-GSA-Client-Info"];
+	id didObj = hdrs[@"X-Waffle-GSA-Device-Id"];
+	id luObj = hdrs[@"X-Apple-I-MD-LU"];
+	id mdObj = hdrs[@"X-Apple-I-MD"];
+	id mdmObj = hdrs[@"X-Apple-I-MD-M"];
+	if (!ws_nonempty_str(ciObj) || !ws_nonempty_str(didObj)) return reqObj;
+
+	NSMutableURLRequest *mreq = [reqObj isKindOfClass:[NSMutableURLRequest class]]
+	    ? (NSMutableURLRequest *)reqObj
+	    : [(NSURLRequest *)reqObj mutableCopy];
+	if (mreq == nil) return reqObj;
+
+	[mreq setValue:(NSString *)ciObj forHTTPHeaderField:@"X-MMe-Client-Info"];
+	[mreq setValue:(NSString *)didObj forHTTPHeaderField:@"X-Mme-Device-Id"];
+	[mreq setValue:(NSString *)didObj forHTTPHeaderField:@"Device-UDID"];
+	[mreq setValue:(NSString *)didObj forHTTPHeaderField:@"X-Apple-I-Provisioning-Device-Id"];
+	if ([mreq valueForHTTPHeaderField:@"X-Client-UDID"] != nil) {
+		[mreq setValue:(NSString *)didObj forHTTPHeaderField:@"X-Client-UDID"];
+	}
+	if ([mreq valueForHTTPHeaderField:@"X-Apple-Device-Id"] != nil) {
+		[mreq setValue:(NSString *)didObj forHTTPHeaderField:@"X-Apple-Device-Id"];
+	}
+	if (ws_nonempty_str(luObj)) [mreq setValue:(NSString *)luObj forHTTPHeaderField:@"X-Apple-I-MD-LU"];
+	if (ws_nonempty_str(mdObj) && ws_nonempty_str(mdmObj)) {
+		[mreq setValue:(NSString *)mdObj forHTTPHeaderField:@"X-Apple-MD"];
+		[mreq setValue:(NSString *)mdmObj forHTTPHeaderField:@"X-Apple-MD-M"];
+	}
+	return mreq;
+}
+
+static id (*orig_aa_base_req_url_req)(id, SEL);
+static id
+hook_aa_base_req_url_req(id self, SEL cmd)
+{
+	__typeof__(orig_aa_base_req_url_req) orig = WS_LOAD_ORIG(orig_aa_base_req_url_req);
+	id reqObj = orig ? orig(self, cmd) : nil;
+	if (reqObj == nil || !ws_proc_wants_aa_hooks() ||
+	    ws_anisette_configured_url() == nil || ![reqObj isKindOfClass:[NSURLRequest class]]) {
+		return reqObj;
+	}
+	NSString *reqUrlStr = [(NSURLRequest *)reqObj URL].absoluteString;
+	if (reqUrlStr == nil || !ws_url_is_icloud_host(reqUrlStr.UTF8String)) return reqObj;
+	NSMutableURLRequest *mreq = [reqObj isKindOfClass:[NSMutableURLRequest class]]
+	    ? (NSMutableURLRequest *)reqObj
+	    : [(NSURLRequest *)reqObj mutableCopy];
+	if (mreq == nil) return reqObj;
+	ws_apply_gsa_identity_to_mreq(mreq, nil);
+	return mreq;
+}
+
+static void (*orig_aa_add_devid_hdr)(id, SEL);
+static void
+hook_aa_add_devid_hdr(id self, SEL cmd)
+{
+	__typeof__(orig_aa_add_devid_hdr) orig = WS_LOAD_ORIG(orig_aa_add_devid_hdr);
+	if (orig) orig(self, cmd);
+	if (ws_proc_wants_aa_hooks() && ws_anisette_configured_url() != nil &&
+	    [self isKindOfClass:[NSMutableURLRequest class]]) {
+		ws_apply_gsa_identity_to_mreq((NSMutableURLRequest *)self, nil);
+	}
+}
+
+static id (*orig_aa_login_delegates_url_req)(id, SEL);
+static id
+hook_aa_login_delegates_url_req(id self, SEL cmd)
+{
+	__typeof__(orig_aa_login_delegates_url_req) orig = WS_LOAD_ORIG(orig_aa_login_delegates_url_req);
+	id reqObj = orig ? orig(self, cmd) : nil;
+	return ws_align_aa_token_exchange_req(reqObj);
+}
+
+static id (*orig_aa_login_acct_url_req)(id, SEL);
+static id
+hook_aa_login_acct_url_req(id self, SEL cmd)
+{
+	__typeof__(orig_aa_login_acct_url_req) orig = WS_LOAD_ORIG(orig_aa_login_acct_url_req);
+	id reqObj = orig ? orig(self, cmd) : nil;
+	return ws_align_aa_token_exchange_req(reqObj);
+}
+
+static void (*orig_aa_ctx_appleid_hdrs)(id, SEL, id, id, id, void (^)(BOOL, NSDictionary *));
+static void
+hook_aa_ctx_appleid_hdrs(id self, SEL cmd, id session, id task, id response,
+    void (^completionHandler)(BOOL, NSDictionary *))
+{
+	__typeof__(orig_aa_ctx_appleid_hdrs) orig = WS_LOAD_ORIG(orig_aa_ctx_appleid_hdrs);
+	if (orig == NULL) {
+		if (completionHandler != nil) completionHandler(NO, nil);
+		return;
+	}
+	NSString *taskUrlStr = nil;
+	bool hasClientUdid = false;
+	if (ws_proc_wants_aa_hooks() && ws_anisette_configured_url() != nil &&
+	    completionHandler != nil && task != nil) {
+		id req = nil;
+		if ([task respondsToSelector:@selector(currentRequest)]) {
+			req = ((id (*)(id, SEL))objc_msgSend)(task, @selector(currentRequest));
+		}
+		if (req == nil && [task respondsToSelector:@selector(originalRequest)]) {
+			req = ((id (*)(id, SEL))objc_msgSend)(task, @selector(originalRequest));
+		}
+		if ([req isKindOfClass:[NSURLRequest class]]) {
+			NSURLRequest *ureq = (NSURLRequest *)req;
+			taskUrlStr = ureq.URL.absoluteString;
+			hasClientUdid = ([ureq valueForHTTPHeaderField:@"X-Client-UDID"] != nil);
+		}
+	}
+	if (taskUrlStr == nil || !ws_url_is_icloud_host(taskUrlStr.UTF8String)) {
+		orig(self, cmd, session, task, response, completionHandler);
+		return;
+	}
+	void (^cb)(BOOL, NSDictionary *) = [completionHandler copy];
+	orig(self, cmd, session, task, response, ^(BOOL shouldRetry, NSDictionary *hdrsIn) {
+		if (shouldRetry) {
+			NSString *gsaCi = nil;
+			NSString *gsaDevId = nil;
+			NSString *gsaLu = nil;
+			if (ws_get_cached_gsa_identity(&gsaCi, &gsaDevId, &gsaLu) &&
+			    gsaCi.length > 0 && gsaDevId.length > 0) {
+				NSMutableDictionary *m = [hdrsIn isKindOfClass:[NSDictionary class]]
+				    ? [hdrsIn mutableCopy]
+				    : [NSMutableDictionary dictionaryWithCapacity:10];
+				(void)ws_dict_get_key_ci(m, @"X-Apple-Device-Id");
+				ws_dict_set_key_ci(m, @"X-MMe-Client-Info", gsaCi);
+				ws_dict_set_key_ci(m, @"X-Mme-Device-Id", gsaDevId);
+				ws_dict_set_key_ci(m, @"Device-UDID", gsaDevId);
+				ws_dict_set_key_ci(m, @"X-Apple-I-Provisioning-Device-Id", gsaDevId);
+				ws_dict_set_key_ci(m, @"X-Apple-Device-Id", gsaDevId);
+				if (hasClientUdid) ws_dict_set_key_ci(m, @"X-Client-UDID", gsaDevId);
+				if (gsaLu.length > 0) ws_dict_set_key_ci(m, @"X-Apple-I-MD-LU", gsaLu);
+				cb(shouldRetry, [m copy]);
+				return;
+			}
+		}
+		cb(shouldRetry, hdrsIn);
+	});
+}
+
+/* ---- AMSAnisette V1 + V1.5 & AMSAnisetteProvisionTask Hooks ---- */
+
+static uint64_t
+ws_account_extract_dsid(id account)
+{
+	if (account == nil) return 0ULL;
+	SEL dsidSel = sel_registerName("ams_DSID");
+	if (![account respondsToSelector:dsidSel]) return 0ULL;
+	id d = ((id (*)(id, SEL))objc_msgSend)(account, dsidSel);
+	if ([d isKindOfClass:[NSNumber class]]) {
+		return [(NSNumber *)d unsignedLongLongValue];
+	}
+	if ([d isKindOfClass:[NSString class]]) {
+		uint64_t v = 0ULL;
+		if (ws_parse_u64_strict([(NSString *)d UTF8String], &v)) return v;
+	}
+	return 0ULL;
+}
+
+static NSDictionary *
+ws_ams_anisette_headers_for_type(long type, id account)
+{
+	NSString *baseStr = ws_anisette_configured_url();
+	if (baseStr == nil) return nil;
+	if (type == 2L) {
+		return ws_fetch_store_amd_headers();
+	}
+	if (type == 1L && ws_anisette_is_loopback_url(baseStr.UTF8String)) {
+		uint64_t dsid = ws_account_extract_dsid(account);
+		if (dsid == 0ULL || dsid == UINT64_MAX || dsid == (UINT64_MAX - 1ULL)) {
+			return @{};
+		}
+		long st = 0;
+		NSString *suffix = [NSString stringWithFormat:@"/md?dsid=%llu", (unsigned long long)dsid];
+		NSData *resp = ws_anisette_loopback_req(@"GET", suffix, nil, nil, &st);
+		if (st == 200 && resp.length > 0) {
+			id parsed = [NSJSONSerialization JSONObjectWithData:resp options:0 error:nil];
+			if ([parsed isKindOfClass:[NSDictionary class]]) {
+				id otp = ((NSDictionary *)parsed)[@"X-Apple-MD"];
+				id mid = ((NSDictionary *)parsed)[@"X-Apple-MD-M"];
+				if (ws_nonempty_str(otp) && ws_nonempty_str(mid)) {
+					return @{ @"X-Apple-MD": otp, @"X-Apple-MD-M": mid };
+				}
+			}
+		}
+		if (st == 404) {
+			return @{};
+		}
+	}
+	return nil;
+}
+
+static id (*orig_ams_anisette_ihdrs)(id, SEL, id, id, long);
+static id
+hook_ams_anisette_ihdrs(id self, SEL cmd, id req, id account, long type)
+{
+	NSDictionary *hdrs = ws_ams_anisette_headers_for_type(type, account);
+	if (hdrs != nil) return hdrs;
+	__typeof__(orig_ams_anisette_ihdrs) orig = WS_LOAD_ORIG(orig_ams_anisette_ihdrs);
+	return orig ? orig(self, cmd, req, account, type) : nil;
+}
+
+static pthread_mutex_t g_reprov_mu = PTHREAD_MUTEX_INITIALIZER;
+static int64_t g_last_reprov[4] = { 0, 0, 0, 0 };
+
+static bool
+ws_trigger_local_erase(long type, id account, bool *rate_limited_out)
+{
+	if (rate_limited_out != NULL) *rate_limited_out = false;
+	if (t_in_anisette_fetch > 0 || (type != 1L && type != 2L)) return false;
+	NSString *baseStr = ws_anisette_configured_url();
+	if (baseStr == nil || !ws_anisette_is_loopback_url(baseStr.UTF8String)) return false;
+	uint64_t dsid = (type == 1L) ? ws_account_extract_dsid(account) : 0ULL;
+	if (type == 1L && (dsid == 0ULL || dsid == UINT64_MAX || dsid == (UINT64_MAX - 1ULL))) {
+		return false;
+	}
+	int64_t now = (int64_t)time(NULL);
+	pthread_mutex_lock(&g_reprov_mu);
+	if (g_last_reprov[type] > 0 && now >= g_last_reprov[type] && (now - g_last_reprov[type]) < 15LL) {
+		pthread_mutex_unlock(&g_reprov_mu);
+		if (rate_limited_out != NULL) *rate_limited_out = true;
+		return false;
+	}
+	g_last_reprov[type] = now;
+	pthread_mutex_unlock(&g_reprov_mu);
+
+	NSString *suffix = (type == 2L)
+	    ? @"/store/erase"
+	    : [NSString stringWithFormat:@"/md/erase?dsid=%llu", (unsigned long long)dsid];
+	long st = 0;
+	(void)ws_anisette_loopback_req(@"POST", suffix, nil, nil, &st);
+	return st == 200;
+}
+
+static id (*orig_ams_ani_erase)(id, SEL, long, id);
+static id
+hook_ams_ani_erase(id self, SEL cmd, long type, id account)
+{
+	NSString *baseStr = ws_anisette_configured_url();
+	if (baseStr != nil && ws_anisette_is_loopback_url(baseStr.UTF8String) && (type == 1L || type == 2L)) {
+		bool limited = false;
+		if (ws_trigger_local_erase(type, account, &limited)) {
+			Class actCls = objc_getClass("AMSURLAction");
+			if (actCls != Nil) {
+				id retry = ((id (*)(id, SEL))objc_msgSend)((id)actCls, sel_registerName("retryAction"));
+				if (retry != nil) return retry;
+			}
+		}
+		if (limited) return nil;
+	}
+	__typeof__(orig_ams_ani_erase) orig = WS_LOAD_ORIG(orig_ams_ani_erase);
+	return orig ? orig(self, cmd, type, account) : nil;
+}
+
+static id (*orig_ams_ani_sync)(id, SEL, id, long, id, id);
+static id
+hook_ams_ani_sync(id self, SEL cmd, id actionData, long type, id account, id bag)
+{
+	NSString *baseStr = ws_anisette_configured_url();
+	if (baseStr != nil && ws_anisette_is_loopback_url(baseStr.UTF8String) && (type == 1L || type == 2L)) {
+		bool limited = false;
+		if (ws_trigger_local_erase(type, account, &limited)) {
+			Class actCls = objc_getClass("AMSURLAction");
+			if (actCls != Nil) {
+				id retry = ((id (*)(id, SEL))objc_msgSend)((id)actCls, sel_registerName("retryAction"));
+				if (retry != nil) return retry;
+			}
+		}
+		if (limited) return nil;
+	}
+	__typeof__(orig_ams_ani_sync) orig = WS_LOAD_ORIG(orig_ams_ani_sync);
+	return orig ? orig(self, cmd, actionData, type, account, bag) : nil;
+}
+
+static NSData *(*orig_ams_prov_start)(id, SEL, uint32_t *, NSError *__autoreleasing *);
+static NSData *
+hook_ams_prov_start(id self, SEL cmd, uint32_t *outSessionID, NSError *__autoreleasing *error)
+{
+	NSString *baseStr = ws_anisette_configured_url();
+	bool loopback = (baseStr != nil && ws_anisette_is_loopback_url(baseStr.UTF8String));
+	long type = [self respondsToSelector:sel_registerName("type")]
+	    ? ((long (*)(id, SEL))objc_msgSend)(self, sel_registerName("type")) : 0L;
+	id account = [self respondsToSelector:sel_registerName("account")]
+	    ? ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("account")) : nil;
+	id dataObj = [self respondsToSelector:sel_registerName("data")]
+	    ? ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("data")) : nil;
+	NSData *spim = [dataObj isKindOfClass:[NSData class]] ? (NSData *)dataObj : nil;
+	uint64_t dsid = (type == 1L) ? ws_account_extract_dsid(account) : 0ULL;
+
+	bool relay = loopback && spim.length > 0 &&
+	    (type == 2L || (type == 1L && dsid > 0ULL && dsid != UINT64_MAX && dsid != (UINT64_MAX - 1ULL)));
+	if (!relay) {
+		__typeof__(orig_ams_prov_start) orig = WS_LOAD_ORIG(orig_ams_prov_start);
+		return orig ? orig(self, cmd, outSessionID, error) : nil;
+	}
+
+	NSString *suffix = (type == 2L)
+	    ? @"/store/start"
+	    : [NSString stringWithFormat:@"/md/start?dsid=%llu", (unsigned long long)dsid];
+	long st = 0;
+	NSData *resp = ws_anisette_loopback_req(@"POST", suffix, @"application/octet-stream", spim, &st);
+	if (st == 200 && resp.length > 0) {
+		id parsed = [NSJSONSerialization JSONObjectWithData:resp options:0 error:nil];
+		if ([parsed isKindOfClass:[NSDictionary class]]) {
+			id sidObj = ((NSDictionary *)parsed)[@"session_id"];
+			id cpimB64 = ((NSDictionary *)parsed)[@"cpim"];
+			uint32_t sid = [sidObj isKindOfClass:[NSNumber class]] ? [(NSNumber *)sidObj unsignedIntValue] : 0u;
+			NSData *cpim = [cpimB64 isKindOfClass:[NSString class]]
+			    ? [[NSData alloc] initWithBase64EncodedString:(NSString *)cpimB64 options:NSDataBase64DecodingIgnoreUnknownCharacters] : nil;
+			if (sid > 0u && cpim.length > 0) {
+				if (outSessionID != NULL) *outSessionID = sid;
+				if (error != NULL) *error = nil;
+				return cpim;
+			}
+		}
+	}
+	if (error != NULL) {
+		*error = [NSError errorWithDomain:@"AMSErrorDomain"
+		                             code:307
+		                         userInfo:@{ NSLocalizedDescriptionKey: @"waffle_anisetted start provisioning failed" }];
+	}
+	return nil;
+}
+
+static BOOL (*orig_ams_prov_finish)(id, SEL, id, uint32_t, NSError *__autoreleasing *);
+static BOOL
+hook_ams_prov_finish(id self, SEL cmd, id result, uint32_t sessionID, NSError *__autoreleasing *error)
+{
+	NSString *baseStr = ws_anisette_configured_url();
+	bool loopback = (baseStr != nil && ws_anisette_is_loopback_url(baseStr.UTF8String));
+	long type = [self respondsToSelector:sel_registerName("type")]
+	    ? ((long (*)(id, SEL))objc_msgSend)(self, sel_registerName("type")) : 0L;
+	id account = [self respondsToSelector:sel_registerName("account")]
+	    ? ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("account")) : nil;
+	uint64_t dsid = (type == 1L) ? ws_account_extract_dsid(account) : 0ULL;
+
+	bool relay = loopback && sessionID > 0u &&
+	    (type == 2L || (type == 1L && dsid > 0ULL && dsid != UINT64_MAX && dsid != (UINT64_MAX - 1ULL)));
+	if (!relay) {
+		__typeof__(orig_ams_prov_finish) orig = WS_LOAD_ORIG(orig_ams_prov_finish);
+		return orig ? orig(self, cmd, result, sessionID, error) : NO;
+	}
+
+	id obj = (result != nil && [result respondsToSelector:sel_registerName("object")])
+	    ? ((id (*)(id, SEL))objc_msgSend)(result, sel_registerName("object")) : nil;
+	NSDictionary *dict = [obj isKindOfClass:[NSDictionary class]] ? (NSDictionary *)obj : nil;
+	id si = dict[@"settingInfo"];
+	id tk = dict[@"transportKey"];
+	id kb = dict[@"keybag"];
+
+	NSData *kbData = nil;
+	if ([kb isKindOfClass:[NSData class]] && [(NSData *)kb length] > 0) {
+		kbData = (NSData *)kb;
+	} else if ([kb isKindOfClass:[NSString class]] && [(NSString *)kb length] > 0) {
+		kbData = [[NSData alloc] initWithBase64EncodedString:(NSString *)kb options:NSDataBase64DecodingIgnoreUnknownCharacters];
+	}
+	if (kbData.length > 0) {
+		Class kbCls = objc_getClass("AMSKeybag");
+		if (kbCls != Nil) {
+			id kbInst = ((id (*)(id, SEL))objc_msgSend)((id)kbCls, sel_registerName("sharedInstance"));
+			if (kbInst != nil && [kbInst respondsToSelector:sel_registerName("importKeybagWithData:error:")]) {
+				NSError *kbErr = nil;
+				BOOL kbOk = ((BOOL (*)(id, SEL, id, NSError *__autoreleasing *))objc_msgSend)(
+				    kbInst, sel_registerName("importKeybagWithData:error:"), kbData, &kbErr);
+				if (!kbOk) {
+					if (error != NULL) *error = kbErr;
+					return NO;
+				}
+			}
+		}
+	}
+
+	NSString *siStr = [si isKindOfClass:[NSString class]] ? (NSString *)si
+	    : ([si isKindOfClass:[NSData class]] ? [(NSData *)si base64EncodedStringWithOptions:0] : nil);
+	NSString *tkStr = [tk isKindOfClass:[NSString class]] ? (NSString *)tk
+	    : ([tk isKindOfClass:[NSData class]] ? [(NSData *)tk base64EncodedStringWithOptions:0] : nil);
+	if (siStr.length == 0 || tkStr.length == 0) {
+		if (error != NULL) {
+			*error = [NSError errorWithDomain:@"AMSErrorDomain"
+			                             code:307
+			                         userInfo:@{ NSLocalizedDescriptionKey: @"finish provisioning missing settingInfo/transportKey" }];
+		}
+		return NO;
+	}
+
+	NSDictionary *payload = @{ @"settingInfo": siStr, @"transportKey": tkStr };
+	NSData *jsonBody = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+	NSString *suffix = (type == 2L)
+	    ? [NSString stringWithFormat:@"/store/finish?session_id=%u", sessionID]
+	    : [NSString stringWithFormat:@"/md/finish?dsid=%llu&session_id=%u", (unsigned long long)dsid, sessionID];
+	long st = 0;
+	(void)ws_anisette_loopback_req(@"POST", suffix, @"application/json", jsonBody, &st);
+	if (st == 200) {
+		if (error != NULL) *error = nil;
+		return YES;
+	}
+	if (error != NULL) {
+		*error = [NSError errorWithDomain:@"AMSErrorDomain"
+		                             code:307
+		                         userInfo:@{ NSLocalizedDescriptionKey: @"waffle_anisetted finish provisioning failed" }];
+	}
+	return NO;
+}
+
+/* ============================================================================
+ * PART 4: Hook Table, NSBundle Synchronous Rehook & Dyld Image Observer
+ * ============================================================================ */
+
+#define WS_SCOPE_STORE         (1u << 0)
+#define WS_SCOPE_ACCOUNTSD     (1u << 1)
+#define WS_SCOPE_AKD           (1u << 2)
+#define WS_SCOPE_PREFS         (1u << 3)
+#define WS_SCOPE_APPLEACCOUNTD (1u << 4)
+#define WS_SCOPE_ALL           (WS_SCOPE_STORE | WS_SCOPE_ACCOUNTSD | WS_SCOPE_AKD | WS_SCOPE_PREFS | WS_SCOPE_APPLEACCOUNTD)
+#define WS_SCOPE_BAA           (WS_SCOPE_AKD | WS_SCOPE_PREFS | WS_SCOPE_APPLEACCOUNTD | WS_SCOPE_ACCOUNTSD)
+#define WS_SCOPE_AA            (WS_SCOPE_PREFS | WS_SCOPE_APPLEACCOUNTD | WS_SCOPE_ACCOUNTSD)
+#define WS_SCOPE_AMS_ANI       (WS_SCOPE_STORE | WS_SCOPE_ACCOUNTSD)
+
+struct ws_hook {
+	const char *cls_name;
+	const char *sel_name;
+	bool        is_class;
+	unsigned    scope;
+	IMP         replacement;
+	IMP        *original;
+	bool        installed;
+};
+
+static struct ws_hook g_hooks[] = {
+	/* Wave 22 Storefront / Promise-ABI / Cookies / RemoteSigning / ReversePush / HTTP3 */
+	{ "ACAccount",                  "ams_storefront",                                              false, WS_SCOPE_STORE, (IMP)hook_ams_storefront,        (IMP *)&orig_ams_storefront,        false },
+	{ "ACAccount",                  "ams_storefrontForMediaType:",                                 false, WS_SCOPE_STORE, (IMP)hook_ams_storefront_media,  (IMP *)&orig_ams_storefront_media,  false },
+	{ "ACAccount",                  "ams_copyStorefrontFromAccount:",                              false, WS_SCOPE_STORE, (IMP)hook_copy_storefront,       (IMP *)&orig_copy_storefront,       false },
+	{ "AMSBagNetworkDataSource",    "cachedStorefront",                                            false, WS_SCOPE_STORE, (IMP)hook_cached_storefront,     (IMP *)&orig_cached_storefront,     false },
+	{ "AMSBagFixedAccountProvider", "bagStorefrontForAccountMediaType:",                           false, WS_SCOPE_STORE, (IMP)hook_bag_sf_fixed,          (IMP *)&orig_bag_sf_fixed,          false },
+	{ "AMSBagActiveAccountProvider","bagStorefrontForAccountMediaType:",                           false, WS_SCOPE_STORE, (IMP)hook_bag_sf_active,         (IMP *)&orig_bag_sf_active,         false },
+	{ "ACAccountStore",             "_ams_localiTunesAccountForAccountMediaType:updateStorefront:",false, WS_SCOPE_STORE, (IMP)hook_acct_for_media,        (IMP *)&orig_acct_for_media,        false },
+	{ "ACAccountStore",             "_updateStorefrontInLocalAccount:",                            false, WS_SCOPE_STORE, (IMP)hook_update_sf,             (IMP *)&orig_update_sf,             false },
+	{ "NSMutableURLRequest",        "ams_addCookiesForAccount:clientInfo:bag:cleanupGlobalCookies:", false, WS_SCOPE_STORE, (IMP)hook_add_cookies4,        (IMP *)&orig_add_cookies4,          false },
+	{ "AMSUserAgent",               "_sharedComponentFairPlayDeviceType",                          false, WS_SCOPE_STORE | WS_SCOPE_ACCOUNTSD, (IMP)hook_fp_devtype, (IMP *)&orig_fp_devtype, false },
+	{ "AMSDefaults",                "enableRemoteSecuritySigning",                                 true,  WS_SCOPE_STORE | WS_SCOPE_ACCOUNTSD, (IMP)hook_no_remote_signing, (IMP *)&orig_no_remote_signing_cls, false },
+	{ "AMSURLRequestEncoder",       "enableRemoteSecuritySigning",                                 false, WS_SCOPE_STORE | WS_SCOPE_ACCOUNTSD, (IMP)hook_no_remote_signing, (IMP *)&orig_no_remote_signing_inst, false },
+	{ "AMSDefaults",                "reversePushEnabled",                                          true,  WS_SCOPE_STORE, (IMP)hook_reverse_push_enabled,  (IMP *)&orig_reverse_push_enabled,  false },
+	{ "AMSURLProtocolHandler",      "shouldEnableReversePushForTask:",                             false, WS_SCOPE_STORE, (IMP)hook_should_enable_rp,      (IMP *)&orig_should_enable_rp,      false },
+	{ "NSURLRequest",               "initWithURL:cachePolicy:timeoutInterval:",                    false, WS_SCOPE_STORE, (IMP)hook_mreq_init_url,         (IMP *)&orig_mreq_init_url,         false },
+	{ "NSMutableURLRequest",        "setURL:",                                                     false, WS_SCOPE_STORE, (IMP)hook_mreq_set_url,          (IMP *)&orig_mreq_set_url,          false },
+	{ "AMSFairPlayContext",         "fairplayContextIDWithError:",                                 false, WS_SCOPE_AMS_ANI, (IMP)hook_ams_fp_ctx_id,       (IMP *)&orig_ams_fp_ctx_id,         false },
+
+	/* Stage A BAA Exclusion & AKBAAAttestationData */
+	{ "AKDevice",                     "isStrongDeviceIdentitySupported",                           false, WS_SCOPE_BAA, (IMP)hook_ak_device_strong_id,       (IMP *)&orig_ak_device_strong_id,       false },
+	{ "AKStrongDeviceIdentitySigner", "_shouldExcludeBAAForProcessName:requestHostName:completion:", false, WS_SCOPE_BAA, (IMP)hook_ak_should_exclude_baa,   (IMP *)&orig_ak_should_exclude_baa,     false },
+	{ "AKBAAAttestationData",         "updateFromAnisetteData:",                                   false, WS_SCOPE_BAA, (IMP)hook_baa_update_from_anisette,  (IMP *)&orig_baa_update_from_anisette,  false },
+	{ "AKBAAAttestationData",         "encodeWithCoder:",                                          false, WS_SCOPE_BAA, (IMP)hook_baa_encode_with_coder,     (IMP *)&orig_baa_encode_with_coder,     false },
+	{ "AKBAAAttestationData",         "allHeaders",                                                false, WS_SCOPE_BAA, (IMP)hook_baa_all_headers,           (IMP *)&orig_baa_all_headers,           false },
+
+	/* Stage A AKNativeAnisetteService (akd) */
+	{ "AKNativeAnisetteService", "fetchAnisetteDataAndProvisionIfNecessary:withCompletion:",       false, WS_SCOPE_ALL, (IMP)hook_nat_fetch,                 (IMP *)&orig_nat_fetch,                 false },
+	{ "AKNativeAnisetteService", "provisionAnisetteWithCompletion:",                               false, WS_SCOPE_ALL, (IMP)hook_nat_prov,                  (IMP *)&orig_nat_prov,                  false },
+	{ "AKNativeAnisetteService", "syncAnisetteWithSIMData:completion:",                            false, WS_SCOPE_ALL, (IMP)hook_nat_sync,                  (IMP *)&orig_nat_sync,                  false },
+	{ "AKNativeAnisetteService", "eraseAnisetteWithCompletion:",                                   false, WS_SCOPE_ALL, (IMP)hook_nat_erase,                 (IMP *)&orig_nat_erase,                 false },
+	{ "AKNativeAnisetteService", "legacyAnisetteDataForDSID:withCompletion:",                      false, WS_SCOPE_ALL, (IMP)hook_nat_legacy,                (IMP *)&orig_nat_legacy,                false },
+	{ "AKNativeAnisetteService", "fetchAttestationDataForRequestData:completion:",                 false, WS_SCOPE_ALL, (IMP)hook_nat_att_req,               (IMP *)&orig_nat_att_req,               false },
+	{ "AKNativeAnisetteService", "_isProcessExemptedFromVMBAA",                                    false, WS_SCOPE_BAA, (IMP)hook_nat_vm_baa_exempt,         (IMP *)&orig_nat_vm_baa_exempt,         false },
+
+	/* Stage A AKAnisetteProvisioningService (14 XPC daemon methods) */
+	{ "AKAnisetteProvisioningService", "fetchAnisetteDataForContext:provisionIfNecessary:withCompletion:", false, WS_SCOPE_ALL, (IMP)hook_svc_fetch,         (IMP *)&orig_svc_fetch,                 false },
+	{ "AKAnisetteProvisioningService", "provisionAnisetteForContext:withCompletion:",              false, WS_SCOPE_ALL, (IMP)hook_svc_prov,                  (IMP *)&orig_svc_prov,                  false },
+	{ "AKAnisetteProvisioningService", "syncAnisetteForContext:withSIMData:completion:",           false, WS_SCOPE_ALL, (IMP)hook_svc_sync,                  (IMP *)&orig_svc_sync,                  false },
+	{ "AKAnisetteProvisioningService", "fetchAnisetteDataAndProvisionIfNecessary:device:completion:", false, WS_SCOPE_ALL, (IMP)hook_svc_fetch_dev,          (IMP *)&orig_svc_fetch_dev,             false },
+	{ "AKAnisetteProvisioningService", "provisionAnisetteForDevice:completion:",                   false, WS_SCOPE_ALL, (IMP)hook_svc_prov_dev,              (IMP *)&orig_svc_prov_dev,              false },
+	{ "AKAnisetteProvisioningService", "syncAnisetteWithSIMData:device:completion:",               false, WS_SCOPE_ALL, (IMP)hook_svc_sync_dev,              (IMP *)&orig_svc_sync_dev,              false },
+	{ "AKAnisetteProvisioningService", "eraseAnisetteForDevice:completion:",                       false, WS_SCOPE_ALL, (IMP)hook_svc_erase_dev,             (IMP *)&orig_svc_erase_dev,             false },
+	{ "AKAnisetteProvisioningService", "resetDeviceIdentityWithCompletion:",                       false, WS_SCOPE_ALL, (IMP)hook_svc_reset_id,              (IMP *)&orig_svc_reset_id,              false },
+	{ "AKAnisetteProvisioningService", "setTimeAdjustmentWithServerTime:completion:",              false, WS_SCOPE_ALL, (IMP)hook_svc_set_time_adj,          (IMP *)&orig_svc_set_time_adj,          false },
+	{ "AKAnisetteProvisioningService", "refreshBAADeviceTokenWithCompletion:",                     false, WS_SCOPE_ALL, (IMP)hook_svc_refresh_baa,           (IMP *)&orig_svc_refresh_baa,           false },
+	{ "AKAnisetteProvisioningService", "legacyAnisetteDataForDSID:device:completion:",             false, WS_SCOPE_ALL, (IMP)hook_svc_legacy_dev,            (IMP *)&orig_svc_legacy_dev,            false },
+	{ "AKAnisetteProvisioningService", "legacyAnisetteDataForContext:DSID:withCompletion:",        false, WS_SCOPE_ALL, (IMP)hook_svc_legacy_ctx,            (IMP *)&orig_svc_legacy_ctx,            false },
+	{ "AKAnisetteProvisioningService", "attestationDataForRequestData:completion:",                false, WS_SCOPE_ALL, (IMP)hook_svc_att_req,               (IMP *)&orig_svc_att_req,               false },
+	{ "AKAnisetteProvisioningService", "attestationDataForDevice:withRequest:completion:",         false, WS_SCOPE_ALL, (IMP)hook_svc_att_dev,               (IMP *)&orig_svc_att_dev,               false },
+
+	/* Stage A AKAnisetteProvisioningController (15 client methods) */
+	{ "AKAnisetteProvisioningController", "anisetteDataWithError:",                                false, WS_SCOPE_ALL, (IMP)hook_apc_data_err,              (IMP *)&orig_apc_data_err,              false },
+	{ "AKAnisetteProvisioningController", "anisetteDataWithCompletion:",                           false, WS_SCOPE_ALL, (IMP)hook_apc_data_comp,             (IMP *)&orig_apc_data_comp,             false },
+	{ "AKAnisetteProvisioningController", "anisetteDataForURLRequest:error:",                      false, WS_SCOPE_ALL, (IMP)hook_apc_req_err,               (IMP *)&orig_apc_req_err,               false },
+	{ "AKAnisetteProvisioningController", "anisetteDataForURLRequest:completion:",                 false, WS_SCOPE_ALL, (IMP)hook_apc_req_comp,              (IMP *)&orig_apc_req_comp,              false },
+	{ "AKAnisetteProvisioningController", "fetchAnisetteDataAndProvisionIfNecessary:error:",       false, WS_SCOPE_ALL, (IMP)hook_apc_fetch_err,             (IMP *)&orig_apc_fetch_err,             false },
+	{ "AKAnisetteProvisioningController", "fetchAnisetteDataAndProvisionIfNecessary:withCompletion:", false, WS_SCOPE_ALL, (IMP)hook_apc_fetch_comp,         (IMP *)&orig_apc_fetch_comp,            false },
+	{ "AKAnisetteProvisioningController", "_fetchAnisetteDataAndProvisionIfNecessary:error:",      false, WS_SCOPE_ALL, (IMP)hook_apc_ifetch_err,            (IMP *)&orig_apc_ifetch_err,            false },
+	{ "AKAnisetteProvisioningController", "_fetchAnisetteDataAndProvisionIfNecessary:withCompletion:", false, WS_SCOPE_ALL, (IMP)hook_apc_ifetch_comp,       (IMP *)&orig_apc_ifetch_comp,           false },
+	{ "AKAnisetteProvisioningController", "legacyAnisetteDataForDSID:withCompletion:",             false, WS_SCOPE_ALL, (IMP)hook_apc_legacy_comp,           (IMP *)&orig_apc_legacy_comp,           false },
+	{ "AKAnisetteProvisioningController", "syncWithSIMData:completion:",                           false, WS_SCOPE_ALL, (IMP)hook_apc_sync_comp,             (IMP *)&orig_apc_sync_comp,             false },
+	{ "AKAnisetteProvisioningController", "eraseWithCompletion:",                                  false, WS_SCOPE_ALL, (IMP)hook_apc_erase_comp,            (IMP *)&orig_apc_erase_comp,            false },
+	{ "AKAnisetteProvisioningController", "resetDeviceIdentityWithCompletion:",                    false, WS_SCOPE_ALL, (IMP)hook_apc_reset_id,              (IMP *)&orig_apc_reset_id,              false },
+	{ "AKAnisetteProvisioningController", "setTimeAdjustmentWithServerTime:completion:",           false, WS_SCOPE_ALL, (IMP)hook_apc_set_time_adj,          (IMP *)&orig_apc_set_time_adj,          false },
+	{ "AKAnisetteProvisioningController", "refreshBAADeviceTokenWithCompletion:",                  false, WS_SCOPE_ALL, (IMP)hook_apc_refresh_baa,           (IMP *)&orig_apc_refresh_baa,           false },
+	{ "AKAnisetteProvisioningController", "provisionWithCompletion:",                              false, WS_SCOPE_ALL, (IMP)hook_apc_prov_comp,             (IMP *)&orig_apc_prov_comp,             false },
+
+	/* Stage A NSMutableURLRequest (AuthKit) headers */
+	{ "NSMutableURLRequest", "ak_addAnisetteHeaders",                                              false, WS_SCOPE_ALL, (IMP)hook_ak_add_anisette_hdrs,      (IMP *)&orig_ak_add_anisette_hdrs,      false },
+	{ "NSMutableURLRequest", "ak_addAttestationDataHeaders",                                       false, WS_SCOPE_ALL, (IMP)hook_ak_add_attest_hdrs,        (IMP *)&orig_ak_add_attest_hdrs,        false },
+	{ "NSMutableURLRequest", "ak_addClientInfoHeader",                                             false, WS_SCOPE_ALL, (IMP)hook_ak_add_client_info_hdr,    (IMP *)&orig_ak_add_client_info_hdr,    false },
+	{ "NSMutableURLRequest", "ak_addDeviceUDIDHeader",                                             false, WS_SCOPE_ALL, (IMP)hook_ak_add_device_udid_hdr,    (IMP *)&orig_ak_add_device_udid_hdr,    false },
+	{ "NSMutableURLRequest", "ak_addProvisioningUDIDHeader",                                       false, WS_SCOPE_ALL, (IMP)hook_ak_add_prov_udid_hdr,      (IMP *)&orig_ak_add_prov_udid_hdr,      false },
+
+	/* Stage A akd AIASSession & PushHelperService */
+	{ "AIASSession",                "requestWithURL:data:clientInfo:proxiedClientInfo:companionClientInfo:appleITeamId:appleIClientId:additionalHeaders:", false, WS_SCOPE_AKD, (IMP)hook_aias_request_with_url, (IMP *)&orig_aias_req_with_url, false },
+	{ "AKAppleIDPushHelperService", "_publicAPSToken",                                             false, WS_SCOPE_AKD, (IMP)hook_ak_public_aps_token,       (IMP *)&orig_ak_public_aps_token,       false },
+	{ "AKAppleIDPushHelperService", "_shouldProcessPushMessage:withAccount:",                      false, WS_SCOPE_AKD, (IMP)hook_ak_should_process_push,    (IMP *)&orig_ak_should_process_push,    false },
+
+	/* Stage A AppleAccount (Preferences / appleaccountd / accountsd) */
+	{ "AADeviceProvisioningSession", "deviceProvisioningInfo",                                     false, WS_SCOPE_AA,  (IMP)hook_aa_dev_prov_info,          (IMP *)&orig_aa_dev_prov_info,          false },
+	{ "AAURLSessionContext",         "_additionalAbsintheHeadersForData:withFlowID:completion:",   false, WS_SCOPE_AA,  (IMP)hook_aa_absinthe_hdrs,          (IMP *)&orig_aa_absinthe_hdrs,          false },
+	{ "AAURLSessionContext",         "URLSession:task:getAppleIDHeadersForResponse:completionHandler:", false, WS_SCOPE_AA, (IMP)hook_aa_ctx_appleid_hdrs,   (IMP *)&orig_aa_ctx_appleid_hdrs,       false },
+	{ "AARequest",                   "urlRequest",                                                 false, WS_SCOPE_AA,  (IMP)hook_aa_base_req_url_req,       (IMP *)&orig_aa_base_req_url_req,       false },
+	{ "AALoginDelegatesRequest",     "urlRequest",                                                 false, WS_SCOPE_AA,  (IMP)hook_aa_login_delegates_url_req,(IMP *)&orig_aa_login_delegates_url_req,false },
+	{ "AALoginAccountRequest",       "urlRequest",                                                 false, WS_SCOPE_AA,  (IMP)hook_aa_login_acct_url_req,     (IMP *)&orig_aa_login_acct_url_req,     false },
+	{ "NSMutableURLRequest",         "aa_addDeviceIDHeader",                                       false, WS_SCOPE_AA,  (IMP)hook_aa_add_devid_hdr,          (IMP *)&orig_aa_add_devid_hdr,          false },
+
+	/* Stage A AMS Store Anisette (V1 MD + V1.5 AMD + ProvisionTask) */
+	{ "AMSAnisette",              "_headersForRequest:account:type:",                              true,  WS_SCOPE_AMS_ANI, (IMP)hook_ams_anisette_ihdrs,    (IMP *)&orig_ams_anisette_ihdrs,        false },
+	{ "AMSAnisette",              "_eraseProvisioningForType:account:",                            true,  WS_SCOPE_AMS_ANI, (IMP)hook_ams_ani_erase,         (IMP *)&orig_ams_ani_erase,             false },
+	{ "AMSAnisette",              "_syncMachineWithActionData:type:account:bag:",                  true,  WS_SCOPE_AMS_ANI, (IMP)hook_ams_ani_sync,          (IMP *)&orig_ams_ani_sync,              false },
+	{ "AMSAnisetteProvisionTask", "_startProvisioningWithOutputSessionID:error:",                  false, WS_SCOPE_AMS_ANI, (IMP)hook_ams_prov_start,        (IMP *)&orig_ams_prov_start,            false },
+	{ "AMSAnisetteProvisionTask", "_processFinishProvisioningResult:sessionID:error:",             false, WS_SCOPE_AMS_ANI, (IMP)hook_ams_prov_finish,       (IMP *)&orig_ams_prov_finish,           false },
+};
+
+static unsigned
+ws_current_scope_mask(void)
+{
+	return (g_is_store_proc ? WS_SCOPE_STORE : 0u) |
+	       (g_is_accountsd ? WS_SCOPE_ACCOUNTSD : 0u) |
+	       (g_is_akd ? WS_SCOPE_AKD : 0u) |
+	       (g_is_preferences ? WS_SCOPE_PREFS : 0u) |
+	       (g_is_appleaccountd ? WS_SCOPE_APPLEACCOUNTD : 0u);
+}
+
+static unsigned
+ws_install_hooks(void)
+{
+	unsigned newly = 0u;
+	unsigned mask = ws_current_scope_mask();
+	if (mask == 0u) return 0u;
+
+	os_unfair_lock_lock(&g_lock);
+	for (size_t i = 0u; i < sizeof(g_hooks) / sizeof(g_hooks[0]); i++) {
+		struct ws_hook *h = &g_hooks[i];
+		if (h->installed || (h->scope & mask) == 0u) continue;
+		Class cls = objc_getClass(h->cls_name);
+		if (!cls) continue;
+		SEL sel = sel_registerName(h->sel_name);
+		Method m = h->is_class ? class_getClassMethod(cls, sel) : class_getInstanceMethod(cls, sel);
+		if (!m) {
+			bool alt = !h->is_class;
+			m = alt ? class_getClassMethod(cls, sel) : class_getInstanceMethod(cls, sel);
+			if (m) h->is_class = alt;
+		}
+		if (!m) continue;
+		IMP cur = method_getImplementation(m);
+		if (cur == NULL || cur == h->replacement) continue;
+		if (h->original != NULL) {
+			__atomic_store_n(h->original, cur, __ATOMIC_RELEASE);
+		}
+		Class super = class_getSuperclass(cls);
+		Method sm = (super != Nil)
+		    ? (h->is_class ? class_getClassMethod(super, sel) : class_getInstanceMethod(super, sel))
+		    : NULL;
+		if (m == sm) {
+			Class target_cls = h->is_class ? object_getClass((id)cls) : cls;
+			const char *types = method_getTypeEncoding(m);
+			if (target_cls != Nil && types != NULL &&
+			    class_addMethod(target_cls, sel, h->replacement, types)) {
+				h->installed = true;
+				newly++;
+			}
+		} else {
+			(void)method_setImplementation(m, h->replacement);
+			h->installed = true;
+			newly++;
+		}
+	}
+	os_unfair_lock_unlock(&g_lock);
+	return newly;
+}
+
+static void
+ws_rehook_and_log(void)
+{
+	unsigned n = ws_install_hooks();
+	if (n > 0u) {
+		unsigned mask = ws_current_scope_mask();
+		unsigned total = 0u, eligible = 0u;
+		for (size_t i = 0u; i < sizeof(g_hooks) / sizeof(g_hooks[0]); i++) {
+			if ((g_hooks[i].scope & mask) == 0u) continue;
+			eligible++;
+			if (g_hooks[i].installed) total++;
+		}
+		char buf[192];
+		snprintf(buf, sizeof(buf), "waffle_store26(%s): armed %u/%u hooks (sf=%s)\n",
+		    g_prog, total, eligible, WS_DEFAULT_STOREFRONT);
+		ws_log(buf);
+	}
+}
+
+/* Synchronous NSBundle post-load rehook (handles dyld4 add_image firing before libobjc registers classes) */
+static BOOL (*orig_bundle_load)(id, SEL);
+static BOOL
+hook_bundle_load(id self, SEL cmd)
+{
+	__typeof__(orig_bundle_load) orig = WS_LOAD_ORIG(orig_bundle_load);
+	if (!orig) return NO;
+	uint32_t before = __atomic_load_n(&g_late_image_epoch, __ATOMIC_ACQUIRE);
+	BOOL ok = orig(self, cmd);
+	uint32_t after = __atomic_load_n(&g_late_image_epoch, __ATOMIC_ACQUIRE);
+	if (ok && before != after && t_in_bundle_rehook == 0) {
+		t_in_bundle_rehook++;
+		ws_rehook_and_log();
+		t_in_bundle_rehook--;
+	}
+	return ok;
+}
+
+static BOOL (*orig_bundle_load_err)(id, SEL, NSError *__autoreleasing *);
+static BOOL
+hook_bundle_load_err(id self, SEL cmd, NSError *__autoreleasing *error)
+{
+	__typeof__(orig_bundle_load_err) orig = WS_LOAD_ORIG(orig_bundle_load_err);
+	if (!orig) return NO;
+	uint32_t before = __atomic_load_n(&g_late_image_epoch, __ATOMIC_ACQUIRE);
+	BOOL ok = orig(self, cmd, error);
+	uint32_t after = __atomic_load_n(&g_late_image_epoch, __ATOMIC_ACQUIRE);
+	if (ok && before != after && t_in_bundle_rehook == 0) {
+		t_in_bundle_rehook++;
+		ws_rehook_and_log();
+		t_in_bundle_rehook--;
+	}
+	return ok;
+}
+
+static Class (*orig_bundle_principal_class)(id, SEL);
+static Class
+hook_bundle_principal_class(id self, SEL cmd)
+{
+	__typeof__(orig_bundle_principal_class) orig = WS_LOAD_ORIG(orig_bundle_principal_class);
+	if (!orig) return Nil;
+	uint32_t before = __atomic_load_n(&g_late_image_epoch, __ATOMIC_ACQUIRE);
+	Class cls = orig(self, cmd);
+	uint32_t after = __atomic_load_n(&g_late_image_epoch, __ATOMIC_ACQUIRE);
+	if (cls != Nil && before != after && t_in_bundle_rehook == 0) {
+		t_in_bundle_rehook++;
+		ws_rehook_and_log();
+		t_in_bundle_rehook--;
+	}
+	return cls;
+}
+
+static void
+ws_install_bundle_rehook(void)
+{
+	static bool done = false;
+	if (done) return;
+	Class cls = objc_getClass("NSBundle");
+	if (cls == Nil) return;
+	struct { const char *sel; IMP repl; IMP *orig; } entries[3] = {
+		{ "load", (IMP)hook_bundle_load, (IMP *)&orig_bundle_load },
+		{ "loadAndReturnError:", (IMP)hook_bundle_load_err, (IMP *)&orig_bundle_load_err },
+		{ "principalClass", (IMP)hook_bundle_principal_class, (IMP *)&orig_bundle_principal_class },
+	};
+	for (size_t i = 0u; i < 3u; i++) {
+		SEL sel = sel_registerName(entries[i].sel);
+		Method m = class_getInstanceMethod(cls, sel);
+		if (!m) continue;
+		IMP cur = method_getImplementation(m);
+		if (cur == NULL || cur == entries[i].repl) continue;
+		__atomic_store_n(entries[i].orig, cur, __ATOMIC_RELEASE);
+		Class super = class_getSuperclass(cls);
+		Method sm = (super != Nil) ? class_getInstanceMethod(super, sel) : NULL;
+		if (m == sm) {
+			const char *types = method_getTypeEncoding(m);
+			if (types != NULL) {
+				(void)class_addMethod(cls, sel, entries[i].repl, types);
+			}
+		} else {
+			(void)method_setImplementation(m, entries[i].repl);
+		}
+	}
+	done = true;
+}
+
+static void
+ws_on_image_added(const struct mach_header *hdr __unused, intptr_t slide __unused)
+{
+	if (__atomic_load_n(&g_in_add_image_register, __ATOMIC_ACQUIRE) != 0) return;
+	__atomic_fetch_add(&g_late_image_epoch, 1u, __ATOMIC_ACQ_REL);
+	ws_rehook_and_log();
+	if (__atomic_exchange_n(&g_late_retry_armed, 1, __ATOMIC_ACQ_REL) == 0) {
+		dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_UTILITY, 0);
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 30LL * NSEC_PER_MSEC), q, ^{
+			ws_rehook_and_log();
+		});
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 150LL * NSEC_PER_MSEC), q, ^{
+			__atomic_store_n(&g_late_retry_armed, 0, __ATOMIC_RELEASE);
+			ws_rehook_and_log();
+		});
+	}
+}
+
+__attribute__((constructor))
+static void
+waffle_store26_init(void)
+{
+	const char *prog = getprogname();
+	if (!prog) return;
+	g_prog = prog;
+
+	if (strcmp(prog, "akd") == 0) {
+		g_is_akd = true;
+	} else if (strcmp(prog, "accountsd") == 0) {
+		g_is_accountsd = true;
+	} else if (strcmp(prog, "Preferences") == 0) {
+		g_is_preferences = true;
+	} else if (strcmp(prog, "appleaccountd") == 0) {
+		g_is_appleaccountd = true;
+	} else if (strcmp(prog, "appstored") == 0 ||
+	    strcmp(prog, "AppStore") == 0 ||
+	    strcmp(prog, "Music") == 0 ||
+	    strcmp(prog, "itunesstored") == 0 ||
+	    strcmp(prog, "amsengagementd") == 0 ||
+	    strcmp(prog, "amsaccountsd") == 0) {
+		g_is_store_proc = true;
+	} else {
+		return;
+	}
+
+	g_needs_kc_compat = true;
+	g_storefront = @WS_DEFAULT_STOREFRONT;
+	g_fp_devtype = @WS_FALLBACK_FP_DEVTYPE;
+
+	ws_install_bundle_rehook();
+	ws_rehook_and_log();
+
+	__atomic_store_n(&g_in_add_image_register, 1, __ATOMIC_RELEASE);
+	_dyld_register_func_for_add_image(ws_on_image_added);
+	__atomic_store_n(&g_in_add_image_register, 0, __ATOMIC_RELEASE);
+	ws_rehook_and_log();
+
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 500LL * NSEC_PER_MSEC),
+	    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+		ws_rehook_and_log();
+	});
+}

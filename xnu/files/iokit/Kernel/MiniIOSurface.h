@@ -33,7 +33,7 @@ struct minisurf_shared {
 	uint8_t  displayable;                   /* 0x2d */
 	uint8_t  sysMemOnly;                    /* 0x2e */
 	uint8_t  reserved2f;
-	uint8_t  attachments[0x70];             /* 0x30 the "bulk attachments" */
+	uint8_t  attachments[0x88];             /* 0x30 the "bulk attachments" (ABI16: 0x30..0xa0, ABI26: 0x34..0xb8) */
 };
 
 struct minisurf_aux {

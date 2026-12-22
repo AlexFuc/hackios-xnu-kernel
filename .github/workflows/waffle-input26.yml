@@ -17,6 +17,10 @@ permissions:
 env:
   USERLAND_REPO: https://github.com/iola1999/hackios-xnu-userland.git
   USERLAND_COMMIT: 3b33f37545ece83102a58a774d26643a8dde10ba   # k90-port, as in the K90 v0.3.3 release
+  APPLE_AUTH_REPO: https://github.com/apple-auth/apple-auth.git
+  APPLE_AUTH_COMMIT: 98c862f7bebc8283a9b87f1578e703f0765dc81d  # v0.1.3
+  MBEDTLS_REPO: https://github.com/Mbed-TLS/mbedtls.git
+  MBEDTLS_COMMIT: 107ea89daaefb9867ea9121002fbbdf926780e98     # v3.6.2
 
 jobs:
   input26:
@@ -176,10 +180,14 @@ jobs:
 
           xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 \
             -dynamiclib -install_name /annibale/lib/libannibale-store26.dylib \
-            -Os -fblocks -Wall -Wextra -Werror -framework CoreFoundation -framework Security -lobjc \
-            "$SRC/waffle_store26.c" -o out/libannibale-store26.dylib
+            -Os -fobjc-arc -Wall -Wextra -Werror \
+            -framework Foundation -framework CoreFoundation -framework Security -lobjc \
+            "$SRC/waffle_store26.m" -o out/libannibale-store26.dylib
           codesign --force --sign - out/libannibale-store26.dylib
           codesign --verify --strict out/libannibale-store26.dylib
+          otool -hv out/libannibale-store26.dylib
+          otool -L out/libannibale-store26.dylib
+          ! otool -L out/libannibale-store26.dylib | grep -q PrivateFrameworks
           shasum -a 256 out/libannibale-store26.dylib | tee out/libannibale-store26.dylib.sha256
 
           # CommCenter os_log probe (from K90 userland oslogwatch.c) to inspect exact data/SIM gate
@@ -212,6 +220,79 @@ jobs:
           codesign --force --sign - --entitlements "$SRC/waffle_probe.entitlements" out/waffle_probe
           codesign --verify --strict out/waffle_probe
           shasum -a 256 out/waffle_probe | tee out/waffle_probe.sha256
+
+      - name: waffle_anisetted
+        run: |
+          set -euo pipefail
+          set -x
+          WORK="$RUNNER_TEMP/waffle-anisetted-build"
+          PREFIX="$WORK/prefix"
+          SRC="$PWD/tools/waffle/userland/src"
+          mkdir -p "$WORK" "$PREFIX" out
+
+          git init -q "$WORK/mbedtls"
+          git -C "$WORK/mbedtls" fetch -q --depth 1 "$MBEDTLS_REPO" "$MBEDTLS_COMMIT"
+          git -C "$WORK/mbedtls" checkout -q FETCH_HEAD
+          git -C "$WORK/mbedtls" submodule update --init framework
+
+          git init -q "$WORK/apple-auth"
+          git -C "$WORK/apple-auth" fetch -q --depth 1 "$APPLE_AUTH_REPO" "$APPLE_AUTH_COMMIT"
+          git -C "$WORK/apple-auth" checkout -q FETCH_HEAD
+          git -C "$WORK/apple-auth" apply --verbose "$PWD/tools/waffle/userland/patches/apple-auth-store-v1-md.patch"
+
+          SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          CC="$(xcrun --sdk iphoneos --find clang)"
+          CXX="$(xcrun --sdk iphoneos --find clang++)"
+          COMMON_CMAKE=(
+            -DCMAKE_SYSTEM_NAME=iOS
+            -DCMAKE_OSX_SYSROOT="$SDK"
+            -DCMAKE_OSX_ARCHITECTURES=arm64e
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=26.0
+            -DCMAKE_C_COMPILER="$CC"
+            -DCMAKE_CXX_COMPILER="$CXX"
+            -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY
+            -DCMAKE_XCODE_ATTRIBUTE_CODE_SIGNING_ALLOWED=NO
+            -DCMAKE_BUILD_TYPE=MinSizeRel
+            -DCMAKE_INSTALL_PREFIX="$PREFIX"
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+          )
+
+          cmake -S "$WORK/mbedtls" -B "$WORK/build-mbedtls" "${COMMON_CMAKE[@]}" \
+            -DENABLE_TESTING=OFF \
+            -DENABLE_PROGRAMS=OFF \
+            -DUSE_SHARED_MBEDTLS_LIBRARY=OFF \
+            -DUSE_STATIC_MBEDTLS_LIBRARY=ON \
+            -DMBEDTLS_FATAL_WARNINGS=OFF
+          cmake --build "$WORK/build-mbedtls" --target mbedcrypto mbedx509 --parallel 4
+
+          cmake -S "$WORK/apple-auth" -B "$WORK/build-apple-auth" "${COMMON_CMAKE[@]}" \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DAPPLE_AUTH_WITH_CLIENT=OFF \
+            -DAPPLE_AUTH_WITH_CURL=OFF \
+            -DAPPLE_AUTH_WITH_TESTFLIGHT=OFF \
+            -DAPPLE_AUTH_BUILD_EXAMPLES=OFF \
+            -DMbedTLS_INCLUDE_DIR="$WORK/mbedtls/include" \
+            -DMbedTLS_CRYPTO_LIBRARY="$WORK/build-mbedtls/library/libmbedcrypto.a" \
+            -DMbedTLS_X509_LIBRARY="$WORK/build-mbedtls/library/libmbedx509.a"
+          cmake --build "$WORK/build-apple-auth" --target apple_auth --parallel 4
+          cmake --install "$WORK/build-apple-auth"
+
+          xcrun -sdk iphoneos clang++ -arch arm64e -miphoneos-version-min=26.0 \
+            -std=c++20 -Os -fobjc-arc -Wall -Wextra -Werror \
+            -DAPPLE_AUTH_STATIC_DEFINE \
+            -I"$PREFIX/include" \
+            "$SRC/waffle_anisetted.mm" \
+            "$PREFIX/lib/libapple_auth.a" \
+            "$WORK/build-mbedtls/library/libmbedx509.a" \
+            "$WORK/build-mbedtls/library/libmbedcrypto.a" \
+            -framework Foundation -framework Security \
+            -o out/waffle_anisetted
+          codesign --force --sign - out/waffle_anisetted
+          codesign --verify --strict out/waffle_anisetted
+          otool -hv out/waffle_anisetted
+          otool -L out/waffle_anisetted
+          ! otool -L out/waffle_anisetted | grep -q PrivateFrameworks
+          shasum -a 256 out/waffle_anisetted | tee out/waffle_anisetted.sha256
 
       - uses: actions/upload-artifact@v4
         with:

@@ -42,7 +42,7 @@ ipa_tx_ring_reset(struct ipa_tx_ring *t)
 		return EINVAL;
 	}
 	t->xfer_wp = t->xfer_pa;
-	t->inflight = 0;
+	__atomic_store_n(&t->inflight, 0u, __ATOMIC_RELAXED);
 	t->stopped = false;
 	for (uint32_t i = 0; i < t->xfer_len / IPA_TX_ELEM; i++) {
 		t->slot_buf[i] = UINT16_MAX;
@@ -111,7 +111,7 @@ ipa_tx_submit(struct ipa_tx_ring *t, const uint8_t *frame, size_t len)
 	ipa_tx_clean((uintptr_t)tre, IPA_TX_ELEM);
 	t->slot_buf[slot] = (uint16_t)buf;
 	t->buf_busy[buf] = true;
-	t->inflight++;
+	__atomic_store_n(&t->inflight, __atomic_load_n(&t->inflight, __ATOMIC_RELAXED) + 1u, __ATOMIC_RELAXED);
 	t->xfer_wp += IPA_TX_ELEM;
 	if (t->xfer_wp == t->xfer_pa + t->xfer_len) {
 		t->xfer_wp = t->xfer_pa;
@@ -136,8 +136,9 @@ ipa_tx_complete(struct ipa_tx_ring *t, uint64_t xfer_ptr)
 	/* After reuse the buffer can be busy again under a different TRE. */
 	t->slot_buf[slot] = UINT16_MAX;
 	t->buf_busy[buf] = false;
-	if (t->inflight != 0) {
-		t->inflight--;
+	unsigned cur = __atomic_load_n(&t->inflight, __ATOMIC_RELAXED);
+	if (cur != 0u) {
+		__atomic_store_n(&t->inflight, cur - 1u, __ATOMIC_RELAXED);
 	}
 	return 1;
 }
@@ -147,7 +148,7 @@ static unsigned
 ipa_tx_stop(struct ipa_tx_ring *t)
 {
 	t->stopped = true;
-	return t->inflight;
+	return __atomic_load_n(&t->inflight, __ATOMIC_RELAXED);
 }
 
 #endif /* _ANNIBALE_IPA_TX_INC_ */

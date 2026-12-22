@@ -1,6 +1,8 @@
 """Host regressions for Waffle command lines, ramdisk and AudioReach."""
 import hashlib
 import os
+import plistlib
+import re
 import shutil
 import stat
 import struct
@@ -15,8 +17,9 @@ sys.path.insert(0, str(TOOLS))
 import pack_waffle as pack
 from camera_profiles import ABI, HEADER, FRONT
 from uefi_dualboot_prep import main as plan_dualboot, validate_boot_image
-from waffle_root import (DEFAULT_APFS, INPUT26_MEDIA_TARGET, INPUT26_TARGETS, inspect_root,
-                         load_apfs_tools, rebuild, volume)
+from waffle_root import (ANISETTED_LAUNCH_DAEMON, ANISETTED_LAUNCH_DAEMON_KEY,
+                         DEFAULT_APFS, INPUT26_MEDIA_TARGET, INPUT26_TARGETS,
+                         inspect_root, load_apfs_tools, rebuild, volume)
 
 STAGE = pack.WORKSPACE_ROOT / 'stageB'
 NEW = STAGE / 'images/root-r36-fw.apfs'
@@ -273,6 +276,315 @@ int main(void){
             exe = Path(tmp) / ('test.exe' if os.name == 'nt' else 'test')
             subprocess.run(['gcc','-std=c11','-x','c','-','-o',str(exe)],input=test,text=True,check=True)
             subprocess.run([str(exe)],check=True)
+
+    def test_install_anisetted_and_store26(self):
+        apfs_tools = Path(os.environ.get('WAFFLE_TEST_APFS_TOOLS', DEFAULT_APFS))
+        if not (apfs_tools / 'mkapfs.py').is_file():
+            self.skipTest('K90 APFS tools required')
+        load_apfs_tools(apfs_tools)
+        import mkapfs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            base, output = work / 'base.apfs', work / 'output.apfs'
+            tree = mkapfs.Node('', stat.S_IFDIR | 0o755)
+            dummy = work / 'dummy'
+            dummy.write_bytes(b'placeholder')
+            tree.children['fw'] = mkapfs.Node('fw', stat.S_IFDIR | 0o755)
+            etc_dir = tree.children['etc'] = mkapfs.Node('etc', stat.S_IFDIR | 0o755)
+            inj_src = work / 'inject.conf'
+            inj_src.write_text(
+                '/annibale/lib/libannibale-app.dylib Preferences\n'
+                '/annibale/lib/libannibale-store26.dylib appstored AppStore\n'
+                '/annibale/lib/libannibale-store26.dylib akd\n',
+                encoding='utf-8',
+            )
+            etc_dir.children['inject.conf'] = mkapfs.Node('inject.conf', stat.S_IFREG | 0o644, source=inj_src)
+
+            xpc_dir = tree.children['xpc'] = mkapfs.Node('xpc', stat.S_IFDIR | 0o755)
+            lp_src = work / 'launchd.plist'
+            lp_src.write_bytes(plistlib.dumps({
+                'LaunchDaemons': {
+                    '/System/Library/LaunchDaemons/com.apple.mobile.lockdown.plist': {'Label': 'com.apple.mobile.lockdown'},
+                    '/System/Library/LaunchDaemons/com.annibale.input26.plist': {'Label': 'com.annibale.input26'},
+                }
+            }, fmt=plistlib.FMT_BINARY))
+            xpc_dir.children['launchd.plist'] = mkapfs.Node('launchd.plist', stat.S_IFREG | 0o644, source=lp_src)
+
+            artifacts = work / 'input26'
+            artifacts.mkdir()
+            for path in INPUT26_TARGETS:
+                directory = tree
+                parts = path.split('/')
+                for part in parts[:-1]:
+                    directory = directory.children.setdefault(part, mkapfs.Node(part, stat.S_IFDIR | 0o755))
+                name = parts[-1]
+                directory.children[name] = mkapfs.Node(name, stat.S_IFREG | 0o755, source=dummy)
+                payload = name.encode('ascii')
+                (artifacts / name).write_bytes(payload)
+                (artifacts / (name + '.sha256')).write_text(
+                    f'{hashlib.sha256(payload).hexdigest()}  {name}\n', encoding='ascii')
+
+            store_payload = b'fake-libannibale-store26-macho'
+            ani_payload = b'fake-waffle-anisetted-macho'
+            for fname, payload in (('libannibale-store26.dylib', store_payload),
+                                   ('waffle_anisetted', ani_payload)):
+                (artifacts / fname).write_bytes(payload)
+                (artifacts / (fname + '.sha256')).write_text(
+                    f'{hashlib.sha256(payload).hexdigest()}  {fname}\n', encoding='ascii')
+
+            container = mkapfs.Container([mkapfs.Volume(0, 'Boot', tree, False, 1)], 128, 'base')
+            container.layout()
+            container.write(str(base))
+
+            firmware = work / 'input-fw'
+            sensors = firmware / 'sns' / 'odm'
+            sensors.mkdir(parents=True)
+            (sensors.parent / 'MANIFEST').write_text('odm/test.json\n', encoding='utf-8')
+            (sensors / 'test.json').write_bytes(b'{}')
+            (firmware / 'imx615.tab').write_bytes(HEADER.pack(
+                b'WCAMTAB1', HEADER.size, 16, 22, 0x615, 1, 3280, 2464, 4, 43,
+                30000, 3768, 2512, 286520000, 0, 0, 0, 0, 0, b'\x01' * 32))
+            for name in ('bdwlan.b0c', 'amss20.bin', 'regdb.bin'):
+                (firmware / name).write_bytes(b'test fixture')
+
+            # Digest failure for optional binary must abort cleanly.
+            bad_sha = artifacts / 'waffle_anisetted.sha256'
+            good_sha = bad_sha.read_text(encoding='ascii')
+            bad_sha.write_text('0' * 64 + '  waffle_anisetted\n', encoding='ascii')
+            with self.assertRaisesRegex(ValueError, 'invalid input26 artifact digest'):
+                rebuild(base, firmware, output, apfs_tools=apfs_tools, input26_artifacts=artifacts)
+            self.assertFalse(output.exists())
+            bad_sha.write_text(good_sha, encoding='ascii')
+
+            rebuild(base, firmware, output, apfs_tools=apfs_tools, input26_artifacts=artifacts)
+            result = volume(output, apfs_tools=apfs_tools)
+
+            ani_node = result.inode(result.lookup('/bin/waffle_anisetted')[0])
+            self.assertEqual(ani_node.contents(), ani_payload)
+            self.assertEqual(ani_node.mode, stat.S_IFREG | 0o755)
+
+            store_node = result.inode(result.lookup('/lib/libannibale-store26.dylib')[0])
+            self.assertEqual(store_node.contents(), store_payload)
+            self.assertEqual(store_node.mode, stat.S_IFREG | 0o755)
+
+            inj_lines = result.inode(result.lookup('/etc/inject.conf')[0]).contents().decode('utf-8').splitlines()
+            expected_store_line = (
+                '/annibale/lib/libannibale-store26.dylib '
+                'appstored AppStore Music itunesstored amsengagementd amsaccountsd '
+                'accountsd akd Preferences appleaccountd'
+            )
+            self.assertEqual(inj_lines.count(expected_store_line), 1)
+            self.assertEqual(sum(1 for ln in inj_lines if 'libannibale-store26.dylib' in ln), 1)
+
+            lp_after = plistlib.loads(result.inode(result.lookup('/xpc/launchd.plist')[0]).contents())
+            ld_after = lp_after['LaunchDaemons']
+            self.assertNotIn('/System/Library/LaunchDaemons/com.apple.mobile.lockdown.plist', ld_after)
+            self.assertIn('/System/Library/LaunchDaemons/com.annibale.input26.plist', ld_after)
+            self.assertEqual(ld_after[ANISETTED_LAUNCH_DAEMON_KEY], ANISETTED_LAUNCH_DAEMON)
+            self.assertEqual(ld_after[ANISETTED_LAUNCH_DAEMON_KEY]['JetsamProperties']['JetsamPriority'], 100)
+            self.assertIs(ld_after[ANISETTED_LAUNCH_DAEMON_KEY]['EnablePressuredExit'], False)
+
+    def test_anisette_patch_placement_and_cleanliness(self):
+        userland_dir = TOOLS / 'userland'
+        patch_path = userland_dir / 'patches' / 'apple-auth-store-v1-md.patch'
+        self.assertTrue(patch_path.is_file(), f'missing {patch_path}')
+        self.assertGreater(patch_path.stat().st_size, 100)
+        # Guard workflow glob: tools/waffle/userland/*.patch applies to K90 userland only.
+        for top_patch in userland_dir.glob('*.patch'):
+            self.assertNotIn('apple-auth', top_patch.name)
+
+        src_dir = userland_dir / 'src'
+        self.assertFalse((src_dir / 'waffle_store26.c').exists())
+        anisetted_src = (src_dir / 'waffle_anisetted.mm').read_text(encoding='utf-8')
+        store_src = (src_dir / 'waffle_store26.m').read_text(encoding='utf-8')
+        for forbidden in ('redwood', 'nx789j', 'hakios_sapd', 'fpdec', 'kbsync'):
+            self.assertNotIn(forbidden, anisetted_src.lower())
+            self.assertNotIn(forbidden, store_src.lower())
+
+    @unittest.skipUnless(shutil.which('g++') or shutil.which('clang++'), 'host C++20 compiler required')
+    def test_anisetted_pure_logic(self):
+        cxx = shutil.which('g++') or shutil.which('clang++')
+        source = (TOOLS / 'userland' / 'src' / 'waffle_anisetted.mm').read_text(encoding='utf-8')
+        start = source.index('/* BEGIN WF_ANISETTE_PURE_LOGIC */')
+        end = source.index('/* END WF_ANISETTE_PURE_LOGIC */', start)
+        pure_block = source[start:end]
+        harness = '''
+#include <cassert>
+#include <cstdint>
+#include <cstddef>
+#include <cstring>
+#include <climits>
+''' + pure_block + '''
+int main() {
+    /* 1. HTTP header framing & Content-Length / Transfer-Encoding validation */
+    size_t hend = 0, dummy_end = 99;
+    const char *req_ok = "POST /md/start?dsid=123 HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\nContent-Length: 128\\r\\n\\r\\n";
+    assert(wf_ani_find_hdr_end(req_ok, strlen(req_ok), &hend));
+    assert(hend == strlen(req_ok));
+    assert(!wf_ani_find_hdr_end("GET / HTTP/1.1\\r\\n", 16, &dummy_end) && dummy_end == 0);
+
+    size_t cl = 999;
+    int err = 0;
+    assert(wf_ani_parse_content_length(req_ok, hend, &cl, &err));
+    assert(cl == 128);
+
+    const char *req_get = "GET /health HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\n\\r\\n";
+    assert(wf_ani_parse_content_length(req_get, strlen(req_get), &cl, &err));
+    assert(cl == 0);
+
+    const char *req_te = "POST /store/start HTTP/1.1\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n";
+    assert(!wf_ani_parse_content_length(req_te, strlen(req_te), &cl, &err));
+    assert(err == 400);
+
+    const char *req_big = "POST /store/start HTTP/1.1\\r\\nContent-Length: 16385\\r\\n\\r\\n";
+    assert(!wf_ani_parse_content_length(req_big, strlen(req_big), &cl, &err));
+    assert(err == 413);
+
+    const char *req_ovf = "POST /store/start HTTP/1.1\\r\\nContent-Length: 99999999999999999999999\\r\\n\\r\\n";
+    assert(!wf_ani_parse_content_length(req_ovf, strlen(req_ovf), &cl, &err));
+    assert(err == 413);
+
+    const char *req_dup_bad = "POST /store/start HTTP/1.1\\r\\nContent-Length: 10\\r\\ncontent-length: 20\\r\\n\\r\\n";
+    assert(!wf_ani_parse_content_length(req_dup_bad, strlen(req_dup_bad), &cl, &err));
+    assert(err == 400);
+
+    const char *req_alpha = "POST /store/start HTTP/1.1\\r\\nContent-Length: 12a\\r\\n\\r\\n";
+    assert(!wf_ani_parse_content_length(req_alpha, strlen(req_alpha), &cl, &err));
+    assert(err == 400);
+
+    /* 2. Positive DSID validation: reject 0, UINT64_MAX, UINT64_MAX-1, overflow, non-digits */
+    uint64_t dsid = 0;
+    assert(wf_ani_parse_positive_dsid("1", 1, &dsid) && dsid == 1ULL);
+    assert(wf_ani_parse_positive_dsid("123456789012345", 15, &dsid) && dsid == 123456789012345ULL);
+    assert(wf_ani_parse_positive_dsid("18446744073709551613", 20, &dsid) && dsid == UINT64_MAX - 2ULL);
+    assert(!wf_ani_parse_positive_dsid("0", 1, &dsid));
+    assert(!wf_ani_parse_positive_dsid("18446744073709551615", 20, &dsid)); /* UINT64_MAX */
+    assert(!wf_ani_parse_positive_dsid("18446744073709551614", 20, &dsid)); /* UINT64_MAX - 1 */
+    assert(!wf_ani_parse_positive_dsid("18446744073709551616", 20, &dsid)); /* overflow */
+    assert(!wf_ani_parse_positive_dsid("-1", 2, &dsid));
+    assert(!wf_ani_parse_positive_dsid("", 0, &dsid));
+
+    uint32_t sid = 0;
+    assert(wf_ani_parse_u32_nonzero("1", 1, &sid) && sid == 1u);
+    assert(wf_ani_parse_u32_nonzero("2147483647", 10, &sid) && sid == 0x7fffffffu);
+    assert(!wf_ani_parse_u32_nonzero("0", 1, &sid));
+    assert(!wf_ani_parse_u32_nonzero("2147483648", 10, &sid));
+
+    /* 3. 16-slot / 120s TTL session table & monotonic session IDs */
+    wf_prov_slot_meta_t slots[WF_ANI_MAX_PROV_SESSIONS] = {};
+    uint32_t ctr = 1u;
+    for (size_t i = 0; i < WF_ANI_MAX_PROV_SESSIONS; i++) {
+        size_t idx = wf_prov_pick_slot(slots, WF_ANI_MAX_PROV_SESSIONS, 1000 + (int64_t)i);
+        assert(idx == i);
+        slots[idx].session_id = wf_prov_next_sid(&ctr);
+        slots[idx].dsid = 100ULL + i;
+        slots[idx].created_at = 1000 + (int64_t)i;
+        slots[idx].is_store_amd = (i == 15);
+        slots[idx].active = true;
+    }
+    /* Full table evicts oldest (slot 0, created_at=1000) */
+    assert(wf_prov_pick_slot(slots, WF_ANI_MAX_PROV_SESSIONS, 1050) == 0u);
+    /* Lookup respects DSID and is_store_amd */
+    assert(wf_prov_find_slot(slots, WF_ANI_MAX_PROV_SESSIONS, 2u, 101ULL, false, 1050) == 1);
+    assert(wf_prov_find_slot(slots, WF_ANI_MAX_PROV_SESSIONS, 2u, 999ULL, false, 1050) == -1);
+    assert(wf_prov_find_slot(slots, WF_ANI_MAX_PROV_SESSIONS, 16u, 0ULL, true, 1050) == 15);
+    /* TTL 120s expiration sweeps slot 0 at now=1120 but keeps slot 1 (created_at=1001) */
+    assert(wf_prov_find_slot(slots, WF_ANI_MAX_PROV_SESSIONS, 1u, 100ULL, false, 1120) == -1);
+    assert(wf_prov_find_slot(slots, WF_ANI_MAX_PROV_SESSIONS, 2u, 101ULL, false, 1120) == 1);
+    assert(wf_prov_sweep_expired(slots, WF_ANI_MAX_PROV_SESSIONS, 1120) == 1u);
+    assert(wf_prov_sweep_expired(slots, WF_ANI_MAX_PROV_SESSIONS, 1200) == 15u);
+    uint32_t wrap = 0x7fffffffu;
+    assert(wf_prov_next_sid(&wrap) == 1u && wrap == 2u);
+
+    /* 4. Status line, chunked bounds, backoff */
+    long code = 0;
+    assert(wf_ani_parse_http_status_line("HTTP/1.1 200 OK\\r\\n", 17, &code) && code == 200);
+    assert(!wf_ani_parse_http_status_line("HTTP/2.0 200 OK\\r\\n", 17, &code));
+    const char *chunked = "4\\r\\nWiki\\r\\n5\\r\\npedia\\r\\n0\\r\\n\\r\\n";
+    uint8_t out[16] = {};
+    size_t olen = 0;
+    assert(wf_ani_decode_chunked_bounds((const uint8_t *)chunked, strlen(chunked), out, sizeof(out), &olen));
+    assert(olen == 9 && memcmp(out, "Wikipedia", 9) == 0);
+    assert(!wf_ani_decode_chunked_bounds((const uint8_t *)chunked, strlen(chunked), out, 4, &olen));
+
+    wf_ani_backoff_t bo;
+    wf_ani_backoff_init(&bo);
+    assert(!wf_ani_backoff_is_open(&bo, 1000));
+    assert(wf_ani_backoff_on_failure(&bo, 1000, 2000, 30000) == 2000);
+    assert(wf_ani_backoff_is_open(&bo, 2999));
+    assert(!wf_ani_backoff_is_open(&bo, 3000));
+    assert(wf_ani_backoff_on_failure(&bo, 3000, 2000, 30000) == 4000);
+    wf_ani_backoff_on_success(&bo);
+    assert(!wf_ani_backoff_is_open(&bo, 3000));
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / ('test_ani.exe' if os.name == 'nt' else 'test_ani')
+            subprocess.run([cxx, '-std=c++20', '-Wall', '-Wextra', '-Werror', '-x', 'c++', '-', '-o', str(exe)],
+                           input=harness, text=True, check=True)
+            subprocess.run([str(exe)], check=True)
+
+    def test_store26_invariants(self):
+        src_dir = TOOLS / 'userland' / 'src'
+        store_src = (src_dir / 'waffle_store26.m').read_text(encoding='utf-8')
+        lines = store_src.splitlines()
+
+        # 1. Atomic acquire loads for every orig_* read in hook bodies
+        self.assertIn('#define WS_LOAD_ORIG(var) __atomic_load_n(&(var), __ATOMIC_ACQUIRE)', store_src)
+        for idx, line in enumerate(lines, 1):
+            for m in re.finditer(r'\borig_[a-zA-Z0-9_]+\b', line):
+                sym = m.group(0)
+                stripped = line.strip()
+                if stripped.startswith('static ') and stripped.endswith(';'):
+                    continue
+                if f'(IMP *)&{sym}' in line:
+                    continue
+                cleaned = line.replace(f'WS_LOAD_ORIG({sym})', '').replace(f'__typeof__({sym})', '')
+                self.assertIsNone(
+                    re.search(rf'\b{sym}\b', cleaned),
+                    f'non-atomic orig_* access at waffle_store26.m:{idx}: {line}',
+                )
+
+        # 2. Atomic release store before swizzle + class_addMethod for inherited methods
+        for fn_name in ('ws_install_hooks', 'ws_install_bundle_rehook'):
+            start = store_src.index(f'\n{fn_name}(void)\n')
+            end = store_src.index('\n}\n', start)
+            body = store_src[start:end]
+            store_pos = body.index('__atomic_store_n(')
+            self.assertIn('__ATOMIC_RELEASE', body[store_pos:store_pos + 80])
+            self.assertLess(store_pos, body.index('class_addMethod('))
+            self.assertLess(store_pos, body.index('method_setImplementation('))
+            self.assertNotIn('if (m == sm) continue;', body)
+
+        # 3. Reprovision resets stale GET circuit breaker before /reprovision
+        reprov_start = store_src.index('\nws_trigger_anisette_reprovision(void)\n')
+        reprov_end = store_src.index('\n}\n', reprov_start)
+        reprov_body = store_src[reprov_start:reprov_end]
+        self.assertLess(
+            reprov_body.index('ws_cb_ok(&g_ani_cb_mu, &g_ani_cb);'),
+            reprov_body.index('@"/reprovision"'),
+        )
+
+        # 4. Main-thread retry cap + no trailing sleep after final attempt
+        for fn_name in ('ws_anisette_loopback_req', 'ws_fetch_anisette_headers_ex'):
+            start = store_src.index(f'\n{fn_name}(')
+            end = store_src.index('\n}\n', start)
+            body = store_src[start:end]
+            self.assertIn('pthread_main_np()', body)
+            self.assertIn('if (attempt + 1 < max_attempts) usleep(150000);', body)
+
+        # 5. SecureTransport deprecation pragma wraps all SSL* symbols in waffle_anisetted.mm
+        ani_lines = (src_dir / 'waffle_anisetted.mm').read_text(encoding='utf-8').splitlines()
+        in_pragma = False
+        for idx, line in enumerate(ani_lines, 1):
+            if '#pragma clang diagnostic ignored "-Wdeprecated-declarations"' in line:
+                in_pragma = True
+            elif '#pragma clang diagnostic pop' in line:
+                in_pragma = False
+            elif re.search(r'\b(SSL[A-Z][a-zA-Z0-9_]*|kSSL[A-Z][a-zA-Z0-9_]*|errSSL[A-Z][a-zA-Z0-9_]*)\b', line):
+                self.assertTrue(in_pragma, f'unguarded SecureTransport symbol at waffle_anisetted.mm:{idx}: {line}')
 
 
 if __name__ == '__main__':

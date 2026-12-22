@@ -136,6 +136,10 @@ static const struct ipa_ep_ops ipa_device_ep_ops = { hw_rd, hw_wr };
 static bool ipa_power_started, ipa_gsi_dma_active, ipa_data_is_ready, ipa_gsi_ring_from_lowdma;
 static vm_offset_t ipa_gsi_vbase, ipa_reg_vbase, ipa_gsi_ring_va;
 static uint64_t ipa_gsi_ring_pa;
+static uint32_t ipa_gsi_ring_size;
+static int ipa_evt_lock;
+static void lck_mtx_lock(int *l) { (void)l; }
+static void lck_mtx_unlock(int *l) { (void)l; }
 static struct ipa_sram_info ipa_sram_cfg;
 struct ipa_smmu_ops { int dummy; };
 static const struct ipa_smmu_ops *ipa_smmu_ops;

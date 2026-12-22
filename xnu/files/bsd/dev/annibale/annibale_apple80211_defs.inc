@@ -90,6 +90,82 @@ struct apple80211_scan_request {
 	uint32_t short_ssid, unused_3;
 };
 
+#define SCAN_TYPE_CACHED        3u
+
+/*
+ * SCAN_REQ_MULTIPLE (86): 5352 bytes (0x14e8 in iOS 26):
+ * 0x008: ssid_count (0..10), 0x00c: 10 x 40 B {version, ssid_len, ssid[32]},
+ * 0x200: scan_type, 0x208: dwell_ms, 0x210: channel_count, 0x214: channels[400].
+ */
+#define SCAN_MULT_SSID_COUNT    0x008u
+#define SCAN_MULT_SSIDS         0x00cu
+#define SCAN_MULT_SSID_ENTRY    40u
+#define SCAN_MULT_SSID_MAX      10u
+#define SCAN_MULT_SCAN_TYPE     0x200u
+#define SCAN_MULT_DWELL_MS      0x208u
+#define SCAN_MULT_CHAN_COUNT    0x210u
+#define SCAN_MULT_CHANNELS      0x214u
+#define SCAN_MULT_MIN_LEN       0x214u
+#define SCAN_MULT_MAX_LEN       0x14e8u
+
+static inline uint32_t
+scan_rd32(const uint8_t *p)
+{
+	uint32_t v;
+
+	memcpy(&v, p, sizeof(v));
+	return v;
+}
+
+static inline uint16_t
+scan_rd16(const uint8_t *p)
+{
+	uint16_t v;
+
+	memcpy(&v, p, sizeof(v));
+	return v;
+}
+
+static inline int
+scan_parse_multiple(const uint8_t *raw, struct annibale_sta_scan *what,
+    uint32_t *scan_type_out, uint32_t *chan_count_out, uint32_t *name_count_out)
+{
+	uint32_t ssid_count = scan_rd32(raw + SCAN_MULT_SSID_COUNT);
+	uint32_t named = 0, first_len = 0;
+	const uint8_t *first_ssid = NULL;
+	bool wildcard = false;
+
+	if (ssid_count > SCAN_MULT_SSID_MAX) {
+		return EINVAL;
+	}
+	for (uint32_t i = 0; i < ssid_count; i++) {
+		const uint8_t *entry = raw + SCAN_MULT_SSIDS + i * SCAN_MULT_SSID_ENTRY;
+		uint32_t slen = scan_rd32(entry + 4);
+
+		if (slen > sizeof(what->ssid)) {
+			return EINVAL;
+		}
+		if (slen == 0) {
+			wildcard = true;
+			continue;
+		}
+		if (named == 0) {
+			first_ssid = entry + 8;
+			first_len = slen;
+		}
+		named++;
+	}
+	if (named == 1 && !wildcard && first_ssid != NULL) {
+		what->ssid_length = (uint8_t)first_len;
+		memcpy(what->ssid, first_ssid, first_len);
+	}
+	*name_count_out = named;
+	*scan_type_out = scan_rd32(raw + SCAN_MULT_SCAN_TYPE);
+	what->dwell_ms = scan_rd16(raw + SCAN_MULT_DWELL_MS);
+	*chan_count_out = scan_rd32(raw + SCAN_MULT_CHAN_COUNT);
+	return 0;
+}
+
 /*
  * SCAN_RESULT (11) and CURRENT_NETWORK (103): 1164 bytes. iOS 26 asks with 2272: the same fields, room for 2048
  * bytes of elements, and fields of its own from 0x8d0 on, which are left 0.
