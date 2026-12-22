@@ -430,7 +430,6 @@ ws_loopback_session(void)
 		cfg.timeoutIntervalForRequest = 16.0;
 		cfg.timeoutIntervalForResource = 20.0;
 		cfg.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
-		cfg.HTTPShouldUsePipelining = NO;
 		cfg.HTTPShouldSetCookies = NO;
 		cfg.HTTPCookieStorage = nil;
 		cfg.URLCache = nil;
