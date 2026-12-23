@@ -1611,6 +1611,8 @@ int main() {
         k90_v01 = bbq_tlv(raw + BBQ_HDR + BBQ_SDU_HDR, bbq_rd16(raw + 11), 0x01u, &vlen);
         assert(k90_v01 != NULL && vlen == 9u && k90_v01[0] == 0x0cu && k90_v01[1] == 0x00u);
         assert(status().find("nas2_reg=") == std::string::npos);
+        assert(status().find("nas_vops=") == std::string::npos);
+        assert(bb_vops_patched[0] == 0u && bb_vops_patched[1] == 0u);
         close_client(k90_c);
         annibale_bb_poll();
 
@@ -1809,14 +1811,55 @@ int main() {
             assert(logged.find("NAS 0x0074 sub=1 ind tag=0x01 sm=0x00 m64_lo=0x0", log74_0) != std::string::npos);
         }
 
-        /* 5) annibale_bb_sahara_status() exposes SIM 2 live registration fields on Waffle */
+        /* 4f) Wave 24c: l == 1u full-service TLV (LTE 0x14 on sub 0, NR5G 0x4c on sub 1), l == 1u limited, l == 0u guard */
+        {
+            uint32_t v0 = bb_vops_patched[0], v1 = bb_vops_patched[1];
+            /* LTE l == 1u, v[0] == 2u, VoPS 0x21=0 -> patched 0->1 on sub 0 */
+            uint8_t ind4e_lte_l1[BBQ_SDU_HDR + 8] = { BBQ_INDICATION, 0, 0, 0x4e, 0, 8, 0,
+                0x14, 1, 0, 2,  0x21, 1, 0, 0 };
+            pri_port->receive(pri_port->context, 0, 41, ind4e_lte_l1, sizeof(ind4e_lte_l1));
+            assert(drain_one_raw(0, raw, sizeof(raw), &raw_len));
+            assert(raw[6] == BBQ_INDICATION && bbq_rd16(raw + 9) == 0x004eu);
+            const uint8_t *v21_l1 = bbq_tlv(raw + BBQ_HDR + BBQ_SDU_HDR, bbq_rd16(raw + 11), 0x21u, &vlen);
+            assert(v21_l1 != NULL && vlen == 1u && v21_l1[0] == 1u);
+            drain(got); /* consume synthesized 0x0074 on sub 0 if any */
+            assert(bb_vops_patched[0] == v0 + 1u && bb_vops_patched[1] == v1);
+
+            /* NR5G l == 1u, v[0] == 2u, missing VoPS -> appends 0x5a=1 on sub 1 */
+            uint8_t ind4e_nr_l1[BBQ_SDU_HDR + 4] = { BBQ_INDICATION, 0, 0, 0x4e, 0, 4, 0,
+                0x4c, 1, 0, 2 };
+            sec_port->receive(sec_port->context, 0, 41, ind4e_nr_l1, sizeof(ind4e_nr_l1));
+            assert(drain_one_raw(1, raw, sizeof(raw), &raw_len));
+            assert(raw_len == BBQ_HDR + sizeof(ind4e_nr_l1) + 4u);
+            assert(bbq_rd16(raw + 1) == raw_len - 1u && bbq_rd16(raw + 11) == 8u);
+            const uint8_t *v5a_l1 = bbq_tlv(raw + BBQ_HDR + BBQ_SDU_HDR, bbq_rd16(raw + 11), 0x5au, &vlen);
+            assert(v5a_l1 != NULL && vlen == 1u && v5a_l1[0] == 1u);
+            assert(bb_vops_patched[0] == v0 + 1u && bb_vops_patched[1] == v1 + 1u);
+
+            /* LTE l == 1u limited service (v[0] == 1u) and NR5G l == 0u must NOT patch */
+            uint8_t ind4e_lim_l1[BBQ_SDU_HDR + 8] = { BBQ_INDICATION, 0, 0, 0x4e, 0, 8, 0,
+                0x14, 1, 0, 1,  0x21, 1, 0, 0 };
+            sec_port->receive(sec_port->context, 0, 41, ind4e_lim_l1, sizeof(ind4e_lim_l1));
+            assert(drain_one_raw(1, raw, sizeof(raw), &raw_len));
+            const uint8_t *v21_lim = bbq_tlv(raw + BBQ_HDR + BBQ_SDU_HDR, bbq_rd16(raw + 11), 0x21u, &vlen);
+            assert(v21_lim != NULL && vlen == 1u && v21_lim[0] == 0u);
+            uint8_t ind4e_nr_l0[BBQ_SDU_HDR + 7] = { BBQ_INDICATION, 0, 0, 0x4e, 0, 7, 0,
+                0x4c, 0, 0,  0x5a, 1, 0, 0 };
+            sec_port->receive(sec_port->context, 0, 41, ind4e_nr_l0, sizeof(ind4e_nr_l0));
+            assert(drain_one_raw(1, raw, sizeof(raw), &raw_len));
+            const uint8_t *v5a_l0 = bbq_tlv(raw + BBQ_HDR + BBQ_SDU_HDR, bbq_rd16(raw + 11), 0x5au, &vlen);
+            assert(v5a_l0 != NULL && vlen == 1u && v5a_l0[0] == 0u);
+            assert(bb_vops_patched[0] == v0 + 1u && bb_vops_patched[1] == v1 + 1u);
+        }
+
+        /* 5) annibale_bb_sahara_status() exposes SIM 2 live registration fields and nas_vops on Waffle */
         uint8_t ind24_s1[BBQ_SDU_HDR + 9] = { BBQ_INDICATION, 0, 0, 0x24, 0, 9, 0,
             0x01, 6, 0, 1, 2, 1, 1, 1, 0x0c };
         sec_port->receive(sec_port->context, 0, 41, ind24_s1, sizeof(ind24_s1));
         drain(got);
         annibale_bb_poll();
         std::string st = status();
-        assert(st.find(" nas2_reg=1 nas2_cs=2 nas2_ps=1 nas2_radio=12 nas2_bound=1") != std::string::npos);
+        assert(st.find(" nas2_reg=1 nas2_cs=2 nas2_ps=1 nas2_radio=12 nas2_bound=1 nas_vops=1/8") != std::string::npos);
 
         /* 5b) Real 0x0074 with sm=0x00 while bb_serving[1].reg==1 && rat==0x0c rewrites sm=0x0c and mask |= 0x03 */
         {

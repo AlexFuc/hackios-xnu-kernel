@@ -25,6 +25,7 @@ INPUT26_OPTIONAL_DYLIBS = (
     ("lib/libannibale-audiomxd26.dylib", "/annibale/lib/libannibale-audiomxd26.dylib audiomxd"),
     ("lib/libannibale-compass26.dylib", "/annibale/lib/libannibale-compass26.dylib locationd Compass Maps Weather Measure"),
     ("lib/libannibale-store26.dylib", "/annibale/lib/libannibale-store26.dylib appstored AppStore Music Podcasts Stocks itunesstored amsengagementd amsaccountsd accountsd akd Preferences appleaccountd jetpackassetd storekitd itunescloudd absd cdpd ind familycircled cloudd com.apple.sbd ProtectedCloudKeySyncing AccountAuthenticationDialog AuthKitUIService AuthenticationServicesAgent"),
+    ("lib/libannibale-waffle-bb26.dylib", "/annibale/lib/libannibale-waffle-bb26.dylib CommCenter"),
     ("lib/libannibale-oslog.dylib", "/annibale/lib/libannibale-oslog.dylib CommCenter"),
 )
 INPUT26_OPTIONAL_BINS = (

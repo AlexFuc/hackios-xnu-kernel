@@ -49,6 +49,9 @@
 #define WS_ANISETTE_DEFAULT_URL       "http://127.0.0.1:6969"
 #define WS_ANISETTE_URL_PATH          "/private/var/waffle_anisetted/anisette_url.txt"
 #define WS_ANISETTE_DEFAULT_RINFO     17106176ULL
+#define WS_SAPD_SIGN_URL              "http://127.0.0.1:8099/sign"
+#define WS_APPSTORE_PROXY_SENTINEL    "waffle-appstore-proxy"
+#define WS_WEB_JWT_UA                 "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
 
 static const char *const kWsAbsintheRequestsJSON =
     "[{\"criteria\":{\"path\":\"/buyProduct\",\"buyParams\":{\"addFunds\":\"true\"},\"host\":\"buy.itunes.apple.com\"},\"body\":true},"
@@ -69,6 +72,8 @@ static os_unfair_lock g_lock = OS_UNFAIR_LOCK_INIT;
 static const char *g_prog = "store";
 static bool g_is_store_proc = false;
 static bool g_is_appstore = false;
+static bool g_is_music = false;
+static bool g_is_podcasts = false;
 static bool g_is_media_token_app = false;
 static bool g_is_store_diag_proc = false;
 static bool g_is_accountsd = false;
@@ -511,6 +516,179 @@ ws_format_safe_url_path(const char *url, char *out, size_t cap)
 	}
 }
 
+/* Pure-C Web JS bundle URL & public ES256 JWT extractors (Music/Podcasts clean-room fallback) */
+static bool
+ws_is_js_path_char(unsigned char c)
+{
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+	       (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+}
+
+static bool
+ws_is_b64url_char(unsigned char c)
+{
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+	       (c >= '0' && c <= '9') || c == '_' || c == '-';
+}
+
+static bool
+ws_is_host_char(unsigned char c)
+{
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+	       (c >= '0' && c <= '9') || c == '.' || c == '-';
+}
+
+static bool
+ws_host_is_apple_cdn(const char *host, size_t hlen)
+{
+	if (host == NULL || hlen < 9u || host[0] == '.' || host[0] == '-' ||
+	    host[hlen - 1u] == '.' || host[hlen - 1u] == '-') {
+		return false;
+	}
+	char low[128];
+	if (hlen >= sizeof(low)) return false;
+	for (size_t i = 0u; i < hlen; i++) {
+		unsigned char c = (unsigned char)host[i];
+		if (!ws_is_host_char(c)) return false;
+		if (i > 0u && c == '.' && host[i - 1u] == '.') return false;
+		low[i] = (char)ws_ascii_tolower(c);
+	}
+	low[hlen] = '\0';
+	static const char k_apple[] = ".apple.com";
+	static const char k_mz[] = ".mzstatic.com";
+	if (hlen > sizeof(k_apple) - 1u &&
+	    strcmp(low + (hlen - (sizeof(k_apple) - 1u)), k_apple) == 0) {
+		return true;
+	}
+	if (hlen > sizeof(k_mz) - 1u &&
+	    strcmp(low + (hlen - (sizeof(k_mz) - 1u)), k_mz) == 0) {
+		return true;
+	}
+	return strcmp(low, "apple.com") == 0;
+}
+
+static bool
+ws_extract_web_js_url(const char *html, size_t html_len, const char *app_host,
+    char *out, size_t out_cap)
+{
+	if (out != NULL && out_cap > 0u) out[0] = '\0';
+	if (html == NULL || html_len < 20u || app_host == NULL || app_host[0] == '\0' ||
+	    out == NULL || out_cap < 48u) {
+		return false;
+	}
+	static const char k_needle[] = "/assets/index";
+	const size_t nlen = sizeof(k_needle) - 1u;
+
+	for (int pass = 0; pass < 2; pass++) {
+		size_t off = 0u;
+		while (off + nlen + 4u <= html_len) {
+			const char *hit = (const char *)memmem(html + off, html_len - off, k_needle, nlen);
+			if (hit == NULL) break;
+			size_t pos = (size_t)(hit - html);
+			off = pos + nlen;
+			if (pos + nlen >= html_len) break;
+			char sep = html[pos + nlen];
+			if (pass == 0) {
+				if (sep != '~') continue;
+			} else {
+				if (sep != '.' && sep != '-') continue;
+			}
+			size_t end = pos + nlen + 1u;
+			while (end < html_len && ws_is_js_path_char((unsigned char)html[end]) &&
+			       (end - pos) < 256u) {
+				end++;
+			}
+			size_t path_len = end - pos;
+			if (path_len < nlen + 5u || memcmp(html + end - 3u, ".js", 3u) != 0) {
+				continue;
+			}
+			if (end < html_len) {
+				unsigned char next = (unsigned char)html[end];
+				if (next != '"' && next != '\'' && next != '?' && next != ' ' &&
+				    next != '>' && next != '\r' && next != '\n' && next != '\t') {
+					continue;
+				}
+			}
+			size_t start = pos;
+			while (start > 0u && (pos - start) < 160u) {
+				unsigned char c = (unsigned char)html[start - 1u];
+				if (c == '"' || c == '\'' || c == ' ' || c == '\t' ||
+				    c == '\r' || c == '\n' || c == '<' || c == '>' ||
+				    c == '(' || c == '=') {
+					break;
+				}
+				start--;
+			}
+			if (start < pos) {
+				size_t pfx_len = pos - start;
+				if (pfx_len > 8u && strncmp(html + start, "https://", 8u) == 0 &&
+				    ws_host_is_apple_cdn(html + start + 8u, pfx_len - 8u)) {
+					size_t full_len = end - start;
+					if (full_len < out_cap) {
+						memcpy(out, html + start, full_len);
+						out[full_len] = '\0';
+						return true;
+					}
+				}
+				continue;
+			}
+			int w = snprintf(out, out_cap, "https://%s%.*s",
+			    app_host, (int)path_len, html + pos);
+			if (w > 0 && (size_t)w < out_cap) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+static bool
+ws_extract_es256_jwt(const char *js, size_t js_len, char *out, size_t out_cap)
+{
+	if (out != NULL && out_cap > 0u) out[0] = '\0';
+	if (js == NULL || js_len < 120u || out == NULL || out_cap < 121u) {
+		return false;
+	}
+	static const char k_pfx[] = "eyJhbGciOiJFUzI1Ni";
+	const size_t pfx_len = sizeof(k_pfx) - 1u;
+	size_t off = 0u;
+	while (off + 120u <= js_len) {
+		const char *hit = (const char *)memmem(js + off, js_len - off, k_pfx, pfx_len);
+		if (hit == NULL) break;
+		size_t pos = (size_t)(hit - js);
+		off = pos + pfx_len;
+		if (pos > 0u) {
+			unsigned char prev = (unsigned char)js[pos - 1u];
+			if (ws_is_b64url_char(prev) || prev == '.') {
+				continue;
+			}
+		}
+		size_t dot1 = 0u, dot2 = 0u;
+		unsigned dots = 0u;
+		size_t i = 0u;
+		size_t max_scan = js_len - pos;
+		if (max_scan > 1201u) max_scan = 1201u;
+		for (; i < max_scan; i++) {
+			unsigned char c = (unsigned char)hit[i];
+			if (c == '.') {
+				dots++;
+				if (dots == 1u) dot1 = i;
+				else if (dots == 2u) dot2 = i;
+				else break;
+			} else if (!ws_is_b64url_char(c)) {
+				break;
+			}
+		}
+		if (dots == 2u && i >= 120u && i <= 1200u && i < out_cap &&
+		    dot1 >= pfx_len && dot2 > dot1 + 10u && i > dot2 + 20u) {
+			memcpy(out, hit, i);
+			out[i] = '\0';
+			return true;
+		}
+	}
+	return false;
+}
+
 /* ============================================================================
  * Backoff Circuit Breaker & Loopback HTTP Client
  * ============================================================================ */
@@ -524,8 +702,11 @@ static pthread_mutex_t g_ani_cb_mu = PTHREAD_MUTEX_INITIALIZER;
 static ws_cb_t g_ani_cb = { 0u, 0LL };
 static pthread_mutex_t g_fp_cb_mu = PTHREAD_MUTEX_INITIALIZER;
 static ws_cb_t g_fp_cb = { 0u, 0LL };
+static pthread_mutex_t g_sapd_cb_mu = PTHREAD_MUTEX_INITIALIZER;
+static ws_cb_t g_sapd_cb = { 0u, 0LL };
 static pthread_mutex_t g_sync_http_mu = PTHREAD_MUTEX_INITIALIZER;
 static _Thread_local int t_in_anisette_fetch = 0;
+static _Thread_local int t_in_sapd_sign = 0;
 
 static bool
 ws_cb_is_open(pthread_mutex_t *mu, const ws_cb_t *cb)
@@ -585,12 +766,12 @@ ws_loopback_session(void)
 }
 
 static NSData *
-ws_sync_http_request(NSURLSession *sess, NSURLRequest *req, int64_t timeout_sec,
+ws_sync_http_request_ms(NSURLSession *sess, NSURLRequest *req, int64_t timeout_ms,
     size_t max_body, long *status_out)
 {
 	if (status_out != NULL) *status_out = 0;
-	if (sess == nil || req == nil || timeout_sec <= 0 || max_body == 0u) return nil;
-	int64_t eff_timeout = (pthread_main_np() != 0 && timeout_sec > 6LL) ? 6LL : timeout_sec;
+	if (sess == nil || req == nil || timeout_ms <= 0 || max_body == 0u) return nil;
+	int64_t eff_ms = (pthread_main_np() != 0 && timeout_ms > 6000LL) ? 6000LL : timeout_ms;
 
 	__block NSData *respData = nil;
 	__block long respStatus = 0;
@@ -615,7 +796,7 @@ ws_sync_http_request(NSURLSession *sess, NSURLRequest *req, int64_t timeout_sec,
 	if (task == nil) return nil;
 	[task resume];
 	long waited = dispatch_semaphore_wait(sem,
-	    dispatch_time(DISPATCH_TIME_NOW, eff_timeout * NSEC_PER_SEC));
+	    dispatch_time(DISPATCH_TIME_NOW, eff_ms * NSEC_PER_MSEC));
 	NSData *outData = nil;
 	long outStatus = 0;
 	pthread_mutex_lock(&g_sync_http_mu);
@@ -633,6 +814,17 @@ ws_sync_http_request(NSURLSession *sess, NSURLRequest *req, int64_t timeout_sec,
 	}
 	if (status_out != NULL) *status_out = outStatus;
 	return outData;
+}
+
+static NSData *
+ws_sync_http_request(NSURLSession *sess, NSURLRequest *req, int64_t timeout_sec,
+    size_t max_body, long *status_out)
+{
+	if (timeout_sec <= 0) {
+		if (status_out != NULL) *status_out = 0;
+		return nil;
+	}
+	return ws_sync_http_request_ms(sess, req, timeout_sec * 1000LL, max_body, status_out);
 }
 
 static NSString *
@@ -1220,10 +1412,201 @@ hook_ams_fp_ctx_id(id self, SEL cmd, NSError *__autoreleasing *error)
 	return ctx;
 }
 
+/* ---- Loopback SAP v200 Signer (http://127.0.0.1:8099/sign) & AMSMescal Hooks ---- */
+
+static volatile uint32_t g_sapd_log_cnt = 0u;
+
+static NSURLSession *
+ws_sapd_session(void)
+{
+	static NSURLSession *session = nil;
+	static dispatch_once_t onceToken;
+	dispatch_once(&onceToken, ^{
+		NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+		ws_disable_http3_on_config(cfg);
+		cfg.timeoutIntervalForRequest = 0.8;
+		cfg.timeoutIntervalForResource = 0.8;
+		cfg.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+		cfg.HTTPShouldSetCookies = NO;
+		cfg.HTTPCookieStorage = nil;
+		cfg.URLCache = nil;
+		cfg.HTTPMaximumConnectionsPerHost = 4;
+		session = [NSURLSession sessionWithConfiguration:cfg];
+	});
+	return session;
+}
+
+static NSData *
+ws_sapd_sign(id dataObj)
+{
+	if (t_in_sapd_sign > 0 || dataObj == nil || ![dataObj isKindOfClass:[NSData class]]) {
+		return nil;
+	}
+	NSData *data = (NSData *)dataObj;
+	if (data.length == 0 || data.length > 4u * 1024u * 1024u) {
+		return nil;
+	}
+	if (ws_cb_is_open(&g_sapd_cb_mu, &g_sapd_cb)) {
+		return nil;
+	}
+	NSURL *url = [NSURL URLWithString:@WS_SAPD_SIGN_URL];
+	if (url == nil) {
+		return nil;
+	}
+	NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
+	req.HTTPMethod = @"POST";
+	req.HTTPBody = data;
+	req.timeoutInterval = 0.8;
+	[req setValue:@"application/octet-stream" forHTTPHeaderField:@"Content-Type"];
+
+	t_in_sapd_sign++;
+	long status = 0;
+	NSData *body = ws_sync_http_request_ms(ws_sapd_session(), req, 800LL, 65536u, &status);
+	t_in_sapd_sign--;
+	if (status > 0 && status != 503) {
+		ws_cb_ok(&g_sapd_cb_mu, &g_sapd_cb);
+	} else {
+		ws_cb_fail(&g_sapd_cb_mu, &g_sapd_cb, 30000LL, 120000LL);
+	}
+	return (status == 200 && body.length > 0) ? body : nil;
+}
+
+static NSError *
+ws_mescal_unavailable_error(void)
+{
+	return [NSError errorWithDomain:@"AMSErrorDomain"
+	                           code:204
+	                       userInfo:@{ NSLocalizedDescriptionKey: @"Mescal signing unavailable" }];
+}
+
+static id
+ws_ams_failed_promise(NSError *err)
+{
+	Class promiseCls = objc_getClass("AMSPromise");
+	if (promiseCls == Nil) return nil;
+	NSError *e = err != nil ? err : ws_mescal_unavailable_error();
+	SEL errSel = sel_registerName("promiseWithError:");
+	if ([(id)promiseCls respondsToSelector:errSel]) {
+		return ((id (*)(id, SEL, id))objc_msgSend)((id)promiseCls, errSel, e);
+	}
+	Class mutCls = objc_getClass("AMSMutablePromise");
+	if (mutCls != Nil) {
+		id allocObj = ((ws_objc_alloc_fn_t)objc_msgSend)((id)mutCls, sel_registerName("alloc"));
+		id p = allocObj != nil ? ((ws_objc_init_fn_t)objc_msgSend)(allocObj, sel_registerName("init")) : nil;
+		if (p != nil && [p respondsToSelector:sel_registerName("finishWithError:")]) {
+			((void (*)(id, SEL, id))objc_msgSend)(p, sel_registerName("finishWithError:"), e);
+			return p;
+		}
+	}
+	return nil;
+}
+
+static const void *kWsFpStubKey = &kWsFpStubKey;
+
+static id (*orig_mescal_session_signErr)(id, SEL, id, id, NSError *__autoreleasing *);
+static id
+hook_mescal_session_signErr(id self, SEL cmd, id data, id bag, NSError *__autoreleasing *error)
+{
+	NSData *sig = ws_sapd_sign(data);
+	if (sig.length > 0) {
+		if (__atomic_fetch_add(&g_sapd_log_cnt, 1u, __ATOMIC_RELAXED) < 8u) {
+			char lbuf[160];
+			snprintf(lbuf, sizeof(lbuf), "waffle_store26(%s): mescal signData:bag:error: %lu -> %lu B\n",
+			    g_prog, (unsigned long)[(NSData *)data length], (unsigned long)sig.length);
+			ws_log(lbuf);
+		}
+		if (error != NULL) *error = nil;
+		return sig;
+	}
+	if (!ws_fp_can_probe_native()) {
+		if (error != NULL) *error = ws_mescal_unavailable_error();
+		return nil;
+	}
+	__typeof__(orig_mescal_session_signErr) orig = WS_LOAD_ORIG(orig_mescal_session_signErr);
+	return orig != NULL ? orig(self, cmd, data, bag, error) : nil;
+}
+
+static id (*orig_mescal_session_signBag)(id, SEL, id, id);
+static id
+hook_mescal_session_signBag(id self, SEL cmd, id data, id bag)
+{
+	NSData *sig = ws_sapd_sign(data);
+	Class promiseCls = objc_getClass("AMSPromise");
+	if (sig.length > 0 && promiseCls != Nil) {
+		id p = ((id (*)(id, SEL, id))objc_msgSend)((id)promiseCls, sel_registerName("promiseWithResult:"), sig);
+		if (p != nil) {
+			if (__atomic_fetch_add(&g_sapd_log_cnt, 1u, __ATOMIC_RELAXED) < 8u) {
+				char lbuf[160];
+				snprintf(lbuf, sizeof(lbuf), "waffle_store26(%s): mescal signData:bag: %lu -> %lu B\n",
+				    g_prog, (unsigned long)[(NSData *)data length], (unsigned long)sig.length);
+				ws_log(lbuf);
+			}
+			return p;
+		}
+	}
+	if (!ws_fp_can_probe_native()) {
+		id fp = ws_ams_failed_promise(nil);
+		if (fp != nil) return fp;
+	}
+	__typeof__(orig_mescal_session_signBag) orig = WS_LOAD_ORIG(orig_mescal_session_signBag);
+	return orig != NULL ? orig(self, cmd, data, bag) : nil;
+}
+
+static id (*orig_mescal_sigPromise)(id, SEL, id, NSInteger, id);
+static id
+hook_mescal_sigPromise(id self, SEL cmd, id data, NSInteger type, id bag)
+{
+	NSData *sig = ws_sapd_sign(data);
+	Class promiseCls = objc_getClass("AMSPromise");
+	if (sig.length > 0 && promiseCls != Nil) {
+		NSString *b64 = [sig base64EncodedStringWithOptions:0];
+		id p = b64.length > 0
+		    ? ((id (*)(id, SEL, id))objc_msgSend)((id)promiseCls, sel_registerName("promiseWithResult:"), b64)
+		    : nil;
+		if (p != nil) {
+			if (__atomic_fetch_add(&g_sapd_log_cnt, 1u, __ATOMIC_RELAXED) < 8u) {
+				char lbuf[160];
+				snprintf(lbuf, sizeof(lbuf), "waffle_store26(%s): mescal signaturePromiseFromData %lu -> %lu B\n",
+				    g_prog, (unsigned long)[(NSData *)data length], (unsigned long)sig.length);
+				ws_log(lbuf);
+			}
+			return p;
+		}
+	}
+	if (!ws_fp_can_probe_native()) {
+		id fp = ws_ams_failed_promise(nil);
+		if (fp != nil) return fp;
+	}
+	__typeof__(orig_mescal_sigPromise) orig = WS_LOAD_ORIG(orig_mescal_sigPromise);
+	return orig != NULL ? orig(self, cmd, data, type, bag) : nil;
+}
+
+static id (*orig_fp_signData)(id, SEL, id, NSError *__autoreleasing *);
+static id
+hook_fp_signData(id self, SEL cmd, id data, NSError *__autoreleasing *error)
+{
+	NSData *sig = ws_sapd_sign(data);
+	if (sig.length > 0) {
+		if (__atomic_fetch_add(&g_sapd_log_cnt, 1u, __ATOMIC_RELAXED) < 8u) {
+			char lbuf[160];
+			snprintf(lbuf, sizeof(lbuf), "waffle_store26(%s): mescal fp signData %lu -> %lu B\n",
+			    g_prog, (unsigned long)[(NSData *)data length], (unsigned long)sig.length);
+			ws_log(lbuf);
+		}
+		if (error != NULL) *error = nil;
+		return sig;
+	}
+	if (objc_getAssociatedObject(self, kWsFpStubKey) != nil || !ws_fp_can_probe_native()) {
+		if (error != NULL) *error = ws_mescal_unavailable_error();
+		return nil;
+	}
+	__typeof__(orig_fp_signData) orig = WS_LOAD_ORIG(orig_fp_signData);
+	return orig != NULL ? orig(self, cmd, data, error) : nil;
+}
+
 /* ---- AMSMescalFairPlay ARC-Safe Stub Hooks ---- */
 
 static ws_fp_init_fn_t orig_fp_initType = NULL;
-static const void *kWsFpStubKey = &kWsFpStubKey;
 
 __attribute__((ns_returns_retained))
 static id
@@ -1386,6 +1769,98 @@ hook_ssv_sap_ctx_init(__attribute__((ns_consumed)) id self, SEL cmd, NSInteger v
 	id res = orig(self, cmd, version);
 	if (res == nil) ws_fp_record_fail();
 	return res;
+}
+
+/* Legacy StoreServices SSVFairPlaySAPSession bridge -> loopback sapd / fast-fail */
+static _Thread_local int t_in_ssv_sap = 0;
+
+static id (*orig_ssv_sig_err)(id, SEL, id, NSError *__autoreleasing *);
+static id
+hook_ssv_sig_err(id self, SEL cmd, id data, NSError *__autoreleasing *error)
+{
+	if (t_in_ssv_sap == 0 && data != nil) {
+		t_in_ssv_sap++;
+		NSData *sig = ws_sapd_sign(data);
+		t_in_ssv_sap--;
+		if (sig.length > 0) {
+			if (__atomic_fetch_add(&g_sapd_log_cnt, 1u, __ATOMIC_RELAXED) < 8u) {
+				char lbuf[160];
+				snprintf(lbuf, sizeof(lbuf), "waffle_store26(%s): SSVFairPlaySAPSession signatureWithData %lu -> %lu B\n",
+				    g_prog, (unsigned long)[(NSData *)data length], (unsigned long)sig.length);
+				ws_log(lbuf);
+			}
+			if (error != NULL) *error = nil;
+			return sig;
+		}
+	}
+	if (!ws_fp_can_probe_native()) {
+		if (error != NULL) {
+			*error = [NSError errorWithDomain:@"SSVFairPlayErrorDomain"
+			                             code:-1
+			                         userInfo:@{ NSLocalizedDescriptionKey: @"FairPlay SAP signing unavailable" }];
+		}
+		return nil;
+	}
+	__typeof__(orig_ssv_sig_err) orig = WS_LOAD_ORIG(orig_ssv_sig_err);
+	return orig != NULL ? orig(self, cmd, data, error) : nil;
+}
+
+static id (*orig_ssv_isign_err)(id, SEL, id, NSError *__autoreleasing *);
+static id
+hook_ssv_isign_err(id self, SEL cmd, id data, NSError *__autoreleasing *error)
+{
+	if (t_in_ssv_sap == 0 && data != nil) {
+		t_in_ssv_sap++;
+		NSData *sig = ws_sapd_sign(data);
+		t_in_ssv_sap--;
+		if (sig.length > 0) {
+			if (error != NULL) *error = nil;
+			return sig;
+		}
+	}
+	if (!ws_fp_can_probe_native()) {
+		if (error != NULL) {
+			*error = [NSError errorWithDomain:@"SSVFairPlayErrorDomain"
+			                             code:-1
+			                         userInfo:@{ NSLocalizedDescriptionKey: @"FairPlay SAP signing unavailable" }];
+		}
+		return nil;
+	}
+	__typeof__(orig_ssv_isign_err) orig = WS_LOAD_ORIG(orig_ssv_isign_err);
+	return orig != NULL ? orig(self, cmd, data, error) : nil;
+}
+
+static void (*orig_ssv_sign_comp)(id, SEL, id, void (^)(NSData *, NSError *));
+static void
+hook_ssv_sign_comp(id self, SEL cmd, id data, void (^completion)(NSData *, NSError *))
+{
+	__typeof__(orig_ssv_sign_comp) orig = WS_LOAD_ORIG(orig_ssv_sign_comp);
+	if (completion != nil && data != nil) {
+		void (^cb)(NSData *, NSError *) = [completion copy];
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			NSData *sig = ws_sapd_sign(data);
+			if (sig.length > 0) {
+				cb(sig, nil);
+				return;
+			}
+			if (!ws_fp_can_probe_native()) {
+				NSError *err = [NSError errorWithDomain:@"SSVFairPlayErrorDomain"
+				                                   code:-1
+				                               userInfo:@{ NSLocalizedDescriptionKey: @"FairPlay SAP signing unavailable" }];
+				cb(nil, err);
+				return;
+			}
+			if (orig != NULL) {
+				orig(self, cmd, data, cb);
+			} else {
+				cb(nil, nil);
+			}
+		});
+		return;
+	}
+	if (orig != NULL) {
+		orig(self, cmd, data, completion);
+	}
 }
 
 static BOOL (*orig_ssv_primed)(id, SEL);
@@ -1639,7 +2114,138 @@ hook_acd_moc(id self, SEL cmd)
 static pthread_mutex_t g_token_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_token_cv = PTHREAD_COND_INITIALIZER;
 static char g_api_token[1536] = "";
+static volatile int g_api_tok_inflight = 0;
 static volatile int g_auth_native_log_cnt = 0;
+static volatile uint32_t g_appstore_proxy_log_cnt = 0u;
+
+static pthread_mutex_t g_web_jwt_mu = PTHREAD_MUTEX_INITIALIZER;
+static char g_web_jwt[2048] = "";
+static int64_t g_web_jwt_ts_ms = 0LL;
+static int64_t g_web_jwt_fail_ts_ms = 0LL;
+static _Thread_local int t_in_web_jwt_fetch = 0;
+
+static bool
+ws_has_native_api_token(void)
+{
+	pthread_mutex_lock(&g_token_mu);
+	bool has = (g_api_token[0] != '\0');
+	pthread_mutex_unlock(&g_token_mu);
+	return has;
+}
+
+static NSURLSession *
+ws_web_jwt_session(void)
+{
+	static NSURLSession *session = nil;
+	static dispatch_once_t onceToken;
+	dispatch_once(&onceToken, ^{
+		NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+		ws_disable_http3_on_config(cfg);
+		cfg.timeoutIntervalForRequest = 8.0;
+		cfg.timeoutIntervalForResource = 8.0;
+		cfg.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+		cfg.HTTPShouldSetCookies = NO;
+		cfg.HTTPCookieStorage = nil;
+		cfg.URLCache = nil;
+		cfg.HTTPMaximumConnectionsPerHost = 2;
+		session = [NSURLSession sessionWithConfiguration:cfg];
+	});
+	return session;
+}
+
+static NSString *
+ws_fetch_public_web_jwt(const char *app_host)
+{
+	if (app_host == NULL || app_host[0] == '\0' ||
+	    t_in_web_jwt_fetch > 0 || pthread_main_np() != 0) {
+		return nil;
+	}
+	pthread_mutex_lock(&g_web_jwt_mu);
+	int64_t now_ms = ws_monotonic_ms();
+	if (g_web_jwt[0] != '\0' && g_web_jwt_ts_ms > 0LL &&
+	    now_ms >= g_web_jwt_ts_ms && (now_ms - g_web_jwt_ts_ms) < 3600000LL) {
+		NSString *cached = [NSString stringWithUTF8String:g_web_jwt];
+		pthread_mutex_unlock(&g_web_jwt_mu);
+		return cached;
+	}
+	if (g_web_jwt_fail_ts_ms > 0LL &&
+	    now_ms >= g_web_jwt_fail_ts_ms && (now_ms - g_web_jwt_fail_ts_ms) < 60000LL) {
+		pthread_mutex_unlock(&g_web_jwt_mu);
+		return nil;
+	}
+
+	t_in_web_jwt_fetch++;
+	char found_jwt[2048] = "";
+	bool ok = false;
+
+	@autoreleasepool {
+		char browse_url_c[256];
+		int bw = snprintf(browse_url_c, sizeof(browse_url_c), "https://%s/cn/browse", app_host);
+		NSURL *browseURL = (bw > 0 && (size_t)bw < sizeof(browse_url_c))
+		    ? [NSURL URLWithString:[NSString stringWithUTF8String:browse_url_c]] : nil;
+		if (browseURL != nil) {
+			NSMutableURLRequest *hreq = [NSMutableURLRequest requestWithURL:browseURL];
+			hreq.HTTPMethod = @"GET";
+			hreq.timeoutInterval = 8.0;
+			[hreq setValue:@WS_WEB_JWT_UA forHTTPHeaderField:@"User-Agent"];
+			[hreq setValue:@"text/html,application/xhtml+xml,*/*;q=0.8" forHTTPHeaderField:@"Accept"];
+
+			long hst = 0;
+			NSData *htmlData = ws_sync_http_request_ms(ws_web_jwt_session(), hreq,
+			    9000LL, 2u * 1024u * 1024u, &hst);
+			char js_url_c[512] = "";
+			if (hst == 200 && htmlData != nil && htmlData.length > 0 &&
+			    ws_extract_web_js_url((const char *)htmlData.bytes, htmlData.length,
+			        app_host, js_url_c, sizeof(js_url_c))) {
+				NSURL *jsURL = [NSURL URLWithString:[NSString stringWithUTF8String:js_url_c]];
+				if (jsURL != nil) {
+					NSMutableURLRequest *jreq = [NSMutableURLRequest requestWithURL:jsURL];
+					jreq.HTTPMethod = @"GET";
+					jreq.timeoutInterval = 8.0;
+					[jreq setValue:@WS_WEB_JWT_UA forHTTPHeaderField:@"User-Agent"];
+					[jreq setValue:@"*/*" forHTTPHeaderField:@"Accept"];
+
+					long jst = 0;
+					NSData *jsData = ws_sync_http_request_ms(ws_web_jwt_session(), jreq,
+					    9000LL, 8u * 1024u * 1024u, &jst);
+					if (jst == 200 && jsData != nil && jsData.length >= 120u &&
+					    ws_extract_es256_jwt((const char *)jsData.bytes, jsData.length,
+					        found_jwt, sizeof(found_jwt))) {
+						ok = true;
+					}
+				}
+			}
+		}
+	}
+	t_in_web_jwt_fetch--;
+
+	NSString *result = nil;
+	size_t jwt_len = 0u;
+	int64_t done_ms = ws_monotonic_ms();
+	if (ok && found_jwt[0] != '\0') {
+		jwt_len = strlen(found_jwt);
+		strlcpy(g_web_jwt, found_jwt, sizeof(g_web_jwt));
+		g_web_jwt_ts_ms = done_ms;
+		g_web_jwt_fail_ts_ms = 0LL;
+		result = [NSString stringWithUTF8String:g_web_jwt];
+	} else {
+		g_web_jwt_fail_ts_ms = done_ms;
+	}
+	pthread_mutex_unlock(&g_web_jwt_mu);
+
+	if (result != nil) {
+		char lbuf[160];
+		snprintf(lbuf, sizeof(lbuf), "waffle_store26(%s): fetched public web JWT (len=%zu)\n",
+		    g_prog, jwt_len);
+		ws_log(lbuf);
+	} else {
+		char lbuf[160];
+		snprintf(lbuf, sizeof(lbuf), "waffle_store26(%s): public web JWT fetch failed (backoff 60s)\n",
+		    g_prog);
+		ws_log(lbuf);
+	}
+	return result;
+}
 
 static void
 ws_capture_api_token(NSData *data)
@@ -1682,24 +2288,110 @@ ws_capture_api_token(NSData *data)
 }
 
 static id
-ws_make_media_token(void)
+ws_make_media_token_from_string(NSString *tokStr)
 {
+	if (tokStr == nil || tokStr.length == 0) return nil;
 	Class tokCls = objc_getClass("AMSMediaToken");
 	if (tokCls == Nil) return nil;
-	char buf[1536] = "";
-	pthread_mutex_lock(&g_token_mu);
-	strlcpy(buf, g_api_token, sizeof(buf));
-	pthread_mutex_unlock(&g_token_mu);
-
-	if (buf[0] == '\0') return nil;
-	NSString *tokStr = [NSString stringWithUTF8String:buf];
-	if (tokStr == nil || tokStr.length == 0) return nil;
 	NSDate *exp = [NSDate dateWithTimeIntervalSinceNow:36000.0];
 	id allocObj = ((ws_objc_alloc_fn_t)objc_msgSend)((id)tokCls, sel_registerName("alloc"));
 	if (allocObj == nil) return nil;
 	return ((ws_media_tok_init_fn_t)objc_msgSend)(
 	    allocObj, sel_registerName("initWithString:expirationDate:lifetime:valid:"),
 	    tokStr, exp, 36000.0, YES);
+}
+
+static id
+ws_make_media_token(void)
+{
+	char buf[1536] = "";
+	pthread_mutex_lock(&g_token_mu);
+	strlcpy(buf, g_api_token, sizeof(buf));
+	pthread_mutex_unlock(&g_token_mu);
+
+	if (buf[0] == '\0') return nil;
+	return ws_make_media_token_from_string([NSString stringWithUTF8String:buf]);
+}
+
+static id
+ws_prepare_catalog_request(id req)
+{
+	if (req == nil || ![req isKindOfClass:[NSURLRequest class]]) {
+		return req;
+	}
+	NSURLRequest *urlReq = (NSURLRequest *)req;
+	NSURL *url = urlReq.URL;
+	NSString *host = url.host;
+	if (url == nil || host == nil || host.length == 0) {
+		return req;
+	}
+
+	if (g_is_appstore &&
+	    ([host caseInsensitiveCompare:@"amp-api.apps.apple.com"] == NSOrderedSame ||
+	     [host caseInsensitiveCompare:@"amp-api-edge.apps.apple.com"] == NSOrderedSame)) {
+		NSString *authHdr = [urlReq valueForHTTPHeaderField:@"Authorization"];
+		bool hasSentinel = (authHdr != nil && [authHdr containsString:@WS_APPSTORE_PROXY_SENTINEL]);
+		if (hasSentinel || authHdr.length == 0) {
+			NSURLComponents *comps = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
+			if (comps == nil) return req;
+			NSString *origPath = comps.percentEncodedPath;
+			if (origPath == nil || origPath.length == 0) {
+				origPath = @"/";
+			} else if (![origPath hasPrefix:@"/"]) {
+				origPath = [@"/" stringByAppendingString:origPath];
+			}
+			if ([origPath hasPrefix:@"/api/apps/"]) {
+				return req;
+			}
+			comps.host = @"apps.apple.com";
+			comps.percentEncodedPath = [@"/api/apps" stringByAppendingString:origPath];
+			NSURL *newURL = comps.URL;
+			if (newURL == nil) return req;
+			NSMutableURLRequest *mreq = [urlReq mutableCopy];
+			if (mreq == nil) return req;
+			mreq.URL = newURL;
+			[mreq setValue:nil forHTTPHeaderField:@"Authorization"];
+			if ([mreq valueForHTTPHeaderField:@"Host"] != nil) {
+				[mreq setValue:nil forHTTPHeaderField:@"Host"];
+			}
+			[mreq setValue:@"https://apps.apple.com" forHTTPHeaderField:@"Origin"];
+			if (__atomic_fetch_add(&g_appstore_proxy_log_cnt, 1u, __ATOMIC_RELAXED) < 8u) {
+				char safePath[128];
+				char lbuf[224];
+				NSString *newStr = newURL.absoluteString;
+				ws_format_safe_url_path(newStr != nil ? newStr.UTF8String : NULL, safePath, sizeof(safePath));
+				snprintf(lbuf, sizeof(lbuf), "waffle_store26(AppStore): proxy rewrite -> %s\n", safePath);
+				ws_log(lbuf);
+			}
+			return mreq;
+		}
+		return req;
+	}
+
+	if ((g_is_music || g_is_podcasts) && !ws_has_native_api_token()) {
+		const char *hostC = host.UTF8String;
+		NSString *wantOrigin = nil;
+		if (g_is_music && hostC != NULL &&
+		    ws_strcasestr_ascii(hostC, "amp-api") &&
+		    ws_strcasestr_ascii(hostC, "music.apple.com")) {
+			wantOrigin = @"https://music.apple.com";
+		} else if (g_is_podcasts && hostC != NULL &&
+		    ws_strcasestr_ascii(hostC, "amp-api") &&
+		    ws_strcasestr_ascii(hostC, "podcasts.apple.com")) {
+			wantOrigin = @"https://podcasts.apple.com";
+		}
+		if (wantOrigin != nil) {
+			NSString *curOrigin = [urlReq valueForHTTPHeaderField:@"Origin"];
+			if (curOrigin == nil || [curOrigin caseInsensitiveCompare:wantOrigin] != NSOrderedSame) {
+				NSMutableURLRequest *mreq = [urlReq mutableCopy];
+				if (mreq != nil) {
+					[mreq setValue:wantOrigin forHTTPHeaderField:@"Origin"];
+					return mreq;
+				}
+			}
+		}
+	}
+	return req;
 }
 
 static id
@@ -1749,21 +2441,31 @@ hook_sess_create(id self, SEL cmd, id req, unsigned long long sp, id activity, i
 		orig(self, cmd, effReq, sp, activity, h1, h2);
 		return;
 	}
-	NSURL *u = [req respondsToSelector:@selector(URL)]
-	    ? ((NSURL *(*)(id, SEL))objc_msgSend)(req, @selector(URL)) : nil;
+	id effReq = ws_prepare_catalog_request(req);
+	NSURL *u = [effReq respondsToSelector:@selector(URL)]
+	    ? ((NSURL *(*)(id, SEL))objc_msgSend)(effReq, @selector(URL)) : nil;
 	NSString *us = u.absoluteString;
 	bool want_api_tok = (us != nil && [us containsString:@"apiToken"]);
 	bool want_diag = (g_is_store_diag_proc && h2 != nil &&
 	    __atomic_load_n(&g_sess_diag_cnt, __ATOMIC_RELAXED) < 24u);
 	if ((want_api_tok || want_diag) && h2 != nil) {
+		if (want_api_tok) {
+			__atomic_fetch_add(&g_api_tok_inflight, 1, __ATOMIC_ACQ_REL);
+		}
+		__block int dec_done = 0;
 		char safePath[96];
 		ws_format_safe_url_path(us != nil ? us.UTF8String : NULL, safePath, sizeof(safePath));
 		NSString *safePathStr = [NSString stringWithUTF8String:safePath];
 		void (^origDone)(id, id) = [(void (^)(id, id))h2 copy];
 		void (^wrapped)(id, id) = ^(id result, id error) {
-			if (want_api_tok && result != nil && [result respondsToSelector:sel_registerName("data")]) {
-				NSData *d = ((NSData *(*)(id, SEL))objc_msgSend)(result, sel_registerName("data"));
-				ws_capture_api_token(d);
+			if (want_api_tok) {
+				if (result != nil && [result respondsToSelector:sel_registerName("data")]) {
+					NSData *d = ((NSData *(*)(id, SEL))objc_msgSend)(result, sel_registerName("data"));
+					ws_capture_api_token(d);
+				}
+				if (__atomic_exchange_n(&dec_done, 1, __ATOMIC_ACQ_REL) == 0) {
+					__atomic_fetch_sub(&g_api_tok_inflight, 1, __ATOMIC_ACQ_REL);
+				}
 			}
 			if (want_diag && __atomic_fetch_add(&g_sess_diag_cnt, 1u, __ATOMIC_RELAXED) < 24u) {
 				long httpSt = 0L;
@@ -1784,6 +2486,12 @@ hook_sess_create(id self, SEL cmd, id req, unsigned long long sp, id activity, i
 					NSError *ne = (NSError *)error;
 					if (ne.domain.length > 0) errDom = ne.domain.UTF8String;
 					errCode = (long)ne.code;
+					if (httpSt == 0L) {
+						id amsSt = ne.userInfo[@"AMSStatusCode"];
+						if (amsSt != nil && [amsSt respondsToSelector:@selector(longValue)]) {
+							httpSt = ((long (*)(id, SEL))objc_msgSend)(amsSt, @selector(longValue));
+						}
+					}
 				}
 				char lbuf[224];
 				snprintf(lbuf, sizeof(lbuf),
@@ -1794,10 +2502,10 @@ hook_sess_create(id self, SEL cmd, id req, unsigned long long sp, id activity, i
 			}
 			origDone(result, error);
 		};
-		orig(self, cmd, req, sp, activity, h1, wrapped);
+		orig(self, cmd, effReq, sp, activity, h1, wrapped);
 		return;
 	}
-	orig(self, cmd, req, sp, activity, h1, h2);
+	orig(self, cmd, effReq, sp, activity, h1, h2);
 }
 
 static id (*orig_fetch_media_token)(id, SEL);
@@ -1828,33 +2536,38 @@ hook_fetch_media_token(id self, SEL cmd)
 			return;
 		}
 		dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-			int64_t end_ms = ws_monotonic_ms() + 12000LL;
-			pthread_mutex_lock(&g_token_mu);
-			while (g_api_token[0] == '\0') {
-				int64_t rem_ms = end_ms - ws_monotonic_ms();
-				if (rem_ms <= 0LL) break;
+			bool wait_native = (__atomic_load_n(&g_api_tok_inflight, __ATOMIC_ACQUIRE) > 0) ||
+			                   ws_fp_can_probe_native() ||
+			                   !ws_cb_is_open(&g_sapd_cb_mu, &g_sapd_cb);
+			if (wait_native) {
+				int64_t end_ms = ws_monotonic_ms() + 1500LL;
+				pthread_mutex_lock(&g_token_mu);
+				while (g_api_token[0] == '\0') {
+					int64_t rem_ms = end_ms - ws_monotonic_ms();
+					if (rem_ms <= 0LL) break;
 #ifdef __APPLE__
-				struct timespec rel;
-				rel.tv_sec = (time_t)(rem_ms / 1000LL);
-				rel.tv_nsec = (long)((rem_ms % 1000LL) * 1000000LL);
-				if (pthread_cond_timedwait_relative_np(&g_token_cv, &g_token_mu, &rel) != 0) {
-					break;
-				}
+					struct timespec rel;
+					rel.tv_sec = (time_t)(rem_ms / 1000LL);
+					rel.tv_nsec = (long)((rem_ms % 1000LL) * 1000000LL);
+					if (pthread_cond_timedwait_relative_np(&g_token_cv, &g_token_mu, &rel) != 0) {
+						break;
+					}
 #else
-				struct timespec ts;
-				clock_gettime(CLOCK_REALTIME, &ts);
-				ts.tv_sec += (time_t)(rem_ms / 1000LL);
-				ts.tv_nsec += (long)((rem_ms % 1000LL) * 1000000LL);
-				if (ts.tv_nsec >= 1000000000L) {
-					ts.tv_sec++;
-					ts.tv_nsec -= 1000000000L;
-				}
-				if (pthread_cond_timedwait(&g_token_cv, &g_token_mu, &ts) != 0) {
-					break;
-				}
+					struct timespec ts;
+					clock_gettime(CLOCK_REALTIME, &ts);
+					ts.tv_sec += (time_t)(rem_ms / 1000LL);
+					ts.tv_nsec += (long)((rem_ms % 1000LL) * 1000000LL);
+					if (ts.tv_nsec >= 1000000000L) {
+						ts.tv_sec++;
+						ts.tv_nsec -= 1000000000L;
+					}
+					if (pthread_cond_timedwait(&g_token_cv, &g_token_mu, &ts) != 0) {
+						break;
+					}
 #endif
+				}
+				pthread_mutex_unlock(&g_token_mu);
 			}
-			pthread_mutex_unlock(&g_token_mu);
 
 			if (!((BOOL (*)(id, SEL))objc_msgSend)(ours, sel_registerName("isFinished"))) {
 				const char *errDom = "none";
@@ -1864,22 +2577,41 @@ hook_fetch_media_token(id self, SEL cmd)
 					if (ne.domain.length > 0) errDom = ne.domain.UTF8String;
 					errCode = (long)ne.code;
 				}
+				const char *fbKind = "none";
 				id made = ws_make_media_token();
 				if (made != nil) {
+					fbKind = "apiToken";
+				} else if (g_is_music) {
+					NSString *jwt = ws_fetch_public_web_jwt("music.apple.com");
+					if (jwt != nil) {
+						made = ws_make_media_token_from_string(jwt);
+						if (made != nil) fbKind = "web_jwt";
+					}
+				} else if (g_is_podcasts) {
+					NSString *jwt = ws_fetch_public_web_jwt("podcasts.apple.com");
+					if (jwt != nil) {
+						made = ws_make_media_token_from_string(jwt);
+						if (made != nil) fbKind = "web_jwt";
+					}
+				} else if (g_is_appstore) {
+					made = ws_make_media_token_from_string(@WS_APPSTORE_PROXY_SENTINEL);
+					if (made != nil) fbKind = "appstore_proxy";
+				}
+				if (made != nil) {
 					if (__atomic_fetch_add(&g_media_tok_diag_cnt, 1u, __ATOMIC_RELAXED) < 8u) {
-						char lbuf[192];
+						char lbuf[224];
 						snprintf(lbuf, sizeof(lbuf),
-						    "waffle_store26(%s): fetchMediaToken native_ok=0 fallback_ok=1 err=%s:%ld\n",
-						    g_prog, errDom != NULL ? errDom : "none", errCode);
+						    "waffle_store26(%s): fetchMediaToken native_ok=0 fallback_ok=1 kind=%s err=%s:%ld\n",
+						    g_prog, fbKind, errDom != NULL ? errDom : "none", errCode);
 						ws_log(lbuf);
 					}
 					((void (*)(id, SEL, id))objc_msgSend)(ours, sel_registerName("finishWithResult:"), made);
 				} else {
 					if (__atomic_fetch_add(&g_media_tok_diag_cnt, 1u, __ATOMIC_RELAXED) < 8u) {
-						char lbuf[192];
+						char lbuf[224];
 						snprintf(lbuf, sizeof(lbuf),
-						    "waffle_store26(%s): fetchMediaToken native_ok=0 fallback_ok=0 err=%s:%ld\n",
-						    g_prog, errDom != NULL ? errDom : "none", errCode);
+						    "waffle_store26(%s): fetchMediaToken native_ok=0 fallback_ok=0 kind=%s err=%s:%ld\n",
+						    g_prog, fbKind, errDom != NULL ? errDom : "none", errCode);
 						ws_log(lbuf);
 					}
 					if ([ours respondsToSelector:sel_registerName("finishWithError:")]) {
@@ -1955,7 +2687,7 @@ hook_result_data(id self, SEL cmd)
 	    ? ((NSURL *(*)(id, SEL))objc_msgSend)(resp, @selector(URL)) : nil;
 	NSString *us = u.absoluteString;
 	NSData *patched = nil;
-	if (us != nil && [us containsString:@"amp-api"] &&
+	if (us != nil && ([us containsString:@"amp-api"] || [us containsString:@"apps.apple.com/api/apps/"]) &&
 	    data.length >= 16u && data.length <= 4u * 1024u * 1024u &&
 	    memmem(data.bytes, data.length, "Placeholder.mill", 16u) != NULL) {
 		NSError *err = nil;
@@ -4310,7 +5042,11 @@ static struct ws_hook g_hooks[] = {
 	{ "ISAMSBagShim",               "_bagValueForKey:valueType:",                                  false, WS_SCOPE_STORE, (IMP)hook_shim_bagVal,           (IMP *)&orig_shim_bagVal,           false },
 	{ "ACDDatabaseConnection",      "managedObjectContext",                                        false, WS_SCOPE_ACCOUNTSD, (IMP)hook_acd_moc,           (IMP *)&orig_acd_moc,               false },
 
-	/* AMSMescalFairPlay ARC-safe stub hooks & Unified FairPlay negative-cache guards */
+	/* AMSMescal / AMSMescalSession / AMSMescalFairPlay signing + ARC-safe stub hooks & FairPlay guards */
+	{ "AMSMescalSession",           "signData:bag:error:",                                         false, WS_SCOPE_STORE | WS_SCOPE_ACCOUNTSD, (IMP)hook_mescal_session_signErr, (IMP *)&orig_mescal_session_signErr, false },
+	{ "AMSMescalSession",           "signData:bag:",                                               false, WS_SCOPE_STORE | WS_SCOPE_ACCOUNTSD, (IMP)hook_mescal_session_signBag, (IMP *)&orig_mescal_session_signBag, false },
+	{ "AMSMescal",                  "signaturePromiseFromData:type:bag:",                          true,  WS_SCOPE_STORE | WS_SCOPE_ACCOUNTSD, (IMP)hook_mescal_sigPromise,      (IMP *)&orig_mescal_sigPromise,      false },
+	{ "AMSMescalFairPlay",          "signData:error:",                                             false, WS_SCOPE_STORE | WS_SCOPE_ACCOUNTSD, (IMP)hook_fp_signData,            (IMP *)&orig_fp_signData,            false },
 	{ "AMSMescalFairPlay",          "initWithMescalType:logKey:error:",                            false, WS_SCOPE_STORE | WS_SCOPE_ACCOUNTSD, (IMP)hook_fp_initType,     (IMP *)&orig_fp_initType,     false },
 	{ "AMSMescalFairPlay",          "exchangeData:error:",                                         false, WS_SCOPE_STORE | WS_SCOPE_ACCOUNTSD, (IMP)hook_fp_exchangeData, (IMP *)&orig_fp_exchangeData, false },
 	{ "AMSMescalFairPlay",          "isComplete",                                                  false, WS_SCOPE_STORE | WS_SCOPE_ACCOUNTSD, (IMP)hook_fp_isComplete,   (IMP *)&orig_fp_isComplete,   false },
@@ -4322,6 +5058,9 @@ static struct ws_hook g_hooks[] = {
 	{ "AMSKeybag",                  "importDiversityBagWithData:error:",                           false, WS_SCOPE_FP_ALL, (IMP)hook_kb_import_div,        (IMP *)&orig_kb_import_div,         false },
 	{ "SSDevice",                   "_fairPlayDeviceTypeString",                                   false, WS_SCOPE_FP_ALL, (IMP)hook_ss_fp_devtype,        (IMP *)&orig_ss_fp_devtype,         false },
 	{ "SSVFairPlaySAPContext",      "initWithSAPVersion:",                                         false, WS_SCOPE_FP_ALL, (IMP)hook_ssv_sap_ctx_init,     (IMP *)&orig_ssv_sap_ctx_init,      false },
+	{ "SSVFairPlaySAPSession",      "signatureWithData:error:",                                    false, WS_SCOPE_STORE,  (IMP)hook_ssv_sig_err,          (IMP *)&orig_ssv_sig_err,           false },
+	{ "SSVFairPlaySAPSession",      "_signData:error:",                                            false, WS_SCOPE_STORE,  (IMP)hook_ssv_isign_err,        (IMP *)&orig_ssv_isign_err,         false },
+	{ "SSVFairPlaySAPSession",      "signData:completionBlock:",                                   false, WS_SCOPE_STORE,  (IMP)hook_ssv_sign_comp,        (IMP *)&orig_ssv_sign_comp,         false },
 	{ "SSVFairPlaySAPSession",      "primed",                                                      false, WS_SCOPE_STORE,  (IMP)hook_ssv_primed,           (IMP *)&orig_ssv_primed,            false },
 	{ "SSVFairPlaySubscriptionController", "_enumerateSubscriptionInfoUsingBlock:",                false, WS_SCOPE_FP_ALL, (IMP)hook_ssv_sub_enum,         (IMP *)&orig_ssv_sub_enum,          false },
 	{ "SSVFairPlaySubscriptionController", "subscriptionStatusForAccountUniqueIdentifier:",        false, WS_SCOPE_FP_ALL, (IMP)hook_ssv_sub_status,       (IMP *)&orig_ssv_sub_status,        false },
@@ -4659,9 +5398,9 @@ waffle_store26_init(void)
 	    strcmp(prog, "storekitd") == 0) {
 		g_is_store_proc = true;
 		g_is_appstore = (strcmp(prog, "AppStore") == 0);
-		g_is_media_token_app = g_is_appstore ||
-		    strcmp(prog, "Music") == 0 ||
-		    strcmp(prog, "Podcasts") == 0;
+		g_is_music = (strcmp(prog, "Music") == 0);
+		g_is_podcasts = (strcmp(prog, "Podcasts") == 0);
+		g_is_media_token_app = g_is_appstore || g_is_music || g_is_podcasts;
 		g_is_store_diag_proc = g_is_media_token_app ||
 		    strcmp(prog, "Stocks") == 0 ||
 		    strcmp(prog, "appstored") == 0 ||

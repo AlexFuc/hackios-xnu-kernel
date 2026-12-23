@@ -190,6 +190,21 @@ jobs:
           ! otool -L out/libannibale-store26.dylib | grep -q PrivateFrameworks
           shasum -a 256 out/libannibale-store26.dylib | tee out/libannibale-store26.dylib.sha256
 
+          xcrun -sdk iphoneos clang++ -arch arm64e -miphoneos-version-min=26.0 \
+            -c -Os -fno-exceptions -fno-rtti -Wall -Wextra -Werror \
+            "$SRC/waffle_bb26_cxx.cpp" -o "$RUNNER_TEMP/waffle_bb26_cxx.o"
+          xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 \
+            -dynamiclib -install_name /annibale/lib/libannibale-waffle-bb26.dylib \
+            -Os -Wall -Wextra -Werror -framework CoreFoundation -undefined dynamic_lookup \
+            "$SRC/waffle_bb26.c" "$RUNNER_TEMP/waffle_bb26_cxx.o" -o out/libannibale-waffle-bb26.dylib
+          codesign --force --sign - out/libannibale-waffle-bb26.dylib
+          codesign --verify --strict out/libannibale-waffle-bb26.dylib
+          otool -hv out/libannibale-waffle-bb26.dylib
+          otool -L out/libannibale-waffle-bb26.dylib
+          if otool -L out/libannibale-waffle-bb26.dylib | grep -q PrivateFrameworks; then exit 1; fi
+          if otool -L out/libannibale-waffle-bb26.dylib | grep -q libc++; then exit 1; fi
+          shasum -a 256 out/libannibale-waffle-bb26.dylib | tee out/libannibale-waffle-bb26.dylib.sha256
+
           # CommCenter os_log probe (from K90 userland oslogwatch.c) to inspect exact data/SIM gate
           if [ -f userland/userland/src/inject/oslogwatch.c ]; then
             xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 \

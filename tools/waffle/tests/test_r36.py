@@ -650,11 +650,80 @@ int main() {
             '"CDPDClientHandler"',
             '"CDPDStateMachine"',
             '/auth/v1/native/fast',
+            '"AMSStatusCode"',
+            '"http://127.0.0.1:8099/sign"',
+            '"AMSMescalSession"',
+            '"signData:bag:error:"',
+            '"signData:bag:"',
+            '"signaturePromiseFromData:type:bag:"',
+            '"signData:error:"',
+            '"signatureWithData:error:"',
+            '"_signData:error:"',
+            '"signData:completionBlock:"',
+            '"waffle-appstore-proxy"',
+            '"eyJhbGciOiJFUzI1Ni"',
+            '"https://music.apple.com"',
+            '"https://podcasts.apple.com"',
+            '"https://apps.apple.com"',
         ):
             self.assertIn(required_tok, store_src, f'missing expected Stream F symbol: {required_tok}')
         self.assertNotIn('{ "NSURLRequest",', store_src)
         self.assertIn('{ "NSMutableURLRequest",        "initWithURL:cachePolicy:timeoutInterval:"', store_src)
         self.assertNotIn('"clearFollowUpWithContext:completion:"', store_src)
+
+        # 4c. Pure-C compile & unit test for web JS bundle URL and ES256 JWT extractors
+        cc = shutil.which('clang') or shutil.which('gcc')
+        if cc:
+            c_start = store_src.index('/* Pure-C Web JS bundle URL')
+            c_end = store_src.index('/* ============================================================================\n * Backoff Circuit Breaker', c_start)
+            c_block = store_src[c_start:c_end]
+            harness = '''
+#define _GNU_SOURCE
+#include <assert.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+static int ws_ascii_tolower(int c) { return (c >= 'A' && c <= 'Z') ? (c + ('a' - 'A')) : c; }
+''' + c_block + '''
+int main(void) {
+    char out[512] = "";
+    const char *html1 = "<script src=\\"/assets/index-legacy.js.map\\"></script><script type=\\"module\\" src=\\"/assets/index~abc12345.js\\"></script>";
+    assert(ws_extract_web_js_url(html1, strlen(html1), "music.apple.com", out, sizeof(out)));
+    assert(strcmp(out, "https://music.apple.com/assets/index~abc12345.js") == 0);
+
+    const char *html2 = "<script src=\\"https://js-cdn.music.apple.com/assets/index-deadbeef.js?v=1\\"></script>";
+    assert(ws_extract_web_js_url(html2, strlen(html2), "music.apple.com", out, sizeof(out)));
+    assert(strcmp(out, "https://js-cdn.music.apple.com/assets/index-deadbeef.js") == 0);
+
+    const char *html_evil = "<script src=\\"https://evil.example.com/assets/index~abc12345.js\\"></script>";
+    assert(!ws_extract_web_js_url(html_evil, strlen(html_evil), "music.apple.com", out, sizeof(out)));
+
+    const char *html_pref = "<script src=\\"/assets/index-old.js\\"></script><script src=\\"/assets/index~new99.js\\"></script>";
+    assert(ws_extract_web_js_url(html_pref, strlen(html_pref), "podcasts.apple.com", out, sizeof(out)));
+    assert(strcmp(out, "https://podcasts.apple.com/assets/index~new99.js") == 0);
+
+    char jwt_out[2048] = "";
+    const char *good_jwt = "eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCIsImtpZCI6IldlYlBsYXlLaWQifQ."
+                           "eyJpc3MiOiJBTVBXZWJQbGF5IiwiaWF0IjoxNzAwMDAwMDAwLCJleHAiOjE3MTAwMDAwMDB9."
+                           "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    char js_buf[1024];
+    snprintf(js_buf, sizeof(js_buf), "const bad=\\"eyJhbGciOiJFUzI1Ni.short.sig\\";const t=\\"%s\\";", good_jwt);
+    assert(ws_extract_es256_jwt(js_buf, strlen(js_buf), jwt_out, sizeof(jwt_out)));
+    assert(strcmp(jwt_out, good_jwt) == 0);
+
+    char bad_3dots[512];
+    snprintf(bad_3dots, sizeof(bad_3dots), "const t=\\"%s.extra\\";", good_jwt);
+    assert(!ws_extract_es256_jwt(bad_3dots, strlen(bad_3dots), jwt_out, sizeof(jwt_out)));
+    return 0;
+}
+'''
+            with tempfile.TemporaryDirectory() as tmp:
+                exe = Path(tmp) / ('test_jwt.exe' if os.name == 'nt' else 'test_jwt')
+                subprocess.run([cc, '-std=c11', '-Wall', '-Wextra', '-Werror', '-x', 'c', '-', '-o', str(exe)],
+                               input=harness, text=True, check=True)
+                subprocess.run([str(exe)], check=True)
 
         # 5. SecureTransport deprecation pragma wraps all SSL* symbols in waffle_anisetted.mm
         ani_lines = (src_dir / 'waffle_anisetted.mm').read_text(encoding='utf-8').splitlines()
