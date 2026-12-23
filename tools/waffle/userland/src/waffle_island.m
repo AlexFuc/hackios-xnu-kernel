@@ -349,7 +349,7 @@ wi_sensor(id self, SEL cmd)
 {
 	static int said;
 	CGSize (*orig)(id, SEL) = __atomic_load_n(&wi_sensor0, __ATOMIC_ACQUIRE);
-	CGSize o = orig ? orig(self, cmd) : CGSizeZero;
+	CGSize o = orig ? orig(self, cmd) : CGSizeMake(0.0, 0.0);
 
 	if (!__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED)) {
 		wi_say("waffle_island: sensorRegionSize %.3f x %.3f -> %.1f x %.1f\n", o.width, o.height, wi_w, wi_h);
@@ -363,8 +363,8 @@ wi_inert(id self, SEL cmd)
 	static int said;
 	CGSize (*orig)(id, SEL) = __atomic_load_n(&wi_inert0, __ATOMIC_ACQUIRE);
 	CGSize (*sensor_orig)(id, SEL) = __atomic_load_n(&wi_sensor0, __ATOMIC_ACQUIRE);
-	CGSize o = orig ? orig(self, cmd) : CGSizeZero;
-	CGSize s = sensor_orig ? sensor_orig(self, sel_registerName("sensorRegionSize")) : CGSizeZero;
+	CGSize o = orig ? orig(self, cmd) : CGSizeMake(0.0, 0.0);
+	CGSize s = sensor_orig ? sensor_orig(self, sel_registerName("sensorRegionSize")) : CGSizeMake(0.0, 0.0);
 	int same = fabs(o.width - s.width) < 0.01 && fabs(o.height - s.height) < 0.01;
 
 	if (!__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED)) {
@@ -412,7 +412,7 @@ wi_min_compact(id self, SEL cmd)
 {
 	static int said;
 	CGSize (*orig)(id, SEL) = __atomic_load_n(&wi_min_compact0, __ATOMIC_ACQUIRE);
-	CGSize o = orig ? orig(self, cmd) : CGSizeZero;
+	CGSize o = orig ? orig(self, cmd) : CGSizeMake(0.0, 0.0);
 
 	if (!__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED)) {
 		wi_say("waffle_island: minimumCompactSize %.3f x %.3f -> %.1f x %.1f\n", o.width, o.height, wi_w, wi_h);
@@ -438,7 +438,7 @@ wi_concentric(id self, SEL cmd)
 {
 	static int said;
 	CGSize (*orig)(id, SEL) = __atomic_load_n(&wi_concentric0, __ATOMIC_ACQUIRE);
-	CGSize o = orig ? orig(self, cmd) : CGSizeZero;
+	CGSize o = orig ? orig(self, cmd) : CGSizeMake(0.0, 0.0);
 
 	if (!__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED)) {
 		wi_say("waffle_island: compactConcentricAreaSize %.3f x %.3f -> %.1f x %.1f\n", o.width, o.height, wi_h, wi_h);
@@ -451,7 +451,7 @@ wi_min_minimal(id self, SEL cmd)
 {
 	static int said;
 	CGSize (*orig)(id, SEL) = __atomic_load_n(&wi_min_minimal0, __ATOMIC_ACQUIRE);
-	CGSize o = orig ? orig(self, cmd) : CGSizeZero;
+	CGSize o = orig ? orig(self, cmd) : CGSizeMake(0.0, 0.0);
 
 	if (!__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED)) {
 		wi_say("waffle_island: minimumMinimalSize %.3f x %.3f -> %.1f x %.1f\n", o.width, o.height, wi_h, wi_h);
