@@ -777,9 +777,10 @@ rw_flatten_argbuf_struct(MTLStructType *st, unsigned baseOffset,
 	return buffer;
 }
 
-/* This is a tiling GPU too. QuartzCore's MetalContext asks once: with NO its full-screen pass keeps an
- * RGBA16Float attachment in memory, 25 MB written every frame that nothing reads. */
-- (BOOL)supportsMemorylessRenderTargets { return YES; }
+/* Keep supportsMemorylessRenderTargets NO while paired with libannibaleair-r27.dylib
+ * (which predates Mesa GMEM discard patches 0039/0040): advertising YES causes QuartzCore
+ * frosted-glass blur passes (e.g. Weather) to show dark uninitialized tile blocks. */
+- (BOOL)supportsMemorylessRenderTargets { return NO; }
 
 /* Profile 0's own table says maxVertexAmplificationCount is 1, so anything above one is
  * not supported, and saying otherwise would be a lie Metal would act on. */
