@@ -45,7 +45,7 @@
 #define RW_HARVEST_DIR "/private/var/db/annibale-pipeharvest"
 #define RW_HARVEST_MAGIC "ANNHARV1"   /* 8 bytes; bump the digit when the record layout changes */
 #define RW_HARVEST_REC_MAGIC 0x48455243u   /* 'HREC' little-endian */
-#define RW_HARVEST_MAX_RECORDS 512
+#define RW_HARVEST_MAX_RECORDS 1024
 #define RW_HARVEST_MAX_BLOB (32u << 20)    /* one module or bitcode past this is corruption */
 #define RW_HARVEST_MAX_NODES 1024          /* likewise; real stitching graphs hold a handful */
 

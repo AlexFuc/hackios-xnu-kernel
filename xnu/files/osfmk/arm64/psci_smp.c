@@ -62,11 +62,15 @@
 #define PSCI_STAT_COUNT         0xC4000011u
 #define PSCI_RET_NOT_SUPPORTED  (-1)
 #define PSCI_RET_DENIED         (-3)
-#define PSCI_C4_STATE_ID        0x00000004u     /* SM8750 MEDIUM_OFF_C4 / LARGE_OFF_C4 (StateType=0 retention) */
-#define PSCI_CL5_STATE_ID       0x01000054u     /* SM8750 LARGE_CLUSTER_PWR_DN (StateType=0 ret-pll-off) */
-#define PSCI_C4_MIN_RES_C0_US   560u            /* annibale.dts.gz: medium-cluster0-c4 min-residency-us = 0x230 */
-#define PSCI_C4_MIN_RES_C1_US   686u            /* annibale.dts.gz: large-cluster1-c4  min-residency-us = 0x2ae */
-#define PSCI_CL5_MIN_RES_C1_US  9144u           /* annibale.dts.gz: large-cluster-cl5 min-residency-us = 0x23b8 */
+#define PSCI_C4_STATE_ID                0x00000004u     /* SM8750 MEDIUM_OFF_C4 / LARGE_OFF_C4 (StateType=0 retention) */
+#define PSCI_CL5_STATE_ID               0x01000054u     /* SM8750 LARGE_CLUSTER_PWR_DN (StateType=0 ret-pll-off) */
+#define PSCI_STATE_TYPE_POWERDOWN       0x40000000u     /* Bit 30: StateType=1 powerdown (requires warm-resume entry) */
+#define PSCI_C4_MIN_RES_C0_US           560u            /* annibale.dts.gz: medium-cluster0-c4 min-residency-us = 0x230 */
+#define PSCI_C4_MIN_RES_C1_US           686u            /* annibale.dts.gz: large-cluster1-c4  min-residency-us = 0x2ae */
+#define PSCI_CL5_MIN_RES_C1_US          9144u           /* annibale.dts.gz: large-cluster-cl5 min-residency-us = 0x23b8 */
+#define PSCI_WAFFLE_MIN_RES_SILVER_US   1000u           /* SM8650 cores 0-1 (Silver, A520) Phase 25A retention threshold */
+#define PSCI_WAFFLE_MIN_RES_GOLD_US     1200u           /* SM8650 cores 2-6 (Gold/Gold+, A720) Phase 25A retention threshold */
+#define PSCI_WAFFLE_MIN_RES_PRIME_US    1500u           /* SM8650 core 7 (Prime, Cortex-X4) Phase 25A retention threshold */
 #define PSCI_AFFINITY_OFF       1
 
 #define PSCI_SMP_START_SECONDS  5       /* how long a started core is waited for */
@@ -75,6 +79,7 @@
 extern void loader_return(void);
 extern void loader_log_putc(char c);
 extern unsigned long gVirtBase, gPhysBase;
+extern bool annibale_platform_is_waffle(void);
 
 /* The firmware is called with HVC, not SMC. (start.s reads this too, at its physical address.) */
 uint32_t psci_smp_hvc;
@@ -102,7 +107,10 @@ static bool     psci_cl5_enabled;               /* gated by psci_idle=1, psci_cl
 static bool     psci_cl5_disabled;              /* latched on non-transient CL5 error */
 static int32_t  psci_stat_residency_feat = PSCI_RET_NOT_SUPPORTED;
 static int32_t  psci_stat_count_feat = PSCI_RET_NOT_SUPPORTED;
+static bool     psci_waffle;                    /* true on waffle (SM8650); keeps K90 (SM8750) path untouched */
+static uint32_t psci_idle_state_id = PSCI_C4_STATE_ID; /* waffle boot-arg psci_idle_state (bit 30 must be 0) */
 static uint64_t psci_c4_min_ticks[2];           /* [0]=cluster0 (560 us), [1]=cluster1 (686 us) */
+static uint64_t psci_waffle_min_ticks[3];       /* waffle [0]=Silver (0-1), [1]=Gold/Gold+ (2-6), [2]=Prime (7) */
 static uint64_t psci_cl5_min_ticks;             /* cluster1 CL5 threshold (9144 us) */
 static uint32_t psci_c1_lock;                   /* spinlock around cluster1 idle mask and next wake deadlines */
 static uint32_t psci_c1_idle_mask;              /* bit (phys_id >> 8) & 1 for idle cluster1 cores */
@@ -152,6 +160,10 @@ psci_smp_init(void)
 	int64_t ver, feat;
 	uint32_t idle_arg = 0, cl5_arg = 0;
 	bool want_idle, want_cl5;
+	bool waffle = annibale_platform_is_waffle();
+
+	psci_waffle = waffle;
+	psci_idle_state_id = PSCI_C4_STATE_ID;
 
 	if (SecureDTLookupEntry(NULL, "/chosen", &chosen) == kSuccess &&
 	    SecureDTGetProperty(chosen, "psci-method", &prop, &size) == kSuccess &&
@@ -159,7 +171,26 @@ psci_smp_init(void)
 		psci_smp_hvc = 1;
 	}
 	want_idle = PE_parse_boot_argn("psci_idle", &idle_arg, sizeof(idle_arg)) && idle_arg != 0;
-	want_cl5 = want_idle && PE_parse_boot_argn("psci_cl5", &cl5_arg, sizeof(cl5_arg)) && cl5_arg != 0;
+	if (waffle) {
+		if (PE_parse_boot_argn("psci_cl5", &cl5_arg, sizeof(cl5_arg)) && cl5_arg != 0) {
+			printf("psci: waffle: psci_cl5=1 is not supported on SM8650; forcing psci_cl5=0\n");
+		}
+		want_cl5 = false;
+		if (want_idle) {
+			uint32_t state_arg = PSCI_C4_STATE_ID;
+			if (PE_parse_boot_argn("psci_idle_state", &state_arg, sizeof(state_arg))) {
+				if ((state_arg & PSCI_STATE_TYPE_POWERDOWN) != 0u) {
+					printf("psci: waffle: rejecting powerdown psci_idle_state=0x%x (bit 30 set); disabling psci_idle\n",
+					    state_arg);
+					want_idle = false;
+				} else {
+					psci_idle_state_id = state_arg;
+				}
+			}
+		}
+	} else {
+		want_cl5 = want_idle && PE_parse_boot_argn("psci_cl5", &cl5_arg, sizeof(cl5_arg)) && cl5_arg != 0;
+	}
 
 	ver = psci_call(PSCI_VERSION, 0, 0, 0);
 	if ((int32_t)ver < 0) {
@@ -181,12 +212,21 @@ psci_smp_init(void)
 		} else {
 			uint32_t f = (uint32_t)feat;
 			if (want_idle) {
-				nanoseconds_to_absolutetime((uint64_t)PSCI_C4_MIN_RES_C0_US * NSEC_PER_USEC,
-				    &psci_c4_min_ticks[0]);
-				nanoseconds_to_absolutetime((uint64_t)PSCI_C4_MIN_RES_C1_US * NSEC_PER_USEC,
-				    &psci_c4_min_ticks[1]);
+				if (waffle) {
+					nanoseconds_to_absolutetime((uint64_t)PSCI_WAFFLE_MIN_RES_SILVER_US * NSEC_PER_USEC,
+					    &psci_waffle_min_ticks[0]);
+					nanoseconds_to_absolutetime((uint64_t)PSCI_WAFFLE_MIN_RES_GOLD_US * NSEC_PER_USEC,
+					    &psci_waffle_min_ticks[1]);
+					nanoseconds_to_absolutetime((uint64_t)PSCI_WAFFLE_MIN_RES_PRIME_US * NSEC_PER_USEC,
+					    &psci_waffle_min_ticks[2]);
+				} else {
+					nanoseconds_to_absolutetime((uint64_t)PSCI_C4_MIN_RES_C0_US * NSEC_PER_USEC,
+					    &psci_c4_min_ticks[0]);
+					nanoseconds_to_absolutetime((uint64_t)PSCI_C4_MIN_RES_C1_US * NSEC_PER_USEC,
+					    &psci_c4_min_ticks[1]);
+				}
 				os_atomic_store(&psci_idle_enabled, true, release);
-				if (want_cl5 && (f & 1u) != 0u && (f & 2u) != 0u) {
+				if (!waffle && want_cl5 && (f & 1u) != 0u && (f & 2u) != 0u) {
 					int64_t mode_feat = (int32_t)psci_call(PSCI_FEATURES, PSCI_SET_SUSPEND_MODE, 0, 0);
 					int64_t mode_ret = mode_feat < 0 ? mode_feat :
 					    (int32_t)psci_call(PSCI_SET_SUSPEND_MODE, PSCI_SUSPEND_MODE_OSI, 0, 0);
@@ -203,9 +243,15 @@ psci_smp_init(void)
 					}
 				}
 			}
-			printf("psci: method=%s version=%u.%u cpu_suspend=0x%x (osi=%u ext_stateid=%u) psci_idle=%u psci_cl5=%u\n",
-			    psci_smp_hvc ? "hvc" : "smc", major, minor, f, f & 1u, (f >> 1) & 1u,
-			    want_idle ? 1u : 0u, os_atomic_load(&psci_cl5_enabled, relaxed) ? 1u : 0u);
+			if (waffle) {
+				printf("psci: method=%s version=%u.%u cpu_suspend=0x%x (osi=%u ext_stateid=%u) psci_idle=%u state=0x%x psci_cl5=0\n",
+				    psci_smp_hvc ? "hvc" : "smc", major, minor, f, f & 1u, (f >> 1) & 1u,
+				    want_idle ? 1u : 0u, psci_idle_state_id);
+			} else {
+				printf("psci: method=%s version=%u.%u cpu_suspend=0x%x (osi=%u ext_stateid=%u) psci_idle=%u psci_cl5=%u\n",
+				    psci_smp_hvc ? "hvc" : "smc", major, minor, f, f & 1u, (f >> 1) & 1u,
+				    want_idle ? 1u : 0u, os_atomic_load(&psci_cl5_enabled, relaxed) ? 1u : 0u);
+			}
 		}
 	} else {
 		printf("psci: method=%s version=%u.%u cpu_suspend=n/a psci_idle=0 psci_cl5=0\n",
@@ -242,11 +288,28 @@ psci_c1_expected_mask(void)
 	return mask;
 }
 
+static inline uint64_t
+psci_waffle_min_res_ticks(uint32_t cpu_phys_id)
+{
+	uint32_t core = (cpu_phys_id >> 8) & 0xffu;
+
+	if (core <= 1u) {
+		return psci_waffle_min_ticks[0];
+	}
+	if (core <= 6u) {
+		return psci_waffle_min_ticks[1];
+	}
+	return psci_waffle_min_ticks[2];
+}
+
 /*
- * Per-core C4 retention idle (0x00000004) and, when psci_idle=1 && psci_cl5=1 with OSI mode
- * active, coordinated cluster1 CL5 retention/PLL-off idle (0x01000054) on the last idle core
- * when all online cluster1 cores have >= 9144 us remaining residency. Transient PSCI_DENIED (-3)
- * falls back to C4/WFI for the current idle entry without latching psci_idle_disabled.
+ * Per-core C4 retention idle (0x00000004) and, on SM8750 (annibale) when psci_idle=1 && psci_cl5=1
+ * with OSI mode active, coordinated cluster1 CL5 retention/PLL-off idle (0x01000054) on the last
+ * idle core when all online cluster1 cores have >= 9144 us remaining residency. On SM8650 (waffle),
+ * Phase 25A retention idle uses per-domain residency thresholds (1000/1200/1500 us) indexed by
+ * Aff1 ((cpu_phys_id >> 8) & 0xff), disables CL5, and enforces (state_id & 0x40000000u) == 0u so
+ * powerdown can never be invoked with entry=0. Transient PSCI_DENIED (-3) falls back to C4/WFI for
+ * the current idle entry without latching psci_idle_disabled.
  */
 void
 psci_smp_cpu_idle(void)
@@ -262,18 +325,19 @@ psci_smp_cpu_idle(void)
 	if (cdp->cpu_idle_pop > now && (pop <= now || cdp->cpu_idle_pop < pop)) {
 		pop = cdp->cpu_idle_pop;
 	}
-	unsigned cluster = (cdp->cpu_phys_id & 0x10000u) ? 1u : 0u;
-	if (pop <= now || (pop - now) < psci_c4_min_ticks[cluster]) {
+	unsigned cluster = psci_waffle ? 0u : ((cdp->cpu_phys_id & 0x10000u) ? 1u : 0u);
+	uint64_t min_ticks = psci_waffle ? psci_waffle_min_res_ticks(cdp->cpu_phys_id) : psci_c4_min_ticks[cluster];
+	if (pop <= now || (pop - now) < min_ticks) {
 		__builtin_arm_wfi();
 		return;
 	}
 	int cpu = cpu_number();
-	uint32_t state_id = PSCI_C4_STATE_ID;
+	uint32_t state_id = psci_waffle ? psci_idle_state_id : PSCI_C4_STATE_ID;
 	bool try_cl5 = false, c1_tracked = false;
 	uint32_t my_bit = 0;
 	unsigned sub = (cdp->cpu_phys_id >> 8) & 1u;
 
-	if (cluster == 1u &&
+	if (!psci_waffle && cluster == 1u &&
 	    os_atomic_load(&psci_cl5_enabled, acquire) &&
 	    !os_atomic_load(&psci_cl5_disabled, acquire)) {
 		uint32_t expected = psci_c1_expected_mask();
@@ -301,8 +365,37 @@ psci_smp_cpu_idle(void)
 		}
 	}
 
+	if (psci_waffle && (state_id & PSCI_STATE_TYPE_POWERDOWN) != 0u) {
+		if (!os_atomic_xchg(&psci_idle_disabled, true, acq_rel)) {
+			printf("psci: waffle: refusing powerdown state_id=0x%x with entry=0; falling back to WFI\n",
+			    state_id);
+		}
+		__builtin_arm_wfi();
+		return;
+	}
+	if (os_atomic_load(&psci_smp_stopping, acquire)) {
+		psci_smp_stop_here();
+		if (c1_tracked) {
+			psci_c1_lock_acquire();
+			psci_c1_idle_mask &= ~my_bit;
+			psci_c1_pop[sub] = 0;
+			psci_c1_lock_release();
+		}
+		return;
+	}
+
 	uint64_t start = try_cl5 ? 0 : mach_absolute_time();
 	int64_t status = (int32_t)psci_call(PSCI_CPU_SUSPEND, state_id, 0, 0);
+	if (os_atomic_load(&psci_smp_stopping, acquire)) {
+		psci_smp_stop_here();
+		if (c1_tracked) {
+			psci_c1_lock_acquire();
+			psci_c1_idle_mask &= ~my_bit;
+			psci_c1_pop[sub] = 0;
+			psci_c1_lock_release();
+		}
+		return;
+	}
 	if (try_cl5 && status != 0) {
 		if (status == PSCI_RET_DENIED) {
 			if (cpu >= 0 && cpu < MAX_CPUS) {
@@ -314,14 +407,35 @@ psci_smp_cpu_idle(void)
 			}
 			if (!os_atomic_xchg(&psci_cl5_disabled, true, acq_rel)) {
 				printf("psci: cpu %d CL5 suspend failed: %lld (%s); falling back to C4\n",
-				    cpu, status, psci_error(status));
+				    cpu, (long long)status, psci_error(status));
 			}
 		}
 		now = mach_absolute_time();
-		if (pop > now && (pop - now) >= psci_c4_min_ticks[cluster]) {
+		if (pop > now && (pop - now) >= psci_c4_min_ticks[cluster] &&
+		    !os_atomic_load(&psci_idle_disabled, acquire)) {
 			try_cl5 = false;
+			if (os_atomic_load(&psci_smp_stopping, acquire)) {
+				psci_smp_stop_here();
+				if (c1_tracked) {
+					psci_c1_lock_acquire();
+					psci_c1_idle_mask &= ~my_bit;
+					psci_c1_pop[sub] = 0;
+					psci_c1_lock_release();
+				}
+				return;
+			}
 			start = now;
 			status = (int32_t)psci_call(PSCI_CPU_SUSPEND, PSCI_C4_STATE_ID, 0, 0);
+			if (os_atomic_load(&psci_smp_stopping, acquire)) {
+				psci_smp_stop_here();
+				if (c1_tracked) {
+					psci_c1_lock_acquire();
+					psci_c1_idle_mask &= ~my_bit;
+					psci_c1_pop[sub] = 0;
+					psci_c1_lock_release();
+				}
+				return;
+			}
 		} else {
 			if (c1_tracked) {
 				psci_c1_lock_acquire();
@@ -348,8 +462,13 @@ psci_smp_cpu_idle(void)
 			psci_c4_err_count[cpu]++;
 		}
 		if (status != PSCI_RET_DENIED && !os_atomic_xchg(&psci_idle_disabled, true, acq_rel)) {
-			printf("psci: cpu %d C4 suspend failed: %lld (%s); falling back to WFI\n",
-			    cpu, status, psci_error(status));
+			if (psci_waffle) {
+				printf("psci: cpu %d idle suspend (state 0x%x) failed: %lld (%s); falling back to WFI\n",
+				    cpu, state_id, (long long)status, psci_error(status));
+			} else {
+				printf("psci: cpu %d C4 suspend failed: %lld (%s); falling back to WFI\n",
+				    cpu, (long long)status, psci_error(status));
+			}
 		}
 		__builtin_arm_wfi();
 		return;
@@ -505,6 +624,7 @@ psci_smp_stop_rest(void)
 	int me = cpu_number(), max_cpu = ml_get_max_cpu_number();
 
 	os_atomic_store(&psci_smp_stopping, true, release);
+	os_atomic_store(&psci_idle_disabled, true, release);
 	os_atomic_store(&psci_cl5_disabled, true, release);
 	__builtin_arm_dsb(DSB_SY);
 	for (int cpu = 0; cpu <= max_cpu; cpu++) {

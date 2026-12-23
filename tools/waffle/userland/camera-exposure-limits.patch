@@ -12,10 +12,22 @@ index 5de77a8..0d4f5ec 100644
  	uint8_t *buf;
  	uint32_t cap;
 diff --git a/userland/src/services/camera_device_stream.inc b/userland/src/services/camera_device_stream.inc
-index 3cfa143..dd83738 100644
+index 3cfa143..b96bcb2 100644
 --- a/userland/src/services/camera_device_stream.inc
 +++ b/userland/src/services/camera_device_stream.inc
-@@ -955,7 +955,7 @@ stream_create(CFAllocatorRef allocator, const struct camera *camera, CFStringRef
+@@ -354,6 +354,11 @@ render_picture(struct output *out, CVPixelBufferRef pb, uint32_t pf, uint32_t wi
+ 	began = mach_absolute_time();
+ 	dispatch_apply_f(job.pieces, dispatch_get_global_queue(governed ? QOS_CLASS_UTILITY : QOS_CLASS_USER_INTERACTIVE, 0), &job,
+ 	    render_piece);
++	if (job.still) {
++		isp_still_usm_y(isp, f, CVPixelBufferGetBaseAddressOfPlane(pb, 0),
++		    CVPixelBufferGetBytesPerRowOfPlane(pb, 0), width, height,
++		    pf == PF_420V || pf == PF_X420 || pf == PF_X422);
++	}
+ 	applied = mach_absolute_time();
+ 	if (job.still) {
+ 		/* (the picture as made, 8 bits a value, every 16th pixel each way: what the photograph starts from) */
+@@ -955,7 +960,7 @@ stream_create(CFAllocatorRef allocator, const struct camera *camera, CFStringRef
  	s->exposure_bias = s->said_bias = 256;
  	/* (CMCapture's for the wide camera, until it sends them) */
  	s->af_search = (struct af_search){ 13, { 13, 31, 48, 66, 86, 107, 128, 149, 171, 192, 213, 234, 255 }, true, 2, 56 / 256.0f,
@@ -25,7 +37,7 @@ index 3cfa143..dd83738 100644
  	s->af_window[2] = s->af_window[3] = 0.7f;
  	s->camera = camera;
 diff --git a/userland/src/services/camera_device_worker.inc b/userland/src/services/camera_device_worker.inc
-index 9bdddd9..183701c 100644
+index 9bdddd9..25b5588 100644
 --- a/userland/src/services/camera_device_worker.inc
 +++ b/userland/src/services/camera_device_worker.inc
 @@ -63,7 +63,7 @@ colour_temperature(const struct isp *isp)
@@ -37,7 +49,7 @@ index 9bdddd9..183701c 100644
  
  #define AF_LONG_MOVE    100             /* lens positions: a move this long takes a frame more to settle */
  
-@@ -87,6 +87,10 @@ struct af {
+@@ -87,15 +87,43 @@ struct af {
  	bool            pdaf_mode;      /* current AF_SEARCH is driven by PDAF direct jump */
  	unsigned        pdaf_iter;
  	unsigned        pdaf_defocus;
@@ -45,11 +57,59 @@ index 9bdddd9..183701c 100644
 +	float           search_level;   /* AF window brightness at coarse search start for mid-search AE shift abort */
 +	unsigned        ae_hold;        /* bounded wait frames for AE stability on explicit af_now */
 +	bool            fine_mode;      /* 3-point fine refinement around coarse peak before AF_SETTLE */
++	uint32_t        af_near;        /* per-unit EEPROM calibrated lower search bound (0: AF_NEAR) */
++	uint32_t        af_far;         /* per-unit EEPROM calibrated upper search bound (0: AF_FAR) */
  };
  
++static void
++af_bounds(const struct af *af, uint32_t *near_out, uint32_t *far_out)
++{
++	uint32_t near = af->af_near ? af->af_near : AF_NEAR;
++	uint32_t far = af->af_far ? af->af_far : AF_FAR;
++	if (far <= near + 48u) {
++		near = AF_NEAR;
++		far = AF_FAR;
++	}
++	*near_out = near;
++	*far_out = far;
++}
++
++static uint32_t
++af_park_pos(const struct af *af)
++{
++	uint32_t near, far;
++	af_bounds(af, &near, &far);
++	return 240u < near ? near : 240u > far ? far : 240u;
++}
++
  static void
-@@ -122,6 +126,8 @@ af_search(int device, struct af *af)
- 		af->pos[i] = AF_NEAR + p->position[backwards ? p->count - 1 - i : i] * (AF_FAR - AF_NEAR) / 255;
+ af_go(int device, struct af *af, uint32_t target)
+ {
+ 	struct annibale_camera_command c = { .command = ANNIBALE_CAMERA_FOCUS };
+-	uint32_t from = af->at;
++	uint32_t from = af->at, near, far;
++	af_bounds(af, &near, &far);
+ 
+-	af->at = c.a = target < AF_NEAR ? AF_NEAR : target > AF_FAR ? AF_FAR : target;
++	af->at = c.a = target < near ? near : target > far ? far : target;
+ 	af->steps++;
+ 	af->lag = 0;
+ 	/*
+@@ -114,14 +142,18 @@ static void
+ af_search(int device, struct af *af)
+ {
+ 	const struct af_search *p = &af->search;
+-	uint32_t first = AF_NEAR + p->position[0] * (AF_FAR - AF_NEAR) / 255,
+-	    last = AF_NEAR + p->position[p->count - 1] * (AF_FAR - AF_NEAR) / 255;
++	uint32_t near, far;
++	af_bounds(af, &near, &far);
++	uint32_t first = near + p->position[0] * (far - near) / 255,
++	    last = near + p->position[p->count - 1] * (far - near) / 255;
+ 	bool backwards = (af->at > first ? af->at - first : first - af->at) > (af->at > last ? af->at - last : last - af->at);
+ 
+ 	for (unsigned i = 0; i < p->count; i++) {
+-		af->pos[i] = AF_NEAR + p->position[backwards ? p->count - 1 - i : i] * (AF_FAR - AF_NEAR) / 255;
++		af->pos[i] = near + p->position[backwards ? p->count - 1 - i : i] * (far - near) / 255;
  	}
  	af->state = AF_SEARCH;
 +	af->fine_mode = false;
@@ -57,7 +117,7 @@ index 9bdddd9..183701c 100644
  	af->next = af->best = af->below = 0;
  	af->steps = 0;
  	af->began = mach_absolute_time();
-@@ -184,6 +190,11 @@ af_frame(int device, struct af *af, const struct annibale_camera_frame *f, const
+@@ -184,6 +216,11 @@ af_frame(int device, struct af *af, const struct annibale_camera_frame *f, const
  	level = af->sum_level / af->measured;
  	af->sum_sharpness = af->sum_level = 0;
  	af->measured = 0;
@@ -69,7 +129,7 @@ index 9bdddd9..183701c 100644
  	struct pdaf_result pd;
  	bool pd_ok = af->pdaf.valid && pd_raw != NULL &&
  	    pdaf_measure(&af->pdaf, f, pd_raw, window, af->at, &pd);
-@@ -215,6 +226,30 @@ af_frame(int device, struct af *af, const struct annibale_camera_frame *f, const
+@@ -215,6 +252,31 @@ af_frame(int device, struct af *af, const struct annibale_camera_frame *f, const
  		af->last_level = level;
  		return;
  	case AF_STEADY:
@@ -82,8 +142,9 @@ index 9bdddd9..183701c 100644
 +				af->ae_hold = 0;
 +				af->state = AF_WATCH;
 +				af->sharpness = 0;
-+				if (af->at < 232 || af->at > 248) {
-+					af_go(device, af, 240);
++				uint32_t park = af_park_pos(af);
++				if (af->at + 8u < park || af->at > park + 8u) {
++					af_go(device, af, park);
 +				}
 +			}
 +			return;
@@ -100,7 +161,7 @@ index 9bdddd9..183701c 100644
  		if (fabsf(sharpness - af->last_sharpness) < 0.15f * af->last_sharpness && fabsf(level - af->last_level) < 0.1f * af->last_level) {
  			af->steady++;
  		} else {
-@@ -226,6 +261,7 @@ af_frame(int device, struct af *af, const struct annibale_camera_frame *f, const
+@@ -226,6 +288,7 @@ af_frame(int device, struct af *af, const struct annibale_camera_frame *f, const
  			return;
  		}
  		af->now = false;
@@ -108,7 +169,7 @@ index 9bdddd9..183701c 100644
  		if (pd_ok) {
  			af->pdaf_mode = true;
  			af->pdaf_iter = 0;
-@@ -268,20 +304,67 @@ af_frame(int device, struct af *af, const struct annibale_camera_frame *f, const
+@@ -268,20 +331,70 @@ af_frame(int device, struct af *af, const struct annibale_camera_frame *f, const
  		}
  		const struct af_search *p = &af->search;
  
@@ -127,8 +188,9 @@ index 9bdddd9..183701c 100644
 +			af->now = false;
 +			af->ae_hold = 0;
 +			af->sharpness = 0;
-+			if (af->at < 232 || af->at > 248) {
-+				af_go(device, af, 240);
++			uint32_t park = af_park_pos(af);
++			if (af->at + 8u < park || af->at > park + 8u) {
++				af_go(device, af, park);
 +			}
 +			return;
 +		}
@@ -165,9 +227,11 @@ index 9bdddd9..183701c 100644
  		}
 -		af->state = AF_SETTLE;
 -		af_go(device, af, af_peak(af));
++		uint32_t near, far;
++		af_bounds(af, &near, &far);
 +		uint32_t peak = af_peak(af);
-+		uint32_t center = peak < AF_NEAR + 24u ? AF_NEAR + 24u :
-+		    (peak > AF_FAR - 24u ? AF_FAR - 24u : peak);
++		uint32_t center = peak < near + 24u ? near + 24u :
++		    (peak > far - 24u ? far - 24u : peak);
 +		bool rev = af->at > center;
 +		af->fine_mode = true;
 +		af->pos[0] = rev ? center + 24u : center - 24u;
@@ -180,7 +244,7 @@ index 9bdddd9..183701c 100644
  		return;
  	}
  	case AF_SETTLE: {
-@@ -292,8 +375,9 @@ af_frame(int device, struct af *af, const struct annibale_camera_frame *f, const
+@@ -292,8 +405,9 @@ af_frame(int device, struct af *af, const struct annibale_camera_frame *f, const
  		}
  		af->state = AF_WATCH;
  		af->pdaf_mode = false;
@@ -191,7 +255,35 @@ index 9bdddd9..183701c 100644
  		af->level = level;
  		af->unlike = 0;
  		say("focus: the lens at %u after %u moves in %.0f ms (sharpness %.3f, the best searched %.3f at %u)", af->at,
-@@ -563,6 +647,7 @@ worker(void *context)
+@@ -502,11 +616,26 @@ worker(void *context)
+ 		}
+ 		const uint8_t *raw = buffer + f->header_bytes;
+ 		const uint8_t *pd_raw = ((f->pd_flags & ANNIBALE_CAM_PD_VALID) != 0 &&
+-		    f->pd_bytes >= PDAF_MAX_BYTES && pd_alloc >= PDAF_MAX_BYTES) ?
++		    f->pd_bytes > 0 && f->pd_bytes <= pd_alloc &&
++		    f->pd_stride >= (f->pd_width * 5u) / 4u &&
++		    f->pd_bytes >= (uint64_t)f->pd_stride * f->pd_height) ?
+ 		    (buffer + main_bytes) : NULL;
+ 		if (!eeprom_loaded && profile.sensor == 1u) {
+ 			eeprom_loaded = true;
+ 			pdaf_load_eeprom(device, &af.pdaf);
++			if (af.pdaf.af_bounds_valid) {
++				uint32_t lo = af.pdaf.dac_inf < af.pdaf.dac_macro ? af.pdaf.dac_inf : af.pdaf.dac_macro;
++				uint32_t hi = af.pdaf.dac_inf < af.pdaf.dac_macro ? af.pdaf.dac_macro : af.pdaf.dac_inf;
++				uint32_t span = hi - lo;
++				uint32_t m_lo = (span * 11u + 50u) / 100u;
++				uint32_t m_hi = (span * 8u + 50u) / 100u;
++				if (m_lo < 24u) m_lo = 24u;
++				if (m_hi < 24u) m_hi = 24u;
++				af.af_near = lo > AF_NEAR + m_lo ? lo - m_lo : AF_NEAR;
++				af.af_far = hi + m_hi < 945u ? hi + m_hi : 945u;
++				say("focus: eeprom factory AF bounds inf=%u macro=%u -> search [%u..%u]",
++				    af.pdaf.dac_inf, af.pdaf.dac_macro, af.af_near, af.af_far);
++			}
+ 		}
+ 		struct annibale_camera_command c;
+ 
+@@ -563,6 +692,7 @@ worker(void *context)
  		}
  		worker_stamp(timing, AE_TRACE_DONE, 0);
  		bool af_now, af_locked;
@@ -199,7 +291,7 @@ index 9bdddd9..183701c 100644
  		float af_win[4];
  		pthread_mutex_lock(&s->lock);
  		if (af.state != AF_SEARCH && af.state != AF_SETTLE) {
-@@ -572,6 +657,8 @@ worker(void *context)
+@@ -572,6 +702,8 @@ worker(void *context)
  		s->last_cct = cct;
  		af_now = s->af_now;
  		s->af_now = false;
@@ -208,7 +300,7 @@ index 9bdddd9..183701c 100644
  		af_locked = s->af_locked;
  		memcpy(af_win, s->af_window, sizeof(af_win));
  		pthread_mutex_unlock(&s->lock);
-@@ -579,6 +666,8 @@ worker(void *context)
+@@ -579,6 +711,8 @@ worker(void *context)
  			/* (whatever it was doing: at once, from the next frame) */
  			af.state = AF_STEADY;
  			af.now = true;
@@ -217,7 +309,7 @@ index 9bdddd9..183701c 100644
  		}
  		worker_stamp(timing, FOCUS_BEGIN, 0);
  		af_frame(device, &af, f, raw, pd_raw, af_win, af_locked);
-@@ -586,15 +675,13 @@ worker(void *context)
+@@ -586,15 +720,13 @@ worker(void *context)
  		worker_stamp(timing, FOCUS_DONE, mark[3]);
  		s->frames++;
  
@@ -237,7 +329,7 @@ index 9bdddd9..183701c 100644
  		CFDictionaryRef metadata = frame_metadata(&isp, f, s->port, af_status, af_locked, af_stable, af.at, focus_cmdid);
  
 diff --git a/userland/src/services/camera_isp.c b/userland/src/services/camera_isp.c
-index e72bf2f..5ea4559 100644
+index e72bf2f..6794aad 100644
 --- a/userland/src/services/camera_isp.c
 +++ b/userland/src/services/camera_isp.c
 @@ -20,18 +20,65 @@
@@ -420,7 +512,8 @@ index e72bf2f..5ea4559 100644
 +			}
 +		}
 +	}
-+
+ 
+-	for (uint32_t x = 0; x < width; x++, at += step) {
 +	const float32x4_t half = vdupq_n_f32(0.5f);
 +	const int32x4_t zero = vdupq_n_s32(0);
 +	const int32x4_t max_i = vdupq_n_s32(4095);
@@ -430,8 +523,7 @@ index e72bf2f..5ea4559 100644
 +		for (int k = 0; k < 4; k++, at += step) {
 +			uint32_t cx = (uint32_t)(at >> 16);
 +			int v[4];
- 
--	for (uint32_t x = 0; x < width; x++, at += step) {
++
 +			cell(top, f->stride, cx, f->black, v);
 +			float rv = (float)v[r];
 +			float gv = (float)(v[g0] + v[g1]) * 0.5f;
@@ -548,3 +640,602 @@ index e72bf2f..5ea4559 100644
  	}
  }
  
+@@ -909,12 +1079,12 @@ isp_render_full_nv12(const struct isp *isp, const struct annibale_camera_frame *
+ 	uint32_t width = f->width;
+ 	int colour[4];
+ 	struct pipe p;
+-	static __thread int *lines[4];
++	static __thread int *lines[6];
+ 	static __thread uint8_t *rgb[2];
+ 	static __thread uint32_t have;
+ 
+ 	if (width > have) {
+-		for (int i = 0; i < 4; i++) {
++		for (int i = 0; i < 6; i++) {
+ 			free(lines[i]);
+ 			lines[i] = malloc(sizeof(int) * width);
+ 		}
+@@ -924,30 +1094,36 @@ isp_render_full_nv12(const struct isp *isp, const struct annibale_camera_frame *
+ 		}
+ 		have = width;
+ 	}
++	if (lines[5] == NULL || rgb[1] == NULL) {
++		return;
++	}
+ 	cfa(f->bayer, colour);
+ 	pipe_init(isp, &p, f->black);
+ 	for (uint32_t row = first_row & ~1u; row < end_row && row < f->height; row += 2) {
+-		for (int i = 0; i < 4; i++) {
+-			unpack_line(f, raw, (int)row - 1 + i, lines[i]);
++		for (int i = 0; i < 6; i++) {
++			unpack_line(f, raw, (int)row - 2 + i, lines[i]);
+ 		}
+-		const int *const above[3] = { lines[0], lines[1], lines[2] }, *const below[3] = { lines[1], lines[2], lines[3] };
++		const int *const above[5] = { lines[0], lines[1], lines[2], lines[3], lines[4] };
++		const int *const below[5] = { lines[1], lines[2], lines[3], lines[4], lines[5] };
+ 
+ 		bool second = row + 1 < f->height;
++		uint8_t *uv_row = uv + (size_t)(row / 2) * uv_stride;
+ 
+ 		full_line(isp, f, above, row, colour, &p, rgb[0]);
+-		full_line(isp, f, below, second ? row + 1 : row, colour, &p, rgb[1]);
++		full_line(isp, f, second ? below : above, second ? row + 1 : row, colour, &p, rgb[1]);
+ 		nv12_pair(rgb[0], rgb[1], width, y + (size_t)row * y_stride, second ? y + (size_t)(row + 1) * y_stride : NULL,
+-		    uv + (size_t)(row / 2) * uv_stride, video_range);
++		    uv_row, video_range);
++		smooth_uv_row(uv_row, width);
+ 	}
+ }
+ 
+-/* one line (y) of the sensor demosaiced, as 8-bit R, G, B (the unpacked lines around it in this thread's l) */
++/* one line (y) of the sensor demosaiced, as 8-bit R, G, B (the 5 unpacked lines around it in this thread's l) */
+ static void
+ demosaic_row(const struct isp *isp, const struct annibale_camera_frame *f, const uint8_t *raw, uint32_t row, const int colour[4],
+-    const struct pipe *p, int *const l[3], uint8_t *rgb)
++    const struct pipe *p, int *const l[5], uint8_t *rgb)
+ {
+-	for (int i = 0; i < 3; i++) {
+-		unpack_line(f, raw, (int)row - 1 + i, l[i]);
++	for (int i = 0; i < 5; i++) {
++		unpack_line(f, raw, (int)row - 2 + i, l[i]);
+ 	}
+ 	full_line(isp, f, (const int *const *)l, row, colour, p, rgb);
+ }
+@@ -959,13 +1135,13 @@ isp_render_still_nv12(const struct isp *isp, const struct annibale_camera_frame
+ 	uint32_t x0, y0, cw, ch, fw = f->width;
+ 	int colour[4];
+ 	struct pipe p;
+-	static __thread int *lines[3];
++	static __thread int *lines[5];
+ 	static __thread uint8_t *rows[2], *out[2];
+ 	static __thread uint32_t have_fw, have_width;
+ 	int32_t cached[2] = { -1, -1 };
+ 
+ 	if (fw > have_fw) {
+-		for (int i = 0; i < 3; i++) {
++		for (int i = 0; i < 5; i++) {
+ 			free(lines[i]);
+ 			lines[i] = malloc(sizeof(int) * fw);
+ 		}
+@@ -982,7 +1158,7 @@ isp_render_still_nv12(const struct isp *isp, const struct annibale_camera_frame
+ 		}
+ 		have_width = width;
+ 	}
+-	if (lines[2] == NULL || rows[1] == NULL || out[1] == NULL) {
++	if (lines[4] == NULL || rows[1] == NULL || out[1] == NULL) {
+ 		return;
+ 	}
+ 	crop(isp, f, width, height, &x0, &y0, &cw, &ch);
+@@ -1033,10 +1209,90 @@ isp_render_still_nv12(const struct isp *isp, const struct annibale_camera_frame
+ 			}
+ 		}
+ 		bool second = row + 1 < height;
++		uint8_t *uv_row = uv + (size_t)(row / 2) * uv_stride;
+ 
+ 		nv12_pair(out[0], out[1], width, y + (size_t)row * y_stride, second ? y + (size_t)(row + 1) * y_stride : NULL,
+-		    uv + (size_t)(row / 2) * uv_stride, video_range);
++		    uv_row, video_range);
++		smooth_uv_row(uv_row, width);
++	}
++}
++
++/*
++ * Subtle, ISO-adaptive, shadow-protected 3x3 Gaussian unsharp mask on the still Y plane.
++ * Uses [1 2 1; 2 4 2; 1 2 1]/16 blur, soft coring (4..12), deep-shadow fade below Y=32,
++ * strength ~0.28 at low ISO decaying gently at high ISO, and +-20 halo clamp.
++ */
++void
++isp_still_usm_y(const struct isp *isp, const struct annibale_camera_frame *f, uint8_t *y, size_t y_stride,
++    uint32_t width, uint32_t height, bool video_range)
++{
++	if (y == NULL || width < 3 || height < 3 || y_stride < width) {
++		return;
++	}
++	float gain = (f != NULL && f->gain_unity > 0 && f->gain > 0) ?
++	    ((float)f->gain / (float)f->gain_unity) * (isp != NULL && isp->digital > 1.0f ? isp->digital : 1.0f) : 1.0f;
++	int strength_q8, coring;
++	if (gain <= 2.0f) {
++		strength_q8 = 72;       /* ~0.28 */
++		coring = 4;
++	} else if (gain <= 6.0f) {
++		strength_q8 = 64;       /* 0.25 */
++		coring = 6;
++	} else if (gain <= 12.0f) {
++		strength_q8 = 48;       /* ~0.19 */
++		coring = 9;
++	} else {
++		strength_q8 = 36;       /* ~0.14 */
++		coring = 12;
++	}
++	int y_min = video_range ? 16 : 0;
++	int y_max = video_range ? 235 : 255;
++
++	uint8_t *scratch = malloc(2u * (size_t)width);
++	if (scratch == NULL) {
++		return;
++	}
++	uint8_t *prev = scratch;
++	uint8_t *cur = scratch + width;
++	memcpy(prev, y, width);
++	memcpy(cur, y + y_stride, width);
++
++	for (uint32_t row = 1; row + 1 < height; row++) {
++		uint8_t *dst = y + (size_t)row * y_stride;
++		const uint8_t *next = y + (size_t)(row + 1) * y_stride;
++		for (uint32_t x = 1; x + 1 < width; x++) {
++			int blur = (prev[x - 1] + 2 * prev[x] + prev[x + 1] +
++			    2 * cur[x - 1] + 4 * cur[x] + 2 * cur[x + 1] +
++			    next[x - 1] + 2 * next[x] + next[x + 1] + 8) >> 4;
++			int diff = (int)cur[x] - blur;
++			int eff;
++			if (diff > coring) {
++				eff = diff - coring;
++			} else if (diff < -coring) {
++				eff = diff + coring;
++			} else {
++				continue;
++			}
++			if (cur[x] < 32u) {
++				eff = (eff * (int)cur[x]) / 32;
++			}
++			int delta = eff >= 0 ? (eff * strength_q8 + 128) / 256 : -(((-eff) * strength_q8 + 128) / 256);
++			if (delta > 20) {
++				delta = 20;
++			} else if (delta < -20) {
++				delta = -20;
++			}
++			int out_v = (int)cur[x] + delta;
++			dst[x] = (uint8_t)(out_v < y_min ? y_min : out_v > y_max ? y_max : out_v);
++		}
++		uint8_t *tmp = prev;
++		prev = cur;
++		cur = tmp;
++		if (row + 2 < height) {
++			memcpy(cur, next, width);
++		}
+ 	}
++	free(scratch);
+ }
+ 
+ #include "camera_isp_tuning.inc"
+diff --git a/userland/src/services/camera_isp.h b/userland/src/services/camera_isp.h
+index 6e9e6aa..e540a1c 100644
+--- a/userland/src/services/camera_isp.h
++++ b/userland/src/services/camera_isp.h
+@@ -140,6 +140,9 @@ void isp_render_still_nv12(const struct isp *isp, const struct annibale_camera_f
+     bool video_range);
+ void isp_render_full_nv12(const struct isp *isp, const struct annibale_camera_frame *f, const uint8_t *raw, uint8_t *y, size_t y_stride,
+     uint8_t *uv, size_t uv_stride, uint32_t first_row, uint32_t end_row, bool video_range);
++/* Subtle, ISO-adaptive, shadow-protected 3x3 luma unsharp mask applied to completed still Y plane. */
++void isp_still_usm_y(const struct isp *isp, const struct annibale_camera_frame *f, uint8_t *y, size_t y_stride,
++    uint32_t width, uint32_t height, bool video_range);
+ /*
+  * Lens shading measured from a frame of a flat field (a white sheet held over the lens, evenly lit):
+  * each colour's level at each grid point (a block's mean) over the brightest of its own; false if
+diff --git a/userland/src/services/camera_isp_demosaic.inc b/userland/src/services/camera_isp_demosaic.inc
+index 9e81b72..bd1bd45 100644
+--- a/userland/src/services/camera_isp_demosaic.inc
++++ b/userland/src/services/camera_isp_demosaic.inc
+@@ -29,55 +29,116 @@ border_rgb(const int *const l[3], int x, int y, int w, int height, const int col
+ 	}
+ }
+ 
+-/* Four adjacent interior sites contain two green samples and two of the
+- * same other colour. Their horizontal and vertical neighbours have fixed
+- * colours for the whole row. */
++/*
++ * Malvar-He-Cutler 5x5 edge-directed Bayer demosaic for four adjacent interior sites
++ * (x >= 2, x + 4 <= w - 2, y >= 2, y <= height - 3), using exact integer 5x5 kernel weights /8
++ * (represented in /16 for half-integer weights with zero rounding bias):
++ *   - G at R/B:          (4*C + 2*(N+S+W+E) - (NN+SS+WW+EE)) / 8
++ *   - R/B at G (row):    (10*C + 8*(W+E) - 2*(WW+EE+NW+NE+SW+SE) + (NN+SS)) / 16
++ *   - R/B at G (col):    (10*C + 8*(N+S) - 2*(NN+SS+NW+NE+SW+SE) + (WW+EE)) / 16
++ *   - R at B / B at R:   (12*C + 4*(NW+NE+SW+SE) - 3*(NN+SS+WW+EE)) / 16
++ */
+ static void
+-interior_four(const struct isp *isp, const struct pipe *p, const int *const l[3],
++interior_four(const struct isp *isp, const struct pipe *p, const int *const l[5],
+     int x, bool green_first, bool red_row, const float32x4x3_t *gains, uint8_t *rgb)
+ {
+-	const int *top = l[0] + x, *mid = l[1] + x, *bottom = l[2] + x;
+-	float32x4_t own = vcvtq_f32_s32(vld1q_s32(mid));
+-	int32x4_t h = vaddq_s32(vld1q_s32(mid - 1), vld1q_s32(mid + 1));
+-	int32x4_t v = vaddq_s32(vld1q_s32(top), vld1q_s32(bottom));
+-	int32x4_t diagonals = vaddq_s32(vaddq_s32(vld1q_s32(top - 1), vld1q_s32(top + 1)),
+-	    vaddq_s32(vld1q_s32(bottom - 1), vld1q_s32(bottom + 1)));
++	const int *r0 = l[0] + x, *r1 = l[1] + x, *r2 = l[2] + x, *r3 = l[3] + x, *r4 = l[4] + x;
++	int32x4_t c = vld1q_s32(r2);
++	int32x4_t h = vaddq_s32(vld1q_s32(r2 - 1), vld1q_s32(r2 + 1));
++	int32x4_t v = vaddq_s32(vld1q_s32(r1), vld1q_s32(r3));
++	int32x4_t h2 = vaddq_s32(vld1q_s32(r2 - 2), vld1q_s32(r2 + 2));
++	int32x4_t v2 = vaddq_s32(vld1q_s32(r0), vld1q_s32(r4));
++	int32x4_t hv2 = vaddq_s32(h2, v2);
++	int32x4_t diag = vaddq_s32(vaddq_s32(vld1q_s32(r1 - 1), vld1q_s32(r1 + 1)),
++	    vaddq_s32(vld1q_s32(r3 - 1), vld1q_s32(r3 + 1)));
++	int32x4_t zero = vdupq_n_s32(0);
++
++	int32x4_t g_rb_i = vsubq_s32(vaddq_s32(vshlq_n_s32(c, 2), vshlq_n_s32(vaddq_s32(h, v), 1)), hv2);
++	int32x4_t c10 = vaddq_s32(vshlq_n_s32(c, 3), vshlq_n_s32(c, 1));
++	int32x4_t pri_g_i = vaddq_s32(vsubq_s32(vaddq_s32(c10, vshlq_n_s32(h, 3)),
++	    vshlq_n_s32(vaddq_s32(h2, diag), 1)), v2);
++	int32x4_t oth_g_i = vaddq_s32(vsubq_s32(vaddq_s32(c10, vshlq_n_s32(v, 3)),
++	    vshlq_n_s32(vaddq_s32(v2, diag), 1)), h2);
++	int32x4_t c12 = vaddq_s32(vshlq_n_s32(c, 3), vshlq_n_s32(c, 2));
++	int32x4_t hv2_3 = vaddq_s32(vshlq_n_s32(hv2, 1), hv2);
++	int32x4_t oth_rb_i = vsubq_s32(vaddq_s32(c12, vshlq_n_s32(diag, 2)), hv2_3);
++
++	float32x4_t own = vcvtq_f32_s32(c);
++	float32x4_t g_rb = vmulq_n_f32(vcvtq_f32_s32(vmaxq_s32(zero, g_rb_i)), 0.125f);
++	float32x4_t pri_g = vmulq_n_f32(vcvtq_f32_s32(vmaxq_s32(zero, pri_g_i)), 0.0625f);
++	float32x4_t oth_g = vmulq_n_f32(vcvtq_f32_s32(vmaxq_s32(zero, oth_g_i)), 0.0625f);
++	float32x4_t oth_rb = vmulq_n_f32(vcvtq_f32_s32(vmaxq_s32(zero, oth_rb_i)), 0.0625f);
++
+ 	uint32x4_t green_site = { UINT32_MAX, 0, UINT32_MAX, 0 };
+ 	if (!green_first) {
+ 		green_site = vmvnq_u32(green_site);
+ 	}
+-	float32x4_t primary = vbslq_f32(green_site, vcvtq_f32_s32(h) * 0.5f, own);
+-	float32x4_t g = vbslq_f32(green_site, own, vcvtq_f32_s32(vaddq_s32(h, v)) * 0.25f);
+-	float32x4_t other = vbslq_f32(green_site, vcvtq_f32_s32(v) * 0.5f, vcvtq_f32_s32(diagonals) * 0.25f);
++	float32x4_t primary = vbslq_f32(green_site, pri_g, own);
++	float32x4_t g = vbslq_f32(green_site, own, g_rb);
++	float32x4_t other = vbslq_f32(green_site, oth_g, oth_rb);
+ 	float32x4_t r = red_row ? primary : other, b = red_row ? other : primary;
+ 	if (gains != NULL) {
+-		r *= gains->val[0];
+-		g *= gains->val[1];
+-		b *= gains->val[2];
++		r = vmulq_f32(r, gains->val[0]);
++		g = vmulq_f32(g, gains->val[1]);
++		b = vmulq_f32(b, gains->val[2]);
+ 	}
+ 	const float32x4_t channels[] = { r, g, b };
+-	for (unsigned c = 0; c < 3; c++) {
+-		float32x4_t value = p->identity ? channels[c] * p->m[c][c] :
+-		    p->m[c][0] * r + p->m[c][1] * g + p->m[c][2] * b;
+-		int32x4_t at = vcvtq_s32_f32(value + 0.5f);
+-		at = vmaxq_s32(vdupq_n_s32(0), vminq_s32(at, vdupq_n_s32(4095)));
++	const float32x4_t half = vdupq_n_f32(0.5f);
++	const int32x4_t max_i = vdupq_n_s32(4095);
++	for (unsigned ch = 0; ch < 3; ch++) {
++		float32x4_t value = p->identity ? vmulq_n_f32(channels[ch], p->m[ch][ch]) :
++		    vfmaq_n_f32(vfmaq_n_f32(vmulq_n_f32(r, p->m[ch][0]), g, p->m[ch][1]), b, p->m[ch][2]);
++		int32x4_t at = vcvtq_s32_f32(vaddq_f32(value, half));
++		at = vmaxq_s32(zero, vminq_s32(at, max_i));
++		int32_t idx[4];
++		vst1q_s32(idx, at);
+ 		for (unsigned lane = 0; lane < 4; lane++) {
+-			rgb[3 * lane + c] = isp->gamma[at[lane]];
++			rgb[3 * lane + ch] = isp->gamma[idx[lane]];
+ 		}
+ 	}
+ }
+ 
+-/* The interior has two green sites for each red or blue site in the Bayer pattern. */
++/* Scalar Malvar-He-Cutler 5x5 for interior tail sites (x >= 2, x <= w - 3, y >= 2, y <= h - 3). */
++static void
++mhc5x5_scalar(const int *const l[5], int x, int site, const int colour[4], float v[3])
++{
++	const int *r0 = l[0], *r1 = l[1], *r2 = l[2], *r3 = l[3], *r4 = l[4];
++	int own = colour[site];
++	int c = r2[x];
++	int h = r2[x - 1] + r2[x + 1];
++	int vert = r1[x] + r3[x];
++	int h2 = r2[x - 2] + r2[x + 2];
++	int v2 = r0[x] + r4[x];
++	int hv2 = h2 + v2;
++	int diag = r1[x - 1] + r1[x + 1] + r3[x - 1] + r3[x + 1];
++
++	v[own] = (float)c;
++	if (own == 1) {
++		int pri = 10 * c + 8 * h - 2 * (h2 + diag) + v2;
++		int oth = 10 * c + 8 * vert - 2 * (v2 + diag) + h2;
++		v[colour[site ^ 1]] = pri > 0 ? (float)pri * 0.0625f : 0.0f;
++		v[colour[site ^ 2]] = oth > 0 ? (float)oth * 0.0625f : 0.0f;
++	} else {
++		int g = 4 * c + 2 * (h + vert) - hv2;
++		int oth = 12 * c + 4 * diag - 3 * hv2;
++		v[1] = g > 0 ? (float)g * 0.125f : 0.0f;
++		v[2 - own] = oth > 0 ? (float)oth * 0.0625f : 0.0f;
++	}
++}
++
++/* The interior uses Malvar-He-Cutler 5x5; the 2-pixel border preserves bilinear fallback. */
+ static void
+-full_line(const struct isp *isp, const struct annibale_camera_frame *f, const int *const l[3], uint32_t y, const int colour[4],
++full_line(const struct isp *isp, const struct annibale_camera_frame *f, const int *const l[5], uint32_t y, const int colour[4],
+     const struct pipe *p, uint8_t *rgb)
+ {
+ 	int w = (int)f->width;
+ 	float v_pos = f->height > 1 ? (float)y / (f->height - 1) : 0, gains[3] = { 1, 1, 1 };
+-	const int *top = l[0], *mid = l[1], *bottom = l[2];
++	const int *const l3[3] = { l[1], l[2], l[3] };
++	const int *top = l[1], *mid = l[2], *bottom = l[3];
++	bool y_interior = y >= 2 && y + 2 < f->height;
+ 
+ 	for (int x = 0; x < w;) {
+-		if (x > 0 && w - x > 4 && y > 0 && y + 1 < f->height) {
++		if (x >= 2 && w - x >= 6 && y_interior) {
+ 			const int *row_colours = colour + 2 * (y & 1);
+ 			float32x4x3_t shading;
+ 			if (isp->lsc.on) {
+@@ -98,7 +159,9 @@ full_line(const struct isp *isp, const struct annibale_camera_frame *f, const in
+ 		int own = colour[site];
+ 
+ 		if (x == 0 || x == w - 1 || y == 0 || y == f->height - 1) {
+-			border_rgb(l, x, (int)y, w, (int)f->height, colour, v);
++			border_rgb(l3, x, (int)y, w, (int)f->height, colour, v);
++		} else if (x >= 2 && x <= w - 3 && y_interior) {
++			mhc5x5_scalar(l, x, site, colour, v);
+ 		} else {
+ 			int horizontal = mid[x - 1] + mid[x + 1];
+ 			int vertical = top[x] + bottom[x];
+diff --git a/userland/src/services/camera_pdaf.inc b/userland/src/services/camera_pdaf.inc
+index bcebcf3..41dcad9 100644
+--- a/userland/src/services/camera_pdaf.inc
++++ b/userland/src/services/camera_pdaf.inc
+@@ -21,10 +21,11 @@
+ 
+ #include <arm_neon.h>
+ 
+-#define PDAF_PD_WIDTH             2560u
+-#define PDAF_PD_HEIGHT            480u
+-#define PDAF_PD_STRIDE            3200u
++#define PDAF_PD_WIDTH             4096u
++#define PDAF_PD_HEIGHT            768u
++#define PDAF_PD_STRIDE            5120u
+ #define PDAF_MAX_BYTES            (PDAF_PD_STRIDE * PDAF_PD_HEIGHT)
++#define PDAF_MAX_SPAN             2048u  /* up to 4096/2 = 2048 L/R pairs per row (LYT-808 QPD) */
+ #define PDAF_BLACK_LEVEL          64
+ #define PDAF_SEARCH_RANGE         16
+ #define PDAF_GAIN_W               17u
+@@ -34,18 +35,21 @@
+ #define PDAF_DCC_H                6u
+ #define PDAF_DCC_COUNT            (PDAF_DCC_W * PDAF_DCC_H)
+ #define PDAF_EEPROM_MIN_BYTES     0x1773u
+-#define PDAF_EEPROM_READ_BYTES    0x1840u
++#define PDAF_LYT808_MIN_BYTES     0x1e10u
++#define PDAF_EEPROM_READ_BYTES    0x1e20u
+ 
+ #define PDAF_CONF_MIN             120u
+ #define PDAF_CONVERGE_DAC         12.0f
+ #define PDAF_DEFOCUS_TRIGGER_DAC  40.0f
+ #define PDAF_MAX_ITERS            3u
+-#define PDAF_MODE24_SCALE_X       2.0f   /* PDConfigData[6] scaleX=2.0 (2 sensor px per L/R pair) */
++#define PDAF_MODE24_SCALE_X       2.0f   /* PDConfigData scaleX=2.0 (2 sensor px per L/R pair) */
+ #define PDAF_AF_NEAR              16u
+-#define PDAF_AF_FAR               700u
++#define PDAF_AF_FAR               945u
+ 
+ struct pdaf_cal {
+ 	bool     valid;
++	bool     af_bounds_valid;
++	bool     full_sensor_uv;
+ 	uint16_t dac_macro;
+ 	uint16_t dac_inf;
+ 	uint16_t gain_l[PDAF_GAIN_COUNT];
+@@ -70,35 +74,55 @@ pdaf_u16_be(const uint8_t *p)
+ 	return (uint16_t)(((uint16_t)p[0] << 8) | (uint16_t)p[1]);
+ }
+ 
++static uint16_t
++pdaf_u16_le(const uint8_t *p)
++{
++	return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
++}
++
++/*
++ * OnePlus 12 rear-main LYT-808 P24C256F EEPROM layout (Little-Endian):
++ *   0x0092       : AF Macro DAC (u16 LE 14-bit >> 4 -> 10-bit AK7316)
++ *   0x0094       : AF Infinity DAC (u16 LE 14-bit >> 4 -> 10-bit AK7316)
++ *   0x05e8/05ea  : GainMap width=17, height=13
++ *   0x05ee/05f0  : DCC width=8, height=6
++ *   0x0a70/0c2a  : H-GainMap L/R (17x13 u16 LE = 442 B each)
++ *   0x0df0       : H-DCC (8x6 int16 LE Q4 = 96 B)
++ *   0x1a30/1bea  : V-GainMap T/B (17x13 u16 LE = 442 B each)
++ *   0x1db0       : V-DCC (8x6 int16 LE Q4 = 96 B)
++ */
+ static bool
+-pdaf_parse_eeprom(struct pdaf_cal *cal, const uint8_t *buf, size_t len)
++pdaf_parse_lyt808_eeprom(struct pdaf_cal *cal, const uint8_t *buf, size_t len)
+ {
+ 	memset(cal, 0, sizeof(*cal));
+-	if (buf == NULL || len < PDAF_EEPROM_MIN_BYTES) {
++	if (buf == NULL || len < 0x0096u) {
+ 		return false;
+ 	}
+-	if (buf[0x0001u] != 0x10u) {
+-		return false;
++	uint16_t macro = pdaf_u16_le(buf + 0x0092u) >> 4;
++	uint16_t inf = pdaf_u16_le(buf + 0x0094u) >> 4;
++	uint16_t lo = inf < macro ? inf : macro;
++	uint16_t hi = inf < macro ? macro : inf;
++	if (lo >= PDAF_AF_NEAR && hi <= PDAF_AF_FAR && hi - lo >= 40u) {
++		cal->dac_macro = macro;
++		cal->dac_inf = inf;
++		cal->af_bounds_valid = true;
+ 	}
+-	uint16_t gw = pdaf_u16_be(buf + 0x0eefu);
+-	uint16_t gh = pdaf_u16_be(buf + 0x0ef1u);
+-	if (gw != PDAF_GAIN_W || gh != PDAF_GAIN_H) {
++	if (len < PDAF_LYT808_MIN_BYTES) {
+ 		return false;
+ 	}
+-	uint16_t macro = pdaf_u16_be(buf + 0x002du);
+-	uint16_t inf = pdaf_u16_be(buf + 0x0031u);
+-	if (macro > 1023u || inf > 1023u || macro == inf) {
++	uint16_t gw = pdaf_u16_le(buf + 0x05e8u);
++	uint16_t gh = pdaf_u16_le(buf + 0x05eau);
++	uint16_t dw = pdaf_u16_le(buf + 0x05eeu);
++	uint16_t dh = pdaf_u16_le(buf + 0x05f0u);
++	if (gw != PDAF_GAIN_W || gh != PDAF_GAIN_H || dw != PDAF_DCC_W || dh != PDAF_DCC_H) {
+ 		return false;
+ 	}
+-	cal->dac_macro = macro;
+-	cal->dac_inf = inf;
+-
+ 	uint64_t sum_l = 0, sum_r = 0;
+ 	for (uint32_t i = 0; i < PDAF_GAIN_COUNT; i++) {
+-		cal->gain_l[i] = pdaf_u16_be(buf + 0x0ef3u + i * 2u);
+-		cal->gain_r[i] = pdaf_u16_be(buf + 0x10adu + i * 2u);
+-		cal->gain_t[i] = pdaf_u16_be(buf + 0x1399u + i * 2u);
+-		cal->gain_b[i] = pdaf_u16_be(buf + 0x1553u + i * 2u);
++		cal->gain_l[i] = pdaf_u16_le(buf + 0x0a70u + i * 2u);
++		cal->gain_r[i] = pdaf_u16_le(buf + 0x0c2au + i * 2u);
++		cal->gain_t[i] = pdaf_u16_le(buf + 0x1a30u + i * 2u);
++		cal->gain_b[i] = pdaf_u16_le(buf + 0x1beau + i * 2u);
+ 		sum_l += cal->gain_l[i];
+ 		sum_r += cal->gain_r[i];
+ 	}
+@@ -107,19 +131,69 @@ pdaf_parse_eeprom(struct pdaf_cal *cal, const uint8_t *buf, size_t len)
+ 	}
+ 	double dcc_abs_sum = 0.0;
+ 	for (uint32_t i = 0; i < PDAF_DCC_COUNT; i++) {
+-		int16_t dh = (int16_t)pdaf_u16_be(buf + 0x126du + i * 2u);
+-		int16_t dv = (int16_t)pdaf_u16_be(buf + 0x1713u + i * 2u);
+-		cal->dcc_h[i] = (float)dh / 16.0f;
+-		cal->dcc_v[i] = (float)dv / 16.0f;
++		int16_t h_raw = (int16_t)pdaf_u16_le(buf + 0x0df0u + i * 2u);
++		int16_t v_raw = (int16_t)pdaf_u16_le(buf + 0x1db0u + i * 2u);
++		cal->dcc_h[i] = (float)h_raw / 16.0f;
++		cal->dcc_v[i] = (float)v_raw / 16.0f;
+ 		dcc_abs_sum += fabs((double)cal->dcc_h[i]);
+ 	}
+ 	if (dcc_abs_sum < 1.0) {
+ 		return false;
+ 	}
++	/* Auto-scale 14-bit DAC/px DCC tables down to 10-bit AK7316 DAC/px when center |dcc| > 150. */
++	if (fabsf(cal->dcc_h[3u * PDAF_DCC_W + 4u]) > 150.0f) {
++		for (uint32_t i = 0; i < PDAF_DCC_COUNT; i++) {
++			cal->dcc_h[i] *= (1.0f / 16.0f);
++			cal->dcc_v[i] *= (1.0f / 16.0f);
++		}
++	}
++	cal->full_sensor_uv = true;
+ 	cal->valid = true;
+ 	return true;
+ }
+ 
++static bool
++pdaf_parse_eeprom(struct pdaf_cal *cal, const uint8_t *buf, size_t len)
++{
++	memset(cal, 0, sizeof(*cal));
++	if (buf == NULL || len < 0x0096u) {
++		return false;
++	}
++	if (len >= PDAF_EEPROM_MIN_BYTES && buf[0x0001u] == 0x10u &&
++	    pdaf_u16_be(buf + 0x0eefu) == PDAF_GAIN_W && pdaf_u16_be(buf + 0x0ef1u) == PDAF_GAIN_H) {
++		uint16_t macro = pdaf_u16_be(buf + 0x002du);
++		uint16_t inf = pdaf_u16_be(buf + 0x0031u);
++		if (macro <= 1023u && inf <= 1023u && macro != inf) {
++			cal->dac_macro = macro;
++			cal->dac_inf = inf;
++			cal->af_bounds_valid = true;
++			uint64_t sum_l = 0, sum_r = 0;
++			for (uint32_t i = 0; i < PDAF_GAIN_COUNT; i++) {
++				cal->gain_l[i] = pdaf_u16_be(buf + 0x0ef3u + i * 2u);
++				cal->gain_r[i] = pdaf_u16_be(buf + 0x10adu + i * 2u);
++				cal->gain_t[i] = pdaf_u16_be(buf + 0x1399u + i * 2u);
++				cal->gain_b[i] = pdaf_u16_be(buf + 0x1553u + i * 2u);
++				sum_l += cal->gain_l[i];
++				sum_r += cal->gain_r[i];
++			}
++			double dcc_abs_sum = 0.0;
++			for (uint32_t i = 0; i < PDAF_DCC_COUNT; i++) {
++				int16_t dh = (int16_t)pdaf_u16_be(buf + 0x126du + i * 2u);
++				int16_t dv = (int16_t)pdaf_u16_be(buf + 0x1713u + i * 2u);
++				cal->dcc_h[i] = (float)dh / 16.0f;
++				cal->dcc_v[i] = (float)dv / 16.0f;
++				dcc_abs_sum += fabs((double)cal->dcc_h[i]);
++			}
++			if (sum_l > 0 && sum_r > 0 && dcc_abs_sum >= 1.0) {
++				cal->full_sensor_uv = false;
++				cal->valid = true;
++				return true;
++			}
++		}
++	}
++	return pdaf_parse_lyt808_eeprom(cal, buf, len);
++}
++
+ static void
+ pdaf_load_eeprom(int device, struct pdaf_cal *cal)
+ {
+@@ -131,9 +205,12 @@ pdaf_load_eeprom(int device, struct pdaf_cal *cal)
+ 	}
+ 	if (pdaf_parse_eeprom(cal, raw, got)) {
+ 		uint32_t g_mid = (PDAF_GAIN_H / 2u) * PDAF_GAIN_W + (PDAF_GAIN_W / 2u);
+-		say("pdaf: eeprom loaded (%zu B, inf=%u macro=%u, gain_mid=%u/%u, dcc_center=%.2f)",
+-		    got, cal->dac_inf, cal->dac_macro, cal->gain_l[g_mid], cal->gain_r[g_mid],
+-		    cal->dcc_h[3u * PDAF_DCC_W + 4u]);
++		say("pdaf: eeprom loaded (%zu B, %s, inf=%u macro=%u, gain_mid=%u/%u, dcc_center=%.2f)",
++		    got, cal->full_sensor_uv ? "lyt808" : "ovx8000", cal->dac_inf, cal->dac_macro,
++		    cal->gain_l[g_mid], cal->gain_r[g_mid], cal->dcc_h[3u * PDAF_DCC_W + 4u]);
++	} else if (cal->af_bounds_valid) {
++		say("pdaf: eeprom af bounds loaded (%zu B, inf=%u macro=%u; pd maps inactive)",
++		    got, cal->dac_inf, cal->dac_macro);
+ 	} else {
+ 		say("pdaf: eeprom invalid (%zu B, vendor=%#02x)", got, raw[0x0001u]);
+ 	}
+@@ -282,16 +359,17 @@ pdaf_measure(const struct pdaf_cal *cal, const struct annibale_camera_frame *f,
+ 	uint32_t read_x0 = x0 - (uint32_t)PDAF_SEARCH_RANGE;
+ 	uint32_t read_x1 = x1 + (uint32_t)PDAF_SEARCH_RANGE;
+ 	uint32_t span = read_x1 - read_x0;
+-	if (span > 1280u) {
++	if (span > PDAF_MAX_SPAN) {
+ 		return false;
+ 	}
+-	float left_row[1280];
+-	float right_row[1280];
++	float left_row[PDAF_MAX_SPAN];
++	float right_row[PDAF_MAX_SPAN];
+ 	double sad[2 * PDAF_SEARCH_RANGE + 1];
+ 	memset(sad, 0, sizeof(sad));
+ 
+ 	float cx = 0.5f * (wx0 + wx1), cy = 0.5f * (wy0 + wy1);
+-	float u_center = pdaf_mode24_u(cx), v_center = pdaf_mode24_v(cy);
++	float u_center = cal->full_sensor_uv ? cx : pdaf_mode24_u(cx);
++	float v_center = cal->full_sensor_uv ? cy : pdaf_mode24_v(cy);
+ 	float gl = pdaf_bilerp_u16(cal->gain_l, PDAF_GAIN_W, PDAF_GAIN_H, u_center, v_center);
+ 	float gr = pdaf_bilerp_u16(cal->gain_r, PDAF_GAIN_W, PDAF_GAIN_H, u_center, v_center);
+ 	float g_mean = 0.5f * (gl + gr);
+@@ -352,8 +430,17 @@ pdaf_measure(const struct pdaf_cal *cal, const struct annibale_camera_frame *f,
+ 	 */
+ 	float delta = -disparity * dcc * PDAF_MODE24_SCALE_X;
+ 	float target_f = (float)current_dac + delta;
+-	uint32_t target = target_f < (float)PDAF_AF_NEAR ? PDAF_AF_NEAR :
+-	    target_f > (float)PDAF_AF_FAR ? PDAF_AF_FAR : (uint32_t)(target_f + 0.5f);
++	uint32_t af_min = PDAF_AF_NEAR, af_max = cal->full_sensor_uv ? PDAF_AF_FAR : 700u;
++	if (cal->af_bounds_valid) {
++		uint32_t lo = cal->dac_inf < cal->dac_macro ? cal->dac_inf : cal->dac_macro;
++		uint32_t hi = cal->dac_inf < cal->dac_macro ? cal->dac_macro : cal->dac_inf;
++		uint32_t margin = (hi - lo) / 8u;
++		if (margin < 24u) margin = 24u;
++		af_min = lo > PDAF_AF_NEAR + margin ? lo - margin : PDAF_AF_NEAR;
++		af_max = hi + margin < PDAF_AF_FAR ? hi + margin : PDAF_AF_FAR;
++	}
++	uint32_t target = target_f < (float)af_min ? af_min :
++	    target_f > (float)af_max ? af_max : (uint32_t)(target_f + 0.5f);
+ 
+ 	out->disparity = disparity;
+ 	out->dcc = dcc;

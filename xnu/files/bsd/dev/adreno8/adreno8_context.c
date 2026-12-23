@@ -41,10 +41,12 @@
 #define CONTEXT_INFLIGHT_MAX 8u
 #define CONTEXT_CONSUME_NS 20000000ULL
 #define CONTEXT_CHECK_NS 1000000ull /* 1 ms */
-#define CONTEXT_CHECK_IRQ_NS 4000000ull /* 4 ms on waffle when HFI IRQ is active */
+#define CONTEXT_CHECK_BUSY_NS 4000000ull /* 4 ms on waffle when ring is nearly full or wait stalled */
+#define CONTEXT_CHECK_IRQ_NS 20000000ull /* 20 ms on waffle when HFI IRQ is active and healthy */
 
 #ifdef KERNEL
 extern uint64_t adreno8_bo_last_checked(void);
+extern bool annibale_platform_is_waffle(void);
 #endif
 
 enum context_state { CONTEXT_COLD, CONTEXT_PREPARED, CONTEXT_REGISTERED, CONTEXT_FAILED };
@@ -409,8 +411,8 @@ context_queue_indices(struct adreno8_context_slot *s, uint32_t slot, uint32_t *r
  * state, the HFI queues and the context queue; they run at most once per CONTEXT_CHECK_NS, while
  * the timestamp is read every time.
  */
-bool
-adreno8_context_done(uint32_t timestamp)
+static bool
+context_done_inner(uint32_t timestamp, bool force_check, bool tight_window)
 {
 	uint64_t now = mach_absolute_time(), since;
 	uint32_t slot, ts, read, write;
@@ -426,16 +428,30 @@ adreno8_context_done(uint32_t timestamp)
 	uint64_t window = CONTEXT_CHECK_NS;
 	uint64_t last_checked = s->checked;
 #ifdef KERNEL
-	if (adreno8_gen7 && adreno8_hfi_irq_count() != 0)
-		window = CONTEXT_CHECK_IRQ_NS;
+	if (adreno8_gen7 && annibale_platform_is_waffle() && adreno8_hfi_irq_count() != 0) {
+		uint32_t depth = adreno8_context_depth();
+		uint32_t eop_peek = adreno8_rd(s->timestamp_view + CONTEXT_EOP);
+		uint32_t inflight = context_ts_before(s->last, eop_peek) ? depth :
+		    (adreno8_gpu8_preempt ? ((s->last - eop_peek) & CONTEXT_FENCE_TS_MASK) : (s->last - eop_peek));
+
+		/* Relax the periodic MMIO health-check interval to 20 ms on waffle when HFI IRQ
+		 * completions are active and healthy; tighten to 4 ms when the inflight ring is
+		 * nearly full or a wait has stalled without EOP progress. */
+		if (tight_window || (inflight + (depth >= 2u ? 1u : 0u) >= depth))
+			window = CONTEXT_CHECK_BUSY_NS;
+		else
+			window = CONTEXT_CHECK_IRQ_NS;
+	}
 	if (adreno8_gen7) {
 		uint64_t bo_at = adreno8_bo_last_checked();
 		if (bo_at != 0 && bo_at <= now && (last_checked == 0 || bo_at > last_checked))
 			last_checked = bo_at;
 	}
+#else
+	(void)tight_window;
 #endif
 	absolutetime_to_nanoseconds(now - last_checked, &since);
-	if (last_checked == 0 || since >= window) {
+	if (force_check || last_checked == 0 || since >= window) {
 		if (!context_slot_health(slot)) return false;
 		if (!adreno8_hfi_poll()) return context_fail("completion transport");
 		if (!context_queue_indices(s, slot, &read, &write)) return false;
@@ -449,28 +465,48 @@ adreno8_context_done(uint32_t timestamp)
 	return !context_ts_before(eop, ts);
 }
 
+bool
+adreno8_context_done(uint32_t timestamp)
+{
+	return context_done_inner(timestamp, false, false);
+}
+
 static bool
 context_wait_slot(uint32_t slot, uint32_t raw_ts)
 {
 	struct adreno8_context_slot *s = &context_slots[slot];
 	uint32_t fence = context_encode_fence(slot, raw_ts);
-	uint64_t start = mach_absolute_time(), elapsed;
+	uint64_t start = mach_absolute_time(), elapsed = 0;
 	uint32_t seen = adreno8_rd(s->timestamp_view + CONTEXT_EOP);
+	bool tight_window = false;
 
-	while (!adreno8_context_done(fence)) {
+	while (!context_done_inner(fence, false, tight_window)) {
 		if (context_failed || s->state == CONTEXT_FAILED) return false;
 		uint32_t eop = adreno8_rd(s->timestamp_view + CONTEXT_EOP);
 		if (eop != seen) {
 			seen = eop;
 			start = mach_absolute_time();
+			tight_window = false;
 		}
 		absolutetime_to_nanoseconds(mach_absolute_time() - start, &elapsed);
 		if (elapsed >= CONTEXT_STALL_NS) {
+#ifdef KERNEL
+			if (adreno8_gen7 && annibale_platform_is_waffle()) {
+				if (context_done_inner(fence, true, true))
+					return true;
+				if (context_failed || s->state == CONTEXT_FAILED)
+					return false;
+			}
+#endif
 			printf("adreno8: ctx %u EOP timeout waiting for %u: last %u, EOP %u\n",
 			    s->id, raw_ts, s->last, adreno8_rd(s->timestamp_view + CONTEXT_EOP));
 			adreno8_gpu_hang_dump();
 			return context_slot_fail(slot, "EOP timeout");
 		}
+#ifdef KERNEL
+		if (adreno8_gen7 && annibale_platform_is_waffle() && elapsed >= CONTEXT_CHECK_BUSY_NS)
+			tight_window = true;
+#endif
 		adreno8_sleep_us(elapsed < 1000000ULL ? 20 : 100);
 	}
 	return true;

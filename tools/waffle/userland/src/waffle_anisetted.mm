@@ -24,6 +24,15 @@
 #import <Foundation/Foundation.h>
 #include <Security/Security.h>
 #include <apple_auth/core.hpp>
+#if defined(__has_include)
+#if __has_include(<apple_auth/store_core.hpp>)
+#include <apple_auth/store_core.hpp>
+#define WF_ANI_HAS_KBSYNC 1
+#endif
+#endif
+#ifndef WF_ANI_HAS_KBSYNC
+#define WF_ANI_HAS_KBSYNC 0
+#endif
 
 #include <arpa/inet.h>
 #include <dlfcn.h>
@@ -467,6 +476,50 @@ wf_ani_should_suppress_reprovision(bool force_reset, bool force_override,
 	int64_t age = now_ms - last_prov_ms;
 	if (age_ms_out != NULL) *age_ms_out = age;
 	return age < WF_ANI_REPROV_MIN_AGE_MS;
+}
+
+static inline __attribute__((unused)) void
+wf_ani_format_serial_from_bytes(const uint8_t raw[9], char out[13])
+{
+	/* Safe uppercase alphanumeric alphabet (32 chars, excludes I/O/U/Z, zero modulo bias). */
+	static const char k_alpha[32] = {
+		'0','1','2','3','4','5','6','7','8','9',
+		'A','B','C','D','E','F','G','H','J','K',
+		'L','M','N','P','Q','R','S','T','V','W',
+		'X','Y'
+	};
+	out[0] = 'C';
+	out[1] = '0';
+	out[2] = '2';
+	for (size_t i = 0u; i < 9u; i++) {
+		out[3u + i] = k_alpha[raw[i] & 0x1fu];
+	}
+	out[12] = '\0';
+}
+
+static inline __attribute__((unused)) bool
+wf_ani_is_valid_serial(const char *s, size_t len)
+{
+	if (s == NULL || len != 12u) return false;
+	for (size_t i = 0u; i < len; i++) {
+		char c = s[i];
+		bool is_num = (c >= '0' && c <= '9');
+		bool is_up = (c >= 'A' && c <= 'Z') && c != 'I' && c != 'O' && c != 'U' && c != 'Z';
+		if (!is_num && !is_up) return false;
+	}
+	return true;
+}
+
+static inline __attribute__((unused)) bool
+wf_ani_is_valid_hw_hex(const char *s, size_t len)
+{
+	if (s == NULL || (len != 12u && len != 40u)) return false;
+	for (size_t i = 0u; i < len; i++) {
+		char c = s[i];
+		bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+		if (!ok) return false;
+	}
+	return true;
 }
 /* END WF_ANISETTE_PURE_LOGIC */
 
@@ -1134,6 +1187,7 @@ struct AnisetteState {
 	std::string device_id;
 	std::string local_user_hash;
 	std::string store_guid;
+	std::string serial_no;
 	std::string routing_info = WF_ANI_DEFAULT_RINFO;
 	std::unique_ptr<apple_auth::Profile> profile;
 	std::unique_ptr<apple_auth::Profile> store_profile;
@@ -1179,6 +1233,13 @@ struct AnisetteState {
 			arc4random_buf(g_raw, sizeof(g_raw));
 			store_guid = bytes_to_hex(g_raw, sizeof(g_raw), true);
 		}
+		if (serial_no.empty() || !wf_ani_is_valid_serial(serial_no.c_str(), serial_no.size())) {
+			uint8_t s_raw[9];
+			arc4random_buf(s_raw, sizeof(s_raw));
+			char s_buf[13];
+			wf_ani_format_serial_from_bytes(s_raw, s_buf);
+			serial_no.assign(s_buf, 12u);
+		}
 	}
 
 	bool save_meta_locked(void) const {
@@ -1187,6 +1248,7 @@ struct AnisetteState {
 			@"device_id": wf_safe_nsstr(device_id.c_str(), @""),
 			@"local_user_hash": wf_safe_nsstr(local_user_hash.c_str(), @""),
 			@"store_guid": wf_safe_nsstr(store_guid.c_str(), @""),
+			@"serial_no": wf_safe_nsstr(serial_no.c_str(), @""),
 			@"rinfo": wf_safe_nsstr(routing_info.c_str(), @WF_ANI_DEFAULT_RINFO),
 		};
 		NSData *json = [NSJSONSerialization dataWithJSONObject:d options:0 error:nil];
@@ -1206,6 +1268,7 @@ struct AnisetteState {
 		NSString *devId = d[@"device_id"];
 		NSString *lu = d[@"local_user_hash"];
 		NSString *sg = d[@"store_guid"];
+		NSString *sn = d[@"serial_no"];
 		NSString *ri = d[@"rinfo"];
 		if (![hwHex isKindOfClass:[NSString class]] || ![devId isKindOfClass:[NSString class]] ||
 		    ![lu isKindOfClass:[NSString class]]) {
@@ -1219,8 +1282,17 @@ struct AnisetteState {
 		if ([sg isKindOfClass:[NSString class]] && sg.length > 0) {
 			store_guid = sg.UTF8String;
 		}
+		if ([sn isKindOfClass:[NSString class]] && sn.UTF8String != NULL &&
+		    wf_ani_is_valid_serial(sn.UTF8String, strlen(sn.UTF8String))) {
+			serial_no = sn.UTF8String;
+		}
 		if ([ri isKindOfClass:[NSString class]] && ri.length > 0) {
 			routing_info = ri.UTF8String;
+		}
+		if (serial_no.empty() || store_guid.empty()) {
+			ensure_state_dirs(state_dir);
+			ensure_identity_locked();
+			(void)save_meta_locked();
 		}
 
 		std::vector<uint8_t> pb;
@@ -1387,6 +1459,11 @@ struct AnisetteState {
 		bool ok = provision_locked(force_reprovision, force_override, req_path);
 		std::string out;
 		if (ok && profile) {
+			if (serial_no.empty() || !wf_ani_is_valid_serial(serial_no.c_str(), serial_no.size())) {
+				ensure_state_dirs(state_dir);
+				ensure_identity_locked();
+				(void)save_meta_locked();
+			}
 			try {
 				std::string mid = profile->machine_id_header();
 				std::string otp = profile->otp_header(apple_auth::time_counter(time(NULL)));
@@ -1396,6 +1473,7 @@ struct AnisetteState {
 					@"X-Apple-I-MD-M": wf_safe_nsstr(mid.c_str(), @""),
 					@"X-Apple-I-MD-RINFO": wf_safe_nsstr(routing_info.c_str(), @WF_ANI_DEFAULT_RINFO),
 					@"X-Apple-I-MD-LU": wf_safe_nsstr(local_user_hash.c_str(), @""),
+					@"X-Apple-I-SRL-NO": wf_safe_nsstr(serial_no.c_str(), @""),
 					@"X-Apple-I-Client-Time": wf_safe_nsstr(now.c_str(), @""),
 					@"X-Apple-I-TimeZone": @"UTC",
 					@"X-Apple-Locale": @"en_US",
@@ -1804,6 +1882,69 @@ struct AnisetteState {
 		fprintf(stderr, "[waffle_anisetted] erased Store AMD profile\n");
 	}
 
+	int build_kbsync_json(uint64_t dsid, const std::string &hw_hex_opt, std::string &out_json) {
+		out_json.clear();
+#if WF_ANI_HAS_KBSYNC
+		if (dsid == 0ULL) {
+			out_json = "{\"error\":\"invalid_dsid\"}";
+			return 400;
+		}
+		std::string guid_hex;
+		pthread_mutex_lock(&mu);
+		bool had_guid = !store_guid.empty();
+		ensure_identity_locked();
+		if (!had_guid) {
+			ensure_state_dirs(state_dir);
+			(void)save_meta_locked();
+		}
+		guid_hex = store_guid;
+		pthread_mutex_unlock(&mu);
+
+		std::vector<uint8_t> hw_bytes;
+		std::string used_hex;
+		if (wf_ani_is_valid_hw_hex(hw_hex_opt.c_str(), hw_hex_opt.size())) {
+			hw_bytes.resize(hw_hex_opt.size() / 2u);
+			if (hex_to_bytes(hw_hex_opt.c_str(), hw_bytes.data(), hw_bytes.size())) {
+				used_hex = hw_hex_opt;
+			} else {
+				hw_bytes.clear();
+			}
+		}
+		if (hw_bytes.empty()) {
+			hw_bytes.resize(6u);
+			if (!hex_to_bytes(guid_hex.c_str(), hw_bytes.data(), 6u)) {
+				out_json = "{\"error\":\"kbsync_failed\"}";
+				return 500;
+			}
+			used_hex = guid_hex;
+		}
+		try {
+			auto pkt = apple_auth::generate_kbsync(dsid, apple_auth::ByteView(hw_bytes.data(), hw_bytes.size()));
+			std::string b64 = apple_auth::base64(pkt);
+			NSDictionary *d = @{
+				@"kbsync": wf_safe_nsstr(b64.c_str(), @""),
+				@"bytes": @(pkt.size()),
+				@"dsid": [NSString stringWithFormat:@"%llu", (unsigned long long)dsid],
+				@"guid": wf_safe_nsstr(used_hex.c_str(), @""),
+			};
+			NSData *json = [NSJSONSerialization dataWithJSONObject:d options:0 error:nil];
+			if (json.length) {
+				out_json.assign((const char *)json.bytes, json.length);
+				return 200;
+			}
+		} catch (const std::exception &) {
+			fprintf(stderr, "[waffle_anisetted] kbsync generation failed\n");
+		}
+		out_json = "{\"error\":\"kbsync_failed\"}";
+		return 500;
+#else
+		(void)dsid;
+		(void)hw_hex_opt;
+		out_json = "{\"error\":\"kbsync_not_in_apple_auth\"}";
+		return 501;
+#endif
+	}
+
 	std::string build_health_json(void) {
 		pthread_mutex_lock(&mu);
 		bool prov = (profile != nullptr);
@@ -1814,10 +1955,10 @@ struct AnisetteState {
 		std::string ver = wf_json_escape(apple_auth::version() ? apple_auth::version() : "unknown");
 		std::string out;
 		out.reserve(256u + ri.size() + ver.size());
-		char head[160];
+		char head[192];
 		snprintf(head, sizeof(head),
-		    "{\"status\":\"ok\",\"provisioned\":%s,\"store_provisioned\":%s,\"md_v1\":true,\"md_count\":%zu,\"rinfo\":\"",
-		    prov ? "true" : "false", sprov ? "true" : "false", md_cnt);
+		    "{\"status\":\"ok\",\"provisioned\":%s,\"store_provisioned\":%s,\"md_v1\":true,\"kbsync\":%s,\"md_count\":%zu,\"rinfo\":\"",
+		    prov ? "true" : "false", sprov ? "true" : "false", WF_ANI_HAS_KBSYNC ? "true" : "false", md_cnt);
 		out += head;
 		out += ri;
 		out += "\",\"version\":\"";
@@ -1872,6 +2013,7 @@ http_reason(int status)
 	case 405: return "Method Not Allowed";
 	case 413: return "Payload Too Large";
 	case 500: return "Internal Server Error";
+	case 501: return "Not Implemented";
 	case 503: return "Service Unavailable";
 	default: return "Error";
 	}
@@ -1982,10 +2124,11 @@ recv_http_request(int cfd, std::string &method_out, std::string &path_out,
 }
 
 static bool
-parse_query_params(const char *path, uint64_t *dsid_out, uint32_t *sid_out)
+parse_query_params(const char *path, uint64_t *dsid_out, uint32_t *sid_out, std::string *hw_out = NULL)
 {
 	if (dsid_out != NULL) *dsid_out = 0ULL;
 	if (sid_out != NULL) *sid_out = 0u;
+	if (hw_out != NULL) hw_out->clear();
 	const char *q = strchr(path, '?');
 	if (q == NULL) return true;
 	q++;
@@ -2001,6 +2144,10 @@ parse_query_params(const char *path, uint64_t *dsid_out, uint32_t *sid_out)
 			uint32_t s = 0u;
 			if (wf_ani_parse_u32_nonzero(q + 11u, plen - 11u, &s)) {
 				*sid_out = s;
+			}
+		} else if (plen > 3u && strncmp(q, "hw=", 3u) == 0 && hw_out != NULL) {
+			if (wf_ani_is_valid_hw_hex(q + 3u, plen - 3u)) {
+				hw_out->assign(q + 3u, plen - 3u);
 			}
 		}
 		if (!amp) break;
@@ -2040,6 +2187,27 @@ handle_client(int cfd)
 
 		if (strcmp(path, "/health") == 0) {
 			send_http_json(cfd, 200, "OK", g_state.build_health_json());
+			close(cfd);
+			return;
+		}
+		/* FairPlay Store kbsync endpoint (200 if apple-auth includes store_core.hpp, else structured 501) */
+		if (path_is_endpoint(path, "/kbsync")) {
+			if (strcmp(method, "GET") != 0) {
+				send_http_json(cfd, 405, "Method Not Allowed", "{\"error\":\"method_not_allowed\"}");
+				close(cfd);
+				return;
+			}
+			uint64_t dsid = 0ULL;
+			std::string hw_opt;
+			(void)parse_query_params(path, &dsid, NULL, &hw_opt);
+			if (dsid == 0ULL) {
+				send_http_json(cfd, 400, "Bad Request", "{\"error\":\"invalid_dsid\"}");
+				close(cfd);
+				return;
+			}
+			std::string body;
+			int st = g_state.build_kbsync_json(dsid, hw_opt, body);
+			send_http_json(cfd, st, http_reason(st), body);
 			close(cfd);
 			return;
 		}

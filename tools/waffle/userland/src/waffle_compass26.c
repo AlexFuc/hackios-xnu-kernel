@@ -1542,6 +1542,143 @@ wc_try_hook_all(void)
 	}
 }
 
+/* ---- locationd cellular HTTP/3+QUIC opt-out & zero-PII network diagnostics ---- */
+
+static IMP g_orig_nsusc_default, g_orig_nsusc_ephemeral, g_orig_nsus_datatask_cb;
+static volatile uint32_t g_locd_net_log_cnt = 0u;
+
+static void
+wc_disable_cfg_http3(id cfg)
+{
+	if (!cfg) return;
+	SEL s_h3 = sel_registerName("set_allowsHTTP3:");
+	SEL s_q = sel_registerName("set_allowsQUIC:");
+	SEL s_resp = sel_registerName("respondsToSelector:");
+	if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(cfg, s_resp, s_h3)) {
+		((void (*)(id, SEL, BOOL))objc_msgSend)(cfg, s_h3, NO);
+	}
+	if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(cfg, s_resp, s_q)) {
+		((void (*)(id, SEL, BOOL))objc_msgSend)(cfg, s_q, NO);
+	}
+}
+
+static id
+wc_nsusc_default(id self, SEL cmd)
+{
+	id cfg = g_orig_nsusc_default ? ((id (*)(id, SEL))g_orig_nsusc_default)(self, cmd) : nil;
+	wc_disable_cfg_http3(cfg);
+	return cfg;
+}
+
+static id
+wc_nsusc_ephemeral(id self, SEL cmd)
+{
+	id cfg = g_orig_nsusc_ephemeral ? ((id (*)(id, SEL))g_orig_nsusc_ephemeral)(self, cmd) : nil;
+	wc_disable_cfg_http3(cfg);
+	return cfg;
+}
+
+static void
+wc_copy_nsstr_utf8(id nsstr, char *dst, size_t cap)
+{
+	if (!dst || cap == 0u) return;
+	dst[0] = '\0';
+	if (!nsstr) return;
+	SEL s_utf8 = sel_registerName("UTF8String");
+	if (!((BOOL (*)(id, SEL, SEL))objc_msgSend)(nsstr, sel_registerName("respondsToSelector:"), s_utf8)) {
+		return;
+	}
+	const char *p = ((const char *(*)(id, SEL))objc_msgSend)(nsstr, s_utf8);
+	if (p) strlcpy(dst, p, cap);
+}
+
+struct wc_locd_net_meta {
+	char host[72];
+	char path[48];
+};
+
+static id
+wc_nsus_datatask_cb(id self, SEL cmd, id req, id cb)
+{
+	if (!g_orig_nsus_datatask_cb) return nil;
+	if (req && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(req, sel_registerName("respondsToSelector:"),
+	    sel_registerName("setAssumesHTTP3Capable:"))) {
+		((void (*)(id, SEL, BOOL))objc_msgSend)(req, sel_registerName("setAssumesHTTP3Capable:"), NO);
+	}
+	if (!cb || __atomic_load_n(&g_locd_net_log_cnt, __ATOMIC_RELAXED) >= 16u) {
+		return ((id (*)(id, SEL, id, id))g_orig_nsus_datatask_cb)(self, cmd, req, cb);
+	}
+	struct wc_locd_net_meta meta;
+	memset(&meta, 0, sizeof(meta));
+	strlcpy(meta.host, "none", sizeof(meta.host));
+	if (req && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(req, sel_registerName("respondsToSelector:"),
+	    sel_registerName("URL"))) {
+		id url = ((id (*)(id, SEL))objc_msgSend)(req, sel_registerName("URL"));
+		if (url) {
+			id h = ((id (*)(id, SEL))objc_msgSend)(url, sel_registerName("host"));
+			id p = ((id (*)(id, SEL))objc_msgSend)(url, sel_registerName("path"));
+			if (h) wc_copy_nsstr_utf8(h, meta.host, sizeof(meta.host));
+			if (p) wc_copy_nsstr_utf8(p, meta.path, sizeof(meta.path));
+		}
+	}
+	typedef void (^wc_dt_cb_t)(id data, id resp, id err);
+	wc_dt_cb_t orig_cb = (wc_dt_cb_t)Block_copy(cb);
+	__block int cb_done = 0;
+	wc_dt_cb_t wrapped = ^(id data, id resp, id err) {
+		if (__atomic_fetch_add(&g_locd_net_log_cnt, 1u, __ATOMIC_RELAXED) < 16u) {
+			long http_st = 0L;
+			if (resp && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(resp,
+			    sel_registerName("respondsToSelector:"), sel_registerName("statusCode"))) {
+				http_st = (long)((intptr_t (*)(id, SEL))objc_msgSend)(resp, sel_registerName("statusCode"));
+			}
+			char edom[48] = "none";
+			long ecode = 0L;
+			if (err && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(err,
+			    sel_registerName("respondsToSelector:"), sel_registerName("code"))) {
+				ecode = (long)((intptr_t (*)(id, SEL))objc_msgSend)(err, sel_registerName("code"));
+				id d = ((id (*)(id, SEL))objc_msgSend)(err, sel_registerName("domain"));
+				if (d) wc_copy_nsstr_utf8(d, edom, sizeof(edom));
+			}
+			size_t dlen = 0u;
+			if (data && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(data,
+			    sel_registerName("respondsToSelector:"), sel_registerName("length"))) {
+				dlen = (size_t)((uintptr_t (*)(id, SEL))objc_msgSend)(data, sel_registerName("length"));
+			}
+			char lbuf[224];
+			snprintf(lbuf, sizeof(lbuf),
+			    "waffle_compass26(locationd): net host=%.64s path=%.40s http=%ld bytes=%zu err=%.40s:%ld\n",
+			    meta.host, meta.path, http_st, dlen, edom, ecode);
+			wc_log(lbuf);
+		}
+		if (__atomic_exchange_n(&cb_done, 1, __ATOMIC_ACQ_REL) == 0 && orig_cb) {
+			orig_cb(data, resp, err);
+			Block_release(orig_cb);
+		}
+	};
+	return ((id (*)(id, SEL, id, id))g_orig_nsus_datatask_cb)(self, cmd, req, (id)wrapped);
+}
+
+static void
+wc_arm_locationd_net(void)
+{
+	int armed = 0;
+	Class cfg_cls = objc_getClass("NSURLSessionConfiguration");
+	if (cfg_cls) {
+		wc_swizzle(cfg_cls, "defaultSessionConfiguration", (IMP)wc_nsusc_default, &g_orig_nsusc_default, true);
+		if (g_orig_nsusc_default) armed++;
+		wc_swizzle(cfg_cls, "ephemeralSessionConfiguration", (IMP)wc_nsusc_ephemeral, &g_orig_nsusc_ephemeral, true);
+		if (g_orig_nsusc_ephemeral) armed++;
+	}
+	Class sess_cls = objc_getClass("NSURLSession");
+	if (sess_cls) {
+		wc_swizzle(sess_cls, "dataTaskWithRequest:completionHandler:", (IMP)wc_nsus_datatask_cb, &g_orig_nsus_datatask_cb, false);
+		if (g_orig_nsus_datatask_cb) armed++;
+	}
+	char buf[128];
+	snprintf(buf, sizeof(buf), "waffle_compass26(locationd): cellular HTTP/3 opt-out armed (%d/3)\n", armed);
+	wc_log(buf);
+}
+
 __attribute__((constructor))
 static void
 waffle_compass26_init(void)
@@ -1557,6 +1694,7 @@ waffle_compass26_init(void)
 		/* 23G90 locationd reads LocationServicesEnabledIn8.0 on kCFPreferencesCurrentHost (0x100512d1c);
 		 * seed both CurrentHost and AnyHost when unset without overriding an explicit user false. */
 		bool seeded_cur = false, seeded_any = false;
+		int cur_val = -1, any_val = -1;
 		CFPropertyListRef cur_h = CFPreferencesCopyValue(CFSTR("LocationServicesEnabledIn8.0"),
 		    CFSTR("com.apple.locationd"), CFSTR("mobile"), kCFPreferencesCurrentHost);
 		if (!cur_h) {
@@ -1564,7 +1702,11 @@ waffle_compass26_init(void)
 			    CFSTR("com.apple.locationd"), CFSTR("mobile"), kCFPreferencesCurrentHost);
 			CFPreferencesSynchronize(CFSTR("com.apple.locationd"), CFSTR("mobile"), kCFPreferencesCurrentHost);
 			seeded_cur = true;
+			cur_val = 1;
 		} else {
+			if (CFGetTypeID(cur_h) == CFBooleanGetTypeID()) {
+				cur_val = CFBooleanGetValue((CFBooleanRef)cur_h) ? 1 : 0;
+			}
 			CFRelease(cur_h);
 		}
 		CFPropertyListRef any_h = CFPreferencesCopyValue(CFSTR("LocationServicesEnabledIn8.0"),
@@ -1574,13 +1716,18 @@ waffle_compass26_init(void)
 			    CFSTR("com.apple.locationd"), CFSTR("mobile"), kCFPreferencesAnyHost);
 			CFPreferencesSynchronize(CFSTR("com.apple.locationd"), CFSTR("mobile"), kCFPreferencesAnyHost);
 			seeded_any = true;
+			any_val = 1;
 		} else {
+			if (CFGetTypeID(any_h) == CFBooleanGetTypeID()) {
+				any_val = CFBooleanGetValue((CFBooleanRef)any_h) ? 1 : 0;
+			}
 			CFRelease(any_h);
 		}
-		char buf[128];
+		wc_arm_locationd_net();
+		char buf[160];
 		snprintf(buf, sizeof(buf),
-		    "waffle_compass26: locationd active (LocationServicesEnabledIn8.0 seeded cur=%d any=%d)\n",
-		    seeded_cur ? 1 : 0, seeded_any ? 1 : 0);
+		    "waffle_compass26: locationd active (LocationServicesEnabledIn8.0 seeded cur=%d any=%d val=%d/%d)\n",
+		    seeded_cur ? 1 : 0, seeded_any ? 1 : 0, cur_val, any_val);
 		wc_log(buf);
 		return;
 	}

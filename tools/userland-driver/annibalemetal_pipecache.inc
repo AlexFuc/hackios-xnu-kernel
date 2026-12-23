@@ -23,7 +23,7 @@
 #include <os/lock.h>
 #include <pthread.h>
 
-#define RW_PIPE_IDLE_MAX         640
+#define RW_PIPE_IDLE_MAX         1280
 #define RW_COMPUTE_PIPE_IDLE_MAX 2048
 #define RW_COMPUTE_BUCKETS       256
 

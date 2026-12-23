@@ -403,7 +403,9 @@ IOMobileFramebuffer::helperMain(void * self, wait_result_t result __unused)
  * whole. A pause of ROWS_SOON_NS or more goes back to hashing every frame.
  */
 #define ROWS_SOON_NS            (25 * NSEC_PER_MSEC)
+#define ROWS_SOON_NS_WAFFLE     (40 * NSEC_PER_MSEC)
 #define ROWS_UNHASHED           4
+#define ROWS_UNHASHED_WAFFLE    12
 #define DRAW_MIN_PARALLEL_ROWS  128
 
 static inline bool
@@ -509,12 +511,14 @@ IOMobileFramebuffer::dirtyBand(RowJob * job)
 		fLastChangedRows = (uint32_t) job->sh;
 		return true;
 	}
+	const uint64_t rowsSoonNs = annibale_platform_is_waffle() ? ROWS_SOON_NS_WAFFLE : ROWS_SOON_NS;
+	const uint32_t rowsUnhashed = annibale_platform_is_waffle() ? ROWS_UNHASHED_WAFFLE : ROWS_UNHASHED;
 	absolutetime_to_nanoseconds(now - fBandAt, &gap);
 	fBandAt = now;
-	if (gap >= ROWS_SOON_NS) {
+	if (gap >= rowsSoonNs) {
 		fWholeFrames = 0;
 	}
-	if (fWholeFrames >= 2 && fUnhashed < ROWS_UNHASHED) {
+	if (fWholeFrames >= 2 && fUnhashed < rowsUnhashed) {
 		fUnhashed++;
 		fStatUnhashed++;
 		fRowHashRows = 0;
@@ -553,8 +557,8 @@ IOMobileFramebuffer::dirtyBand(RowJob * job)
 	}
 	known = fRowHashRows == (uint32_t) job->sh && memcmp(geometry, fRowHashGeometry, sizeof(geometry)) == 0;
 	job->hashKnown = known;
-	/* Idle/post-pause frames (>= ROWS_SOON_NS) hash inline (~0.35 ms) instead of waking idle helper cores. */
-	if (gap < ROWS_SOON_NS && fThreads > 1 && fHelpersStarted + 1 == fThreads) {
+	/* Idle/post-pause frames (>= rowsSoonNs) hash inline (~0.35 ms) instead of waking idle helper cores. */
+	if (gap < rowsSoonNs && fThreads > 1 && fHelpersStarted + 1 == fThreads) {
 		job->hashPhase = true;
 		IOLockLock(fHelperLock);
 		fHelperJob = job;

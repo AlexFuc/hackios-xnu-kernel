@@ -611,7 +611,11 @@ AnnibaleGPUUserClient::dropKept(struct gpu_kept * k, struct gpu_garbage * garbag
 }
 
 #define GPU_KEPT_BYTES          (256ull << 20)
-#define GPU_KEPT_BYTES_WAFFLE   (384ull << 20)
+#define GPU_KEPT_BYTES_WAFFLE   (512ull << 20)
+#ifdef GPU_KEPT_HUGE_TARGET_WAFFLE
+#undef GPU_KEPT_HUGE_TARGET_WAFFLE
+#endif
+#define GPU_KEPT_HUGE_TARGET_WAFFLE 16
 #define GPU_KEPT_SECONDS        60              /* a buffer not asked for again in so long is let go */
 #define GPU_BUCKET_TO           (256u << 10)    /* smaller sizes are made in power-of-two buckets, this one and up exact */
 

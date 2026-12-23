@@ -25,6 +25,10 @@
 /* Dongwoon DW9828C 2-axis OIS driver on OnePlus 12 rear-main (7-bit slave 0x0e, ldom7 = 3000 mV) */
 #define WCAM_REAR_OIS_SLAVE7            0x0eu
 
+/* P24C256F rear-main LYT-808 calibration EEPROM on CCI0 M1 (7-bit slave 0x50, 16-bit reg addr) */
+#define WCAM_REAR_EEPROM_SLAVE7         0x50u
+#define WCAM_REAR_EEPROM_BYTES          0x1e20u /* 7712 B: AF (0x0092/0x0094) + H/V GainMap + H/V DCC */
+
 /* Rear sensor slot indices in wcam_rear_sensors[] */
 #define WCAM_REAR_SLOT_MAIN_LYT808      0u      /* CSIPHY1, CCI0 M1 */
 #define WCAM_REAR_SLOT_UW_IMX581        1u      /* CSIPHY2, CCI0 M0 */
@@ -35,6 +39,10 @@ static bool wcam_rear_ois_powered;
 static bool wcam_rear_vcm_active;
 static uint32_t wcam_rear_vcm_pos = WCAM_REAR_VCM_DAC_PARK;
 static uint32_t wcam_rear_vcm_target = WCAM_REAR_VCM_DAC_PARK;
+
+static uint8_t wcam_rear_eeprom[WCAM_REAR_EEPROM_BYTES];
+static bool wcam_rear_eeprom_valid;
+static bool wcam_rear_eeprom_logged;
 
 static bool
 wcam_rear_vcm_write8(const struct wcam_rear_sensor *s, uint8_t reg, uint8_t val)
@@ -197,6 +205,98 @@ wcam_rear_vcm_power_down(void)
 		(void)annibale_rpmh_regulator("ldom5", 3000u, false, ANNIBALE_RPMH_MODE_NONE);
 		wcam_rear_vcm_powered = false;
 	}
+}
+
+static inline uint16_t
+wcam_rear_eeprom_u16_le(uint32_t off)
+{
+	return (uint16_t)((uint16_t)wcam_rear_eeprom[off] |
+	    ((uint16_t)wcam_rear_eeprom[off + 1u] << 8));
+}
+
+/*
+ * Read 0x1e20 bytes (7712 B) once from OnePlus 12 LYT-808 P24C256F EEPROM (CCI0 M1, slave 0x50,
+ * 16-bit address). Non-fatal if absent or unreadable; recovers CCI0 M1 cleanly on NACK/timeout.
+ */
+static void
+wcam_rear_eeprom_load(const struct wcam_rear_sensor *s)
+{
+	if (wcam_rear_eeprom_valid || s == NULL) {
+		return;
+	}
+	bool ok = true;
+	uint32_t fail_off = 0u;
+	for (uint32_t off = 0u; off < WCAM_REAR_EEPROM_BYTES; ) {
+		uint32_t chunk = WCAM_REAR_EEPROM_BYTES - off;
+		if (chunk > 15u) {
+			chunk = 15u;
+		}
+		bool read_ok = wcam_rear_reg_read_bytes(s, wcam_rear_cci, WCAM_REAR_EEPROM_SLAVE7,
+		    (uint16_t)off, wcam_rear_eeprom + off, chunk);
+		if (!read_ok) {
+			read_ok = wcam_rear_reg_read_bytes(s, wcam_rear_cci, WCAM_REAR_EEPROM_SLAVE7,
+			    (uint16_t)off, wcam_rear_eeprom + off, chunk);
+		}
+		if (!read_ok) {
+			ok = false;
+			fail_off = off;
+			break;
+		}
+		off += chunk;
+	}
+	if (!ok) {
+		if (!wcam_rear_eeprom_logged) {
+			wcam_rear_eeprom_logged = true;
+			say("eeprom: p24c256f read failed at %#x (cci=%u, non-fatal)\n",
+			    fail_off, wcam_rear_cci ? 1u : 0u);
+		}
+		return;
+	}
+	wcam_rear_eeprom_valid = true;
+	if (!wcam_rear_eeprom_logged) {
+		wcam_rear_eeprom_logged = true;
+		uint16_t macro_raw = wcam_rear_eeprom_u16_le(0x0092u);
+		uint16_t inf_raw = wcam_rear_eeprom_u16_le(0x0094u);
+		uint16_t mid_raw = wcam_rear_eeprom_u16_le(0x0096u);
+		uint16_t pd_gw = wcam_rear_eeprom_u16_le(0x05e8u);
+		uint16_t pd_gh = wcam_rear_eeprom_u16_le(0x05eau);
+		uint16_t dcc_w = wcam_rear_eeprom_u16_le(0x05eeu);
+		uint16_t dcc_h = wcam_rear_eeprom_u16_le(0x05f0u);
+		say("eeprom: p24c256f %u B inf=%u(%#x) macro=%u(%#x) mid=%u pd_hdr=%ux%u dcc=%ux%u\n",
+		    WCAM_REAR_EEPROM_BYTES, inf_raw >> 4, inf_raw, macro_raw >> 4, macro_raw,
+		    mid_raw >> 4, pd_gw, pd_gh, dcc_w, dcc_h);
+	}
+}
+
+static int
+wcam_rear_eeprom_ioctl(struct annibale_camera_eeprom *req)
+{
+	if (req == NULL) {
+		return EINVAL;
+	}
+	uint32_t req_off = req->offset;
+	uint32_t req_len = req->length;
+	bzero(req, sizeof(*req));
+	req->offset = req_off;
+	if (!wcam_rear_eeprom_valid) {
+		return ENOENT;
+	}
+	req->total_bytes = WCAM_REAR_EEPROM_BYTES;
+	req->flags = ANNIBALE_CAM_EEPROM_FLAG_VALID;
+	if (req_off >= WCAM_REAR_EEPROM_BYTES || req_len == 0u) {
+		req->length = 0u;
+		return 0;
+	}
+	if (req_len > ANNIBALE_CAM_EEPROM_CHUNK) {
+		req_len = ANNIBALE_CAM_EEPROM_CHUNK;
+	}
+	uint32_t avail = WCAM_REAR_EEPROM_BYTES - req_off;
+	if (req_len > avail) {
+		req_len = avail;
+	}
+	memcpy(req->data, wcam_rear_eeprom + req_off, req_len);
+	req->length = req_len;
+	return 0;
 }
 
 /* Multi-camera sensor table validation hooks (LYT-808, IMX581, OV64B40) */

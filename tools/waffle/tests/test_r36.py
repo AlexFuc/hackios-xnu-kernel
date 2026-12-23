@@ -425,7 +425,7 @@ int main(void){
         self.assertFalse((src_dir / 'waffle_store26.c').exists())
         anisetted_src = (src_dir / 'waffle_anisetted.mm').read_text(encoding='utf-8')
         store_src = (src_dir / 'waffle_store26.m').read_text(encoding='utf-8')
-        for forbidden in ('redwood', 'nx789j', 'hakios_sapd', 'fpdec', 'kbsync'):
+        for forbidden in ('redwood', 'nx789j', 'hakios_sapd', 'fpdec'):
             self.assertNotIn(forbidden, anisetted_src.lower())
             self.assertNotIn(forbidden, store_src.lower())
 
@@ -558,6 +558,36 @@ int main() {
     assert(!wf_ani_should_suppress_reprovision(true, true, true, 1000LL, 2000LL, &age));
     assert(!wf_ani_should_suppress_reprovision(true, false, false, 1000LL, 2000LL, &age));
     assert(!wf_ani_should_suppress_reprovision(false, false, true, 1000LL, 2000LL, &age));
+
+    /* 6. Per-device persistent serial_no formatting & validation + hw hex check */
+    for (unsigned base = 0u; base < 256u; base += 9u) {
+        uint8_t raw[9];
+        for (size_t i = 0u; i < 9u; i++) raw[i] = (uint8_t)((base + i) & 0xffu);
+        char srl[13] = {};
+        wf_ani_format_serial_from_bytes(raw, srl);
+        assert(strlen(srl) == 12u);
+        assert(memcmp(srl, "C02", 3u) == 0);
+        assert(wf_ani_is_valid_serial(srl, 12u));
+        for (size_t i = 0u; i < 12u; i++) {
+            assert(srl[i] != 'I' && srl[i] != 'O' && srl[i] != 'U' && srl[i] != 'Z');
+        }
+    }
+    assert(!wf_ani_is_valid_serial("", 0u));
+    assert(!wf_ani_is_valid_serial("C02SHORT", 8u));
+    assert(!wf_ani_is_valid_serial("C02TOOLONG123", 13u));
+    assert(!wf_ani_is_valid_serial("C02abcdef123", 12u));
+    assert(!wf_ani_is_valid_serial("C0212345678I", 12u));
+    assert(!wf_ani_is_valid_serial("C0212345678O", 12u));
+    assert(!wf_ani_is_valid_serial("C0212345678U", 12u));
+    assert(!wf_ani_is_valid_serial("C0212345678Z", 12u));
+    assert(!wf_ani_is_valid_serial("C0212345678!", 12u));
+
+    assert(wf_ani_is_valid_hw_hex("001122aabbCC", 12u));
+    assert(wf_ani_is_valid_hw_hex("0123456789abcdefABCDEF0123456789abcdef01", 40u));
+    assert(!wf_ani_is_valid_hw_hex("", 0u));
+    assert(!wf_ani_is_valid_hw_hex("001122aabbC", 11u));
+    assert(!wf_ani_is_valid_hw_hex("001122aabbCC0", 13u));
+    assert(!wf_ani_is_valid_hw_hex("001122aabbGG", 12u));
     return 0;
 }
 '''
@@ -566,6 +596,23 @@ int main() {
             subprocess.run([cxx, '-std=c++20', '-Wall', '-Wextra', '-Werror', '-x', 'c++', '-', '-o', str(exe)],
                            input=harness, text=True, check=True)
             subprocess.run([str(exe)], check=True)
+
+        # Source invariants for Wave 25A per-device serial & /kbsync endpoint
+        self.assertNotIn('/PrivateFrameworks/', source)
+        self.assertNotIn('<PrivateFrameworks/', source)
+        for required_tok in (
+            'std::string serial_no;',
+            '"serial_no"',
+            '"X-Apple-I-SRL-NO"',
+            'wf_ani_format_serial_from_bytes',
+            'path_is_endpoint(path, "/kbsync")',
+            'kbsync_not_in_apple_auth',
+            'WF_ANI_HAS_KBSYNC',
+            'case 501:',
+        ):
+            self.assertIn(required_tok, source, f'missing expected waffle_anisetted symbol: {required_tok}')
+        # Zero PII in logs: never log serial_no
+        self.assertNotRegex(source, r'(fprintf|printf)\([^;]*serial_no')
 
     def test_store26_invariants(self):
         src_dir = TOOLS / 'userland' / 'src'
@@ -665,13 +712,33 @@ int main() {
             '"https://music.apple.com"',
             '"https://podcasts.apple.com"',
             '"https://apps.apple.com"',
+            '"importKeybagWithData:error:"',
+            '"importKeybagData:outError:"',
+            '"keybagSyncDataWithAccountID:transactionType:error:"',
+            '"keybagSyncData:transactionType:outError:"',
+            '"keybagSyncDataWithAccountID:transactionType:errorForSwift:"',
+            '"/kbsync?dsid=',
+            '"signRequest:withCompletionHandler:"',
+            '"X-Apple-I-SRL-NO"',
+            '"ak_addSerialNumberHeader"',
+            '"ak_addDeviceSerialNumberHeader"',
+            '"AKDevice"',
+            '"AADeviceInfo"',
+            '"serialNumber"',
+            'g_gsa_cached_srl',
+            '"initWithTask:response:data:object:"',
+            '"itunes.apple.com"',
+            'ws_parse_appstore_search_path',
+            '"/search/hints"',
         ):
-            self.assertIn(required_tok, store_src, f'missing expected Stream F symbol: {required_tok}')
+            self.assertIn(required_tok, store_src, f'missing expected Stream F / W25A symbol: {required_tok}')
         self.assertNotIn('{ "NSURLRequest",', store_src)
         self.assertIn('{ "NSMutableURLRequest",        "initWithURL:cachePolicy:timeoutInterval:"', store_src)
         self.assertNotIn('"clearFollowUpWithContext:completion:"', store_src)
+        # Zero PII in new logs: never print dsid, serial, kbsync, or search term into ws_log/snprintf
+        self.assertNotRegex(store_src, r'snprintf\([^;]*\b(dsid=%|srl=%|serial=%|term=%|kbsync=%)')
 
-        # 4c. Pure-C compile & unit test for web JS bundle URL and ES256 JWT extractors
+        # 4c. Pure-C compile & unit test for web JS bundle URL, ES256 JWT, hw hex & search path parser
         cc = shutil.which('clang') or shutil.which('gcc')
         if cc:
             c_start = store_src.index('/* Pure-C Web JS bundle URL')
@@ -716,6 +783,21 @@ int main(void) {
     char bad_3dots[512];
     snprintf(bad_3dots, sizeof(bad_3dots), "const t=\\"%s.extra\\";", good_jwt);
     assert(!ws_extract_es256_jwt(bad_3dots, strlen(bad_3dots), jwt_out, sizeof(jwt_out)));
+
+    assert(ws_is_valid_hw_hex("aabbcc112233", 12u));
+    assert(ws_is_valid_hw_hex("0123456789abcdef0123456789ABCDEF01234567", 40u));
+    assert(!ws_is_valid_hw_hex("aabbcc11223", 11u));
+    assert(!ws_is_valid_hw_hex("aabbcc11223z", 12u));
+
+    char cc[8] = "";
+    assert(ws_parse_appstore_search_path("/v1/catalog/cn/search", cc, sizeof(cc)) == WS_SEARCH_APPS);
+    assert(strcmp(cc, "cn") == 0);
+    assert(ws_parse_appstore_search_path("/v1/catalog/US/search/hints", cc, sizeof(cc)) == WS_SEARCH_HINTS);
+    assert(strcmp(cc, "us") == 0);
+    assert(ws_parse_appstore_search_path("/v1/catalog/cn/apps/414478124", cc, sizeof(cc)) == WS_SEARCH_NONE);
+    assert(ws_parse_appstore_search_path("/v1/catalog/../search", cc, sizeof(cc)) == WS_SEARCH_NONE);
+    assert(ws_parse_appstore_search_path("/v1/catalog/12/search", cc, sizeof(cc)) == WS_SEARCH_NONE);
+    assert(ws_parse_appstore_search_path("/v1/catalog/cn/search/extra", cc, sizeof(cc)) == WS_SEARCH_NONE);
     return 0;
 }
 '''

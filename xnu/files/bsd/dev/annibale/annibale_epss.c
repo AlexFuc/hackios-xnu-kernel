@@ -66,6 +66,14 @@ extern bool adreno8_gpu_gaming_hint(void);
 #define TSENS_STALE_MS          200
 #define BATT_WARM_C             42
 #define BATT_HOT_C              45
+#define BATT_TEMP_MIN_VALID_C   (-100)  /* sentinel -273 C before QBG/ADSP reports first valid reading */
+#define BATT_TEMP_MAX_VALID_C   120
+
+static inline bool
+batt_temp_valid(int32_t battery_c)
+{
+	return battery_c > BATT_TEMP_MIN_VALID_C && battery_c < BATT_TEMP_MAX_VALID_C;
+}
 
 static const struct {
 	vm_offset_t phys;
@@ -213,9 +221,17 @@ go(uint32_t d, uint32_t i)
 static void
 report(int32_t tenths, bool valid)
 {
-	printf("cpufreq: [%s] hottest CPU sensor %d.%d C%s, battery %d C;", gaming_mode ? "Gaming" : "Daily",
-	    tenths / 10, (tenths < 0 ? -tenths : tenths) % 10,
-	    valid ? "" : " (no valid reading)", annibale_battery_temperature());
+	int32_t battery_c = annibale_battery_temperature();
+
+	if (annibale_platform_is_waffle() && !batt_temp_valid(battery_c)) {
+		printf("cpufreq: [%s] hottest CPU sensor %d.%d C%s, battery n/a;", gaming_mode ? "Gaming" : "Daily",
+		    tenths / 10, (tenths < 0 ? -tenths : tenths) % 10,
+		    valid ? "" : " (no valid reading)");
+	} else {
+		printf("cpufreq: [%s] hottest CPU sensor %d.%d C%s, battery %d C;", gaming_mode ? "Gaming" : "Daily",
+		    tenths / 10, (tenths < 0 ? -tenths : tenths) % 10,
+		    valid ? "" : " (no valid reading)", battery_c);
+	}
 	for (uint32_t d = 0; d < EPSS_DOMAINS; d++) {
 		if (!dom[d].usable) {
 			continue;
@@ -308,15 +324,23 @@ governor_thread(__unused void *arg, __unused wait_result_t wr)
 		touched = annibale_cpufreq_touched();
 		/* Battery thermal hysteresis: hot cut >=45 C (release <43 C); warm cap >=42 C (release <40 C). */
 		static bool batt_hot, batt_warm;
-		if (battery_c >= BATT_HOT_C && battery_c < 120) {
-			batt_hot = true;
-		} else if (battery_c < BATT_HOT_C - 2) {
-			batt_hot = false;
-		}
-		if (battery_c >= BATT_WARM_C && battery_c < 120) {
-			batt_warm = true;
-		} else if (battery_c < BATT_WARM_C - 2) {
-			batt_warm = false;
+		if (!batt_temp_valid(battery_c)) {
+			/* Uninitialized (-273 C before QBG/ADSP) is treated as safe/unavailable rather than hot. */
+			if (battery_c <= BATT_TEMP_MIN_VALID_C) {
+				batt_hot = false;
+				batt_warm = false;
+			}
+		} else {
+			if (battery_c >= BATT_HOT_C) {
+				batt_hot = true;
+			} else if (battery_c < BATT_HOT_C - 2) {
+				batt_hot = false;
+			}
+			if (battery_c >= BATT_WARM_C) {
+				batt_warm = true;
+			} else if (battery_c < BATT_WARM_C - 2) {
+				batt_warm = false;
+			}
 		}
 		for (uint32_t d = 0; d < EPSS_DOMAINS; d++) {
 			uint32_t want, floor = 0, cap, target;
