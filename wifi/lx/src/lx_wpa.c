@@ -486,6 +486,35 @@ kdf_sha256(const uint8_t *key, unsigned key_length, const char *label, const uin
 	}
 }
 
+void
+lx_wpa_sha256_multi(const unsigned char *const pieces[], const unsigned lengths[], unsigned count, unsigned char digest[32])
+{
+	struct sha256 s;
+
+	sha256_begin(&s);
+	for (unsigned i = 0; i < count; i++) {
+		if (lengths[i] != 0) {
+			sha256_more(&s, pieces[i], lengths[i]);
+		}
+	}
+	sha256_end(&s, digest);
+	memset(&s, 0, sizeof(s));
+}
+
+void
+lx_wpa_hmac_sha256(const unsigned char *key, unsigned key_length, const unsigned char *const pieces[],
+    const unsigned lengths[], unsigned count, unsigned char digest[32])
+{
+	hmac_sha256(key, key_length, pieces, lengths, count, digest);
+}
+
+void
+lx_wpa_kdf_sha256(const unsigned char *key, unsigned key_length, const char *label, const unsigned char *context,
+    unsigned context_length, unsigned char *out, unsigned out_length)
+{
+	kdf_sha256(key, key_length, label, context, context_length, out, out_length);
+}
+
 /* ---- AES-128-CMAC (RFC 4493) for EAPOL-Key desc v3 MIC & 802.11w BIP-CMAC-128 scaffold ------------ */
 
 static void
@@ -676,26 +705,40 @@ answer(const struct lx_wpa *wpa, const uint8_t *message, unsigned info, const ui
 	*reply_length = length;
 }
 
-/* The group key among what message 3 (or a group message) carries: an element 0xdd of the suite 00-0f-ac, kind 1. */
+/* The group key (GTK KDE 00-0f-ac:01) and optional 802.11w IGTK (IGTK KDE 00-0f-ac:09) in message 3 or group rekey. */
 static int
 group_key(struct lx_wpa *wpa, const uint8_t *data, unsigned length, const uint8_t *counter)
 {
+	int have_gtk = 0;
+
+	wpa->have_igtk = 0;
 	for (unsigned at = 0; at + 2 <= length && at + 2 + data[at + 1] <= length; at += 2 + data[at + 1]) {
 		const uint8_t *e = data + at;
 
 		if (e[0] == 0xdd && e[1] == 0) {
 			break;				/* (padding from here on) */
 		}
-		if (e[0] == 0xdd && e[1] >= 6 + 5 && e[2] == 0x00 && e[3] == 0x0f && e[4] == 0xac && e[5] == 1 &&
-		    e[1] - 6u <= sizeof(wpa->group)) {
-			wpa->group_index = e[6] & 3;
+		if (e[0] != 0xdd || e[1] < 6 || e[2] != 0x00 || e[3] != 0x0f || e[4] != 0xac) {
+			continue;
+		}
+		if (e[5] == 1 && e[1] >= 6 + 5 && e[1] - 6u <= sizeof(wpa->group)) {
+			wpa->group_index = e[6] & 3u;
 			wpa->group_length = e[1] - 6u;
 			memcpy(wpa->group, e + 8, wpa->group_length);
 			memcpy(wpa->group_counter, counter, 8);
-			return (0);
+			have_gtk = 1;
+		} else if (e[5] == 9 && e[1] == 4 + 2 + 6 + 16) {
+			unsigned keyidx = (unsigned)e[6] | ((unsigned)e[7] << 8);
+			if (keyidx == 4u || keyidx == 5u) {
+				wpa->igtk_index = keyidx;
+				wpa->igtk_length = 16;
+				memcpy(wpa->igtk_ipn, e + 8, 6);
+				memcpy(wpa->igtk, e + 14, 16);
+				wpa->have_igtk = 1;
+			}
 		}
 	}
-	return (-1);
+	return (have_gtk ? 0 : -1);
 }
 
 int

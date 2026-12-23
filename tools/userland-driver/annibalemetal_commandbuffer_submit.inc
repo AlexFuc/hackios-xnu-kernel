@@ -1,5 +1,8 @@
 /* Commit execution retains the existing work order and completion path. */
 static void rw_surface_commit_mark(id texture, unsigned commit);   /* annibalemetal_completion.inc */
+static void rw_surface_commit_mark_batch(const uint32_t *sids, unsigned count,
+    unsigned commit);                                               /* annibalemetal_completion.inc */
+#define RW_SURFACE_BATCH_DEFINED 1
 
 /*
  * S7 Stage 2 low-frequency display-surface damage probe (off by default, zero overhead when
@@ -419,7 +422,56 @@ rw_yield_adopt(struct rwa_device *device)
 	/* Every surface-bound texture this commit touches is recorded so a processor-side reader
 	 * can wait for the write (annibale_surface_writes_wait): the still pipeline's encoder
 	 * reads the engine's IOSurface output on the CPU, and without this the read can land
-	 * while the write is still in flight -- the first shot of a session came out black. */
+	 * while the write is still in flight -- the first shot of a session came out black.
+	 * Deduplicate IOSurface IDs in a small stack buffer and lock rw_completion_lock once per
+	 * commit (overflow falls back to immediate rw_surface_commit_mark). */
+#ifdef RW_SURFACE_BATCH_DEFINED
+	{
+		uint32_t commit_sids[32];
+		unsigned commit_sid_count = 0;
+		SEL iosurf_sel = sel_registerName("iosurface");
+
+		for (AnnibaleMetalWork *mark in _work) {
+			id *const lists[5] = {
+				mark->textures, mark->vertexTextures,
+				mark->color, mark->resolve, &mark->depth
+			};
+			const unsigned counts[5] = {
+				mark->textureCount, mark->vertexTextureCount,
+				mark->colorCount, 8, 1
+			};
+			for (unsigned l = 0; l < 5; l++) {
+				for (unsigned i = 0; i < counts[l]; i++) {
+					id tex = lists[l][i];
+					if (tex == nil)
+						continue;
+					void *sf = [tex respondsToSelector:iosurf_sel] ?
+					    ((void *(*)(id, SEL))objc_msgSend)(tex, iosurf_sel) : NULL;
+					if (sf == NULL)
+						continue;
+					uint32_t sid = ann_surface_id(sf);
+					bool dup = false;
+					for (unsigned k = 0; k < commit_sid_count; k++) {
+						if (commit_sids[k] == sid) {
+							dup = true;
+							break;
+						}
+					}
+					if (dup)
+						continue;
+					if (commit_sid_count < 32) {
+						commit_sids[commit_sid_count++] = sid;
+					} else {
+						rw_surface_commit_mark(tex, this_commit);
+					}
+				}
+			}
+		}
+		if (commit_sid_count > 0) {
+			rw_surface_commit_mark_batch(commit_sids, commit_sid_count, this_commit);
+		}
+	}
+#else
 	for (AnnibaleMetalWork *mark in _work) {
 		for (unsigned i = 0; i < mark->textureCount; i++)
 			rw_surface_commit_mark(mark->textures[i], this_commit);
@@ -431,6 +483,7 @@ rw_yield_adopt(struct rwa_device *device)
 			rw_surface_commit_mark(mark->resolve[i], this_commit);
 		rw_surface_commit_mark(mark->depth, this_commit);
 	}
+#endif
 	pthread_once(&rw_watch_once, rw_start_watch);
 	commit_progress_us = rw_now_us();
 	commit_in_flight = commit_count;
@@ -601,11 +654,7 @@ rw_yield_adopt(struct rwa_device *device)
 			 * the wrong shape for the first draw of a process: that one carries the
 			 * library's own setup and can take seconds. Said on its own line. */
 			{
-				struct mach_timebase_info tb;
-				uint64_t draw_us;
-
-				mach_timebase_info(&tb);
-				draw_us = (mach_absolute_time() - work_began) * tb.numer / tb.denom / 1000;
+				uint64_t draw_us = rw_ticks_us(mach_absolute_time() - work_began);
 				if (draw_us > RW_DRAW_SLOW_US) {
 					rw_print("draw of commit %u took %llu ms (%u binds, %u textures)\n",
 					    commit_count, (unsigned long long)(draw_us / 1000),
@@ -769,11 +818,8 @@ done:
 		static unsigned long commits, window_commits, window_works, window_flushes;
 		static unsigned window_tables;
 		static uint64_t window_encode, window_flush;
-		struct mach_timebase_info tb;
-		uint64_t encode;
+		uint64_t encode = encode_us;
 
-		mach_timebase_info(&tb);
-		encode = encode_us;
 		commits++;
 		window_commits++;
 		window_works += [_work count];
@@ -813,11 +859,11 @@ done:
 		}
 		commit_phase = 0;
 		commit_progress_us = rw_now_us();
-		window_flush += (mach_absolute_time() - before) * tb.numer / tb.denom / 1000;
-		window_flushes++;
 		{
-			uint64_t flushed_us = (mach_absolute_time() - before) * tb.numer / tb.denom / 1000;
+			uint64_t flushed_us = rw_ticks_us(mach_absolute_time() - before);
 
+			window_flush += flushed_us;
+			window_flushes++;
 			flush_us = flushed_us;
 			if (flushed_us > RW_FLUSH_SLOW_US) {
 				rw_print("flush %u took %llu ms over %lu recorded works\n", commit_count,

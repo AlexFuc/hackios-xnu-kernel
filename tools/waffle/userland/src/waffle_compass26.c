@@ -222,12 +222,15 @@ static bool g_reader_running;
 
 #define WC_MAX_MGRS 16
 #define WC_MAX_QUEUES 32
+#define WC_NATIVE_LOC_FRESH_MS 30000LL
 
 struct wc_cl_entry {
 	uintptr_t key;
 	id        mgr;
 	bool      native_seen;
 	uint32_t  delivered_seq;
+	double    native_hacc;
+	int64_t   native_ts_ms;
 };
 struct wc_cl_queue_entry {
 	uintptr_t        key;
@@ -331,13 +334,31 @@ wc_cl_queue_copy(id mgr)
 	return q;
 }
 
+static int64_t
+wc_now_ms(void)
+{
+	return (int64_t)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000ULL);
+}
+
+static bool
+wc_loc_should_deliver_locked(const struct wc_cl_entry *e, float hacc_f, int64_t now_ms)
+{
+	if (!e || e->key == 0 || e->mgr == nil) return false;
+	if (!isfinite(hacc_f) || hacc_f <= 0.0f) return false;
+	bool native_recent = (e->native_ts_ms > 0) &&
+	    (now_ms >= e->native_ts_ms) &&
+	    ((now_ms - e->native_ts_ms) < WC_NATIVE_LOC_FRESH_MS);
+	if (!native_recent) return true;
+	return (hacc_f <= 100.0f) && (e->native_hacc <= 0.0 || hacc_f < (float)e->native_hacc);
+}
+
 static unsigned
 wc_active_count_locked(void)
 {
 	unsigned n = 0;
 	for (unsigned i = 0; i < WC_MAX_MGRS; i++) {
 		if (g_cl_mgrs[i].key != 0 && !g_cl_mgrs[i].native_seen) n++;
-		if (g_cl_loc_mgrs[i].key != 0 && !g_cl_loc_mgrs[i].native_seen) n++;
+		if (g_cl_loc_mgrs[i].key != 0) n++;
 		if (g_cm_mgrs[i].key != 0 && !g_cm_mgrs[i].native_seen) n++;
 		if (g_cm_acc_mgrs[i].key != 0 && !g_cm_acc_mgrs[i].native_seen) n++;
 		if (g_cm_gyr_mgrs[i].key != 0 && !g_cm_gyr_mgrs[i].native_seen) n++;
@@ -362,7 +383,7 @@ wc_loc_active_count_locked(void)
 {
 	unsigned n = 0;
 	for (unsigned i = 0; i < WC_MAX_MGRS; i++) {
-		if (g_cl_loc_mgrs[i].key != 0 && !g_cl_loc_mgrs[i].native_seen) n++;
+		if (g_cl_loc_mgrs[i].key != 0) n++;
 	}
 	return n;
 }
@@ -646,15 +667,20 @@ wc_dispatch_loc_to_mgr(id mgr, const struct waffle_modem_location *loc)
 	dispatch_queue_t q = wc_cl_queue_copy(mgr);
 	((id (*)(id, SEL))objc_msgSend)(mgr, sel_registerName("retain"));
 	dispatch_async(q, ^{
+		float hacc_f = -1.0f;
 		bool alive = false;
-		os_unfair_lock_lock(&g_lock);
-		for (unsigned j = 0; j < WC_MAX_MGRS; j++) {
-			if (g_cl_loc_mgrs[j].key == (uintptr_t)mgr && !g_cl_loc_mgrs[j].native_seen) {
-				alive = true;
-				break;
+		if (wc_loc_is_acceptable(&loc_copy, &hacc_f)) {
+			int64_t now_ms = wc_now_ms();
+			os_unfair_lock_lock(&g_lock);
+			for (unsigned j = 0; j < WC_MAX_MGRS; j++) {
+				if (g_cl_loc_mgrs[j].key == (uintptr_t)mgr &&
+				    wc_loc_should_deliver_locked(&g_cl_loc_mgrs[j], hacc_f, now_ms)) {
+					alive = true;
+					break;
+				}
 			}
+			os_unfair_lock_unlock(&g_lock);
 		}
-		os_unfair_lock_unlock(&g_lock);
 		if (alive) {
 			id del = ((id (*)(id, SEL))objc_msgSend)(mgr, sel_registerName("delegate"));
 			if (del) {
@@ -795,13 +821,14 @@ wc_reader_thread(void *arg __unused)
 					if (accept) {
 						id ltargets[WC_MAX_MGRS];
 						unsigned nlt = 0;
+						int64_t now_ms = wc_now_ms();
 						os_unfair_lock_lock(&g_lock);
 						g_last_loc = mloc;
 						g_has_loc = true;
 						for (unsigned i = 0; i < WC_MAX_MGRS; i++) {
 							if (g_cl_loc_mgrs[i].key != 0 && g_cl_loc_mgrs[i].mgr != nil &&
-							    !g_cl_loc_mgrs[i].native_seen &&
-							    g_cl_loc_mgrs[i].delivered_seq != mloc.seq) {
+							    g_cl_loc_mgrs[i].delivered_seq != mloc.seq &&
+							    wc_loc_should_deliver_locked(&g_cl_loc_mgrs[i], hacc_f, now_ms)) {
 								g_cl_loc_mgrs[i].delivered_seq = mloc.seq;
 								ltargets[nlt++] = ((id (*)(id, SEL))objc_msgSend)(
 								    g_cl_loc_mgrs[i].mgr, sel_registerName("retain"));
@@ -1106,11 +1133,19 @@ wc_cl_loc_track(id self)
 		if (slot < 0 && g_cl_loc_mgrs[i].key == 0) slot = (int)i;
 	}
 	if (slot >= 0) {
+		bool is_new = (g_cl_loc_mgrs[slot].key != (uintptr_t)self);
 		g_cl_loc_mgrs[slot].key = (uintptr_t)self;
 		g_cl_loc_mgrs[slot].mgr = self;
 		g_cl_loc_mgrs[slot].native_seen = false;
 		g_cl_loc_mgrs[slot].delivered_seq = 0;
-		if (g_has_loc && g_last_loc.seq != 0u) {
+		if (is_new) {
+			g_cl_loc_mgrs[slot].native_hacc = -1.0;
+			g_cl_loc_mgrs[slot].native_ts_ms = 0;
+		}
+		float cached_hacc = -1.0f;
+		if (g_has_loc && g_last_loc.seq != 0u &&
+		    wc_loc_is_acceptable(&g_last_loc, &cached_hacc) &&
+		    wc_loc_should_deliver_locked(&g_cl_loc_mgrs[slot], cached_hacc, wc_now_ms())) {
 			cached = g_last_loc;
 			g_cl_loc_mgrs[slot].delivered_seq = cached.seq;
 			send_now = true;
@@ -1133,6 +1168,8 @@ wc_cl_loc_detach(id self)
 			g_cl_loc_mgrs[i].mgr = nil;
 			g_cl_loc_mgrs[i].native_seen = false;
 			g_cl_loc_mgrs[i].delivered_seq = 0;
+			g_cl_loc_mgrs[i].native_hacc = -1.0;
+			g_cl_loc_mgrs[i].native_ts_ms = 0;
 		}
 	}
 	os_unfair_lock_unlock(&g_lock);
@@ -1150,24 +1187,38 @@ static void
 wc_cl_on_loc_evt(id self, SEL cmd, id evt, BOOL force_mm, unsigned long type)
 {
 	static bool s_logged_native;
+	if (g_orig_cl_on_loc_evt) {
+		((void (*)(id, SEL, id, BOOL, unsigned long))g_orig_cl_on_loc_evt)(self, cmd, evt, force_mm, type);
+	}
 	if (self) {
+		double native_hacc = -1.0;
+		id loc_obj = g_orig_cl_loc ? ((id (*)(id, SEL))g_orig_cl_loc)(self, sel_registerName("location")) : nil;
+		if (loc_obj != nil) {
+			SEL hacc_sel = sel_registerName("horizontalAccuracy");
+			if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(loc_obj, sel_registerName("respondsToSelector:"), hacc_sel)) {
+				double h = ((double (*)(id, SEL))objc_msgSend)(loc_obj, hacc_sel);
+				if (isfinite(h) && h > 0.0) {
+					native_hacc = h;
+				}
+			}
+		}
+		int64_t now_ms = wc_now_ms();
 		os_unfair_lock_lock(&g_lock);
 		for (unsigned i = 0; i < WC_MAX_MGRS; i++) {
 			if (g_cl_loc_mgrs[i].key == (uintptr_t)self) {
-				g_cl_loc_mgrs[i].native_seen = true;
+				g_cl_loc_mgrs[i].native_hacc = native_hacc;
+				g_cl_loc_mgrs[i].native_ts_ms = now_ms;
 			}
 		}
 		os_unfair_lock_unlock(&g_lock);
 		if (!s_logged_native) {
 			s_logged_native = true;
-			char buf[128];
+			char buf[160];
 			snprintf(buf, sizeof(buf),
-			    "waffle-compass26(%s): native locationd fix received — yielding GNSS bridge\n", g_prog);
+			    "waffle-compass26(%s): native locationd fix received (h_acc_m=%d) — GNSS refinement active\n",
+			    g_prog, native_hacc > 0.0 ? (int)native_hacc : -1);
 			wc_log(buf);
 		}
-	}
-	if (g_orig_cl_on_loc_evt) {
-		((void (*)(id, SEL, id, BOOL, unsigned long))g_orig_cl_on_loc_evt)(self, cmd, evt, force_mm, type);
 	}
 }
 

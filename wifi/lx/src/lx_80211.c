@@ -853,9 +853,30 @@ management_received(struct lx_radio *radio, const uint8_t *f, unsigned length, c
 	lx_os_lock();
 	station_signal(radio, rx);
 	lx_os_unlock();
-	if (f[0] == 0xb0 && length >= 30) {		/* authentication: algorithm, step (2: the answer), status */
+	if (f[0] == 0xb0 && length >= 30) {		/* authentication: algorithm, step (2: open answer; 1/2: SAE), status */
+		unsigned alg = f[24] | f[25] << 8;
+		unsigned seq = f[26] | f[27] << 8;
+
 		status = f[28] | f[29] << 8;
-		answer = (f[26] | f[27] << 8) != 2 ? ANSWER_NONE : status == 0 ? ANSWER_AUTHENTICATED : ANSWER_REFUSED;
+		if (alg == LX_SAE_AUTH_ALG && (seq == LX_SAE_SEQ_COMMIT || seq == LX_SAE_SEQ_CONFIRM)) {
+			unsigned body_len = length - 24u < sizeof(radio->sae_commit_buf) ? length - 24u : sizeof(radio->sae_commit_buf);
+			lx_os_lock();
+			if (seq == LX_SAE_SEQ_COMMIT) {
+				radio->sae_commit_len = body_len;
+				radio->sae_commit_status = (uint16_t)status;
+				memcpy(radio->sae_commit_buf, f + 24, body_len);
+				radio->sae_commit_ready = true;
+			} else {
+				radio->sae_confirm_len = body_len;
+				radio->sae_confirm_status = (uint16_t)status;
+				memcpy(radio->sae_confirm_buf, f + 24, body_len);
+				radio->sae_confirm_ready = true;
+			}
+			lx_os_wakeup(&radio->answer);
+			lx_os_unlock();
+			return;
+		}
+		answer = seq != 2 ? ANSWER_NONE : status == 0 ? ANSWER_AUTHENTICATED : ANSWER_REFUSED;
 	} else if (f[0] == 0x10 && length >= 30) {	/* association response: capabilities, status, our number, elements */
 		status = f[26] | f[27] << 8;
 		answer = status == 0 ? ANSWER_ASSOCIATED : ANSWER_REFUSED;

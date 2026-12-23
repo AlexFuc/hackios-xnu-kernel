@@ -16,6 +16,7 @@
 #include <lx_os.h>
 #include "lx.h"
 #include "lx_wpa.h"
+#include "lx_sae.h"
 
 #define HEARD_MOST	128
 #define ELEMENTS_MOST	ANNIBALE_STA_ELEMENTS_MOST
@@ -89,8 +90,19 @@ struct lx_radio {
 	uint16_t answer_status, aid;
 	unsigned answer_length;
 	uint8_t answer_elements[ELEMENTS_MOST];	/* of the association response */
-	uint8_t rsn[24];			/* our RSN element, as the association request has it */
+	/* Dedicated SAE RX slots (protected by lx_os_lock; waitq &radio->answer) for back-to-back Commit+Confirm. */
+	bool sae_commit_ready;
+	uint16_t sae_commit_status;
+	unsigned sae_commit_len;
+	uint8_t sae_commit_buf[256];
+	bool sae_confirm_ready;
+	uint16_t sae_confirm_status;
+	unsigned sae_confirm_len;
+	uint8_t sae_confirm_buf[256];
+	uint8_t rsn[LX_SAE_RSN_MAX];		/* our RSN element (+ optional RSNXE), as the association request has it */
+	struct lx_rsn_policy rsn_policy;	/* selected AKM / PMF / H2E policy for current join */
 	struct lx_wpa wpa;
+	struct lx_sae sae;
 	volatile int handshake;			/* the last thing lx_wpa_message() said */
 	const char *handshake_why;
 	unsigned pending_eapol_len;
@@ -107,7 +119,7 @@ struct lx_radio {
 		uint16_t ssn, size, timeout;
 	} ba[8];
 	unsigned ba_sessions, ba_refused;
-	struct ieee80211_key_conf *pairwise_key, *group_key;
+	struct ieee80211_key_conf *pairwise_key, *group_key, *igtk_key;
 	volatile bool joined;			/* keys set: frames pass */
 	volatile bool joining;
 	uint8_t rx_nss;				/* negotiated spatial streams (protected by lx_os_lock) */

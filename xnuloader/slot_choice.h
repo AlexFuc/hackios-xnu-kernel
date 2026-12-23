@@ -3,18 +3,53 @@
  *
  * The GPT active bit cannot answer it: LK's "fastboot boot" runs the loader from RAM while the
  * active slot is still Android's, and a loader that took the active slot for its own would flash
- * and maintain Android's boot partition. So the slots are told apart by their images: the loader
- * image (reseal-loader-img.py, mkxnuimg.py) is an Android boot image of header version 1 whose
- * kernel, at page_size, is a gzip stream; the K90's Android boot images are header version 4 with
- * an uncompressed kernel (a Magisk or KernelSU patched one as well).
+ * and maintain Android's boot partition. So the slots are told apart by their images:
+ *   - header v1 (K90 / reseal-loader-img.py / mkxnuimg.py): kernel at page_size is a gzip stream;
+ *     K90 Android boot images are header v4 with an uncompressed kernel.
+ *   - header v4 (OnePlus 12 / waffle dual-boot / mkwaffle_p1img.py --dualboot): fixed page size
+ *     4096, gzip kernel stream, AND an explicit "xnuloader=waffle" token in the v4 header cmdline
+ *     (offsets 44..1579, 1536 bytes). Requiring the explicit marker guarantees zero false positives
+ *     on stock ColorOS boot_b images even when ColorOS also uses header v4 with a gzipped kernel.
  *
- * Pure functions with no loader state, so test_slot_choice.c builds them on the host.
+ * Pure functions with no loader state, so test_slot_choice.c / test_boot_safety.py build them on
+ * the host.
  */
 #ifndef SLOT_CHOICE_H
 #define SLOT_CHOICE_H
 
 /* how much of a boot partition boot_image_is_loader needs: the header and the kernel's first bytes */
 #define SLOT_HEAD_BYTES 8192u
+
+/* Android boot image header v4 constants (system/tools/mkbootimg/include/bootimg/bootimg.h) */
+#define SLOT_BOOT_V4_PAGE_SIZE      4096u
+#define SLOT_BOOT_V4_CMDLINE_OFF    44u
+#define SLOT_BOOT_V4_CMDLINE_LEN    1536u
+#define SLOT_BOOT_V4_LOADER_MARKER  "xnuloader=waffle"
+#define SLOT_BOOT_V4_MARKER_LEN     16u
+
+static int
+boot_v4_has_loader_marker(const uint8_t *cmdline, uint32_t max_len)
+{
+	/* NUL-terminated ASCII token scan: matches exact whitespace-delimited token only. */
+	uint32_t i = 0;
+	while (i < max_len && cmdline[i] != 0) {
+		while (i < max_len && cmdline[i] == ' ') {
+			i++;
+		}
+		if (i >= max_len || cmdline[i] == 0) {
+			break;
+		}
+		uint32_t start = i;
+		while (i < max_len && cmdline[i] != 0 && cmdline[i] != ' ') {
+			i++;
+		}
+		if (i - start == SLOT_BOOT_V4_MARKER_LEN &&
+		    memcmp(cmdline + start, SLOT_BOOT_V4_LOADER_MARKER, SLOT_BOOT_V4_MARKER_LEN) == 0) {
+			return 1;
+		}
+	}
+	return 0;
+}
 
 static int
 boot_image_is_loader(const uint8_t *head, uint64_t len)
@@ -24,10 +59,22 @@ boot_image_is_loader(const uint8_t *head, uint64_t len)
 	}
 	uint32_t page = *(const uint32_t *)(head + 36);
 	uint32_t version = *(const uint32_t *)(head + 40);
-	if (version != 1 || page < 2048 || page + 2 > len) {
-		return 0;
+	if (version == 1) {
+		if (page < 2048 || page + 2 > len) {
+			return 0;
+		}
+		return head[page] == 0x1f && head[page + 1] == 0x8b;
 	}
-	return head[page] == 0x1f && head[page + 1] == 0x8b;
+	if (version == 4) {
+		if (len < SLOT_BOOT_V4_PAGE_SIZE + 2) {
+			return 0;
+		}
+		if (head[SLOT_BOOT_V4_PAGE_SIZE] != 0x1f || head[SLOT_BOOT_V4_PAGE_SIZE + 1] != 0x8b) {
+			return 0;
+		}
+		return boot_v4_has_loader_marker(head + SLOT_BOOT_V4_CMDLINE_OFF, SLOT_BOOT_V4_CMDLINE_LEN);
+	}
+	return 0;
 }
 
 /*

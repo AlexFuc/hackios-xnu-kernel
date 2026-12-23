@@ -595,11 +595,11 @@ rw_descriptor_integer(id object, const char *name, NSUInteger fallback)
 	rw_linked_free(linked_scratch);
 	{
 		static unsigned long built, reuses;
-		struct mach_timebase_info tb;
-		uint64_t us;
-
-		mach_timebase_info(&tb);
-		us = (mach_absolute_time() - compile_began) * tb.numer / tb.denom / 1000;
+		static struct mach_timebase_info tb;
+		if (tb.denom == 0) {
+			mach_timebase_info(&tb);
+		}
+		uint64_t us = (mach_absolute_time() - compile_began) * tb.numer / tb.denom / 1000;
 		if (reused) {
 			++reuses;
 		} else {

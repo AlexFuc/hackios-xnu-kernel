@@ -38,6 +38,8 @@
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 extern kern_return_t thread_terminate(thread_t thread);
+extern void annibale_display_power_register_wake(void (*cb)(bool on));
+extern event_t annibale_display_power_event(void);
 
 #define TOUCH_BUS_WAFFLE        1
 #define TOUCH_BUS_NAME          "syna-tcm"
@@ -54,6 +56,13 @@ static struct syna_identify ident;
 static struct syna_app_info app;
 static uint32_t max_x = 14400, max_y = 31680;   /* replaced by the chip's application info */
 static uint32_t flip;
+static uint32_t touch_sleep;                    /* boot-arg touch_sleep=1: deep sleep S3910 while display is off */
+static bool syna_quiescing;
+static bool syna_deep_sleeping;
+static bool syna_sleep_tried;                   /* attempted deep sleep once during the current screen-off cycle */
+static bool syna_sleep_unsupported;             /* permanent latch when ENTER_DEEP_SLEEP returns NOT_IMPLEMENTED / CMD_FAILED */
+static uint32_t syna_sleep_count;
+static uint32_t syna_sleep_fail_logs;
 
 static struct {
 	uint32_t messages, reports, fingers, bad, idle, last_x, last_y;
@@ -529,6 +538,99 @@ micros_now(void)
 #define SYNA_ACTIVE_US          1000u
 #define SYNA_IDLE_US            2000u
 #define SYNA_HOLD_US            500000u
+#define SYNA_SLEEP_POLL_MS      500u
+#define SYNA_SLEEP_CMD_MS       500u
+
+static void
+syna_release_contacts(void)
+{
+	for (uint32_t id = 0; id < SYNA_MAX_OBJECTS; id++) {
+		if (contact[id].down) {
+			contact[id].down = false;
+			annibale_touch_post(ANNIBALE_TOUCH_UP, id, contact[id].x, contact[id].y);
+		}
+	}
+}
+
+static void
+syna_display_power_wake(bool on)
+{
+	if (on) {
+		thread_wakeup(annibale_display_power_event());
+	}
+}
+
+/* Orderly return / quiesce hook: wakes the sleeping touch thread immediately so loader_return never stalls. */
+void annibale_syna_tcm_stop(void);
+
+void
+annibale_syna_tcm_stop(void)
+{
+	__atomic_store_n(&syna_quiescing, true, __ATOMIC_RELEASE);
+	thread_wakeup(annibale_display_power_event());
+}
+
+static bool
+syna_enter_deep_sleep(void)
+{
+	uint32_t length = 0;
+	uint8_t report = SYNA_REPORT_TOUCH;
+	int st_dis, st_slp;
+
+	syna_sleep_tried = true;
+	syna_release_contacts();
+	st_dis = syna_command_wait(SYNA_CMD_DISABLE_REPORT, &report, 1, &length, SYNA_SLEEP_CMD_MS);
+	st_slp = syna_command_wait(SYNA_CMD_ENTER_DEEP_SLEEP, NULL, 0, &length, SYNA_SLEEP_CMD_MS);
+	if (st_slp != SYNA_STATUS_OK) {
+		if (st_slp == SYNA_STATUS_NOT_IMPLEMENTED || st_slp == SYNA_STATUS_CMD_FAILED) {
+			syna_sleep_unsupported = true;
+		}
+		if (syna_sleep_fail_logs < 4) {
+			syna_sleep_fail_logs++;
+			printf(TOUCH_BUS_NAME ": enter deep sleep failed (dis=%d slp=%d); %s\n", st_dis, st_slp,
+			    syna_sleep_unsupported ? "disabling touch_sleep for this boot" : "staying awake until next wake");
+		}
+		if (st_dis == SYNA_STATUS_OK) {
+			(void)syna_command_wait(SYNA_CMD_ENABLE_REPORT, &report, 1, &length, SYNA_SLEEP_CMD_MS);
+		}
+		return false;
+	}
+	syna_deep_sleeping = true;
+	syna_sleep_count++;
+	if (syna_sleep_count <= 16) {
+		printf(TOUCH_BUS_NAME ": entered deep sleep (#%u)\n", syna_sleep_count);
+	}
+	return true;
+}
+
+static bool
+syna_exit_deep_sleep(void)
+{
+	uint32_t length = 0;
+	uint8_t report = SYNA_REPORT_TOUCH;
+	int st_exit, st_en = -1;
+
+	syna_deep_sleeping = false;
+	st_exit = syna_command_wait(SYNA_CMD_EXIT_DEEP_SLEEP, NULL, 0, &length, SYNA_SLEEP_CMD_MS);
+	if (st_exit == SYNA_STATUS_OK) {
+		st_en = syna_command_wait(SYNA_CMD_ENABLE_REPORT, &report, 1, &length, SYNA_SLEEP_CMD_MS);
+		if (st_en == SYNA_STATUS_OK) {
+			int_latch_on();
+			if (syna_sleep_count <= 16) {
+				printf(TOUCH_BUS_NAME ": exited deep sleep (#%u)\n", syna_sleep_count);
+			}
+			return true;
+		}
+	}
+	printf(TOUCH_BUS_NAME ": exit deep sleep failed (exit=%d en=%d); resetting chip\n", st_exit, st_en);
+	syna_reset_pulse();
+	if (!syna_identify(true) || !syna_setup()) {
+		printf(TOUCH_BUS_NAME ": reset fallback after deep sleep failed\n");
+		return false;
+	}
+	int_latch_on();
+	return true;
+}
 
 static void
 syna_thread(__unused void *parameter, __unused wait_result_t result)
@@ -554,9 +656,54 @@ syna_thread(__unused void *parameter, __unused wait_result_t result)
 		return;
 	}
 	int_latch_on();
-	printf(TOUCH_BUS_NAME ": touch screen ready; looking every %u us, %u us while touched\n", idle_us, SYNA_ACTIVE_US);
+	if (touch_sleep == 1) {
+		annibale_display_power_register_wake(syna_display_power_wake);
+	}
+	printf(TOUCH_BUS_NAME ": touch screen ready; looking every %u us, %u us while touched, touch_sleep=%u\n",
+	    idle_us, SYNA_ACTIVE_US, touch_sleep);
 	last_status = micros_now();
 	for (;;) {
+		if (__atomic_load_n(&syna_quiescing, __ATOMIC_ACQUIRE)) {
+			if (syna_deep_sleeping) {
+				(void)syna_exit_deep_sleep();
+			}
+			thread_terminate(current_thread());
+			return;
+		}
+		if (touch_sleep == 1 && annibale_display_is_off()) {
+			if (!syna_deep_sleeping && !syna_sleep_tried && !syna_sleep_unsupported) {
+				(void)syna_enter_deep_sleep();
+			}
+			if (syna_deep_sleeping) {
+				while (annibale_display_is_off() && !__atomic_load_n(&syna_quiescing, __ATOMIC_ACQUIRE)) {
+					event_t ev = annibale_display_power_event();
+					assert_wait_timeout(ev, THREAD_UNINT, SYNA_SLEEP_POLL_MS, NSEC_PER_MSEC);
+					if (!annibale_display_is_off() || __atomic_load_n(&syna_quiescing, __ATOMIC_ACQUIRE)) {
+						thread_wakeup(ev);
+					}
+					thread_block(THREAD_CONTINUE_NULL);
+				}
+				if (!syna_exit_deep_sleep()) {
+					printf(TOUCH_BUS_NAME ": the touch screen is gone after deep sleep\n");
+					thread_terminate(current_thread());
+					return;
+				}
+				if (!annibale_display_is_off()) {
+					syna_sleep_tried = false;
+				}
+				last_active = micros_now();
+				continue;
+			}
+		} else {
+			syna_sleep_tried = false;
+			if (syna_deep_sleeping) {
+				if (!syna_exit_deep_sleep()) {
+					printf(TOUCH_BUS_NAME ": the touch screen is gone after deep sleep\n");
+					thread_terminate(current_thread());
+					return;
+				}
+			}
+		}
 		uint64_t now = micros_now();
 		bool waiting = !gpio_get(PIN_INT);
 
@@ -615,6 +762,7 @@ annibale_syna_tcm_init(void)
 		touch_steps = 1;
 	}
 	PE_parse_boot_argn("touch_flip", &flip, sizeof(flip));
+	PE_parse_boot_argn("touch_sleep", &touch_sleep, sizeof(touch_sleep));
 	if (kernel_thread_start(syna_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	}

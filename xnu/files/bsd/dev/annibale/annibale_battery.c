@@ -1407,16 +1407,50 @@ usb_host_link(uint32_t dctl, uint32_t dsts)
 /*
  * Whether a computer is on the USB link now, by the controller's own registers as above; the
  * loader's record of the cable can be older than the run. *link gets DSTS.USBLNKST, or 0xff
- * when the controller is not mapped (battery=0): then nothing can be told, and true is answered.
+ * when the controller is not mapped (battery=0) or USB GDSC is collapsed / waffle_periph=2:
+ * then nothing can be told safely, and true is answered (except on Waffle standalone with GDSC off,
+ * where no USB host can be attached).
  */
+#define WAFFLE_GCC_PHYS                 0x00100000UL
+#define WAFFLE_GCC_USB_PAGE_OFF         0x00039000UL    /* SM8650 GCC USB30_PRIM_GDSCR (0x39004) */
+#define WAFFLE_GCC_USB30_GDSCR_OFF      0x00000004UL    /* bit 31 = PWR_ON, bit 0 = SW_COLLAPSE */
+#define WAFFLE_GCC_USB30_CFG_GDSCR_OFF  0x00000008UL    /* bit 16 = PWR_ON (POLL_CFG_GDSCR) */
+
+static vm_offset_t waffle_gcc_usb_page;
+
 extern bool annibale_platform_is_waffle(void);
 bool annibale_usb_host_attached(uint32_t *link);
+
+static bool
+waffle_usb_gdsc_powered(void)
+{
+	uint32_t periph_mode = 0;
+
+	if (PE_parse_boot_argn("waffle_periph", &periph_mode, sizeof(periph_mode)) && periph_mode == 2u) {
+		return false;
+	}
+	if (waffle_gcc_usb_page == 0) {
+		waffle_gcc_usb_page = ml_io_map(WAFFLE_GCC_PHYS + WAFFLE_GCC_USB_PAGE_OFF, 0x1000);
+	}
+	if (waffle_gcc_usb_page == 0) {
+		return false;
+	}
+	uint32_t gdscr = *(volatile uint32_t *)(waffle_gcc_usb_page + WAFFLE_GCC_USB30_GDSCR_OFF);
+	uint32_t cfg = *(volatile uint32_t *)(waffle_gcc_usb_page + WAFFLE_GCC_USB30_CFG_GDSCR_OFF);
+	return gdscr != 0xffffffffu && (((gdscr & (1u << 31)) != 0) || ((cfg & (1u << 16)) != 0));
+}
 
 bool
 annibale_usb_host_attached(uint32_t *link)
 {
-	if (dwc3_dev == 0 && annibale_platform_is_waffle()) {
-		dwc3_dev = ml_io_map(0x0a60c000UL, 0x1000);
+	if (annibale_platform_is_waffle()) {
+		if (!waffle_usb_gdsc_powered()) {
+			*link = 0xff;
+			return false;
+		}
+		if (dwc3_dev == 0) {
+			dwc3_dev = ml_io_map(0x0a60c000UL, 0x1000);
+		}
 	}
 	if (dwc3_dev == 0) {
 		*link = 0xff;
@@ -1427,6 +1461,36 @@ annibale_usb_host_attached(uint32_t *link)
 
 	*link = (dsts >> 18) & 0x0fu;
 	return usb_host_link(dctl, dsts);
+}
+
+/* Read-only snapshot of live PMIC GLINK USB telemetry for waffle_periph sysctl (zero MMIO/TX). */
+void annibale_waffle_usb_glink_snapshot(bool *valid, bool *online, int32_t *vbus_uv, int32_t *curr_ua, int32_t *usb_type);
+
+void
+annibale_waffle_usb_glink_snapshot(bool *valid, bool *online, int32_t *vbus_uv, int32_t *curr_ua, int32_t *usb_type)
+{
+	uint64_t now = mach_absolute_time(), stale_ticks = 0;
+	int32_t uval[BATTMGR_W_USB_COUNT];
+	uint64_t uat[BATTMGR_W_USB_COUNT];
+
+	nanoseconds_to_absolutetime(BATTMGR_W_STALE_NS, &stale_ticks);
+	lck_mtx_lock(&pmic_glink_lock);
+	memcpy(uval, pmic_glink_state.waffle_usb_val, sizeof(uval));
+	memcpy(uat, pmic_glink_state.waffle_usb_at, sizeof(uat));
+	lck_mtx_unlock(&pmic_glink_lock);
+
+	bool online_ok = waffle_battmgr_fresh(uat[BATTMGR_W_USB_ONLINE], now, stale_ticks);
+	bool volt_ok = waffle_battmgr_fresh(uat[BATTMGR_W_USB_VOLT], now, stale_ticks);
+	bool curr_ok = waffle_battmgr_fresh(uat[BATTMGR_W_USB_CURR], now, stale_ticks);
+	bool real_ok = waffle_battmgr_fresh(uat[BATTMGR_W_USB_REAL_TYPE], now, stale_ticks);
+	bool type_ok = waffle_battmgr_fresh(uat[BATTMGR_W_USB_TYPE], now, stale_ticks);
+
+	if (valid != NULL) *valid = online_ok || volt_ok || real_ok || type_ok;
+	if (online != NULL) *online = online_ok && uval[BATTMGR_W_USB_ONLINE] != 0;
+	if (vbus_uv != NULL) *vbus_uv = volt_ok ? uval[BATTMGR_W_USB_VOLT] : 0;
+	if (curr_ua != NULL) *curr_ua = curr_ok ? uval[BATTMGR_W_USB_CURR] : 0;
+	if (usb_type != NULL) *usb_type = (real_ok && uval[BATTMGR_W_USB_REAL_TYPE] != 0) ? uval[BATTMGR_W_USB_REAL_TYPE] :
+	    (type_ok ? uval[BATTMGR_W_USB_TYPE] : 0);
 }
 
 /*

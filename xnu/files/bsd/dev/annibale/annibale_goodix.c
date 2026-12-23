@@ -581,14 +581,34 @@ goodix_any_contact_down(void)
 #define GOODIX_PANEL_OFF_MS     30u
 
 static bool goodix_panel_off;
+static void (*display_power_wake_cb)(bool on);
+
+void annibale_display_power_register_wake(void (*cb)(bool on));
+event_t annibale_display_power_event(void);
+
+void
+annibale_display_power_register_wake(void (*cb)(bool on))
+{
+	__atomic_store_n(&display_power_wake_cb, cb, __ATOMIC_RELEASE);
+}
+
+event_t
+annibale_display_power_event(void)
+{
+	return (event_t)&goodix_panel_off;
+}
 
 /* MiniIOMobileFramebuffer's power requests: the panel turning off slows the idle looks. */
 void
 annibale_touch_display_power(bool on)
 {
+	void (*cb)(bool);
+
 	__atomic_store_n(&goodix_panel_off, !on, __ATOMIC_RELEASE);
-	if (on) {
-		thread_wakeup((event_t)&goodix_panel_off);
+	thread_wakeup((event_t)&goodix_panel_off);
+	cb = __atomic_load_n(&display_power_wake_cb, __ATOMIC_ACQUIRE);
+	if (cb != NULL) {
+		cb(on);
 	}
 }
 

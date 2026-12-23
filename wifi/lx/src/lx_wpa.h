@@ -14,6 +14,13 @@ void lx_wpa_pmk(const unsigned char *passphrase, unsigned passphrase_length, con
     unsigned char pmk[32]);
 unsigned lx_wpa_fingerprint(const unsigned char pmk[32]);
 
+/* SHA-256 / HMAC-SHA256 / IEEE 802.11 KDF-SHA256 primitives shared with lx_sae.c. */
+void lx_wpa_sha256_multi(const unsigned char *const pieces[], const unsigned lengths[], unsigned count, unsigned char digest[32]);
+void lx_wpa_hmac_sha256(const unsigned char *key, unsigned key_length, const unsigned char *const pieces[],
+    const unsigned lengths[], unsigned count, unsigned char digest[32]);
+void lx_wpa_kdf_sha256(const unsigned char *key, unsigned key_length, const char *label, const unsigned char *context,
+    unsigned context_length, unsigned char *out, unsigned out_length);
+
 struct lx_wpa {
 	unsigned char pmk[32];
 	unsigned char own[6], peer[6];		/* the station's address and the access point's */
@@ -30,6 +37,11 @@ struct lx_wpa {
 	unsigned char group[32];		/* the key the access point sends to everybody with ("GTK") ... */
 	unsigned group_length, group_index;	/* ... its length, and its number (1 to 3) */
 	unsigned char group_counter[8];		/* ... and the packet number its frames have got to ("RSC") */
+	/* 802.11w PMF Integrity Group Temporal Key (BIP-CMAC-128, KDE 00-0f-ac:09) */
+	unsigned char igtk[16];
+	unsigned char igtk_ipn[6];
+	unsigned igtk_length, igtk_index;	/* 16 bytes when present, key index 4 or 5 */
+	int have_igtk;
 };
 
 /*

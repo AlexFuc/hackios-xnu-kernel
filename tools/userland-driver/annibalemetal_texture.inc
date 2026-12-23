@@ -24,10 +24,7 @@ _Static_assert(sizeof(MTLRegion) == 48, "MTLRegion is six 64-bit fields: three o
 static uint64_t
 region_words_now(void)
 {
-	struct mach_timebase_info tb = { 0, 0 };
-
-	mach_timebase_info(&tb);
-	return mach_absolute_time() * tb.numer / tb.denom / 1000;
+	return rw_now_us();
 }
 
 static void

@@ -24,8 +24,15 @@
 #include <pthread.h>
 
 #define RW_PIPE_IDLE_MAX         1280
+#define RW_PIPE_BUCKETS          256
 #define RW_COMPUTE_PIPE_IDLE_MAX 2048
 #define RW_COMPUTE_BUCKETS       256
+
+/* Forward declarations for the cached mach_timebase_info() helpers defined in
+ * annibalemetal_commandbuffer.inc so earlier .inc files (prewarm, device, texture)
+ * can use them without triggering hot-path mach_timebase_info() Mach traps. */
+static uint64_t rw_now_us(void);
+static uint64_t rw_ticks_us(uint64_t ticks);
 
 static unsigned
 rw_pipe_idle_max(void)
@@ -53,7 +60,7 @@ struct rw_pipe_entry {
 	struct rw_pipe_entry *next;
 };
 
-static struct rw_pipe_entry *rw_pipes;
+static struct rw_pipe_entry *rw_pipe_buckets[RW_PIPE_BUCKETS];
 static unsigned rw_pipes_idle;
 static uint64_t rw_pipes_released;
 static os_unfair_lock rw_pipes_lock = OS_UNFAIR_LOCK_INIT;
@@ -132,9 +139,10 @@ rw_pipe_find(struct rwa_device *device, const unsigned char key[CC_SHA256_DIGEST
 	     struct rwa_render_info *info)
 {
 	struct rwa_render *render = NULL;
+	unsigned bucket = key[0] & (RW_PIPE_BUCKETS - 1u);
 
 	os_unfair_lock_lock(&rw_pipes_lock);
-	for (struct rw_pipe_entry *e = rw_pipes; e != NULL; e = e->next) {
+	for (struct rw_pipe_entry *e = rw_pipe_buckets[bucket]; e != NULL; e = e->next) {
 		if (e->device == device && memcmp(e->key, key, CC_SHA256_DIGEST_LENGTH) == 0) {
 			if (e->users++ == 0) {
 				rw_pipes_idle--;
@@ -154,9 +162,10 @@ static bool
 rw_pipe_present(struct rwa_device *device, const unsigned char key[CC_SHA256_DIGEST_LENGTH])
 {
 	bool found = false;
+	unsigned bucket = key[0] & (RW_PIPE_BUCKETS - 1u);
 
 	os_unfair_lock_lock(&rw_pipes_lock);
-	for (struct rw_pipe_entry *e = rw_pipes; e != NULL; e = e->next) {
+	for (struct rw_pipe_entry *e = rw_pipe_buckets[bucket]; e != NULL; e = e->next) {
 		if (e->device == device && memcmp(e->key, key, CC_SHA256_DIGEST_LENGTH) == 0) {
 			found = true;
 			break;
@@ -290,21 +299,23 @@ rw_pipe_keep(struct rwa_device *device, const unsigned char key[CC_SHA256_DIGEST
 	if (e == NULL) {
 		return;
 	}
+	unsigned bucket = key[0] & (RW_PIPE_BUCKETS - 1u);
+
 	memcpy(e->key, key, CC_SHA256_DIGEST_LENGTH);
 	e->device = device;
 	e->render = render;
 	e->info = *info;
 	e->users = 1;
 	os_unfair_lock_lock(&rw_pipes_lock);
-	for (struct rw_pipe_entry *cur = rw_pipes; cur != NULL; cur = cur->next) {
+	for (struct rw_pipe_entry *cur = rw_pipe_buckets[bucket]; cur != NULL; cur = cur->next) {
 		if (cur->device == device && memcmp(cur->key, key, CC_SHA256_DIGEST_LENGTH) == 0) {
 			os_unfair_lock_unlock(&rw_pipes_lock);
 			free(e);
 			return;
 		}
 	}
-	e->next = rw_pipes;
-	rw_pipes = e;
+	e->next = rw_pipe_buckets[bucket];
+	rw_pipe_buckets[bucket] = e;
 	os_unfair_lock_unlock(&rw_pipes_lock);
 }
 
@@ -314,32 +325,39 @@ rw_pipe_keep(struct rwa_device *device, const unsigned char key[CC_SHA256_DIGEST
 static void
 rw_pipe_release(struct rwa_render *render)
 {
-	struct rw_pipe_entry *e, *drop = NULL;
+	struct rw_pipe_entry *drop = NULL;
 	bool kept = false;
 
 	os_unfair_lock_lock(&rw_pipes_lock);
-	for (e = rw_pipes; e != NULL; e = e->next) {
-		if (e->render == render) {
-			kept = true;
-			if (--e->users == 0) {
-				e->idle_since = ++rw_pipes_released;
-				rw_pipes_idle++;
+	for (unsigned b = 0; b < RW_PIPE_BUCKETS && !kept; b++) {
+		for (struct rw_pipe_entry *e = rw_pipe_buckets[b]; e != NULL; e = e->next) {
+			if (e->render == render) {
+				kept = true;
+				if (--e->users == 0) {
+					e->idle_since = ++rw_pipes_released;
+					rw_pipes_idle++;
+				}
+				break;
 			}
-			break;
 		}
 	}
 	if (rw_pipes_idle > rw_pipe_idle_max()) {
-		struct rw_pipe_entry **at, **oldest = NULL;
+		struct rw_pipe_entry **oldest = NULL;
 
-		for (at = &rw_pipes; *at != NULL; at = &(*at)->next) {
-			if ((*at)->users == 0 &&
-			    (oldest == NULL || (*at)->idle_since < (*oldest)->idle_since)) {
-				oldest = at;
+		for (unsigned b = 0; b < RW_PIPE_BUCKETS; b++) {
+			for (struct rw_pipe_entry **at = &rw_pipe_buckets[b];
+			     *at != NULL; at = &(*at)->next) {
+				if ((*at)->users == 0 &&
+				    (oldest == NULL || (*at)->idle_since < (*oldest)->idle_since)) {
+					oldest = at;
+				}
 			}
 		}
-		drop = *oldest;
-		*oldest = drop->next;
-		rw_pipes_idle--;
+		if (oldest != NULL) {
+			drop = *oldest;
+			*oldest = drop->next;
+			rw_pipes_idle--;
+		}
 	}
 	os_unfair_lock_unlock(&rw_pipes_lock);
 	if (!kept) {
@@ -576,19 +594,23 @@ rw_compute_pipe_forget(struct rwa_device *device)
 static void
 rw_pipe_forget(struct rwa_device *device)
 {
-	struct rw_pipe_entry **at = &rw_pipes, *mine = NULL;
+	struct rw_pipe_entry *mine = NULL;
 
 	os_unfair_lock_lock(&rw_pipes_lock);
-	while (*at != NULL) {
-		struct rw_pipe_entry *e = *at;
+	for (unsigned b = 0; b < RW_PIPE_BUCKETS; b++) {
+		struct rw_pipe_entry **at = &rw_pipe_buckets[b];
 
-		if (e->device == device && e->users == 0) {
-			*at = e->next;
-			e->next = mine;
-			mine = e;
-			rw_pipes_idle--;
-		} else {
-			at = &e->next;
+		while (*at != NULL) {
+			struct rw_pipe_entry *e = *at;
+
+			if (e->device == device && e->users == 0) {
+				*at = e->next;
+				e->next = mine;
+				mine = e;
+				rw_pipes_idle--;
+			} else {
+				at = &e->next;
+			}
 		}
 	}
 	os_unfair_lock_unlock(&rw_pipes_lock);

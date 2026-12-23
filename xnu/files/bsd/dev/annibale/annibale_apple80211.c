@@ -321,8 +321,7 @@ get(struct apple80211req *request)
 			bits[has[i] / 8] |= (uint8_t)(1u << (has[i] % 8));
 		}
 		if (annibale_platform_is_waffle()) {
-			bits[22 / 8] |= (uint8_t)(1u << (22 % 8));
-			bits[46 / 8] |= (uint8_t)(1u << (46 % 8));
+			waffle_fill_extra_caps(bits);
 		}
 		if (lx_os_awdl_address()) {
 			bits[32 / 8] |= 1;
@@ -556,9 +555,9 @@ get(struct apple80211req *request)
 			post_lqm(state->bss.rssi);
 		}
 		break;
-	case 2: {                               /* AUTH_TYPE: open system + WPA2-PSK or none */
+	case 2: {                               /* AUTH_TYPE: open system + WPA2-PSK / WPA3-SAE or none */
 		struct { uint32_t version, lower, upper, extended; }
-		    answer = { .version = 1, .lower = 1, .upper = state->open ? 0 : 8 };
+		    answer = { .version = 1, .lower = 1, .upper = auth_type_upper(state) };
 		error = state->phase != ANNIBALE_STA_JOINED ? ENXIO : give(request, &answer, sizeof(answer));
 		break;
 	}
@@ -778,9 +777,9 @@ set_join(const struct apple80211req *request, char *said, size_t said_size)
 		error = EINVAL;
 		goto out;
 	}
-	if ((asked->auth_upper & 0x1000u) != 0 && what->security == ANNIBALE_STA_WPA2_PSK) {
-		printf("apple80211: join auth_upper %#x includes SAE; will try WPA2-PSK transition fallback if AP allows\n",
-		    asked->auth_upper);
+	join_apply_sae(asked, what);
+	if (what->security == ANNIBALE_STA_WPA3_SAE) {
+		printf("apple80211: join auth_upper %#x requests WPA3-SAE\n", asked->auth_upper);
 	}
 	{
 		clock_sec_t sec = 0;

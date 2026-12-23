@@ -46,6 +46,7 @@
 
 static TUNABLE(uint32_t, gDcs, "fb_dcs", DCS_DEFAULT);
 static TUNABLE(uint32_t, gDcsPwm, "fb_pwm", 1u); /* waffle: BOE X1 3-pulse (<1100) / 1-pulse (>=1100) PWM switch */
+static TUNABLE(uint32_t, gPanelSleep, "fb_panel_sleep", 0u); /* waffle: DCS 0x28 Display Off / 0x29 Display On on screen off */
 
 /* MiniAppleARMBacklight.cpp's: bl_trace=1 traces every request there and every write the panel gets here. */
 extern "C" {
@@ -149,6 +150,8 @@ static struct {
 	uint32_t        adfrSends;
 	bool            onepulse;       /* waffle: true in One-Pulse DC-like mode (>=1100, reg 0x60=0x06, ADFR reg 0x89) */
 	uint32_t        pwmSends;
+	bool            display_off_sent; /* waffle fb_panel_sleep>=1: DCS 0x28 Display Off sent */
+	uint32_t        panelSleepCount;
 } dcs;
 
 struct dcs_regs {
@@ -220,7 +223,7 @@ dcs_frames(void)
  * the engine may still own the packet.
  */
 static const char *
-dcs_send(const uint32_t * words, unsigned n, uint32_t length)
+dcs_send_mode(const uint32_t * words, unsigned n, uint32_t length, bool may_sleep)
 {
 	uint32_t dma, reg390, saved, enables;
 	unsigned polls;
@@ -260,8 +263,10 @@ dcs_send(const uint32_t * words, unsigned n, uint32_t length)
 		}
 		if (polls < DCS_DONE_SPINS) {
 			IODelay(50);
-		} else {
+		} else if (may_sleep) {
 			IOSleep(1);
+		} else {
+			IODelay(1000);
 		}
 	}
 	dcs_wr(DSI_INT_CTRL, enables | DSI_INT_DMA_DONE);
@@ -273,6 +278,12 @@ dcs_send(const uint32_t * words, unsigned n, uint32_t length)
 	dcs_wr(DSI_REG_390, reg390);
 	dcs_wr(DSI_DMA_CMD_LENGTH, saved);
 	return NULL;
+}
+
+static const char *
+dcs_send(const uint32_t * words, unsigned n, uint32_t length)
+{
+	return dcs_send_mode(words, n, length, true);
 }
 
 static void
@@ -396,6 +407,123 @@ static const uint8_t dcsAdfrSkip[] = { 0x00, 0x01, 0x03, 0x04, 0x05, 0x0b, 0x17 
 #define DCS_WAFFLE_PWM_SWITCH   1100u           /* oplus,pwm-switch-backlight-threshold */
 #define DCS_ADFR_LOGGED         16u
 
+/* DCS short write (0x05) of CMD with zero parameters */
+static const char *
+dcs_cmd0_mode(uint8_t cmd, bool may_sleep)
+{
+	uint32_t word = 0x80050000u | (uint32_t) cmd;                  /* last packet; 0x05; CMD, 0 */
+
+	return dcs_send_mode(&word, 1, 4, may_sleep);
+}
+
+/*
+ * Best-effort cleanup of the DSI0 TPG command FIFO and sticky error bits before an emergency
+ * DCS 0x29 (Display On) wake when dcs.state != DCS_READY or a prior packet left errors behind.
+ */
+static void
+dcs_wake_reset_cmd_path(void)
+{
+	uint32_t enables = dcs_rd(DSI_INT_CTRL) & DSI_INT_ENABLES;
+	uint32_t timeout = dcs_rd(DSI_TIMEOUT_STATUS);
+	uint32_t ack = dcs_rd(DSI_ACK_ERR_STATUS);
+
+	if (dcs_rd(DSI_TPG_CTRL) != 0) {
+		dcs_wr(DSI_TPG_CTRL, 0);
+	}
+	dcs_wr(DSI_TPG_FIFO_RESET, 1);
+	IODelay(1);
+	dcs_wr(DSI_TPG_FIFO_RESET, 0);
+	dcs_wr(DSI_INT_CTRL, enables | DSI_INT_DMA_DONE | DSI_INT_ERROR);
+	if (timeout != 0) {
+		dcs_wr(DSI_TIMEOUT_STATUS, timeout);
+	}
+	if (ack != 0) {
+		dcs_wr(DSI_ACK_ERR_STATUS, ack);
+	}
+}
+
+/*
+ * waffle (OnePlus 12): Real Display-Off Stage 1 (fb_panel_sleep>=1):
+ *   off -> DCS 0x28 (Display Off): cuts OLED emission while leaving DDIC DC-DC, DSC and TE intact.
+ *   on  -> DCS 0x29 (Display On):  restores emission synchronously before resuming flips or returning to loader.
+ * Caller holds dcs.lock unless may_sleep == false (MiniIOMobileFramebufferQuiesce, single-CPU non-sleeping).
+ */
+static bool
+dcs_panel_sleep_set_locked(bool off, bool may_sleep)
+{
+	struct dcs_regs b, a;
+	const char * why;
+	bool forced_wake = false;
+
+	if (!annibale_platform_is_waffle() || dcs.dsi == 0) {
+		return true;
+	}
+	if (off) {
+		if (gPanelSleep < 1 || dcs.state != DCS_READY ||
+		    __atomic_load_n(&dcs.display_off_sent, __ATOMIC_ACQUIRE)) {
+			return true;
+		}
+	} else {
+		if (!__atomic_load_n(&dcs.display_off_sent, __ATOMIC_ACQUIRE)) {
+			return true;
+		}
+		forced_wake = dcs.state != DCS_READY;
+		if (forced_wake || dcs_rd(DSI_TPG_CTRL) != 0 ||
+		    (dcs_rd(DSI_FIFO_STATUS) & DSI_FIFO_ERRORS) != 0 ||
+		    (dcs_rd(DSI_INT_CTRL) & DSI_INT_ERROR) != 0 ||
+		    (dcs_rd(DSI_TIMEOUT_STATUS) & DSI_TIMEOUT_HS_TX) != 0) {
+			dcs_wake_reset_cmd_path();
+		}
+	}
+	dcs_snap(&b);
+	why = dcs_cmd0_mode(off ? 0x28u : 0x29u, may_sleep);
+	dcs_snap(&a);
+	if (why == NULL) {
+		why = dcs_problem(&b, &a);
+	}
+	if (why != NULL) {
+		if (may_sleep) {
+			dcs_fail(why);
+		} else {
+			annibale_tl("fb return: dcs %02x failed: %s\n", off ? 0x28u : 0x29u, why);
+		}
+		return false;
+	}
+	__atomic_store_n(&dcs.display_off_sent, off, __ATOMIC_RELEASE);
+	if (off) {
+		dcs.panelSleepCount++;
+	} else if (may_sleep && dcs.state == DCS_READY && dcs.call != NULL) {
+		uint32_t want = __atomic_load_n(&dcs.want, __ATOMIC_ACQUIRE);
+		if (want != 0 && want != dcs.sent) {
+			thread_call_enter(dcs.call);
+		}
+	}
+	if (may_sleep && (dcs.panelSleepCount <= DCS_ADFR_LOGGED || forced_wake)) {
+		IOLog("MiniIOMobileFramebuffer: panel sleep: DCS %s (#%u%s)\n",
+		    off ? "0x28 Display Off" : "0x29 Display On", dcs.panelSleepCount,
+		    forced_wake ? ", best-effort recovery" : "");
+	}
+	return true;
+}
+
+static bool
+dcs_panel_wake(bool may_sleep)
+{
+	if (!__atomic_load_n(&dcs.display_off_sent, __ATOMIC_ACQUIRE)) {
+		return true;
+	}
+	if (!may_sleep) {
+		return dcs_panel_sleep_set_locked(false, false);
+	}
+	if (dcs.lock == NULL) {
+		return false;
+	}
+	IOLockLock(dcs.lock);
+	bool ok = dcs_panel_sleep_set_locked(false, true);
+	IOLockUnlock(dcs.lock);
+	return ok;
+}
+
 /* DCS short write (0x15) of REG with one parameter */
 static const char *
 dcs_short(uint8_t reg, uint8_t value)
@@ -479,7 +607,8 @@ dcs_waffle_pwm_update(uint32_t value)
 	const char * why;
 	bool want_onepulse;
 
-	if (!annibale_platform_is_waffle() || gDcsPwm == 0 || dcs.state != DCS_READY || value == 0) {
+	if (!annibale_platform_is_waffle() || gDcsPwm == 0 || dcs.state != DCS_READY || value == 0 ||
+	    __atomic_load_n(&dcs.display_off_sent, __ATOMIC_ACQUIRE)) {
 		return;
 	}
 	want_onepulse = value >= DCS_WAFFLE_PWM_SWITCH;
@@ -524,10 +653,11 @@ dcs_adfr_update(bool first)
 	uint32_t hz;
 	unsigned want;
 
-	if (gVrr < 2 || !flip.vrr || dcs.state != DCS_READY) {
+	if (gVrr < 2 || !flip.vrr || dcs.state != DCS_READY ||
+	    __atomic_load_n(&dcs.display_off_sent, __ATOMIC_ACQUIRE)) {
 		return;
 	}
-	hz = dcs.sent != 0 && dcs.sent < DCS_WAFFLE_PWM_SWITCH ? gVrrDimHz : gVrrMinHz;
+	hz = dcs.sent != 0 && dcs.sent < DCS_WAFFLE_PWM_SWITCH ? vrr_dim_hz() : gVrrMinHz;
 	want = dcs_adfr_index(hz < 5 ? 5 : hz);
 	if (want != dcs.adfr || first) {
 		dcs_adfr(want);
@@ -650,6 +780,10 @@ dcs_run(thread_call_param_t, thread_call_param_t)
 	if (dcs.state == DCS_START) {
 		dcs_test();
 	}
+	if (__atomic_load_n(&dcs.display_off_sent, __ATOMIC_ACQUIRE)) {
+		IOLockUnlock(dcs.lock);
+		return;
+	}
 	want = __atomic_load_n(&dcs.want, __ATOMIC_ACQUIRE);
 	now = mach_absolute_time();
 	next = __atomic_load_n(&dcs.sentAt, __ATOMIC_ACQUIRE) + dcs.period;
@@ -679,7 +813,8 @@ dcs_check(thread_call_param_t, thread_call_param_t)
 	int32_t read;
 
 	IOLockLock(dcs.lock);
-	if (dcs.state == DCS_READY && dcs.canRead && dcs.checks < DCS_CHECKS &&
+	if (!__atomic_load_n(&dcs.display_off_sent, __ATOMIC_ACQUIRE) &&
+	    dcs.state == DCS_READY && dcs.canRead && dcs.checks < DCS_CHECKS &&
 	    flip_resume_probe_locked("dcs-read", true)) {
 		dcs.checks++;
 		read = dcs_read(0x52);

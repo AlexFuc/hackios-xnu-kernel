@@ -1395,7 +1395,7 @@ static void annibale_adsp_boot_thread(void *arg __unused, wait_result_t w __unus
 			    tnow - glink_last_rx_us < 20000ULL) {
 				sleep_ms(1);
 			} else {
-				sleep_ms(20);
+				sleep_ms(annibale_display_is_off() ? 80 : 20);
 			}
 		}
 		thread_terminate(current_thread());

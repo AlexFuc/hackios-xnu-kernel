@@ -43,6 +43,7 @@ extern bool adreno8_gpu_gaming_hint(void);
 #define EPSS_DOM_GOLD           3u      /* cores 2-4: Cortex-A720 */
 
 #define TICK_MS                 15
+#define DARK_TICK_MS            150     /* waffle screen-off polling coalesce */
 #define DAILY_DOWN_MS           200
 #define GAMING_DOWN_MS          400
 #define BOOST_MS                600
@@ -265,10 +266,12 @@ governor_thread(__unused void *arg, __unused wait_result_t wr)
 		uint32_t busy[EPSS_DOMAINS] = { 0 }, active_domains = 0;
 		uint64_t now, span, ns, touched, down_abs;
 		int32_t tenths, battery_c = annibale_battery_temperature();
-		bool valid, high_demand;
+		bool valid, high_demand, dark;
 
-		assert_wait_timeout((event_t)&epss_touch_event, THREAD_UNINT, TICK_MS, NSEC_PER_MSEC);
+		dark = annibale_platform_is_waffle() && annibale_display_is_off();
+		assert_wait_timeout((event_t)&epss_touch_event, THREAD_UNINT, dark ? DARK_TICK_MS : TICK_MS, NSEC_PER_MSEC);
 		thread_block(THREAD_CONTINUE_NULL);
+		dark = annibale_platform_is_waffle() && annibale_display_is_off();
 		now = mach_absolute_time();
 		span = now - then;
 		then = now;
@@ -295,7 +298,14 @@ governor_thread(__unused void *arg, __unused wait_result_t wr)
 			}
 		}
 		/* Adaptive Daily vs Gaming mode detector with hysteresis */
-		if (profile_override == 1) {
+		if (dark) {
+			if (gaming_mode) {
+				gaming_mode = false;
+				printf("cpufreq: screen off -> Daily\n");
+			}
+			gaming_hi_ticks = 0;
+			gaming_lo_ticks = 0;
+		} else if (profile_override == 1) {
 			gaming_mode = false;
 		} else if (profile_override == 2) {
 			gaming_mode = true;
@@ -321,7 +331,7 @@ governor_thread(__unused void *arg, __unused wait_result_t wr)
 		}
 		down_abs = gaming_mode ? gaming_down_abs : daily_down_abs;
 		valid = hottest(&tenths);
-		touched = annibale_cpufreq_touched();
+		touched = dark ? 0 : annibale_cpufreq_touched();
 		/* Battery thermal hysteresis: hot cut >=45 C (release <43 C); warm cap >=42 C (release <40 C). */
 		static bool batt_hot, batt_warm;
 		if (!batt_temp_valid(battery_c)) {

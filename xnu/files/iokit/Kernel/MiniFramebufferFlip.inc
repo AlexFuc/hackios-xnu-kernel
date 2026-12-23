@@ -45,7 +45,17 @@ static uint32_t gFBIdleProbeIntf;
  */
 static TUNABLE(uint32_t, gVrr, "fb_vrr", 0);
 static TUNABLE(uint32_t, gVrrMinHz, "fb_vrr_min", 10);
-static TUNABLE(uint32_t, gVrrDimHz, "fb_vrr_dim", 30);
+static TUNABLE(uint32_t, gVrrDimHz, "fb_vrr_dim", 0);
+
+static inline uint32_t
+vrr_dim_hz(void)
+{
+	if (gVrrDimHz != 0) {
+		return gVrrDimHz;
+	}
+	/* OnePlus 12 DT oplus,adfr-idle-off-min-fps = 20; keep K90 default 30 Hz unchanged. */
+	return annibale_platform_is_waffle() ? 20u : 30u;
+}
 
 #define FLIP_MDSS_PHYS          0x0ae00000UL
 #define FLIP_MDSS_SIZE          0x94000UL
@@ -829,9 +839,23 @@ flip_resume_probe_locked(const char * reason, bool retry_brightness)
 	return restored;
 }
 
+static void fb_waffle_screen_on(void);
+
 static bool
 flip_resume_probe(const char * reason)
 {
+	if (annibale_platform_is_waffle()) {
+		bool woke = dcs_panel_wake(true);
+		if (reason != NULL && strcmp(reason, "selector12") == 0) {
+			fb_waffle_screen_on();
+			if (!woke && !__atomic_load_n(&dcs.display_off_sent, __ATOMIC_ACQUIRE)) {
+				woke = true;
+			}
+		}
+		if (!woke) {
+			return false;
+		}
+	}
 	if (__atomic_load_n(&flip.probe_auto, __ATOMIC_ACQUIRE) == 0) {
 		return true;
 	}
@@ -1057,6 +1081,10 @@ flip_vrr_engage_locked(void)
 extern "C" bool
 MiniIOMobileFramebufferQuiesce(void)
 {
+	if (annibale_platform_is_waffle() && !dcs_panel_wake(false)) {
+		annibale_tl("fb return: panel display-on (0x29) unconfirmed\n");
+		return false;
+	}
 	if (dcs.dsi != 0 && dcs.state != DCS_OFF &&
 	    ((dcs_rd(DSI_STATUS) & DSI_STATUS_DMA_BUSY) != 0 || dcs_rd(DSI_TPG_CTRL) != 0)) {
 		annibale_tl("fb return: DCS command path still in use\n");

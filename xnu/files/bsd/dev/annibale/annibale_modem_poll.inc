@@ -464,32 +464,55 @@ modem_wds_poll(void)
  * Strictly integer arithmetic (FP_ARITH=0); never logs coordinates.
  */
 #if defined(KERNEL) || defined(ANNIBALE_MODEM_WAFFLE_TEST)
+static int
+modem_waffle_loc_inject_utc(bool *sent_out)
+{
+	clock_sec_t sec = 0;
+	clock_usec_t usec = 0;
+
+	clock_get_calendar_microtime(&sec, &usec);
+	if ((uint64_t)sec <= 1700000000ULL) {
+		return -1;
+	}
+	uint64_t utc_ms = (uint64_t)sec * 1000ULL + (uint64_t)(usec / 1000u);
+	uint32_t unc_ms = 2000u;
+	uint8_t utc_tlvs[18];
+	utc_tlvs[0] = 0x01u; utc_tlvs[1] = 0x08u; utc_tlvs[2] = 0x00u;
+	memcpy(utc_tlvs + 3, &utc_ms, 8u);
+	utc_tlvs[11] = 0x02u; utc_tlvs[12] = 0x04u; utc_tlvs[13] = 0x00u;
+	memcpy(utc_tlvs + 14, &unc_ms, 4u);
+	int err = modem_qmi_send(SLOT_LOC, QMI_LOC_INJECT_UTC_TIME, utc_tlvs, sizeof(utc_tlvs));
+	if (err == 0 && sent_out != NULL) {
+		*sent_out = true;
+	}
+	return err;
+}
+
 static void
 modem_waffle_loc_init(void)
 {
-	if (!modem_is_waffle() || loc_waffle_inited || !qmi_slots[SLOT_LOC].online || !loc_reg_ok) {
+	static bool loc_waffle_utc_sent;
+
+	if (!modem_is_waffle() || !qmi_slots[SLOT_LOC].online || !loc_reg_ok) {
 		return;
 	}
-	static const uint8_t lock_none_tlv[] = { 0x01, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00 };
-	static const uint8_t mode_standalone_tlv[] = { 0x01, 0x04, 0x00, 0x04, 0x00, 0x00, 0x00 };
-	int e_lock = modem_qmi_send(SLOT_LOC, QMI_LOC_SET_ENGINE_LOCK, lock_none_tlv, sizeof(lock_none_tlv));
-	int e_mode = modem_qmi_send(SLOT_LOC, QMI_LOC_SET_OPERATION_MODE, mode_standalone_tlv, sizeof(mode_standalone_tlv));
-	int e_utc = -1;
-	clock_sec_t sec = 0;
-	clock_usec_t usec = 0;
-	clock_get_calendar_microtime(&sec, &usec);
-	if ((uint64_t)sec >= 1700000000ULL) {
-		uint64_t utc_ms = (uint64_t)sec * 1000ULL + (uint64_t)(usec / 1000u);
-		uint32_t unc_ms = 2000u;
-		uint8_t utc_tlvs[18];
-		utc_tlvs[0] = 0x01u; utc_tlvs[1] = 0x08u; utc_tlvs[2] = 0x00u;
-		memcpy(utc_tlvs + 3, &utc_ms, 8u);
-		utc_tlvs[11] = 0x02u; utc_tlvs[12] = 0x04u; utc_tlvs[13] = 0x00u;
-		memcpy(utc_tlvs + 14, &unc_ms, 4u);
-		e_utc = modem_qmi_send(SLOT_LOC, QMI_LOC_INJECT_UTC_TIME, utc_tlvs, sizeof(utc_tlvs));
+	if (!loc_waffle_inited) {
+		static const uint8_t lock_none_tlv[] = { 0x01, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00 };
+		static const uint8_t mode_standalone_tlv[] = { 0x01, 0x04, 0x00, 0x04, 0x00, 0x00, 0x00 };
+		loc_waffle_utc_sent = false;
+		int e_lock = modem_qmi_send(SLOT_LOC, QMI_LOC_SET_ENGINE_LOCK, lock_none_tlv, sizeof(lock_none_tlv));
+		int e_mode = modem_qmi_send(SLOT_LOC, QMI_LOC_SET_OPERATION_MODE, mode_standalone_tlv, sizeof(mode_standalone_tlv));
+		int e_utc = modem_waffle_loc_inject_utc(&loc_waffle_utc_sent);
+		loc_waffle_inited = true;
+		printf("annibale-modem: QMI LOC waffle init sent (lock_none=%d standalone=%d utc=%d)\n", e_lock, e_mode, e_utc);
+		return;
 	}
-	loc_waffle_inited = true;
-	printf("annibale-modem: QMI LOC waffle init sent (lock_none=%d standalone=%d utc=%d)\n", e_lock, e_mode, e_utc);
+	if (!loc_waffle_utc_sent) {
+		int e_utc = modem_waffle_loc_inject_utc(&loc_waffle_utc_sent);
+		if (e_utc == 0) {
+			printf("annibale-modem: QMI LOC waffle deferred UTC injected\n");
+		}
+	}
 }
 #endif
 

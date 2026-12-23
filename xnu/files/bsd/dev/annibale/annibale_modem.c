@@ -1124,7 +1124,7 @@ static void modem_worker_thread(__unused void *arg, __unused wait_result_t wres)
 		}
 		modem_sleep_ms(annibale_bb_pending() ? 2 :
 		    (waffle && annibale_ipa_busy()) ? 1 :
-		    is_open ? (waffle ? 8 : 25) : 200);
+		    is_open ? (waffle ? (annibale_display_is_off() ? 45 : 8) : 25) : 200);
 	}
 	modem_nas_subscription_close(true);
 	modem_pdc_close(true);

@@ -322,9 +322,11 @@ public:
 	uint64_t        fLastFrame;
 	uint32_t        fLastFrameRefresh;
 	bool            fTraceNextPowerLatch;  /* first observed latch after a power request, under fLock */
-	bool            fPowerOffRequested;    /* under fLock */
+	bool            fPowerOffRequested;    /* under fLock; atomic read in armVSync */
 	thread_call_t   fScreenOffCall;
 	uint64_t        fScreenOffDeadline;    /* under fLock */
+	IOLock *        fClientsLock;          /* waffle: user client list for VSync resume on screenOn */
+	class IOMobileFramebufferUserClient * fClients;
 	uint32_t        fFrameTimes[FRAME_TIMES + 1], fFramePauses, fFrameLongest;
 	/* boot-arg fb_diff=1: which pixels of the panel each frame changed (it costs: the panel's memory is slow to read) */
 	bool            fDiff;
@@ -397,6 +399,10 @@ public:
 	void noteLatch(uint64_t frame_when);
 	void flipWatchdog(void);
 	static void screenOff(thread_call_param_t self, thread_call_param_t unused);
+	void screenOn(void);
+	void registerClient(class IOMobileFramebufferUserClient * client);
+	void unregisterClient(class IOMobileFramebufferUserClient * client);
+	void resumeClientVSync(void);
 	void finishSwapLocked();
 	void presenter(void);
 	static void presenterMain(void * self, wait_result_t result);
@@ -513,7 +519,8 @@ IOMobileFramebuffer::start(IOService * provider)
 	}
 	fLock = IOLockAlloc();
 	fSwapLock = IOLockAlloc();
-	if (gFBIdleProbe == 3) {
+	fClientsLock = IOLockAlloc();
+	if (gFBIdleProbe == 3 || (annibale_platform_is_waffle() && gPanelSleep >= 1)) {
 		fScreenOffCall = thread_call_allocate(screenOff, this);
 	}
 	fSourceTl = 0;
@@ -908,7 +915,9 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	bool reset_seqs = false;
 	uint8_t * target;
 	while ((target = flip_target_mode(fBase, want_3x, &reset_seqs)) == NULL) {
-		bool refresh_failed = __atomic_load_n(&flip.probe_auto, __ATOMIC_ACQUIRE) != 0;
+		bool refresh_failed = (__atomic_load_n(&flip.probe_auto, __ATOMIC_ACQUIRE) != 0) ||
+		    (annibale_platform_is_waffle() &&
+		     __atomic_load_n(&dcs.display_off_sent, __ATOMIC_ACQUIRE));
 		IOLockUnlock(fLock);
 		IOLockLock(fSwapLock);
 		if (refresh_failed || fSwapsWaiting > 1) {
@@ -1186,7 +1195,14 @@ IOMobileFramebuffer::screenOff(thread_call_param_t self, thread_call_param_t)
 	if (owner->fPowerOffRequested && owner->fScreenOffDeadline != 0 &&
 	    mach_absolute_time() >= owner->fScreenOffDeadline) {
 		owner->fScreenOffDeadline = 0;
-		if (owner->fLayersShown == 0 && dcs.lock != NULL) {
+		if (annibale_platform_is_waffle() && gPanelSleep >= 1 && dcs.lock != NULL) {
+			IOLockLock(dcs.lock);
+			if (dcs.state == DCS_READY) {
+				(void) dcs_panel_sleep_set_locked(true, true);
+			}
+			IOLockUnlock(dcs.lock);
+		}
+		if (gFBIdleProbe == 3 && owner->fLayersShown == 0 && dcs.lock != NULL) {
 			IOLockLock(dcs.lock);
 			int error = flip_probe_autorefresh(0, true);
 			if (error != 0) {
@@ -1196,6 +1212,29 @@ IOMobileFramebuffer::screenOff(thread_call_param_t self, thread_call_param_t)
 		}
 	}
 	IOLockUnlock(owner->fLock);
+}
+
+void
+IOMobileFramebuffer::screenOn(void)
+{
+	if (!annibale_platform_is_waffle()) {
+		return;
+	}
+	/* Restore DCS 0x29 (Display On) synchronously before resuming flips or VSync timers. */
+	if (dcs.lock != NULL && __atomic_load_n(&dcs.display_off_sent, __ATOMIC_ACQUIRE)) {
+		IOLockLock(dcs.lock);
+		(void) dcs_panel_sleep_set_locked(false, true);
+		IOLockUnlock(dcs.lock);
+	}
+	resumeClientVSync();
+}
+
+static void
+fb_waffle_screen_on(void)
+{
+	if (gFBInstance != NULL) {
+		gFBInstance->screenOn();
+	}
 }
 
 /*
@@ -1254,7 +1293,7 @@ fb_vrr_schedule(void)
 	clock_interval_to_deadline(VRR_FIRST_S, NSEC_PER_SEC, &deadline);
 	thread_call_enter_delayed(gVrrCall, deadline);
 	IOLog("MiniIOMobileFramebuffer: vrr: fb_vrr=%u, panel minimum %u Hz (%u Hz below dbv %u): in %u s\n", gVrr,
-	    gVrrMinHz, gVrrDimHz, DCS_WAFFLE_PWM_SWITCH, VRR_FIRST_S);
+	    gVrrMinHz, vrr_dim_hz(), DCS_WAFFLE_PWM_SWITCH, VRR_FIRST_S);
 }
 
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
@@ -1275,12 +1314,16 @@ class IOMobileFramebufferUserClient : public IOUserClient
 	bool                    fVSyncRunning;
 	bool                    fClosed;
 	uint32_t                fDisplayType;
+	IOMobileFramebufferUserClient * fNextClient;
 
 	static void vsyncFired(thread_call_param_t self, thread_call_param_t unused);
 	void vsync(void);
 	void armVSync(void);
 
 public:
+	void resumeVSync(void);
+	IOMobileFramebufferUserClient * nextClient(void) const { return fNextClient; }
+	void setNextClient(IOMobileFramebufferUserClient * next) { fNextClient = next; }
 	virtual bool initWithTask(task_t owningTask, void * securityID, UInt32 type, OSDictionary * properties) APPLE_KEXT_OVERRIDE;
 	virtual bool start(IOService * provider) APPLE_KEXT_OVERRIDE;
 	virtual IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;

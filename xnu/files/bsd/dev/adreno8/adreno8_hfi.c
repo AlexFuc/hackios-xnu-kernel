@@ -959,7 +959,28 @@ adreno8_speed_idle_tick(void)
 {
 	uint64_t now = mach_absolute_time(), touched = annibale_cpufreq_touched(), idle, touch_age;
 
-	if (adreno8_speed_now <= 1 || adreno8_speed_ticked == 0 || adreno8_speed_ticked > now) {
+	if (adreno8_speed_now <= 1 || adreno8_speed_asked <= 1 || adreno8_speed_ticked == 0 || adreno8_speed_ticked > now) {
+		return;
+	}
+	if (annibale_platform_is_waffle() && annibale_display_is_off()) {
+		if (adreno8_speed_asked > 1 && adreno8_speed_asked < adreno8_gx_count &&
+		    adreno8_hfi_tables_sent && adreno8_context_drained("GPU screen-off", 0)) {
+			uint32_t before = adreno8_speed_now;
+			uint32_t msg[3] = { 1u, 1u, adreno8_speeds[0].bus };
+
+			if (!adreno8_hfi_send(30, msg, 3, "GPU screen-off")) {
+				speed_why[4]++;
+				printf("adreno8: the GPU screen-off speed vote for %u MHz was not acknowledged; staying at %u MHz\n",
+				    adreno8_gx_hz[1] / 1000000, adreno8_gx_hz[before] / 1000000);
+				adreno8_speed_asked = 1;
+				return;
+			}
+			adreno8_speed_now = 1u;
+			adreno8_speed_light_since = 0;
+			adreno8_speed_changes++;
+			printf("adreno8: screen-off GPU speed %u -> %u MHz\n",
+			    adreno8_gx_hz[before] / 1000000, adreno8_gx_hz[1] / 1000000);
+		}
 		return;
 	}
 	absolutetime_to_nanoseconds(now - adreno8_speed_ticked, &idle);

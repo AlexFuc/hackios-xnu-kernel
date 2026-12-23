@@ -219,3 +219,31 @@ struct apple80211_assoc_26 {
 
 #define CIPHER_PMK              6
 #define CIPHER_PASSPHRASE       10
+#define AUTH_UPPER_SAE          0x1000u
+
+static inline void
+waffle_fill_extra_caps(uint8_t bits[21])
+{
+	bits[22 / 8] |= (uint8_t)(1u << (22 % 8));      /* SCAN_MULTIPLE */
+	bits[46 / 8] |= (uint8_t)(1u << (46 % 8));      /* SCAN_CACHE / iOS 26 scan */
+	bits[52 / 8] |= (uint8_t)(1u << (52 % 8));      /* 802.11w PMF (MFP) */
+	bits[75 / 8] |= (uint8_t)(1u << (75 % 8));      /* WPA3-SAE */
+}
+
+static inline uint32_t
+auth_type_upper(const struct annibale_sta_state *state)
+{
+	if (state->open) {
+		return 0u;
+	}
+	return annibale_platform_is_waffle() && state->sae ? AUTH_UPPER_SAE : 8u;
+}
+
+static inline void
+join_apply_sae(const struct apple80211_assoc *asked, struct annibale_sta_join *what)
+{
+	if (annibale_platform_is_waffle() && (asked->auth_upper & AUTH_UPPER_SAE) != 0 &&
+	    what->security == ANNIBALE_STA_WPA2_PSK && what->passphrase_length != 0) {
+		what->security = ANNIBALE_STA_WPA3_SAE;
+	}
+}

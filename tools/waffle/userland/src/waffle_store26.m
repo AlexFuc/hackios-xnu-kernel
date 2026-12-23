@@ -25,6 +25,7 @@
 #import <Foundation/Foundation.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <Security/Security.h>
+#include <ctype.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -49,6 +50,7 @@
 #include <unistd.h>
 
 #define WS_DEFAULT_STOREFRONT         "143465-19,29"
+#define WS_BOOKS_STOREFRONT           "143441-1,29"
 #define WS_FALLBACK_FP_DEVTYPE        "iPhone"
 #define WS_AMS_REVERSE_PUSH_DISABLED  2L
 #define WS_ANISETTE_DEFAULT_URL       "http://127.0.0.1:6969"
@@ -671,6 +673,12 @@ ws_extract_web_js_url(const char *html, size_t html_len, const char *app_host,
 }
 
 static bool
+ws_is_ascii_xdigit(unsigned char c)
+{
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+static bool
 ws_extract_es256_jwt(const char *js, size_t js_len, char *out, size_t out_cap)
 {
 	if (out != NULL && out_cap > 0u) out[0] = '\0';
@@ -692,7 +700,9 @@ ws_extract_es256_jwt(const char *js, size_t js_len, char *out, size_t out_cap)
 			off = pos + pfx_len;
 			if (pos > 0u) {
 				unsigned char prev = (unsigned char)js[pos - 1u];
-				if (ws_is_b64url_char(prev) || prev == '.') {
+				bool pct_esc = (pos >= 3u && js[pos - 3u] == '%' &&
+				    ws_is_ascii_xdigit((unsigned char)js[pos - 2u]) && ws_is_ascii_xdigit(prev));
+				if (!pct_esc && (ws_is_b64url_char(prev) || prev == '.')) {
 					continue;
 				}
 			}
@@ -1174,11 +1184,23 @@ ws_teach_account_promise(void)
 }
 
 static id
+ws_effective_storefront(id was)
+{
+	if (!ws_nonempty_str(was)) {
+		return g_storefront;
+	}
+	if (g_is_books && [(NSString *)was hasPrefix:@"143465"]) {
+		return g_storefront;
+	}
+	return was;
+}
+
+static id
 hook_ams_storefront(id self, SEL cmd)
 {
 	__typeof__(orig_ams_storefront) orig = WS_LOAD_ORIG(orig_ams_storefront);
 	id was = orig ? orig(self, cmd) : nil;
-	return ws_nonempty_str(was) ? was : g_storefront;
+	return ws_effective_storefront(was);
 }
 
 static id
@@ -1186,7 +1208,7 @@ hook_ams_storefront_media(id self, SEL cmd, id media_type)
 {
 	__typeof__(orig_ams_storefront_media) orig = WS_LOAD_ORIG(orig_ams_storefront_media);
 	id was = orig ? orig(self, cmd, media_type) : nil;
-	return ws_nonempty_str(was) ? was : g_storefront;
+	return ws_effective_storefront(was);
 }
 
 static id
@@ -1194,7 +1216,7 @@ hook_copy_storefront(id self, SEL cmd, id account)
 {
 	__typeof__(orig_copy_storefront) orig = WS_LOAD_ORIG(orig_copy_storefront);
 	id was = orig ? orig(self, cmd, account) : nil;
-	return ws_nonempty_str(was) ? was : g_storefront;
+	return ws_effective_storefront(was);
 }
 
 static id
@@ -1202,7 +1224,7 @@ hook_cached_storefront(id self, SEL cmd)
 {
 	__typeof__(orig_cached_storefront) orig = WS_LOAD_ORIG(orig_cached_storefront);
 	id was = orig ? orig(self, cmd) : nil;
-	return ws_nonempty_str(was) ? was : g_storefront;
+	return ws_effective_storefront(was);
 }
 
 static id
@@ -1210,7 +1232,7 @@ hook_bag_sf_fixed(id self, SEL cmd, id media_type)
 {
 	__typeof__(orig_bag_sf_fixed) orig = WS_LOAD_ORIG(orig_bag_sf_fixed);
 	id was = orig ? orig(self, cmd, media_type) : nil;
-	return ws_nonempty_str(was) ? was : g_storefront;
+	return ws_effective_storefront(was);
 }
 
 static id
@@ -1218,7 +1240,7 @@ hook_bag_sf_active(id self, SEL cmd, id media_type)
 {
 	__typeof__(orig_bag_sf_active) orig = WS_LOAD_ORIG(orig_bag_sf_active);
 	id was = orig ? orig(self, cmd, media_type) : nil;
-	return ws_nonempty_str(was) ? was : g_storefront;
+	return ws_effective_storefront(was);
 }
 
 static id
@@ -1675,10 +1697,7 @@ hook_mescal_sigPromise(id self, SEL cmd, id data, NSInteger type, id bag)
 	NSData *sig = ws_sapd_sign(data);
 	Class promiseCls = objc_getClass("AMSPromise");
 	if (sig.length > 0 && promiseCls != Nil) {
-		NSString *b64 = [sig base64EncodedStringWithOptions:0];
-		id p = b64.length > 0
-		    ? ((id (*)(id, SEL, id))objc_msgSend)((id)promiseCls, sel_registerName("promiseWithResult:"), b64)
-		    : nil;
+		id p = ((id (*)(id, SEL, id))objc_msgSend)((id)promiseCls, sel_registerName("promiseWithResult:"), sig);
 		if (p != nil) {
 			if (__atomic_fetch_add(&g_sapd_log_cnt, 1u, __ATOMIC_RELAXED) < 8u) {
 				char lbuf[160];
@@ -1692,10 +1711,7 @@ hook_mescal_sigPromise(id self, SEL cmd, id data, NSInteger type, id bag)
 	if (!ws_fp_can_probe_native()) {
 		if (ws_stocks_bridge_active() && promiseCls != Nil) {
 			NSData *s = [NSData dataWithBytes:WS_STOCKS_BRIDGE_SIG length:sizeof(WS_STOCKS_BRIDGE_SIG) - 1u];
-			NSString *b64 = [s base64EncodedStringWithOptions:0];
-			id p = b64.length > 0
-			    ? ((id (*)(id, SEL, id))objc_msgSend)((id)promiseCls, sel_registerName("promiseWithResult:"), b64)
-			    : nil;
+			id p = ((id (*)(id, SEL, id))objc_msgSend)((id)promiseCls, sel_registerName("promiseWithResult:"), s);
 			if (p != nil) return p;
 		}
 		id fp = ws_ams_failed_promise(nil);
@@ -2708,6 +2724,18 @@ ws_prepare_catalog_request(id req)
 			return mreq;
 		}
 		return req;
+	}
+
+	if (g_is_books) {
+		NSString *sfHdr = [urlReq valueForHTTPHeaderField:@"X-Apple-Store-Front"];
+		if (sfHdr != nil && [sfHdr hasPrefix:@"143465"] && g_storefront != nil) {
+			NSMutableURLRequest *mreq = [urlReq mutableCopy];
+			if (mreq != nil) {
+				[mreq setValue:g_storefront forHTTPHeaderField:@"X-Apple-Store-Front"];
+				urlReq = mreq;
+				req = mreq;
+			}
+		}
 	}
 
 	if ((g_is_music || g_is_podcasts || g_is_books) && !ws_has_native_api_token()) {
@@ -7909,7 +7937,8 @@ ws_rehook_and_log(void)
 		}
 		char buf[192];
 		snprintf(buf, sizeof(buf), "waffle_store26(%s): armed %u/%u hooks (sf=%s)\n",
-		    g_prog, total, eligible, WS_DEFAULT_STOREFRONT);
+		    g_prog, total, eligible,
+		    g_storefront != nil ? g_storefront.UTF8String : WS_DEFAULT_STOREFRONT);
 		ws_log(buf);
 	}
 }
@@ -8108,7 +8137,7 @@ waffle_store26_init(void)
 
 	g_fp_ipc_guard = (g_is_store_proc || g_is_accountsd || g_is_fp_guard_only);
 	g_needs_kc_compat = !g_is_fp_guard_only;
-	g_storefront = @WS_DEFAULT_STOREFRONT;
+	g_storefront = g_is_books ? @WS_BOOKS_STOREFRONT : @WS_DEFAULT_STOREFRONT;
 	g_fp_devtype = @WS_FALLBACK_FP_DEVTYPE;
 
 	if (g_is_stocks) {

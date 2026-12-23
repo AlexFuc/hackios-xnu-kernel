@@ -41,18 +41,8 @@ static struct { uint32_t sid; unsigned commit; } rw_surface_writes[RW_SURFACE_WR
 static unsigned rw_completed_commit;
 
 static void
-rw_surface_commit_mark(id texture, unsigned commit)
+rw_surface_commit_mark_sid_locked(uint32_t sid, unsigned commit)
 {
-	if (texture == nil) {
-		return;
-	}
-	void *sf = [texture respondsToSelector:sel_registerName("iosurface")] ?
-	    ((void *(*)(id, SEL))objc_msgSend)(texture, sel_registerName("iosurface")) : NULL;
-	if (sf == NULL) {
-		return;
-	}
-	uint32_t sid = ann_surface_id(sf);
-	pthread_mutex_lock(&rw_completion_lock);
 	for (;;) {
 		unsigned slot = RW_SURFACE_WRITES, reclaim = RW_SURFACE_WRITES, oldest = 0;
 		for (unsigned i = 0; i < RW_SURFACE_WRITES; i++) {
@@ -75,7 +65,7 @@ rw_surface_commit_mark(id texture, unsigned commit)
 		if (slot < RW_SURFACE_WRITES) {
 			rw_surface_writes[slot].sid = sid;
 			rw_surface_writes[slot].commit = commit;
-			break;
+			return;
 		}
 		/* Table full of genuinely in-flight writes: wait for the oldest before reusing it. */
 		unsigned wait_target = rw_surface_writes[oldest].commit;
@@ -83,7 +73,7 @@ rw_surface_commit_mark(id texture, unsigned commit)
 		    rw_completed_commit >= wait_target) {
 			rw_surface_writes[oldest].sid = sid;
 			rw_surface_writes[oldest].commit = commit;
-			break;
+			return;
 		}
 		struct timespec deadline;
 		clock_gettime(CLOCK_REALTIME, &deadline);
@@ -93,12 +83,42 @@ rw_surface_commit_mark(id texture, unsigned commit)
 			                           &deadline) != 0) {
 				rw_surface_writes[oldest].sid = sid;
 				rw_surface_writes[oldest].commit = commit;
-				goto done;
+				return;
 			}
 		}
 	}
-done:
+}
+
+#ifndef RW_SURFACE_BATCH_DEFINED
+#define RW_SURFACE_BATCH_DEFINED 1
+#endif
+
+static void
+rw_surface_commit_mark_batch(const uint32_t *sids, unsigned count, unsigned commit)
+{
+	if (count == 0) {
+		return;
+	}
+	pthread_mutex_lock(&rw_completion_lock);
+	for (unsigned i = 0; i < count; i++) {
+		rw_surface_commit_mark_sid_locked(sids[i], commit);
+	}
 	pthread_mutex_unlock(&rw_completion_lock);
+}
+
+static void
+rw_surface_commit_mark(id texture, unsigned commit)
+{
+	if (texture == nil) {
+		return;
+	}
+	void *sf = [texture respondsToSelector:sel_registerName("iosurface")] ?
+	    ((void *(*)(id, SEL))objc_msgSend)(texture, sel_registerName("iosurface")) : NULL;
+	if (sf == NULL) {
+		return;
+	}
+	uint32_t sid = ann_surface_id(sf);
+	rw_surface_commit_mark_batch(&sid, 1, commit);
 }
 
 void

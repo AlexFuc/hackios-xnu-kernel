@@ -1,5 +1,52 @@
 OSDefineMetaClassAndStructors(IOMobileFramebufferUserClient, IOUserClient);
 
+void
+IOMobileFramebuffer::registerClient(IOMobileFramebufferUserClient * client)
+{
+	if (fClientsLock == NULL || client == NULL) {
+		return;
+	}
+	IOLockLock(fClientsLock);
+	client->setNextClient(fClients);
+	fClients = client;
+	IOLockUnlock(fClientsLock);
+}
+
+void
+IOMobileFramebuffer::unregisterClient(IOMobileFramebufferUserClient * client)
+{
+	if (fClientsLock == NULL || client == NULL) {
+		return;
+	}
+	IOLockLock(fClientsLock);
+	IOMobileFramebufferUserClient * prev = NULL;
+	for (IOMobileFramebufferUserClient * cur = fClients; cur != NULL; prev = cur, cur = cur->nextClient()) {
+		if (cur == client) {
+			if (prev != NULL) {
+				prev->setNextClient(cur->nextClient());
+			} else {
+				fClients = cur->nextClient();
+			}
+			cur->setNextClient(NULL);
+			break;
+		}
+	}
+	IOLockUnlock(fClientsLock);
+}
+
+void
+IOMobileFramebuffer::resumeClientVSync(void)
+{
+	if (fClientsLock == NULL) {
+		return;
+	}
+	IOLockLock(fClientsLock);
+	for (IOMobileFramebufferUserClient * c = fClients; c != NULL; c = c->nextClient()) {
+		c->resumeVSync();
+	}
+	IOLockUnlock(fClientsLock);
+}
+
 bool
 IOMobileFramebufferUserClient::initWithTask(task_t owningTask, void * securityID, UInt32 type, OSDictionary * properties)
 {
@@ -20,12 +67,19 @@ IOMobileFramebufferUserClient::start(IOService * provider)
 	fLock = IOLockAlloc();
 	fVSyncCall = thread_call_allocate_with_priority(&IOMobileFramebufferUserClient::vsyncFired, this,
 	    THREAD_CALL_PRIORITY_HIGH);
-	return fLock != NULL && fVSyncCall != NULL;
+	if (fLock == NULL || fVSyncCall == NULL) {
+		return false;
+	}
+	fOwner->registerClient(this);
+	return true;
 }
 
 IOReturn
 IOMobileFramebufferUserClient::clientClose(void)
 {
+	if (fOwner != NULL) {
+		fOwner->unregisterClient(this);
+	}
 	if (fLock != NULL) {
 		IOLockLock(fLock);
 		fClosed = true;
@@ -43,6 +97,10 @@ IOMobileFramebufferUserClient::clientClose(void)
 void
 IOMobileFramebufferUserClient::free(void)
 {
+	if (fOwner != NULL) {
+		fOwner->unregisterClient(this);
+		fOwner = NULL;
+	}
 	if (fVSyncCall != NULL) {
 		thread_call_cancel_wait(fVSyncCall);
 		thread_call_free(fVSyncCall);
@@ -91,6 +149,11 @@ IOMobileFramebufferUserClient::vsyncFired(thread_call_param_t self, thread_call_
 void
 IOMobileFramebufferUserClient::armVSync(void)
 {
+	if (annibale_platform_is_waffle() && fOwner != NULL &&
+	    __atomic_load_n(&fOwner->fPowerOffRequested, __ATOMIC_ACQUIRE)) {
+		fVSyncRunning = false;
+		return;
+	}
 	uint64_t period, now = mach_absolute_time();
 
 	/* one refresh after the last, not after whenever we got round to this: the rate does not drift */
@@ -100,6 +163,20 @@ IOMobileFramebufferUserClient::armVSync(void)
 		fVSyncTime = now + period;
 	}
 	thread_call_enter_delayed(fVSyncCall, fVSyncTime);
+}
+
+void
+IOMobileFramebufferUserClient::resumeVSync(void)
+{
+	if (fLock == NULL) {
+		return;
+	}
+	IOLockLock(fLock);
+	if (!fClosed && !fVSyncRunning && fCallbacks[kFBNotifyVSync] != 0 && fPorts[kFBNotifyVSync] != NULL) {
+		fVSyncRunning = true;
+		armVSync();
+	}
+	IOLockUnlock(fLock);
 }
 
 /*
@@ -261,7 +338,7 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 		}
 		if (gFBIdleProbe != 0 && args->scalarInputCount == 1 && in[0] <= 1) {
 			IOLockLock(fOwner->fLock);
-			fOwner->fPowerOffRequested = in[0] == 0;
+			__atomic_store_n(&fOwner->fPowerOffRequested, in[0] == 0, __ATOMIC_RELEASE);
 			annibale_tl("fb power: request=%llu last_frame=%u last_at=%llu at=%llu us\n",
 			    in[0], fOwner->fLastFrameRefresh, micros(fOwner->fLastFrame), micros(mach_absolute_time()));
 			if (in[0] == 1) {

@@ -607,7 +607,7 @@ done:
 #define RW_COMP_HARVEST_MAGIC     "ANNHC001"
 #define RW_COMP_HARVEST_REC_MAGIC 0x43485243u   /* 'CHRC' little-endian */
 #define RW_COMP_HARVEST_VERSION   1u
-#define RW_COMP_HARVEST_MAX       512u
+#define RW_COMP_HARVEST_MAX       1024u
 #define RW_COMP_HARVEST_FIXED     48u
 #define RW_COMP_HARVEST_MAX_NAME  4096u
 
@@ -950,11 +950,8 @@ rw_prewarm_render(struct rw_prewarm_job *job)
 	}
 	free(bytes);
 	if (records != 0) {
-		struct mach_timebase_info tb;
-		uint64_t ms;
+		uint64_t ms = rw_ticks_us(mach_absolute_time() - began) / 1000;
 
-		mach_timebase_info(&tb);
-		ms = (mach_absolute_time() - began) * tb.numer / tb.denom / 1000000;
 		rw_print("prewarm: %u replayed, %u already cached, %u left to their callers, "
 			 "%u refused, %u corrupt of %u harvested in %llu ms\n",
 			 replayed, cached, theirs, failed, bad, records,
@@ -1081,11 +1078,8 @@ rw_prewarm_compute(struct rw_prewarm_job *job)
 	}
 	free(bytes);
 	if (records != 0) {
-		struct mach_timebase_info tb;
-		uint64_t ms;
+		uint64_t ms = rw_ticks_us(mach_absolute_time() - began) / 1000;
 
-		mach_timebase_info(&tb);
-		ms = (mach_absolute_time() - began) * tb.numer / tb.denom / 1000000;
 		rw_print("prewarm compute: %u replayed, %u already cached, %u refused, "
 			 "%u corrupt of %u harvested in %llu ms\n",
 			 replayed, cached, failed, bad, records, (unsigned long long)ms);

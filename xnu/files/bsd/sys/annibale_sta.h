@@ -44,7 +44,7 @@ struct annibale_sta_scan {
 	uint16_t dwell_ms;                      /* on each channel; 0: the radio's own */
 };
 
-enum { ANNIBALE_STA_OPEN, ANNIBALE_STA_WPA2_PSK };
+enum { ANNIBALE_STA_OPEN, ANNIBALE_STA_WPA2_PSK, ANNIBALE_STA_WPA3_SAE };
 
 struct annibale_sta_join {
 	uint8_t ssid[32], ssid_length;
@@ -61,6 +61,7 @@ struct annibale_sta_state {
 	enum annibale_sta_phase phase;
 	struct annibale_sta_bss bss;             /* the network joined or being joined */
 	bool open;                              /* ... and it is an open network */
+	bool sae;                               /* ... or WPA3-SAE */
 	uint8_t rx_nss;                         /* negotiated spatial streams (1..N), 0 if unknown */
 	int last_error;                         /* why the last join failed or the network was lost (an errno); 0: it was not */
 };

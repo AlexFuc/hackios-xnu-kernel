@@ -23,6 +23,8 @@
 #define WPERIPH_GCC_QUP1_VOTE           0x52008UL       /* bit22 = qupv3_wrap1_s0, bits18..21 = bus */
 #define WPERIPH_GCC_QUP1_M_AHB_CBCR     0x2313cUL       /* bit31 = CLK_OFF */
 #define WPERIPH_GCC_QUP1_S_AHB_CBCR     0x23140UL
+#define WPERIPH_GCC_USB30_GDSCR         0x39004UL       /* bit31 = PWR_ON (gcc-sm8650.c usb30_prim_gdsc) */
+#define WPERIPH_GCC_USB30_CFG_GDSCR     0x39008UL       /* bit16 = PWR_ON (POLL_CFG_GDSCR) */
 
 /* NFC NXP SN220T (live-dts.txt: i2c@a80000 / nq@28, compatible "qcom,sn-nci").
  * All five pins are strictly outside SM8650 qcom,gpios-reserved = <36, 37, 38, 39, 74>. */
@@ -105,9 +107,103 @@ struct waffle_periph_snapshot {
 	uint8_t  flash_owner;
 	/* USB DWC3 read-only state */
 	struct waffle_dwc3_snapshot dwc3;
+	bool     usb_gdsc_on;
+	bool     usb_quiesced;
+	bool     usb_quiesce_halted;
 };
 
 static struct waffle_periph_snapshot wperiph_snap;
+static vm_offset_t wperiph_gcc_va;
+static vm_offset_t wperiph_usb_va;
+
+extern void annibale_waffle_usb_glink_snapshot(bool *valid, bool *online,
+    int32_t *vbus_uv, int32_t *curr_ua, int32_t *usb_type);
+
+static void waffle_dwc3_decode_snapshot(uint32_t gsnpsid, uint32_t gctl, uint32_t gsts,
+    uint32_t dcfg, uint32_t dctl, uint32_t dsts,
+    uint32_t evlo, uint32_t evhi, uint32_t evsiz, uint32_t evcnt,
+    struct waffle_dwc3_snapshot *out);
+
+static inline void
+wperiph_wr(vm_offset_t address, uint32_t value)
+{
+	*(volatile uint32_t *)address = value;
+}
+
+static bool
+waffle_periph_usb_gdsc_on(vm_offset_t gva)
+{
+	if (gva == 0) {
+		return false;
+	}
+	uint32_t gdscr = rd(gva + WPERIPH_GCC_USB30_GDSCR);
+	uint32_t cfg = rd(gva + WPERIPH_GCC_USB30_CFG_GDSCR);
+	return gdscr != 0xffffffffu && (((gdscr & (1u << 31)) != 0) || ((cfg & (1u << 16)) != 0));
+}
+
+static void
+waffle_dwc3_read_live(vm_offset_t usb_va, struct waffle_dwc3_snapshot *out)
+{
+	if (usb_va == 0) {
+		bzero(out, sizeof(*out));
+		return;
+	}
+	uint32_t gsnpsid = rd(usb_va + WPERIPH_DWC3_GSNPSID);
+	uint32_t gctl = rd(usb_va + WPERIPH_DWC3_GCTL);
+	uint32_t gsts = rd(usb_va + WPERIPH_DWC3_GSTS);
+	uint32_t dcfg = rd(usb_va + WPERIPH_DWC3_DCFG);
+	uint32_t dctl = rd(usb_va + WPERIPH_DWC3_DCTL);
+	uint32_t dsts = rd(usb_va + WPERIPH_DWC3_DSTS);
+	uint32_t evlo = rd(usb_va + WPERIPH_DWC3_GEVNTADRLO0);
+	uint32_t evhi = rd(usb_va + WPERIPH_DWC3_GEVNTADRHI0);
+	uint32_t evsiz = rd(usb_va + WPERIPH_DWC3_GEVNTSIZ0);
+	uint32_t evcnt = rd(usb_va + WPERIPH_DWC3_GEVNTCOUNT0);
+	waffle_dwc3_decode_snapshot(gsnpsid, gctl, gsts, dcfg, dctl, dsts,
+	    evlo, evhi, evsiz, evcnt, out);
+}
+
+/*
+ * Strictly opt-in standalone DWC3 quiesce (boot-arg waffle_usb_quiesce=1, default 0).
+ * NEVER set in RAM-only fastboot profiles (would halt resident xnuloader USB transport).
+ * Intended only for future 8-core no-loader standalone boots to clear DCTL.RUN_STOP=0
+ * and wait boundedly for DSTS.DEVCTRLHLT=1 so wall/Mac charging avoids EP0 timeout storms.
+ */
+static void
+waffle_dwc3_quiesce_if_opted_in(vm_offset_t gva, vm_offset_t usb_va, struct waffle_periph_snapshot *snap)
+{
+	uint32_t quiesce = 0;
+
+	if (!PE_parse_boot_argn("waffle_usb_quiesce", &quiesce, sizeof(quiesce)) || quiesce != 1u) {
+		return;
+	}
+	if (!snap->usb_gdsc_on || usb_va == 0 || !snap->dwc3.valid) {
+		say("wperiph: waffle_usb_quiesce=1 skipped (gdsc=%u valid=%u)\n",
+		    snap->usb_gdsc_on ? 1u : 0u, snap->dwc3.valid ? 1u : 0u);
+		return;
+	}
+	uint32_t dctl = rd(usb_va + WPERIPH_DWC3_DCTL);
+	if ((dctl & (1u << 31)) != 0) {
+		wperiph_wr(usb_va + WPERIPH_DWC3_DCTL, dctl & ~(1u << 31));
+	}
+	bool halted = false;
+	for (unsigned i = 0; i < 50u; i++) {
+		if (!waffle_periph_usb_gdsc_on(gva)) {
+			break;
+		}
+		if ((rd(usb_va + WPERIPH_DWC3_DSTS) & (1u << 22)) != 0) {
+			halted = true;
+			break;
+		}
+		delay_for_interval(1, NSEC_PER_MSEC);
+	}
+	snap->usb_quiesced = true;
+	snap->usb_quiesce_halted = halted;
+	if (waffle_periph_usb_gdsc_on(gva)) {
+		waffle_dwc3_read_live(usb_va, &snap->dwc3);
+	}
+	say("wperiph: waffle_usb_quiesce=1 done (halted=%u run=%u dsts=%#x)\n",
+	    halted ? 1u : 0u, snap->dwc3.run_stop ? 1u : 0u, snap->dwc3.dsts);
+}
 
 /* SM8650 qcom,gpios-reserved = <0x24 0x25 0x26 0x27 0x4a> (36, 37, 38, 39, 74): XPU protected. */
 static bool
@@ -214,9 +310,11 @@ waffle_periph_probe_once(uint32_t mode)
 		}
 	}
 	if (gva != 0) {
+		wperiph_gcc_va = gva;
 		snap.qup1_vote = rd(gva + WPERIPH_GCC_QUP1_VOTE);
 		snap.qup1_m_ahb = rd(gva + WPERIPH_GCC_QUP1_M_AHB_CBCR);
 		snap.qup1_s_ahb = rd(gva + WPERIPH_GCC_QUP1_S_AHB_CBCR);
+		snap.usb_gdsc_on = waffle_periph_usb_gdsc_on(gva);
 	}
 
 	/* 2. PM8550 flash_led@ee00 (PPID 0x1ee) read-only SPMI arbiter APID & EE owner check. */
@@ -247,22 +345,13 @@ waffle_periph_probe_once(uint32_t mode)
 		}
 	}
 
-	/* 3. USB DWC3 (0x0a60c000) read-only link/role/event-ring state (skipped when mode == 2). */
-	if (mode == 1u) {
+	/* 3. USB DWC3 (0x0a60c000) read-only link/role/event-ring state (skipped when mode == 2 or GDSC off). */
+	if (mode == 1u && snap.usb_gdsc_on) {
 		vm_offset_t usb_va = ml_io_map(WPERIPH_DWC3_PHYS, WPERIPH_DWC3_SIZE);
 		if (usb_va != 0) {
-			uint32_t gsnpsid = rd(usb_va + WPERIPH_DWC3_GSNPSID);
-			uint32_t gctl = rd(usb_va + WPERIPH_DWC3_GCTL);
-			uint32_t gsts = rd(usb_va + WPERIPH_DWC3_GSTS);
-			uint32_t dcfg = rd(usb_va + WPERIPH_DWC3_DCFG);
-			uint32_t dctl = rd(usb_va + WPERIPH_DWC3_DCTL);
-			uint32_t dsts = rd(usb_va + WPERIPH_DWC3_DSTS);
-			uint32_t evlo = rd(usb_va + WPERIPH_DWC3_GEVNTADRLO0);
-			uint32_t evhi = rd(usb_va + WPERIPH_DWC3_GEVNTADRHI0);
-			uint32_t evsiz = rd(usb_va + WPERIPH_DWC3_GEVNTSIZ0);
-			uint32_t evcnt = rd(usb_va + WPERIPH_DWC3_GEVNTCOUNT0);
-			waffle_dwc3_decode_snapshot(gsnpsid, gctl, gsts, dcfg, dctl, dsts,
-			    evlo, evhi, evsiz, evcnt, &snap.dwc3);
+			wperiph_usb_va = usb_va;
+			waffle_dwc3_read_live(usb_va, &snap.dwc3);
+			waffle_dwc3_quiesce_if_opted_in(gva, usb_va, &snap);
 		}
 	}
 
@@ -381,8 +470,10 @@ static int
 sysctl_waffle_periph(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
     struct sysctl_req *req)
 {
-	char text[256];
+	char text[384];
 	struct waffle_periph_snapshot snap;
+	bool glink_ok = false, glink_online = false;
+	int32_t glink_vbus_uv = 0, glink_curr_ua = 0, glink_type = 0;
 
 	lck_mtx_lock(&sensors_lck);
 	snap = wperiph_snap;
@@ -392,16 +483,31 @@ sysctl_waffle_periph(__unused struct sysctl_oid *oidp, __unused void *arg1, __un
 		static const char off_str[] = "probed=0 (set waffle_periph=1 for read-only survey)";
 		return SYSCTL_OUT(req, off_str, sizeof(off_str));
 	}
+	/* Live read-only refresh of USB GDSC + DWC3 state (never touches 0x0a60c000 if mode==2 or GDSC off). */
+	if (wperiph_gcc_va != 0) {
+		snap.usb_gdsc_on = waffle_periph_usb_gdsc_on(wperiph_gcc_va);
+		if (snap.mode == 1u && snap.usb_gdsc_on && wperiph_usb_va != 0) {
+			waffle_dwc3_read_live(wperiph_usb_va, &snap.dwc3);
+		} else if (!snap.usb_gdsc_on) {
+			snap.dwc3.valid = false;
+		}
+	}
+	annibale_waffle_usb_glink_snapshot(&glink_ok, &glink_online, &glink_vbus_uv, &glink_curr_ua, &glink_type);
+
 	int n = snprintf(text, sizeof(text),
 	    "probed=1 mode=%u nfc_ok=%u ven34=%u irq75=%u flash_found=%u flash_apid=%u flash_owner=%u "
-	    "dwc3_ok=%u dwc3_id=%#x dwc3_mode=%s dwc3_run=%u dwc3_lnk=U%u dwc3_spd=%s gnss_loc=0",
+	    "usb_gdsc=%u dwc3_ok=%u dwc3_id=%#x dwc3_mode=%s dwc3_run=%u dwc3_hlt=%u dwc3_lnk=U%u dwc3_spd=%s "
+	    "quiesced=%u/%u glink_usb=%u online=%u vbus_mv=%d ibus_ma=%d type=%d gnss_loc=0",
 	    snap.mode, snap.nfc_ok ? 1u : 0u,
 	    snap.nfc_pins[2].io & 1u, snap.nfc_pins[4].io & 1u,
 	    snap.flash_found ? 1u : 0u, snap.flash_apid, snap.flash_owner,
-	    snap.dwc3.valid ? 1u : 0u, snap.dwc3.gsnpsid,
+	    snap.usb_gdsc_on ? 1u : 0u, snap.dwc3.valid ? 1u : 0u, snap.dwc3.gsnpsid,
 	    waffle_dwc3_mode_name(snap.dwc3.curmod),
-	    snap.dwc3.run_stop ? 1u : 0u, snap.dwc3.link_state,
-	    waffle_dwc3_speed_name(snap.dwc3.speed));
+	    snap.dwc3.run_stop ? 1u : 0u, snap.dwc3.halted ? 1u : 0u, snap.dwc3.link_state,
+	    waffle_dwc3_speed_name(snap.dwc3.speed),
+	    snap.usb_quiesced ? 1u : 0u, snap.usb_quiesce_halted ? 1u : 0u,
+	    glink_ok ? 1u : 0u, glink_online ? 1u : 0u,
+	    glink_vbus_uv / 1000, glink_curr_ua / 1000, glink_type);
 	return n < 0 ? ENXIO : SYSCTL_OUT(req, text, MIN((size_t)n + 1u, sizeof(text)));
 }
 

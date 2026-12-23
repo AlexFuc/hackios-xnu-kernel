@@ -15,13 +15,13 @@
  */
 #define WAFFLE_BOOT_DEFAULTS \
 	"cpufreq=1 fb_dcs=4 buttons=1 touchscreen=1 trikey=3 qbg=2 grip=1 " \
-	"fb_flip=2 fb_hz=120 fb_ca_hz=120 fb_vrr=2 " \
+	"fb_flip=2 fb_hz=120 fb_ca_hz=120 fb_vrr=2 fb_panel_sleep=1 touch_sleep=1 " \
 	"adreno8=23 adreno8_keep=1 adreno8_secure_preflight=4 adreno8_speed=12 adreno8_inflight=8 " \
-	"gpu_recover=1 metal=1 gpu_cached=1 gpu_coherent=1 " \
+	"gpu_recover=1 gpu_tail=2 metal=1 gpu_cached=1 gpu_coherent=1 " \
 	"fbwidth=1200 fbheight=2640 fbpitch=460 fb_threads=4 fb_idle_probe=3 " \
 	"waffle_audio=1 waffle_sensors=1 surf_rowalign=512 waffle_battmgr=1 " \
 	"pcie_power=1 pcie_sleep_clock=board pcie_smps_hpm=1 pcie_bt_en=1 " \
-	"pcie_aop_pdc=1 pcie_board=bdwlan.b0c wifi_mlo=1 wifi_station=1 bt=4 " \
-	"bb_radio_diag=1"
+	"pcie_aop_pdc=1 pcie_board=bdwlan.b0c wifi_mlo=1 wifi_station=1 wifi_idle_poll_ms=10 bt=4 " \
+	"ufs_native_auto_hibern8=2 psci_idle=1 bb_radio_diag=1"
 
 #endif /* _WAFFLE_BOOT_DEFAULTS_H */

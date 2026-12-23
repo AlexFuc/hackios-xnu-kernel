@@ -84,6 +84,10 @@ def build_cmdline(
         arg.startswith("bb_sim_activation=") for arg in " ".join(extra_args or []).split()
     ):
         parts.append("bb_sim_activation=1")
+    if profile in ("live", "full") and not any(
+        arg.startswith("wifi_awdl=") for arg in " ".join(extra_args or []).split()
+    ):
+        parts.append("wifi_awdl=1")
     parts.append(PROFILE_SPECS[profile])
     if extra_args:
         parts.extend(a.strip() for a in extra_args if a.strip())

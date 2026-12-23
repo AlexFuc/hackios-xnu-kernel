@@ -787,6 +787,32 @@ static void test_colocated_network_scope_id(void) {
     assert(req.req_val == 0);
 }
 
+static void test_sae_k90_gating(void) {
+    struct apple80211_assoc asked;
+    struct annibale_sta_join what;
+    struct annibale_sta_state st;
+
+    memset(&asked, 0, sizeof(asked));
+    memset(&what, 0, sizeof(what));
+    memset(&st, 0, sizeof(st));
+    asked.auth_upper = AUTH_UPPER_SAE;
+    what.security = ANNIBALE_STA_WPA2_PSK;
+    what.passphrase_length = 12;
+    st.sae = true;
+
+    /* K90: join_apply_sae MUST NOT upgrade to SAE; auth_type_upper MUST stay 8 (WPA2-PSK) */
+    fake_waffle = false;
+    join_apply_sae(&asked, &what);
+    assert(what.security == ANNIBALE_STA_WPA2_PSK);
+    assert(auth_type_upper(&st) == 8u);
+
+    /* Waffle: join_apply_sae upgrades to WPA3-SAE; auth_type_upper reports AUTH_UPPER_SAE */
+    fake_waffle = true;
+    join_apply_sae(&asked, &what);
+    assert(what.security == ANNIBALE_STA_WPA3_SAE);
+    assert(auth_type_upper(&st) == AUTH_UPPER_SAE);
+}
+
 int main(void) {
     assert(strcmp(type_name(86), "SCAN_REQ_MULTIPLE") == 0);
     assert(strcmp(type_name(47), "BACKGROUND_SCAN") == 0);
@@ -799,6 +825,7 @@ int main(void) {
     test_background_scan();
     test_caller_tag_preservation();
     test_colocated_network_scope_id();
+    test_sae_k90_gating();
     printf("All Annibale Apple80211 waffle/K90 scan IOCTL tests passed.\n");
     return 0;
 }
