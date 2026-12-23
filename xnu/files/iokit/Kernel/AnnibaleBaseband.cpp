@@ -929,9 +929,11 @@ bb_nas_patch_sys_info_vops(unsigned sub, struct bbq_result *r, uint8_t *frame, u
 		}
 	}
 	uint8_t nr_srv_tag = (msg == 0x004du) ? 0x4au : 0x4cu;
+	uint8_t nr_dom_tag = (msg == 0x004du) ? 0x4bu : 0x4du;
 	uint8_t nr_vops_tag = (msg == 0x004du) ? 0x58u : 0x5au;
 	bool lte_full = false, nr_full = false;
 	uint8_t *vops_lte = NULL, *vops_nr = NULL;
+	uint8_t *dom_lte = NULL, *dom_nr = NULL;
 	uint32_t pos = 0u;
 	while (pos + 3u <= tlen) {
 		uint8_t t = tlvs[pos];
@@ -944,6 +946,10 @@ bb_nas_patch_sys_info_vops(unsigned sub, struct bbq_result *r, uint8_t *frame, u
 			lte_full = true;
 		} else if (t == nr_srv_tag && l >= 1u && v[0] == 2u) {
 			nr_full = true;
+		} else if (t == 0x18u && l >= 2u && v[0] != 0u) {
+			dom_lte = v + 1u;
+		} else if (t == nr_dom_tag && l >= 2u && v[0] != 0u) {
+			dom_nr = v + 1u;
 		} else if (t == 0x21u && l == 1u) {
 			vops_lte = v;
 		} else if (t == nr_vops_tag && l == 1u) {
@@ -953,6 +959,17 @@ bb_nas_patch_sys_info_vops(unsigned sub, struct bbq_result *r, uint8_t *frame, u
 	}
 	if (pos != tlen) {
 		return;
+	}
+	/* On Waffle secondary SIM (sub 1, e.g. VoNR-only 5G SA without CS fallback), upgrade PS_ONLY (2)
+	 * domain to CS_PS (3) while full-service registered so CommCenter SignalStrengthController does not
+	 * zero signal bars to 4 dim dots before an IMS PDN activates on the non-DDS slot. */
+	if (sub == 1u) {
+		if (lte_full && dom_lte != NULL && *dom_lte == 2u) {
+			*dom_lte = 3u;
+		}
+		if (nr_full && dom_nr != NULL && *dom_nr == 2u) {
+			*dom_nr = 3u;
+		}
 	}
 	if (lte_full) {
 		if (vops_lte != NULL && *vops_lte == 0u) {
@@ -1038,6 +1055,54 @@ bb_nas_patch_sys_info_vops(unsigned sub, struct bbq_result *r, uint8_t *frame, u
 	}
 }
 
+/*
+ * Waffle SM8650 secondary SIM (sub 1) NAS 0x0024 Serving System CS-attach normalization:
+ * On 5G SA / LTE-only non-DDS SIM 2 (e.g. China Telecom), MPSS reports reg=1, CS=2 (detached), PS=1.
+ * iOS 26 CommCenter SignalStrengthController hard-zeros display bars (4 dim dots) when !fCsAttached &&
+ * !fImsRegStarted. Normalize TLV 0x01 cs_attach_state 2->1 in bb_out for registered LTE/NR5G sub 1
+ * (while keeping raw sdu telemetry in bb_nas_serving untouched) so SIM 2 displays real 5G SA bars.
+ */
+static void
+bb_waffle_nas_patch_sub1_cs_attach(unsigned sub, const struct bbq_result *r, uint8_t *frame, bool log_once)
+{
+	static uint32_t logged_cs;
+
+	if (!annibale_platform_is_waffle() || sub != 1u || r->len < BBQ_HDR + BBQ_SDU_HDR) {
+		return;
+	}
+	uint8_t *sdu = frame + BBQ_HDR;
+	uint32_t len = r->len - BBQ_HDR;
+	uint8_t type = sdu[0];
+	uint16_t msg = bbq_rd16(sdu + 3);
+	uint16_t tlen = bbq_rd16(sdu + 5);
+
+	if ((type != BBQ_RESPONSE && type != BBQ_INDICATION) || msg != 0x0024u || BBQ_SDU_HDR + (uint32_t)tlen != len) {
+		return;
+	}
+	uint8_t *tlvs = sdu + BBQ_SDU_HDR;
+	uint32_t pos = 0u;
+	while (pos + 3u <= tlen) {
+		uint8_t t = tlvs[pos];
+		uint16_t l = bbq_rd16(tlvs + pos + 1u);
+		if ((uint32_t)l > (uint32_t)tlen - pos - 3u) {
+			return;
+		}
+		if (t == 0x01u && l >= 6u) {
+			uint8_t *v = tlvs + pos + 3u;
+			if (v[0] == 1u && v[1] == 2u && v[2] == 1u && v[4] >= 1u &&
+			    (v[5] == 0x08u || v[5] == 0x0cu)) {
+				v[1] = 1u;
+				if (log_once && logged_cs < 8u) {
+					logged_cs++;
+					IOLog("annibale-bb: waffle NAS 0x0024 sub=1 normalized CS 2->1 (rat=0x%x)\n", v[5]);
+				}
+			}
+			return;
+		}
+		pos += 3u + (uint32_t)l;
+	}
+}
+
 static void
 bb_qrtr_mux_receive(void *context, uint32_t node, uint32_t port, const void *data, size_t length)
 {
@@ -1104,6 +1169,7 @@ bb_qrtr_mux_receive(void *context, uint32_t node, uint32_t port, const void *dat
 			bb_nas_patch_ims_voice_pref(m < 2u ? m : 0u, &r, bb_out, sizeof(bb_out), copies == 0);
 			uint8_t rat_4e = 0u;
 			bb_nas_patch_sys_info_vops(m < 2u ? m : 0u, &r, bb_out, sizeof(bb_out), copies == 0, &rat_4e);
+			bb_waffle_nas_patch_sub1_cs_attach(m < 2u ? m : 0u, &r, bb_out, copies == 0);
 			if (copies == 0 && bb_out[BBQ_HDR] == BBQ_INDICATION &&
 			    bbq_rd16(bb_out + BBQ_HDR + 3) == 0x004eu) {
 				sysinfo_full_rat = rat_4e;

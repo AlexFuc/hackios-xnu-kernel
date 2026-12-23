@@ -649,41 +649,47 @@ ws_extract_es256_jwt(const char *js, size_t js_len, char *out, size_t out_cap)
 	if (js == NULL || js_len < 120u || out == NULL || out_cap < 121u) {
 		return false;
 	}
-	static const char k_pfx[] = "eyJhbGciOiJFUzI1Ni";
-	const size_t pfx_len = sizeof(k_pfx) - 1u;
-	size_t off = 0u;
-	while (off + 120u <= js_len) {
-		const char *hit = (const char *)memmem(js + off, js_len - off, k_pfx, pfx_len);
-		if (hit == NULL) break;
-		size_t pos = (size_t)(hit - js);
-		off = pos + pfx_len;
-		if (pos > 0u) {
-			unsigned char prev = (unsigned char)js[pos - 1u];
-			if (ws_is_b64url_char(prev) || prev == '.') {
-				continue;
+	static const char *const k_pfxs[] = {
+		"eyJ0eXAiOiJKV1QiLCJhbGciOiJFUzI1Ni",
+		"eyJhbGciOiJFUzI1Ni",
+	};
+	for (size_t pi = 0u; pi < sizeof(k_pfxs) / sizeof(k_pfxs[0]); pi++) {
+		const char *pfx = k_pfxs[pi];
+		const size_t pfx_len = strlen(pfx);
+		size_t off = 0u;
+		while (off + 120u <= js_len) {
+			const char *hit = (const char *)memmem(js + off, js_len - off, pfx, pfx_len);
+			if (hit == NULL) break;
+			size_t pos = (size_t)(hit - js);
+			off = pos + pfx_len;
+			if (pos > 0u) {
+				unsigned char prev = (unsigned char)js[pos - 1u];
+				if (ws_is_b64url_char(prev) || prev == '.') {
+					continue;
+				}
 			}
-		}
-		size_t dot1 = 0u, dot2 = 0u;
-		unsigned dots = 0u;
-		size_t i = 0u;
-		size_t max_scan = js_len - pos;
-		if (max_scan > 1201u) max_scan = 1201u;
-		for (; i < max_scan; i++) {
-			unsigned char c = (unsigned char)hit[i];
-			if (c == '.') {
-				dots++;
-				if (dots == 1u) dot1 = i;
-				else if (dots == 2u) dot2 = i;
-				else break;
-			} else if (!ws_is_b64url_char(c)) {
-				break;
+			size_t dot1 = 0u, dot2 = 0u;
+			unsigned dots = 0u;
+			size_t i = 0u;
+			size_t max_scan = js_len - pos;
+			if (max_scan > 1201u) max_scan = 1201u;
+			for (; i < max_scan; i++) {
+				unsigned char c = (unsigned char)hit[i];
+				if (c == '.') {
+					dots++;
+					if (dots == 1u) dot1 = i;
+					else if (dots == 2u) dot2 = i;
+					else break;
+				} else if (!ws_is_b64url_char(c)) {
+					break;
+				}
 			}
-		}
-		if (dots == 2u && i >= 120u && i <= 1200u && i < out_cap &&
-		    dot1 >= pfx_len && dot2 > dot1 + 10u && i > dot2 + 20u) {
-			memcpy(out, hit, i);
-			out[i] = '\0';
-			return true;
+			if (dots == 2u && i >= 120u && i <= 1200u && i < out_cap &&
+			    dot1 >= pfx_len && dot2 > dot1 + 10u && i > dot2 + 20u) {
+				memcpy(out, hit, i);
+				out[i] = '\0';
+				return true;
+			}
 		}
 	}
 	return false;
@@ -2192,7 +2198,7 @@ ws_fetch_public_web_jwt(const char *app_host)
 
 			long hst = 0;
 			NSData *htmlData = ws_sync_http_request_ms(ws_web_jwt_session(), hreq,
-			    9000LL, 2u * 1024u * 1024u, &hst);
+			    9000LL, 6u * 1024u * 1024u, &hst);
 			char js_url_c[512] = "";
 			if (hst == 200 && htmlData != nil && htmlData.length > 0 &&
 			    ws_extract_web_js_url((const char *)htmlData.bytes, htmlData.length,
@@ -2207,7 +2213,7 @@ ws_fetch_public_web_jwt(const char *app_host)
 
 					long jst = 0;
 					NSData *jsData = ws_sync_http_request_ms(ws_web_jwt_session(), jreq,
-					    9000LL, 8u * 1024u * 1024u, &jst);
+					    9000LL, 10u * 1024u * 1024u, &jst);
 					if (jst == 200 && jsData != nil && jsData.length >= 120u &&
 					    ws_extract_es256_jwt((const char *)jsData.bytes, jsData.length,
 					        found_jwt, sizeof(found_jwt))) {
@@ -2351,6 +2357,8 @@ ws_prepare_catalog_request(id req)
 			if (mreq == nil) return req;
 			mreq.URL = newURL;
 			[mreq setValue:nil forHTTPHeaderField:@"Authorization"];
+			[mreq setValue:nil forHTTPHeaderField:@"X-Apple-Store-Front"];
+			[mreq setValue:nil forHTTPHeaderField:@"X-Apple-Client-Application"];
 			if ([mreq valueForHTTPHeaderField:@"Host"] != nil) {
 				[mreq setValue:nil forHTTPHeaderField:@"Host"];
 			}
