@@ -603,6 +603,7 @@ waffle_tz_unassign_to_hlos(uint64_t region_pa, uint64_t region_sz,
 	}
 	__builtin_arm_dsb(0xf);
 
+	extern bool annibale_scm_waitq(int64_t answer, uint64_t queue, uint64_t *function);
 	uint64_t x0 = WAFFLE_TZ_SCM_MP_ASSIGN | WAFFLE_TZ_SCM_SIP | WAFFLE_TZ_SCM_64;
 	uint64_t x1 = WAFFLE_TZ_SCM_MP_ASSIGN_ARGS;
 	uint64_t x2 = mem_pa, x3 = sizeof(mem), x4 = src_pa, x5 = ext_pa, x6 = 0;
@@ -619,13 +620,26 @@ waffle_tz_unassign_to_hlos(uint64_t region_pa, uint64_t region_sz,
 		if (rx0 == 1ULL) {
 			x0 = 1ULL;
 			x6 = rx6;
+			delay_for_interval(1, NSEC_PER_MSEC);
 			continue;
 		}
 		int64_t sr0 = (rx0 >> 32) == 0 ? (int64_t)(int32_t)rx0 : (int64_t)rx0;
+		if (annibale_scm_waitq(sr0, rx1, &x0)) {
+			x1 = 1u;
+			x2 = rx2;
+			x3 = x4 = x5 = x6 = 0;
+			continue;
+		}
 		if ((sr0 == -12 && ebusy < 20u) || sr0 == -3145800) {
 			if (sr0 == -12) ebusy++;
 			x0 = WAFFLE_TZ_SCM_MP_ASSIGN | WAFFLE_TZ_SCM_SIP | WAFFLE_TZ_SCM_64;
+			x1 = WAFFLE_TZ_SCM_MP_ASSIGN_ARGS;
+			x2 = mem_pa;
+			x3 = sizeof(mem);
+			x4 = src_pa;
+			x5 = ext_pa;
 			x6 = 0;
+			delay_for_interval(1, NSEC_PER_MSEC);
 			continue;
 		}
 		if (res1_out != NULL) *res1_out = rx1;

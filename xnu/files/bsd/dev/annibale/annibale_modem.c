@@ -10,6 +10,7 @@
 #include <kern/clock.h>
 #include <kern/kalloc.h>
 #include <kern/locks.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_time.h>
@@ -24,6 +25,7 @@
 #include <sys/kauth.h>
 #include <sys/param.h>
 #include <sys/proc.h>
+#include <sys/annibale_ipcc.h>
 #include <sys/annibale_input.h>
 #include <sys/annibale_qmi.h>
 #include <sys/annibale_mpss_discovery.h>
@@ -259,8 +261,9 @@ static int sysctl_cellular_sim_state = 0;
 static int sysctl_cellular_rsrp = -140;
 static char sysctl_cellular_rat[16] = "None";
 static char sysctl_cellular_operator[32] = "";
-static char sysctl_modem_loc_status[128] =
-    "dms_mode=255 dms_err=0 uim_card=255 uim_err=255 loc_reg=0 loc_fb=0 loc_err=0 loc_rev=0 loc_sv=0 loc_eng=-1 loc_fix=255";
+static char sysctl_modem_loc_status[256] =
+    "dms_mode=255 dms_err=0 uim_card=255 uim_err=255 loc_reg=0 loc_fb=0 loc_err=0 loc_rev=0 loc_sv=0 loc_eng=-1 loc_fix=255 "
+    "gnss_meas=0 gnss_sig=0 gnss_used=0 gnss_cn0_max=0 gnss_cn0_top4=0 gnss_seq=0";
 
 SYSCTL_INT(_kern_annibale, OID_AUTO, modem_state, CTLFLAG_RD | CTLFLAG_LOCKED,
     &sysctl_modem_state, 0, "SM8750 MPSS modem state (0=off..6=data_connected)");
@@ -373,6 +376,17 @@ static uint64_t wds_pending_deadline;
 static uint32_t modem_wds_manual_arg, modem_loc_probe_arg;
 static uint8_t dms_retry_count;
 static uint32_t modem_tick, dms_retry_at_tick, loc_stop_tick, loc_demand_until_tick;
+#define MODEM_TICK_MS 25u
+static volatile uint32_t modem_rung;
+static bool modem_rings;
+void annibale_modem_kick(void);
+
+void
+annibale_modem_kick(void)
+{
+	__atomic_add_fetch(&modem_rung, 1, __ATOMIC_RELEASE);
+	thread_wakeup((event_t)(uintptr_t)&modem_rung);
+}
 static uint16_t dms_pending_txn, dms_pending_message;
 static bool loc_rev_done, loc_reg_sent, loc_reg_ok, loc_min_retried, loc_probe_started, loc_probe_stopped, loc_demand_started, loc_waffle_inited;
 static const uint8_t loc_start_tlvs[] = { 0x01, 0x01, 0x00, 0x01, 0x10, 0x04, 0x00, 0x01, 0, 0, 0,
@@ -709,6 +723,7 @@ static void mpss_glink_poll_rx(void)
 }
 /* ---- QMI Client State Machine (UIM, DMS, NAS, WDS, Voice, WMS) ------------------------------------- */
 #include "annibale_modem_send.inc"
+#include "annibale_modem_loc_proxy.inc"
 #include "annibale_modem_nas.inc"
 #include "annibale_modem_wds_route.inc"
 #include "annibale_modem_poll.inc"
@@ -841,29 +856,9 @@ static void modem_qmi_rx_cb(void *context, uint32_t from_node, uint32_t from_por
 		}
 		break;
 	case SLOT_LOC: {
-		bool rev_done = false, retry_min = false;
-		modem_loc_handle_rx(qmi_flags, txn_id, msg_id, tlvs, tlv_len, &rev_done, &loc_reg_ok, &retry_min);
-		if (rev_done) {
-			loc_rev_done = true;
-		}
-		if (loc_rev_done && !loc_reg_sent) {
-			/* The event mask, then who registers: clientStrId "gps" and clientType 1. Without the
-			 * two the engine refuses the registration (error 48, then 3). */
-			static const uint8_t loc_reg_tlvs[] = { 0x01, 0x08, 0x00, 0x87, 0x01, 0, 0, 0, 0, 0, 0,
-				0x10, 0x04, 0x00, 'g', 'p', 's', 0, 0x11, 0x04, 0x00, 0x01, 0, 0, 0 };
-			loc_reg_sent = true;
-			if (modem_qmi_send(SLOT_LOC, QMI_LOC_REG_EVENTS, loc_reg_tlvs, sizeof(loc_reg_tlvs)) == 0) {
-				printf("annibale-modem: QMI LOC REG_EVENTS mask=0x187\n");
-			}
-		}
-		if (retry_min && !loc_min_retried) {
-			static const uint8_t min_tlvs[] = { 0x01, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0,
-				0x10, 0x04, 0x00, 'g', 'p', 's', 0, 0x11, 0x04, 0x00, 0x01, 0, 0, 0 };
-			loc_min_retried = true;
-			if (modem_qmi_send(SLOT_LOC, QMI_LOC_REG_EVENTS, min_tlvs, sizeof(min_tlvs)) == 0) {
-				printf("annibale-modem: QMI LOC fallback REG_EVENTS mask=0x01\n");
-			}
-		}
+		bool current = qmi_slots[SLOT_LOC].online && from_node == qmi_slots[SLOT_LOC].node &&
+		    from_port == qmi_slots[SLOT_LOC].port && (size_t)7 + tlv_len == size;
+		annibale_loc_slot_rx(current, qmi_flags, txn_id, msg_id, tlvs, tlv_len);
 		break;
 	}
 	}
@@ -1042,89 +1037,107 @@ static void modem_worker_thread(__unused void *arg, __unused wait_result_t wres)
 	modem_start_local_services();
 	annibale_tftp_start(0u);
 	modem_bringup_sequence();
-	bool smp2p_seen = false, is_open = false, waffle = modem_is_waffle();
+	bool smp2p_seen = false, waffle = modem_is_waffle();
 	uint32_t smp2p_last_val = 0, smp2p_last_flags = 0;
-	uint64_t next_tick_abs = 0, tick_step_abs = 0;
-	if (waffle) {
-		nanoseconds_to_absolutetime(25ULL * NSEC_PER_MSEC, &tick_step_abs);
-	}
-	for (unsigned tick = 0; !mpss_stopping; ) {
-		bool run_tick = true;
-		if (waffle) {
-			uint64_t now = mach_absolute_time();
-			if (next_tick_abs == 0 || now >= next_tick_abs) {
-				next_tick_abs = now + tick_step_abs;
-			} else {
-				run_tick = false;
-			}
-		}
-		if (run_tick) {
-			bool newly_open = false, retry_hello = false;
-			uint32_t rcid_snap = 0, intent_snap = 0;
-			modem_worker_glink_tick(tick, &smp2p_seen, &smp2p_last_val, &smp2p_last_flags,
-			    &newly_open, &retry_hello, &is_open, &rcid_snap, &intent_snap);
-			modem_ssr_tick(&smp2p_last_val);
-			if (newly_open) {
-				lck_mtx_lock(&modem_lock);
-				if (modem_status.state < MODEM_STATE_GLINK_UP) {
-					modem_status.state = MODEM_STATE_GLINK_UP;
-					modem_sync_sysctls();
-				}
-				lck_mtx_unlock(&modem_lock);
-				annibale_qrtr_attach_node(QRTR_NODE_MPSS, mpss_qrtr_send);
-				printf("annibale-modem: SMEM GLINK IPCRTR up with MPSS (node %u, rcid=%u, intents=%u)\n",
-				    QRTR_NODE_MPSS, rcid_snap, intent_snap);
-			} else if (retry_hello) {
-				annibale_qrtr_attach_node(QRTR_NODE_MPSS, mpss_qrtr_send);
-			}
+	uint64_t rest_ns = 0;
+	modem_rings = ipcc_base != 0 &&
+	    annibale_ipcc_listen(IPCC_CLIENT_MPSS, IPCC_SIG_GLINK, &modem_rung) &&
+	    annibale_ipcc_listen(IPCC_CLIENT_MPSS, IPCC_SIG_SMP2P, &modem_rung);
+	for (unsigned tick = 0, before = ~0u, passed = 1; !mpss_stopping; before = tick, tick += passed) {
+		bool newly_open = false, retry_hello = false, is_open = false;
+		uint32_t rcid_snap = 0, intent_snap = 0;
+		uint32_t rung = __atomic_load_n(&modem_rung, __ATOMIC_ACQUIRE);
+
+		modem_worker_glink_tick(tick, &smp2p_seen, &smp2p_last_val, &smp2p_last_flags,
+		    &newly_open, &retry_hello, &is_open, &rcid_snap, &intent_snap);
+		modem_ssr_tick(&smp2p_last_val);
+		if (newly_open) {
 			lck_mtx_lock(&modem_lock);
-			modem_tick = tick;
-			if (is_open && (tick % 20 == 0)) {
-				modem_enroll_poll();
-				modem_qmi_poll_services();
-				modem_uim_config_poll();
-				modem_wds_diag_poll();
-				modem_nas_subscription_poll();
-				modem_pdc_poll();
-			}
-			if (is_open && loc_probe_started && !loc_probe_stopped && tick >= loc_stop_tick) {
-				if (waffle && loc_demand_until_tick > tick) {
-					loc_probe_stopped = true;
-					loc_demand_started = true;
-					printf("annibale-modem: QMI LOC probe handed over to on-demand session (waffle)\n");
-				} else if (modem_qmi_send(SLOT_LOC, QMI_LOC_STOP, loc_stop_tlvs, sizeof(loc_stop_tlvs)) == 0) {
-					loc_probe_stopped = true;
-					printf("annibale-modem: QMI LOC probe auto-STOP\n");
-				}
+			if (modem_status.state < MODEM_STATE_GLINK_UP) {
+				modem_status.state = MODEM_STATE_GLINK_UP;
+				modem_sync_sysctls();
 			}
 			lck_mtx_unlock(&modem_lock);
-			modem_nas_subscription_close(false);
-			modem_pdc_close(false);
-		} else if (is_open && smem_base != NULL && !mpss_offline && !mpss_crashed) {
-			mpss_glink_poll_rx();
+			annibale_qrtr_attach_node(QRTR_NODE_MPSS, mpss_qrtr_send);
+			printf("annibale-modem: SMEM GLINK IPCRTR up with MPSS (node %u, rcid=%u, intents=%u)\n",
+			    QRTR_NODE_MPSS, rcid_snap, intent_snap);
+		} else if (retry_hello) {
+			annibale_qrtr_attach_node(QRTR_NODE_MPSS, mpss_qrtr_send);
 		}
+		lck_mtx_lock(&modem_lock);
+		modem_tick = tick;
+		if (is_open && tick / 20u != before / 20u) {
+			modem_enroll_poll();
+			modem_qmi_poll_services();
+			modem_uim_config_poll();
+			modem_wds_diag_poll();
+			modem_nas_subscription_poll();
+			modem_pdc_poll();
+		}
+		if (is_open && loc_probe_started && !loc_probe_stopped && tick >= loc_stop_tick) {
+			if (annibale_pds_owns_loc()) {
+				loc_probe_stopped = true;
+			} else if (waffle && loc_demand_until_tick > tick) {
+				loc_probe_stopped = true;
+				loc_demand_started = true;
+				printf("annibale-modem: QMI LOC probe handed over to on-demand session (waffle)\n");
+			} else if (modem_qmi_send(SLOT_LOC, QMI_LOC_STOP, loc_stop_tlvs, sizeof(loc_stop_tlvs)) == 0) {
+				loc_probe_stopped = true;
+				printf("annibale-modem: QMI LOC probe auto-STOP\n");
+			}
+		}
+		lck_mtx_unlock(&modem_lock);
+		modem_nas_subscription_close(false);
+		modem_pdc_close(false);
 		if (is_open) {
 			annibale_qrtr_fresh();
 			annibale_ipa_modem_step();
 			annibale_bb_poll();
+			annibale_pds_worker_step();
 			annibale_tftp_poll(mpss_glink_poll_rx);
 		}
-		if (run_tick) {
-			if (modem_wds_manual_arg == 1) {
-				modem_wds_route_reconcile();
-			}
-			if (tick % 400 == 0) {
-				modem_mpss_discovery_report(tick, mpss_restart_count);
-				rmtfs_diag_report(mpss_restart_count);
-				if (modem_bb_arg != 0) {
-					annibale_bb_report();
-				}
-			}
-			tick++;
+		if (modem_wds_manual_arg == 1) {
+			modem_wds_route_reconcile();
 		}
-		modem_sleep_ms(annibale_bb_pending() ? 2 :
-		    (waffle && annibale_ipa_busy()) ? 1 :
-		    is_open ? (waffle ? (annibale_display_is_off() ? 45 : 8) : 25) : 200);
+		if (tick / 400u != before / 400u) {
+			modem_mpss_discovery_report(tick, mpss_restart_count);
+			rmtfs_diag_report(mpss_restart_count);
+			if (modem_bb_arg != 0) {
+				annibale_bb_report();
+			}
+		}
+		if (annibale_bb_pending()) {
+			modem_sleep_ms(2);
+			passed = 1;
+		} else if (waffle && annibale_ipa_busy()) {
+			uint64_t began = mach_absolute_time(), slept = 0;
+			modem_sleep_ms(1);
+			absolutetime_to_nanoseconds(mach_absolute_time() - began, &slept);
+			slept += rest_ns;
+			rest_ns = slept % (MODEM_TICK_MS * NSEC_PER_MSEC);
+			passed = (unsigned)(slept / (MODEM_TICK_MS * NSEC_PER_MSEC));
+		} else if (is_open && modem_rings) {
+			uint64_t began = mach_absolute_time(), slept = 0;
+			uint32_t wait_ms = (waffle && annibale_display_is_off()) ? 500u : 100u;
+			annibale_ipcc_wait(&modem_rung, rung, wait_ms);
+			absolutetime_to_nanoseconds(mach_absolute_time() - began, &slept);
+			slept += rest_ns;
+			rest_ns = slept % (MODEM_TICK_MS * NSEC_PER_MSEC);
+			passed = (unsigned)(slept / (MODEM_TICK_MS * NSEC_PER_MSEC));
+		} else {
+			uint32_t wait_ms = is_open ? (waffle ? (annibale_display_is_off() ? 45u : 8u) : MODEM_TICK_MS) : 200u;
+			if (waffle && is_open) {
+				uint64_t began = mach_absolute_time(), slept = 0;
+				modem_sleep_ms(wait_ms);
+				absolutetime_to_nanoseconds(mach_absolute_time() - began, &slept);
+				slept += rest_ns;
+				rest_ns = slept % (MODEM_TICK_MS * NSEC_PER_MSEC);
+				passed = (unsigned)(slept / (MODEM_TICK_MS * NSEC_PER_MSEC));
+			} else {
+				modem_sleep_ms(wait_ms);
+				passed = 1;
+			}
+		}
 	}
 	modem_nas_subscription_close(true);
 	modem_pdc_close(true);

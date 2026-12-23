@@ -22,6 +22,7 @@
 #include <mach/mach_types.h>
 #include <mach/vm_param.h>
 #include <pexpert/pexpert.h>
+#include <sys/annibale_ipcc.h>
 #include <sys/errno.h>
 #include <sys/kauth.h>
 #include <sys/annibale_audio.h>
@@ -69,6 +70,7 @@ LCK_MTX_DECLARE(annibale_smem_alloc_lock, &annibale_ipc_lock_group);
 #define SMP2P_SSR_ACK             (1u << 0)
 #define SSR_ACK                   (1u << 0)
 #define DSP_READY                 (1u << 1)
+#define DSP_HANDOVER              (1u << 2)
 #define AOSS_PHYS                 0x0c300000UL
 #define AOSS_SIZE                 0x00000400UL
 #define QMP_MAGIC_VALUE           0x4d41494cu
@@ -1247,61 +1249,16 @@ bool annibale_adsp_gpr_ready(void)
 
 /* ---- Background ADSP boot & GLINK poll thread ------------------------------------------------ */
 
-static void smp2p_init_ours(void)
-{
-	lck_mtx_lock(&annibale_smem_alloc_lock);
-	uint32_t at = smem_alloc_item(ITEM_SMP2P_OURS, sizeof(struct smp2p_item));
-	lck_mtx_unlock(&annibale_smem_alloc_lock);
-	if (at == 0) return;
-	struct smp2p_item ours;
-	if (!smem_peek(at, &ours, sizeof(ours)) || ours.magic != SMP2P_MAGIC) {
-		smem_poke(at + 0, SMP2P_MAGIC);
-		smem_poke(at + 4, SMP2P_VERSION);
-		smem_poke(at + 8, (uint32_t)SMEM_US | ((uint32_t)SMEM_ADSP << 16));
-		smem_poke(at + 12, 16u | (1u << 16));
-		smem_poke(at + 16, SMP2P_SSR_ACK);
-		char name[16] = "master-kernel";
-		for (unsigned w = 0; w < 4; w++) {
-			uint32_t nw = 0;
-			memcpy(&nw, name + 4 * w, 4);
-			smem_poke(at + 20 + 4 * w, nw);
-		}
-		smem_poke(at + 36, 0);
-		smp2p_our_val = 0;
-		__builtin_arm_dmb(0xf);
-		ipcc_ring(IPCC_CLIENT_LPASS, IPCC_SIGNAL_SMP2P);
-	}
-}
+#include "annibale_adsp_smp2p.inc"
 
-static bool check_smp2p_ready(void)
-{
-	uint32_t sz = 0, at = smem_item(ITEM_SMP2P_THEIRS, &sz);
-	struct smp2p_item item;
-	if (at == 0 || sz < sizeof(item) || !smem_peek(at, &item, sizeof(item)) || item.magic != SMP2P_MAGIC) {
-		return false;
-	}
-	for (unsigned i = 0; i < item.valid && i < 16; i++) {
-		if (strncmp(item.entry[i].name, "slave-kernel", 16) == 0) {
-			uint32_t val = item.entry[i].value;
-			if (((val ^ smp2p_our_val) & SSR_ACK) != 0) {
-				smp2p_our_val ^= SSR_ACK;
-				uint32_t our_sz = 0, our_at = smem_item(ITEM_SMP2P_OURS, &our_sz);
-				if (our_at != 0) {
-					smem_poke(our_at + 36, smp2p_our_val);
-					__builtin_arm_dmb(0xf);
-					ipcc_ring(IPCC_CLIENT_LPASS, IPCC_SIGNAL_SMP2P);
-				}
-			}
-			return (val & DSP_READY) != 0;
-		}
-	}
-	return false;
-}
+static volatile uint32_t adsp_rung;     /* the ADSP's doorbells so far */
 
 static void annibale_adsp_boot_thread(void *arg __unused, wait_result_t w __unused)
 {
+	bool rails_held = false;
+
 	smp2p_init_ours();
-	if (check_smp2p_ready()) {
+	if (smp2p_adsp_has(DSP_READY)) {
 		say("SM8750 LPASS ADSP already running in SMEM (SMP2P slave-kernel READY)\n");
 		(void)glink_init_queues(false);
 		adsp_hw_up = true;
@@ -1329,6 +1286,7 @@ static void annibale_adsp_boot_thread(void *arg __unused, wait_result_t w __unus
 			    fw_load_mdt("adsp", ADSP_MEMORY, ADSP_MEMORY_SIZE, &main_fw)) {
 				say("loaded adsp_dtb.mdt (%u segs, %#x B) and adsp.mdt (%u segs, %#x B)\n",
 				    dtb_fw.segments, dtb_fw.size, main_fw.segments, main_fw.size);
+				rails_held = true;
 				(void)vote_adsp_rails(384);
 				(void)annibale_aoss_send_msg("{class: image, res: load_state, name: adsp, val: on}");
 				if (pas_stage_and_setup("adsp_dtb", PAS_ADSP_DTB, ADSP_DTB_MEMORY, ADSP_DTB_MEMORY_SIZE, &dtb_fw) &&
@@ -1341,7 +1299,7 @@ static void annibale_adsp_boot_thread(void *arg __unused, wait_result_t w __unus
 					say("boot: AUTH_AND_RESET(adsp) returned %d/%#llx\n", rc, r1);
 					if (rc == 0 && r1 == 0) {
 						for (unsigned ms = 0; ms < 3000; ms += 20) {
-							if (check_smp2p_ready()) {
+							if (smp2p_adsp_has(DSP_READY)) {
 								adsp_hw_up = true;
 								say("SM8750 LPASS ADSP authenticated and READY in %u ms\n", ms);
 								break;
@@ -1380,33 +1338,60 @@ static void annibale_adsp_boot_thread(void *arg __unused, wait_result_t w __unus
 		if (PE_parse_boot_argn("waffle_battmgr", &battmgr, sizeof(battmgr)) && battmgr >= 2) {
 			__atomic_store_n(&waffle_battmgr_enabled, true, __ATOMIC_RELAXED);
 		}
+		bool rings = annibale_ipcc_listen(IPCC_CLIENT_LPASS, IPCC_SIGNAL_GLINK, &adsp_rung) &&
+		    annibale_ipcc_listen(IPCC_CLIENT_LPASS, IPCC_SIGNAL_SMP2P, &adsp_rung);
 		say("waffle: the ADSP is up; GLINK%s\n", adsp_fastrpc_wanted ? " and FastRPC (waffle_sensors=1)" : " only");
 		while (!adsp_stopped) {
+			uint32_t rung = __atomic_load_n(&adsp_rung, __ATOMIC_ACQUIRE);
+
+			if (rails_held && smp2p_adsp_has(DSP_HANDOVER)) {
+				rails_held = !vote_adsp_rails(0);
+				say("ADSP handover, rail votes %s\n", rails_held ? "not taken back" : "taken back");
+			}
 			glink_poll_rx();
 			waffle_battmgr_poll();
 			if (adsp_fastrpc_wanted) {
 				adsp_fastrpc_thread_start();
 			}
-			uint64_t tnow = now_us();
 			extern bool annibale_mic_is_active(void);
-			if (annibale_audio_reach_is_active() || annibale_mic_is_active()) {
-				sleep_us(500);
-			} else if (glink_last_rx_us != 0 && tnow >= glink_last_rx_us &&
-			    tnow - glink_last_rx_us < 20000ULL) {
-				sleep_ms(1);
+			bool active = annibale_audio_reach_is_active() || annibale_mic_is_active();
+			if (rings) {
+				uint32_t wait_ms = (active || glink_gpr_our_cid == 0) ? 20u :
+				    (annibale_display_is_off() ? 1000u : 250u);
+				annibale_ipcc_wait(&adsp_rung, rung, wait_ms);
 			} else {
-				sleep_ms(annibale_display_is_off() ? 80 : 20);
+				uint64_t tnow = now_us();
+				if (active) {
+					sleep_us(500);
+				} else if (glink_last_rx_us != 0 && tnow >= glink_last_rx_us &&
+				    tnow - glink_last_rx_us < 20000ULL) {
+					sleep_ms(1);
+				} else {
+					sleep_ms(annibale_display_is_off() ? 80 : 20);
+				}
 			}
 		}
 		thread_terminate(current_thread());
 		return;
 	}
 	annibale_tftp_start(TFTP_INST_ADSP);
+	bool rings = annibale_ipcc_listen(IPCC_CLIENT_LPASS, IPCC_SIGNAL_GLINK, &adsp_rung) &&
+	    annibale_ipcc_listen(IPCC_CLIENT_LPASS, IPCC_SIGNAL_SMP2P, &adsp_rung);
 	for (;;) {
+		uint32_t rung = __atomic_load_n(&adsp_rung, __ATOMIC_ACQUIRE);
+
+		if (rails_held && smp2p_adsp_has(DSP_HANDOVER)) {
+			rails_held = !vote_adsp_rails(0);
+			say("ADSP handover, rail votes %s\n", rails_held ? "not taken back" : "taken back");
+		}
 		glink_poll_rx();
 		adsp_fastrpc_thread_start();
 		annibale_tftp_poll(glink_poll_rx);
-		sleep_ms(annibale_audio_reach_is_active() ? 1 : (glink_gpr_our_cid == 0 ? 5 : 20));
+		if (rings) {
+			annibale_ipcc_wait(&adsp_rung, rung, annibale_audio_reach_is_active() || glink_gpr_our_cid == 0 ? 20 : 1000);
+		} else {
+			sleep_ms(annibale_audio_reach_is_active() ? 1 : (glink_gpr_our_cid == 0 ? 5 : 20));
+		}
 	}
 }
 

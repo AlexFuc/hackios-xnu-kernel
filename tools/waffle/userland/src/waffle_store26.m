@@ -25,7 +25,6 @@
 #import <Foundation/Foundation.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <Security/Security.h>
-#include <ctype.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -2546,11 +2545,12 @@ ws_fetch_public_web_jwt(const char *app_host)
 			NSData *htmlData = ws_sync_http_request_ms(ws_web_jwt_session(), hreq,
 			    9000LL, 6u * 1024u * 1024u, &hst);
 			char js_url_c[512] = "";
-			if (hst == 200 && htmlData != nil && htmlData.length >= 120u &&
+			bool html_ok = (hst == 200 || (is_books_host && hst == 404));
+			if (html_ok && htmlData != nil && htmlData.length >= 120u &&
 			    ws_extract_es256_jwt((const char *)htmlData.bytes, htmlData.length,
 			        found_jwt, sizeof(found_jwt))) {
 				ok = true;
-			} else if (hst == 200 && htmlData != nil && htmlData.length > 0 &&
+			} else if (html_ok && htmlData != nil && htmlData.length > 0 &&
 			    ws_extract_web_js_url((const char *)htmlData.bytes, htmlData.length,
 			        app_host, js_url_c, sizeof(js_url_c))) {
 				NSURL *jsURL = [NSURL URLWithString:[NSString stringWithUTF8String:js_url_c]];

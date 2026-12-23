@@ -83,9 +83,16 @@ enum {
 	kFBMethodSetDisplayType         = 88,
 };
 
+#define kFBNotifyFrameInfo      3
 #define kFBNotifyVSync          5
 #define kFBNotifyTypes          8
 #define kFBRefreshHz            60                      /* unless boot-arg fb_hz says otherwise */
+
+/* the fields of a frame-info notification (MiniFramebufferFrameInfo.inc), each a bit of its mask */
+enum { kFBFrameInfoPresented, kFBFrameInfoRequested, kFBFrameInfoFence, kFBFrameInfoTags };
+#define kFBFrameInfoSplit       0x80000000u             /* in the mask: every value is sent as two 32-bit halves */
+#define FRAME_INFO_SWAPS        8                       /* swaps remembered between SwapEnd and the panel */
+#define FRAME_INFO_CLIENTS      4
 
 #define FRAME_TIMES             64                      /* milliseconds told apart between two frames */
 #define FRAME_PAUSE             90                      /* from so many on, nothing was moving: not a slow frame */
@@ -175,6 +182,11 @@ static TUNABLE(uint32_t, gOnTheBeat, "fb_beat", 1);
 static TUNABLE(uint32_t, gThreads, "fb_threads", 3);
 static TUNABLE(uint32_t, gRows, "fb_rows", 1);           /* draw only the rows that changed: see dirtyBand() */
 #define SWAP_QUEUE              2                       /* frames that may wait for the panel at most (fb_queue) */
+#define SWAPS_IN_FLIGHT         8                       /* swaps handed over and not on the panel yet: two as a rule */
+/* SwapWait's flags: swapWait() */
+#define SWAP_WAIT_SHOWN         0x1u
+#define SWAP_WAIT_ALL           0x2u
+#define SWAP_WAIT_POLL          0x80000000u
 static TUNABLE(uint32_t, gQueue, "fb_queue", 0);
 static inline unsigned
 swapQueue(void)
@@ -257,6 +269,13 @@ surfacePixelsZero(MiniIOSurface * s)
 
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 
+class IOMobileFramebufferUserClient;
+struct FrameInfo {
+	uint32_t swap;                          /* 0: none */
+	uint64_t requested;                     /* continuous time, from the client; 0: not given */
+	uint64_t ready, taken;                  /* the GPU done; the refresh that takes the flush (0: not flushed) */
+};
+
 struct RowJob;
 struct RowTiming {
 	const char *mode;
@@ -289,7 +308,12 @@ public:
 	 * a surface whose frame the panel has not had yet; with one, the default, SwapEnd for the
 	 * next frame returns only once this frame is copied.
 	 */
-	IOLock *        fSwapLock;              /* around the next five */
+	IOLock *        fSwapLock;              /* around the next seven */
+	uint32_t        fInFlight[SWAPS_IN_FLIGHT];     /* the swaps handed over and not on the panel yet, oldest first */
+	unsigned        fInFlightCount;
+	uint32_t        fOnGlass;               /* the swap the panel shows */
+	void swapEnded(uint32_t swap, bool shown);
+	IOReturn swapWait(uint32_t swap, uint32_t flags);
 	uint8_t         fSwap[SWAP_QUEUE][SWAP_SIZE];   /* the swaps on their way to the panel (fb_queue), from fSwapFirst on */
 	MiniIOSurface * fSwapSurfaces[SWAP_QUEUE][SWAP_LAYERS]; /* ... their surfaces, held from SwapEnd on: their maker may let go of them */
 	unsigned        fSwapFirst, fSwapsWaiting;
@@ -381,6 +405,17 @@ public:
 	uint64_t        fZeroSwapSilentUntil;   /* show(): a zero-swap line was written, nothing more of it until then */
 	struct fb_island_mask fIsland, fIslandCopy;     /* the resting island on the panel; on the copy fb_dpu_scale scales */
 	bool            fIslandFresh;           /* the island's rows drawn this frame by other than drawRows(), not black yet */
+	/* when each swap reached the panel, for the window server (MiniFramebufferFrameInfo.inc) */
+	bool            fFrameInfoOffered;
+	IOLock *        fFrameInfoLock;         /* around the next two and the sending; taken after fLock, before a client's */
+	struct FrameInfo fFrameInfo[FRAME_INFO_SWAPS];
+	IOMobileFramebufferUserClient * fFrameInfoClients[FRAME_INFO_CLIENTS];
+	void frameInfoStart(void);
+	IOReturn frameInfoClient(IOMobileFramebufferUserClient * client, bool wanted);
+	void frameInfoRequested(uint32_t swap, uint64_t requested);
+	void frameInfoHold(uint32_t swap);
+	void frameInfoFlushed(uint32_t swap, uint64_t ready);
+	void frameInfoDone(uint32_t swap, uint64_t ready);
 	void islandMask(struct fb_island_mask * m, uint32_t gw, uint32_t gh);
 	bool islandCovers(int32_t x0, int32_t y0, int32_t x1, int32_t y1);
 	void islandPanel(void);
@@ -396,6 +431,7 @@ public:
 	MiniIOSurface * defaultSurface(void);
 	void present(const uint8_t * swap);
 	void show(const uint8_t * swap, MiniIOSurface ** surfaces);
+	bool waitDrawn(MiniIOSurface * surface);
 	void noteLatch(uint64_t frame_when);
 	void flipWatchdog(void);
 	static void screenOff(thread_call_param_t self, thread_call_param_t unused);
@@ -546,6 +582,7 @@ IOMobileFramebuffer::start(IOService * provider)
 	fPanelHeight = vinfo.v_height;
 	fRowBytes = vinfo.v_rowbytes;
 	flip_start(vinfo.v_physaddr, fBase, fRowBytes * fPanelHeight, fPanelHeight);
+	frameInfoStart();
 	fWidth = gFBWidth ? gFBWidth : fPanelWidth;
 	fHeight = gFBHeight ? gFBHeight : fPanelHeight;
 	if (gFBScale != 0 && gFBScale != kFBDefaultScale) {
@@ -704,8 +741,10 @@ IOMobileFramebuffer::present(const uint8_t * swap)
 	while (fSwapsWaiting >= swapQueue()) {
 		if (IOLockSleepDeadline(fSwapLock, &fSwapsWaiting, deadline, THREAD_UNINT) == THREAD_TIMED_OUT &&
 		    fSwapsWaiting >= swapQueue()) {
-			fStatLost++;                    /* (the GPU has stopped answering: the frame before is waiting for it) */
+			/* (the GPU has stopped answering: the frame before is waiting for it. This one never got in flight.) */
+			fStatLost++;
 			IOLockUnlock(fSwapLock);
+			frameInfoDone(swapWord(swap, SWAP_ID), 0);
 			return;
 		}
 	}
@@ -721,6 +760,9 @@ IOMobileFramebuffer::present(const uint8_t * swap)
 		}
 	}
 	fSwapsWaiting++;
+	if (fInFlightCount < SWAPS_IN_FLIGHT) {
+		fInFlight[fInFlightCount++] = swapWord(swap, SWAP_ID);
+	}
 	IOLockWakeup(fSwapLock, fSwap, true);
 	IOLockUnlock(fSwapLock);
 }
@@ -769,6 +811,10 @@ IOMobileFramebuffer::noteLatch(uint64_t frame_when)
 		}
 		fLastFrame = frame_at;
 		fLastFrameRefresh = has_latch ? latch_frame : 0;
+	}
+	if (has_latch) {
+		swapEnded(latch_swap, true);
+		frameInfoDone(latch_swap, 0);
 	}
 	if (gTouchLat && has_latch) {
 		annibale_tl("tl: l %u at %llu frame %u source ctl_flush\n", latch_swap,
@@ -854,7 +900,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 
 	/* (MiniIOSurfaceDrawn() answers at once when the GPU has stopped: only a working one is waited for) */
 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
-		if (surfaces[layer] != NULL && !MiniIOSurfaceDrawn(surfaces[layer], SWAP_GPU_MS)) {
+		if (surfaces[layer] != NULL && !waitDrawn(surfaces[layer])) {
 			gpu_up = unfinished ? gpu_up : !MiniIOSurfaceGPUStopped();
 			unfinished = true;
 			if (gpu_up) {
@@ -879,13 +925,15 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		IOLockLock(fSwapLock);
 		finishSwapLocked();
 		IOLockUnlock(fSwapLock);
+		swapEnded(swap_id, false);
+		frameInfoDone(swap_id, 0);
 		return;
 	}
 	fStatWaiting += mach_absolute_time() - began;
 	began = ready = mach_absolute_time();
-	/* VRR already gates reuse on the previous flush. A second software
+	/* VRR and frame-info already pace against the panel TE. A second software
 	 * beat can add nearly a full refresh to an interactive frame. */
-	if (gOnTheBeat && !(flip.ready && flip.vrr && annibale_platform_is_waffle())) {
+	if (gOnTheBeat && !fFrameInfoOffered && !(flip.ready && flip.vrr && annibale_platform_is_waffle())) {
 		uint64_t period, aim, next;
 
 		nanoseconds_to_absolutetime(NSEC_PER_SEC / refreshHz(), &period);
@@ -924,6 +972,8 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 			fStatLost++;
 			finishSwapLocked();
 			IOLockUnlock(fSwapLock);
+			swapEnded(swap_id, false);
+			frameInfoDone(swap_id, ready);
 			return;
 		}
 		IOLockUnlock(fSwapLock);
@@ -959,15 +1009,29 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	showLayers(swap, surfaces, set, report, &layers, &recorded, &cleared_black, source_tl ? &row_timing : NULL);
 	source_end = source_tl ? mach_absolute_time() : 0;
 	drew_panel = flip.ready ? flip.drew : (layers != 0 || cleared_black);
+	bool presented = false, flip_aborted = false;
 	if (flip.ready) {
 		if (flip_prepare_present()) {
 			if (flip.taken_valid) {
 				noteLatch(mach_absolute_time());
 			}
-			flip_present(swap_id);
+			if (flip.drew) {
+				frameInfoHold(swap_id);
+				flip_present(swap_id);
+				presented = true;
+			}
+		} else {
+			flip_aborted = true;
+			drew_panel = false;
 		}
 	}
 	drawn = mach_absolute_time();
+	if (presented) {
+		frameInfoFlushed(swap_id, ready);
+	} else {
+		swapEnded(swap_id, !flip_aborted);      /* (nothing in it changed, or no flip engine: on the panel now) */
+		frameInfoDone(swap_id, ready);
+	}
 	/*
 	 * What a black window is made of, for the batch 8 evidence gap: a surface is on the panel
 	 * whose pixels are all zero, or that no submission has ever named (drawn == 0). One line at
@@ -1314,6 +1378,7 @@ class IOMobileFramebufferUserClient : public IOUserClient
 	bool                    fVSyncRunning;
 	bool                    fClosed;
 	uint32_t                fDisplayType;
+	uint32_t                fFrameInfoMask;         /* selector 73: which fields, a bit each */
 	IOMobileFramebufferUserClient * fNextClient;
 
 	static void vsyncFired(thread_call_param_t self, thread_call_param_t unused);
@@ -1321,6 +1386,7 @@ class IOMobileFramebufferUserClient : public IOUserClient
 	void armVSync(void);
 
 public:
+	void frameInfo(uint32_t swap, const uint64_t values[kFBFrameInfoTags]);
 	void resumeVSync(void);
 	IOMobileFramebufferUserClient * nextClient(void) const { return fNextClient; }
 	void setNextClient(IOMobileFramebufferUserClient * next) { fNextClient = next; }
@@ -1333,6 +1399,7 @@ public:
 	    IOExternalMethodDispatch * dispatch, OSObject * target, void * reference) APPLE_KEXT_OVERRIDE;
 };
 
+#include "MiniFramebufferFrameInfo.inc"
 #include "MiniFramebufferUserClient.inc"
 
 SYSCTL_DECL(_kern_annibale);
@@ -1409,3 +1476,53 @@ fb_autorefresh_probe SYSCTL_HANDLER_ARGS
 
 SYSCTL_PROC(_kern_annibale, OID_AUTO, display_autorefresh_probe, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
     NULL, 0, fb_autorefresh_probe, "I", "fb_idle_probe=2: 1 samples a short pause; 2 and 3 pause up to 8 and 80 seconds; 4 resumes");
+
+/* arg1: the value; arg2: the most it may be. */
+static int
+fb_frameinfo_control SYSCTL_HANDLER_ARGS
+{
+	uint32_t *at = (uint32_t *)arg1;
+	int value = (int)*at, changed = 0;
+	int error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
+
+	if (error != 0 || !changed) {
+		return error;
+	}
+	if (gFBInstance == NULL || !gFBInstance->fFrameInfoOffered) {
+		return ENOTSUP;
+	}
+	if (value < 0 || value > arg2) {
+		return EINVAL;
+	}
+	__atomic_store_n(at, (uint32_t)value, __ATOMIC_RELAXED);
+	return 0;
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, fb_frameinfo, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    &gFrameInfo, 1, fb_frameinfo_control, "I", "Tell the window server when each swap reached the panel");
+SYSCTL_PROC(_kern_annibale, OID_AUTO, fb_frameinfo_hold, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    &gFrameInfoHold, 1, fb_frameinfo_control, "I", "Hold a swap that is ready early back until its refresh");
+SYSCTL_PROC(_kern_annibale, OID_AUTO, fb_frameinfo_lead_us, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    &gFrameInfoLeadUs, FRAME_INFO_LEAD_MAX_US, fb_frameinfo_control, "I",
+    "How long before the panel takes a frame the window server's heartbeat falls");
+
+static int
+fb_frameinfo_state SYSCTL_HANDLER_ARGS
+{
+	IOMobileFramebuffer *owner = gFBInstance;
+	char text[160];
+	unsigned clients = 0;
+
+	for (unsigned i = 0; owner != NULL && i < FRAME_INFO_CLIENTS; i++) {
+		clients += owner->fFrameInfoClients[i] != NULL;
+	}
+	int n = snprintf(text, sizeof(text), "offered=%u clients=%u sent=%llu unsent=%llu lead_us=%u period_ns=%llu start_ticks=%u",
+	    owner != NULL && owner->fFrameInfoOffered, clients,
+	    (unsigned long long)__atomic_load_n(&gFrameInfoSent, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&gFrameInfoUnsent, __ATOMIC_RELAXED), gFrameInfoLeadUs,
+	    (unsigned long long)micros(fbPanel.period * 1000), fbPanel.start);
+	return n < 0 || (size_t)n >= sizeof(text) ? EOVERFLOW : SYSCTL_OUT(req, text, (size_t)n + 1);
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, fb_frameinfo_state, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, fb_frameinfo_state, "A", "Frame-info notifications and the panel's refresh period");

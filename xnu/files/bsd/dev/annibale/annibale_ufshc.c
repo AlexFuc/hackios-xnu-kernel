@@ -393,18 +393,26 @@ hc_take(bool wait)
 	return s;
 }
 
+/* One user of the controller less, under hc_lock. The last one's end starts the idle time. */
+static void
+hc_leave_awake(void)
+{
+	if (os_atomic_dec_orig(&hc_in_flight, relaxed) == 1) {
+		clock_interval_to_deadline(UFS_GATING_DELAY_MS, NSEC_PER_MSEC, &ufs_bw_idle_deadline);
+		if (!ufs_bw_idle_armed && ufs_bw_idle_call != NULL) {   /* else it comes by, and waits for the rest */
+			ufs_bw_idle_armed = true;
+			thread_call_enter_delayed(ufs_bw_idle_call, ufs_bw_idle_deadline);
+		}
+	}
+}
+
 /* The caller holds hc_lock, as does the callout when it checks the idle deadline. */
 static void
 hc_give(struct hc_slot *s)
 {
 	uint32_t slot = (uint32_t)(s - hc_slots);
 	os_atomic_or(&hc_free, (1u << slot), release);
-	if (os_atomic_dec_orig(&hc_in_flight, relaxed) == 1) {
-		clock_interval_to_deadline(UFS_GATING_DELAY_MS, NSEC_PER_MSEC, &ufs_bw_idle_deadline);
-		if (ufs_bw_idle_call != NULL) {
-			thread_call_enter_delayed(ufs_bw_idle_call, ufs_bw_idle_deadline);
-		}
-	}
+	hc_leave_awake();
 	wakeup(&hc_free);
 }
 
@@ -935,7 +943,7 @@ bool
 ufshc_probe(const struct ufshc_loader *loader, bool only)
 {
 	uint32_t cap, ver, hcs, hce, is, ie, iacr, ahit, base, baseu, db, rsr, cnr, tm_base, tm_baseu, tm_db, tm_rsr;
-	uint32_t uefi_dw0 = 0, slots = 31, idle_timer = 0;
+	uint32_t uefi_dw0 = 0, slots = 31;
 	uint8_t uefi_upiu[32] = { 0 };
 	uint64_t uefi_pa;
 	const char *no = NULL;
@@ -1084,10 +1092,8 @@ ufshc_probe(const struct ufshc_loader *loader, bool only)
 		hc_spin_us = 5000;
 	}
 	PE_parse_boot_argn("ufs_coherent", &hc_dma_coherent, sizeof(hc_dma_coherent));
-	if (PE_parse_boot_argn("ufs_bw_idle_timer", &idle_timer, sizeof(idle_timer)) && idle_timer == 1) {
-		ufs_bw_idle_call = thread_call_allocate_with_options(ufshc_power_idle, NULL,
-		    THREAD_CALL_PRIORITY_LOW, THREAD_CALL_OPTIONS_ONCE);
-	}
+	ufs_bw_idle_call = thread_call_allocate_with_options(ufshc_power_idle, NULL,
+	    THREAD_CALL_PRIORITY_LOW, THREAD_CALL_OPTIONS_ONCE);
 	if (!ufshc_intr_init()) {
 		hc_say("ufs: native: warning: GICv3 interrupt attachment failed, continuing\n");
 	}

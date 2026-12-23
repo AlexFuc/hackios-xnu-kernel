@@ -6,80 +6,9 @@
  */
 #include "lx_80211.h"
 
-/* ---- the station: block ack -------------------------------------------------------------------------- */
+/* ---- the station: block ack & channel width ----------------------------------------------------------- */
 
-/*
- * The access point's requests to send us frames in aggregates (A-MPDU) for a traffic class, and to
- * stop doing so, as mac80211 handles them (net/mac80211/agg-rx.c): the driver told (its
- * ampdu_action, which sets up the firmware's reorder queue for the class), then the answer, ADDBA
- * response, with the window size the driver can take. Without this every frame goes on its own
- * and the link carries about a third of what it could. On the driver's work queue: the driver's
- * call sends WMI commands, which the thread that brought the request must be free to see answered.
- */
-static void
-ba_handle(struct work_struct *work)
-{
-	struct lx_radio *radio = __containerof(work, struct lx_radio, ba_work);
-	struct ieee80211_hw *hw = &radio->hw;
-
-	for (unsigned tid = 0; tid < 8; tid++) {
-		struct ieee80211_ampdu_params params = { .sta = radio->sta, .tid = (uint8_t)tid };
-		struct sk_buff *skb;
-		uint8_t *frame;
-		bool asked;
-		int ret = 0;
-
-		lx_os_lock();
-		asked = (radio->ba_asked & 1u << tid) != 0;
-		radio->ba_asked &= (uint8_t)~(1u << tid);
-		params.ssn = radio->ba[tid].ssn;
-		params.timeout = radio->ba[tid].timeout;
-		params.amsdu = radio->ba[tid].amsdu;
-		params.buf_size = radio->ba[tid].size == 0 || radio->ba[tid].size > hw->max_rx_aggregation_subframes ?
-		    hw->max_rx_aggregation_subframes : radio->ba[tid].size;
-		lx_os_unlock();
-		if (!asked || radio->sta == NULL || radio->reached < IEEE80211_STA_ASSOC) {
-			continue;
-		}
-		mutex_lock(&hw->wiphy->mtx);
-		if (radio->ba[tid].active) {			/* a new request for a class that has one: the old one goes first */
-			params.action = IEEE80211_AMPDU_RX_STOP;
-			radio->ops->ampdu_action(hw, radio->vif, &params);
-			radio->ba[tid].active = false;
-		}
-		if (radio->ba[tid].start) {
-			params.action = IEEE80211_AMPDU_RX_START;
-			ret = radio->ops->ampdu_action(hw, radio->vif, &params);
-			radio->ba[tid].active = ret == 0;
-		}
-		mutex_unlock(&hw->wiphy->mtx);
-		if (!radio->ba[tid].start) {
-			continue;
-		}
-		radio->ba_sessions += ret == 0;
-		radio->ba_refused += ret != 0;
-		lx_tell("lx: BLOCK ACK for traffic class %u: the access point asks to send aggregates of up to %u frames; the driver "
-		    "takes %u: %d\n", tid, radio->ba[tid].size, params.buf_size, ret);
-		if ((skb = lx_frame_new(radio, 24 + 9, &frame)) == NULL) {
-			continue;
-		}
-		frame = lx_management(radio, frame, 0xd0);
-		frame[0] = 3;				/* block ack */
-		frame[1] = 1;				/* ADDBA response */
-		frame[2] = radio->ba[tid].token;
-		frame[3] = ret == 0 ? 0 : 37;		/* success, or "the request has been declined" */
-		frame[4] = 0;
-		{
-			unsigned answer = (params.amsdu ? 1u : 0u) | 2u | tid << 2 | (unsigned)params.buf_size << 6;
-
-			frame[5] = (uint8_t)answer;
-			frame[6] = (uint8_t)(answer >> 8);
-		}
-		frame[7] = (uint8_t)params.timeout;
-		frame[8] = (uint8_t)(params.timeout >> 8);
-		lx_frame_send(radio, skb);
-	}
-}
+#include "lx_join_width.inc"
 
 /* ---- the station: joining a network -------------------------------------------------------------------- */
 
@@ -236,6 +165,9 @@ request_elements(struct lx_radio *radio, uint8_t *out, unsigned group_cipher)
 		uint16_t cap = (uint16_t)(band->ht_cap.cap & (radio->width > 20 ? 0xffff : ~(IEEE80211_HT_CAP_SUP_WIDTH_20_40 |
 		    IEEE80211_HT_CAP_SGI_40)));
 
+		/* This station keeps its receive chains active. The hardware capability alone encodes static SMPS. */
+		cap &= ~IEEE80211_HT_CAP_SM_PS;
+		cap |= WLAN_HT_CAP_SM_PS_DISABLED << IEEE80211_HT_CAP_SM_PS_SHIFT;
 		*at++ = 45;
 		*at++ = 26;
 		bzero(at, 26);
@@ -246,12 +178,19 @@ request_elements(struct lx_radio *radio, uint8_t *out, unsigned group_cipher)
 		at += 26;
 	}
 	if (lx_element(target->elements, target->elements_length, 191) != NULL && band->vht_cap.vht_supported) {
+		uint32_t cap = band->vht_cap.cap;
+
+		/* Never invite transmissions wider than the channel assigned to the firmware. */
+		if (radio->width < 160) {
+			cap &= ~(IEEE80211_VHT_CAP_SUPP_CHAN_WIDTH_MASK | IEEE80211_VHT_CAP_SHORT_GI_160 |
+			    IEEE80211_VHT_CAP_EXT_NSS_BW_MASK);
+		}
 		*at++ = 191;
 		*at++ = 12;
-		at[0] = (uint8_t)band->vht_cap.cap;
-		at[1] = (uint8_t)(band->vht_cap.cap >> 8);
-		at[2] = (uint8_t)(band->vht_cap.cap >> 16);
-		at[3] = (uint8_t)(band->vht_cap.cap >> 24);
+		at[0] = (uint8_t)cap;
+		at[1] = (uint8_t)(cap >> 8);
+		at[2] = (uint8_t)(cap >> 16);
+		at[3] = (uint8_t)(cap >> 24);
 		memcpy(at + 4, &band->vht_cap.vht_mcs, sizeof(band->vht_cap.vht_mcs));
 		at += 12;
 	}
@@ -402,6 +341,22 @@ bss_changed(struct lx_radio *radio, u64 what)
 	mutex_unlock(&radio->wiphy->mtx);
 }
 
+/*
+ * Whether the station is to sleep between the access point's beacons. mac80211 turns it on by itself once the station is
+ * associated, unless told not to (CONFIG_CFG80211_DEFAULT_PS, ieee80211_recalc_ps()), and so does the phone's own driver:
+ * iOS only asks whether it is on. Off, the radio listens at full power all the time.
+ */
+static bool power_save = true;
+
+static void
+station_power_save(struct lx_radio *radio, bool on)
+{
+	if (radio->vif->cfg.ps != on) {
+		radio->vif->cfg.ps = on;
+		bss_changed(radio, BSS_CHANGED_PS);
+	}
+}
+
 /* Everything a join has made, undone in mac80211's order; as far as it got. */
 static void
 station_leave(struct lx_radio *radio)
@@ -411,11 +366,16 @@ station_leave(struct lx_radio *radio)
 	int state = radio->reached;
 
 	/* Drop the net link first: annibale_net_link_state(false) drains in-flight net_output TX before peer teardown. */
+	lx_os_lock();
 	radio->joined = false;
+	lx_os_wakeup((const void *)&radio->joined);
+	radio->beacon_missed = false;
+	radio->loss_pending = false;
 	radio->reached = IEEE80211_STA_NOTEXIST;
+	lx_os_unlock();
+	lx_os_net_link(0);
 	kfree(radio->awdl_proto);
 	radio->awdl_proto = NULL;
-	lx_os_net_link(0);
 	if (radio->sta != NULL && state >= IEEE80211_STA_AUTH) {
 		if (radio->answer != ANSWER_GONE) {
 			struct sk_buff *skb;
@@ -443,6 +403,7 @@ station_leave(struct lx_radio *radio)
 		station_state(radio, state, state - 1);
 	}
 	if (vif != NULL && vif->cfg.assoc) {
+		station_power_save(radio, false);
 		vif->cfg.assoc = false;
 		vif->cfg.aid = 0;
 		bss_changed(radio, BSS_CHANGED_ASSOC);
@@ -466,70 +427,6 @@ station_leave(struct lx_radio *radio)
 	radio->rx_nss = 0;
 	lx_os_unlock();
 	radio->reached = IEEE80211_STA_NOTEXIST;
-}
-
-/*
- * How wide the channel is to be: with wifi_wide=1 as wide as the access point says it works (its
- * HT operation element: the second 20 MHz above or below; its VHT operation element: 80 MHz around
- * a centre) and as the radio may tune (every 20 MHz of it allowed here); else 20 MHz. 80 MHz
- * only at 5 GHz. mac80211 does this in ieee80211_determine_chan_mode().
- */
-static void
-station_width(struct lx_radio *radio, struct linuxkpi_ieee80211_channel *primary, struct cfg80211_chan_def *def)
-{
-	const struct lx_target *target = &radio->target;
-	struct ieee80211_supported_band *band = radio->wiphy->bands[primary->band];
-	const uint8_t *ht = lx_element(target->elements, target->elements_length, 61);
-	const uint8_t *vht = lx_element(target->elements, target->elements_length, 192);
-	unsigned offset;
-
-	def->chan = primary;
-	def->width = NL80211_CHAN_WIDTH_20;
-	def->center_freq1 = primary->center_freq;
-	radio->width = 20;
-	if (ht == NULL || ht[1] < 22 || !band->ht_cap.ht_supported ||
-	    !(band->ht_cap.cap & IEEE80211_HT_CAP_SUP_WIDTH_20_40) || !(ht[3] & 4)) {
-		return;
-	}
-	if (vht != NULL && vht[1] >= 3 && primary->band == NL80211_BAND_5GHZ && band->vht_cap.vht_supported) {
-		if (vht[2] == 2) {
-			unsigned center = 5000 + 5 * vht[3];
-			if (primary->center_freq >= center - 70 && primary->center_freq <= center + 70) {
-				def->width = NL80211_CHAN_WIDTH_160;
-				def->center_freq1 = center;
-				radio->width = 160;
-				return;
-			}
-		}
-		if (vht[2] == 1) {
-			unsigned center = 5000 + 5 * vht[3];
-			bool all = true;
-
-			for (unsigned frequency = center - 30; frequency <= center + 30; frequency += 20) {
-				struct linuxkpi_ieee80211_channel *c = linuxkpi_ieee80211_get_channel(radio->wiphy, frequency);
-
-				all &= c != NULL && !(c->flags & (IEEE80211_CHAN_DISABLED | IEEE80211_CHAN_NO_80MHZ));
-			}
-			if (all && primary->center_freq >= center - 30 && primary->center_freq <= center + 30) {
-				def->width = NL80211_CHAN_WIDTH_80;
-				def->center_freq1 = center;
-				radio->width = 80;
-				return;
-			}
-		}
-	}
-	offset = ht[3] & 3;		/* the second 20 MHz: 1 above, 3 below, 0 none */
-	if (offset == 1 || offset == 3) {
-		struct linuxkpi_ieee80211_channel *second = linuxkpi_ieee80211_get_channel(radio->wiphy, offset == 1 ?
-		    primary->center_freq + 20 : primary->center_freq - 20);
-
-		if (second != NULL && !(second->flags & IEEE80211_CHAN_DISABLED) && !(primary->flags & (offset == 1 ?
-		    IEEE80211_CHAN_NO_HT40PLUS : IEEE80211_CHAN_NO_HT40MINUS))) {
-			def->width = NL80211_CHAN_WIDTH_40;
-			def->center_freq1 = offset == 1 ? primary->center_freq + 10 : primary->center_freq - 10;
-			radio->width = 40;
-		}
-	}
 }
 
 static int
@@ -787,8 +684,8 @@ station_join(struct lx_radio *radio, const struct annibale_sta_join *what)
 		/* capabilities: an infrastructure network, protected, and of the access point's own what a station repeats */
 		frame[0] = (uint8_t)(0x01 | (open ? 0 : 0x10) | (target->capability & 0x20));
 		frame[1] = (uint8_t)((target->capability & 0x0500) >> 8);
-		frame[2] = 10;				/* we listen at least every tenth beacon */
-		frame[3] = 0;
+		frame[2] = (uint8_t)hw->conf.listen_interval;
+		frame[3] = (uint8_t)(hw->conf.listen_interval >> 8);
 		length = request_elements(radio, frame + 4, group_cipher);
 		skb_trim(skb, 28 + length);
 		lx_frame_send(radio, skb);
@@ -864,9 +761,17 @@ station_join(struct lx_radio *radio, const struct annibale_sta_join *what)
 authorized:
 	if ((ret = station_state(radio, IEEE80211_STA_ASSOC, IEEE80211_STA_AUTHORIZED)) != 0) { error = -ret; goto out; }
 	radio->reached = IEEE80211_STA_AUTHORIZED;
+	lx_os_lock();
+	if (radio->answer == ANSWER_GONE) {
+		lx_os_unlock();
+		error = ECONNRESET;
+		goto out;
+	}
 	radio->sent = radio->sent_lost = radio->received = radio->received_group = radio->rekeys = 0;
 	radio->joined_at = lx_os_nanoseconds();
 	radio->joined = true;
+	lx_os_unlock();
+	station_power_save(radio, power_save);
 	lx_os_net_link(1);
 	lx_tell("lx: THE NETWORK IS JOINED: frames can pass; the access point is heard at %d dBm on its channel (the scan said %d), "
 	    "%u of its beacons so far\n", radio->signal, target->signal, radio->beacons);
@@ -943,7 +848,7 @@ lx_station_send(const unsigned char *frame, unsigned long length)
 {
 	struct lx_radio *radio = the_radio;
 
-	if (radio == NULL || !radio->joined) {
+	if (radio == NULL || !lx_tx_ready(&radio->joined)) {
 		return (ENETDOWN);
 	}
 	return (lx_ethernet_send(radio, frame, (unsigned)length) ? 0 : ENOBUFS);
@@ -1045,9 +950,28 @@ boundary_join(const struct annibale_sta_join *what)
 		lx_tell("lx: retrying handshake once after initial association timeout\n");
 		error = station_join(radio, what);
 	}
-	radio->last_error = error;
+	lx_os_lock();
+	if (!radio->loss_pending) {
+		radio->last_error = error;
+	}
 	radio->joining = false;
+	lx_os_unlock();
 	return (error);
+}
+
+/* A leave, power-off or replacement join can have consumed the lost peer already. */
+static bool
+boundary_finish_loss(void)
+{
+	struct lx_radio *radio = the_radio;
+
+	lx_os_lock();
+	bool pending = radio != NULL && radio->loss_pending;
+	lx_os_unlock();
+	if (pending) {
+		station_leave(radio);
+	}
+	return (pending);
 }
 
 static int
@@ -1130,8 +1054,10 @@ boundary_powersave(bool on)
 	if (radio == NULL || radio->vif == NULL) {
 		return (ENXIO);
 	}
-	radio->vif->cfg.ps = on;
-	bss_changed(radio, BSS_CHANGED_PS);
+	power_save = on;
+	if (radio->joined) {
+		station_power_save(radio, on);
+	}
 	return (0);
 }
 
@@ -1141,6 +1067,7 @@ static struct annibale_sta_ops boundary = {
 	.heard = boundary_heard,
 	.join = boundary_join,
 	.leave = boundary_leave,
+	.finish_loss = boundary_finish_loss,
 	.state = boundary_state,
 	.channels = boundary_channels,
 	.powersave = boundary_powersave,

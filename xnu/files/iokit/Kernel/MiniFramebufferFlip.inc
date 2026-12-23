@@ -133,6 +133,7 @@ static struct {
 	int32_t         stale0, stale1;         /* the rows the buffer off screen lacks: what the last flip changed */
 	uint64_t        flips, late, triple_overlaps;
 	uint32_t        pending_swap;             /* the swap whose flush the panel has not taken yet */
+	uint64_t        due;                      /* when the panel should take it, 0: not known */
 	uint64_t        taken;                    /* mach_absolute_time when CTL_FLUSH was observed clear */
 	uint32_t        taken_frame;              /* INTF_FRAME_COUNT at that same observation */
 	bool            taken_valid;
@@ -147,6 +148,10 @@ static struct {
 	thread_call_t   probe_timer;
 	uint64_t        probe_deadline;
 } flip;
+
+#define FLIP_WATCH_MS           25          /* ~3 refreshes at 120 Hz */
+#define FLIP_LATCH_US           40          /* the flush bits read clear this long after the refresh that took them */
+#define FLIP_LATE_US            20000
 
 #define FLIP_TARGET_SLOT_DEFINED 1
 
@@ -324,11 +329,36 @@ flip_note_taken(void)
 	flip.taken_valid = true;
 }
 
+/*
+ * When to look again whether the flip that is out has been taken: just after the refresh that should
+ * take it, a little later while it is late, and every FLIP_WATCH_MS where that is all that is known.
+ */
+static uint64_t
+flip_look_again(void)
+{
+	uint64_t now = mach_absolute_time(), step, late;
+
+	nanoseconds_to_absolutetime(FLIP_LATCH_US * NSEC_PER_USEC, &step);
+	if (flip.due != 0 && flip.due + step > now) {
+		return flip.due + step;
+	}
+	nanoseconds_to_absolutetime(FLIP_LATE_US * NSEC_PER_USEC, &late);
+	if (flip.due != 0 && now - flip.due < late) {
+		return now + 4 * step;
+	}
+	nanoseconds_to_absolutetime(FLIP_WATCH_MS * NSEC_PER_MSEC, &step);
+	return now + step;
+}
+
 /* Until CTL has taken the last flush (its bits clear at the refresh that latches them), LIMIT_US at most. */
 static bool
 flip_taken(uint32_t limit_us, bool may_sleep)
 {
 	flip.taken_valid = false;
+	if (may_sleep && flip.pending && flip.due > mach_absolute_time() &&
+	    (flip_rd(FLIP_CTL(flip.ctl) + FLIP_CTL_FLUSH) & flip.flush) != 0) {
+		clock_delay_until(flip_look_again());
+	}
 	for (uint32_t waited = 0; waited < limit_us; waited += may_sleep && waited >= 200 ? 1000 : 50) {
 		if ((flip_rd(FLIP_CTL(flip.ctl) + FLIP_CTL_FLUSH) & flip.flush) == 0) {
 			flip_note_taken();
@@ -375,7 +405,6 @@ flip_latch(uint32_t *swap, uint64_t *at, uint32_t *frame)
  * condition may be read without fLock; the watchdog itself takes fLock around the registers, as
  * show() does.
  */
-#define FLIP_WATCH_MS           25          /* ~3 refreshes at 120 Hz */
 #define FLIP_WATCH_DUMP_MS      2000        /* a pending this old is a stall, not a late frame */
 #define FLIP_WATCH_KICK_MS      1000        /* a stuck flip is pointed again this often */
 #define FLIP_WATCH_CEASE_MS     8000        /* after this much pointing again, stop writing the ctl */
@@ -735,7 +764,7 @@ flip_fallback_to_native(uint8_t ** base_io)
 static bool
 flip_prepare_present(void)
 {
-	if (!flip.ready || !flip.drew || !flip.pending) {
+	if (!flip.ready || !flip.pending) {
 		return true;
 	}
 	if (!flip_taken(40000, true)) {
@@ -789,6 +818,7 @@ flip_present(uint32_t swap)
 	flip_point_slot(flip.target, flip.target_3x);
 	flip.pending = true;
 	flip.pending_swap = swap;
+	flip.due = 0;
 	flip.stale0 = flip.band0;
 	flip.stale1 = flip.band1;
 	flip.band0 = INT32_MAX;

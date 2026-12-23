@@ -44,7 +44,7 @@ static uint32_t ctl_request(uint8_t *f, uint32_t txn, uint32_t id, const uint8_t
     uint32_t n = BBQ_HDR + BBQ_CTL_HDR + tlen;
     f[0] = 1; bbq_wr16(f + 1, n - 1); f[3] = 0; f[4] = 0; f[5] = 0;
     f[6] = 0; f[7] = (uint8_t)txn; bbq_wr16(f + 8, id); bbq_wr16(f + 10, tlen);
-    if (tlen) memcpy(f + 12, tlvs, tlen);
+    memcpy(f + 12, tlvs, tlen);
     return n;
 }
 static uint32_t get_client(uint8_t *f, uint32_t txn, uint8_t service) {
@@ -55,7 +55,7 @@ static uint32_t qmi_request(uint8_t *f, uint8_t service, uint8_t cid, uint32_t t
     uint32_t n = BBQ_HDR + BBQ_SDU_HDR + tlen;
     f[0] = 1; bbq_wr16(f + 1, n - 1); f[3] = 0; f[4] = service; f[5] = cid;
     f[6] = 0; bbq_wr16(f + 7, txn); bbq_wr16(f + 9, msg); bbq_wr16(f + 11, tlen);
-    if (tlen) memcpy(f + 13, tlvs, tlen);
+    memcpy(f + 13, tlvs, tlen);
     return n;
 }
 /* the result TLV of a CTL response in out[] */
@@ -815,8 +815,9 @@ def check_shared_open_read(tmp):
     clients = (IOKIT / "AnnibaleBasebandClients.inc").read_text()
     structs = cpp[cpp.index("struct bb_frame {"):cpp.index("struct bb_tx {")]
     funcs = "\n".join(grab(cpp, n) for n in (
-        "bb_push", "bb_pop", "bb_frame_ready", "bb_sahara_open", "bb_host_write", "bb_copy_reference", "bb_is_async", "bb_reply",
-        "bb_finish_read", "bb_complete", "bb_detach_reads"))
+        "bb_push", "bb_pop", "bb_frame_current", "bb_frame_matches", "bb_frame_ready", "bb_take_frame", "bb_sahara_open",
+        "bb_host_write", "bb_owner_closed", "bb_copy_reference", "bb_is_async", "bb_reply", "bb_finish_read", "bb_complete",
+        "bb_detach_reads"))
     read_m = grab(clients, "AppleBasebandPCIUserClient::read")
     write_m = grab(clients, "AppleBasebandPCIUserClient::write")
     close_m = grab(clients, "AppleBasebandPCIUserClient::cancelReads")
@@ -886,7 +887,7 @@ static void thread_call_enter(thread_call_t) { assert(locked); scheduled = true;
 static uint8_t bb_out[BB_FRAME_MAX];
 static struct bbs_dev bb_sahara;
 static uint64_t bb_images;
-static void bb_host_qmux(uint32_t, const uint8_t *, uint32_t) {}
+static void bb_host_qmux(uint32_t, const uint8_t *, uint32_t, void *) {}
 static unsigned stage_completions;
 static void bb_sahara_stage_complete(void) {
     IOLockLock(bb_lock);

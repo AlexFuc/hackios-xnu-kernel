@@ -421,6 +421,7 @@ extern "C" uint64_t annibale_qrtr_mpss_server_find(uint32_t service, uint32_t *n
     default: return 0;
     }
 }
+extern "C" void annibale_modem_kick(void) {}
 '''
 
 KERNEL_CASES = COMMON + r'''
@@ -429,6 +430,7 @@ static bool waffle_stub = false;
 extern "C" bool annibale_platform_is_waffle(void) { return waffle_stub; }
 static bool ipa_ready_stub = true;
 extern "C" bool annibale_ipa_data_ready(void) { return ipa_ready_stub; }
+extern "C" void annibale_pds_set_wanted(int, uint32_t) {}
 static struct {
     unsigned v4_calls, fam_calls;
     uint8_t last_mux, last_ver;
@@ -2055,6 +2057,8 @@ def main():
     # the bridge source with its policy include in place; the mutations below named AnnibaleBaseband.cpp apply to both
     bridge = (IOKIT / "AnnibaleBaseband.cpp").read_text().replace(
         '#include "AnnibaleBasebandPolicy.inc"\n', (IOKIT / "AnnibaleBasebandPolicy.inc").read_text())
+    bridge = bridge.replace(
+        '#include "AnnibaleBasebandPds.inc"\n', (IOKIT / "AnnibaleBasebandPds.inc").read_text())
     bridge = bridge.replace('#include "AnnibaleBasebandRadio.inc"\n', (IOKIT / "AnnibaleBasebandRadio.inc").read_text())
     with tempfile.TemporaryDirectory() as tmp:
         if not build(tmp, DEV, bridge):

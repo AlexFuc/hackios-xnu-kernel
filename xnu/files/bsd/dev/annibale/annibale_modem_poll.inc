@@ -501,7 +501,12 @@ modem_waffle_loc_init(void)
 		static const uint8_t mode_standalone_tlv[] = { 0x01, 0x04, 0x00, 0x04, 0x00, 0x00, 0x00 };
 		loc_waffle_utc_sent = false;
 		int e_lock = modem_qmi_send(SLOT_LOC, QMI_LOC_SET_ENGINE_LOCK, lock_none_tlv, sizeof(lock_none_tlv));
+#ifdef PDS_LOC_SESSION_ID
+		int e_mode = (pds_mode_confirmed || pds_mode_txn != 0) ? 0 :
+		    modem_qmi_send(SLOT_LOC, QMI_LOC_SET_OPERATION_MODE, mode_standalone_tlv, sizeof(mode_standalone_tlv));
+#else
 		int e_mode = modem_qmi_send(SLOT_LOC, QMI_LOC_SET_OPERATION_MODE, mode_standalone_tlv, sizeof(mode_standalone_tlv));
+#endif
 		int e_utc = modem_waffle_loc_inject_utc(&loc_waffle_utc_sent);
 		loc_waffle_inited = true;
 		printf("annibale-modem: QMI LOC waffle init sent (lock_none=%d standalone=%d utc=%d)\n", e_lock, e_mode, e_utc);
@@ -566,14 +571,21 @@ loc:
 	}
 	if (modem_is_waffle() && qmi_slots[SLOT_LOC].online && loc_reg_ok) {
 		bool probe_active = (loc_probe_started && !loc_probe_stopped);
+#ifdef PDS_LOC_SESSION_ID
+		bool pds_owns_loc = annibale_pds_owns_loc();
+#else
+		bool pds_owns_loc = false;
+#endif
 		bool wanted = (loc_demand_until_tick != 0u && modem_tick < loc_demand_until_tick);
-		if (wanted && !loc_demand_started && !probe_active) {
+		if (wanted && !loc_demand_started && !probe_active && !pds_owns_loc) {
 			if (modem_qmi_send(SLOT_LOC, QMI_LOC_START, loc_start_tlvs_high, sizeof(loc_start_tlvs_high)) == 0) {
 				loc_demand_started = true;
 				printf("annibale-modem: QMI LOC on-demand START (waffle high-accuracy)\n");
 			}
 		} else if (!wanted && loc_demand_started && !probe_active) {
-			if (modem_qmi_send(SLOT_LOC, QMI_LOC_STOP, loc_stop_tlvs, sizeof(loc_stop_tlvs)) == 0) {
+			if (pds_owns_loc) {
+				loc_demand_started = false;
+			} else if (modem_qmi_send(SLOT_LOC, QMI_LOC_STOP, loc_stop_tlvs, sizeof(loc_stop_tlvs)) == 0) {
 				loc_demand_started = false;
 				printf("annibale-modem: QMI LOC on-demand auto-STOP (waffle)\n");
 			}

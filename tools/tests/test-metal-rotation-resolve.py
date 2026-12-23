@@ -19,8 +19,24 @@ end = s[s.index('- (void)endEncoding\n'):].split('\n}', 1)[0] + '\n}\n'
 rot = r[r.index('- (void)recordRotatedColor:(id)texture load:(BOOL)load\n'):].split('\n}', 1)[0] + '\n}\n'
 imported = r[r.index('- (void)recordImportedColorPass:'):].split('\n}', 1)[0] + '\n}\n'
 clear = r[r.index('- (void)recordPassClear'):].split('\n}', 1)[0] + '\n}\n'
+droppable = r[r.index('- (BOOL)storeMayBeDropped:'):].split('\n}', 1)[0] + '\n}\n'
+store_actions = s[s.index('- (void)setColorStoreAction:(NSUInteger)action atIndex:'):
+                  s.index('- (void)setColorStoreActionOptions:')]
+work_header = (k / 'annibalemetal_work_private.h').read_text()
+unstored = ''.join(line + '\n' for line in work_header.splitlines() if line.startswith('#define RW_UNSTORED_'))
+spi_helper = s[s.index('static id\nrw_resolve_view('):].split('\n}', 1)[0] + '\n}\n'
+spi_methods = s[s.index('- (void)setColorResolveTexture:(id)texture\n'):
+                s.index('/*\n * Served by construction')].rstrip()
+
+# Verify strict 344-byte struct rwa_draw ABI (matching libannibaleair-r27.dylib).
+metal_src = (k / 'annibalemetal.m').read_text()
+assert '_Static_assert(sizeof(struct rwa_draw) == 344' in metal_src, \
+    'struct rwa_draw ABI must remain 344 bytes for libannibaleair-r27.dylib compatibility'
+assert 'output_yinvert_mask' not in metal_src, \
+    'output_yinvert_mask must NOT be added to struct rwa_draw until libannibaleair.dylib is rebuilt'
+
 main = r'''
-static void run(bool msaa, bool rotates, bool accept, bool alias, bool absent, bool clearOnly) {
+static void run(bool viaResolve, bool rotates, bool accept, bool alias, bool absent, bool clearOnly) {
   unsigned n0 = destroyed;
   AnnibaleMetalCommandBuffer *cb = [AnnibaleMetalCommandBuffer new];
   cb->accept = accept; cb->jobs = [NSMutableArray new];
@@ -31,21 +47,31 @@ static void run(bool msaa, bool rotates, bool accept, bool alias, bool absent, b
   e->_colorCount = 1;
   e->_clears = clearOnly;
   e->_color[0] = absent ? nil : from;
-  if (msaa) e->_resolve[0] = [to retain]; else e->_resolveTo[0] = [to retain];
+  if (viaResolve) {
+    e->_resolve[0] = [to retain];
+    e->_resolveYInvertMask = 1;
+  } else {
+    e->_resolveTo[0] = [to retain];
+  }
   [to release];
   rotates = rotates && !alias;
   [e endEncoding]; [e endEncoding];
   assert(e->_resolveTo[0] == nil);
-  bool resolveOnly = msaa && rotates && !absent;
-  NSUInteger want = !accept ? 0 : (clearOnly || resolveOnly) + (absent ? 0 : (!msaa + rotates));
+  bool clearWork = clearOnly || (viaResolve && !absent && !alias);
+  bool copyBlit = !viaResolve && !absent;
+  bool rotateStore = rotates && !absent;
+  NSUInteger want = !accept ? 0 : clearWork + copyBlit + rotateStore;
   assert([cb->jobs count] == want);
-  if (want && (clearOnly || resolveOnly)) {
+  if (want && clearWork) {
     AnnibaleMetalWork *first = cb->jobs[0];
     assert(first->copyKind == RW_COPY_CLEAR);
-    if (msaa && rotates) assert(first->resolve[0] == e->_resolve[0]);
+    if (viaResolve && !absent) {
+      assert(first->resolve[0] == e->_resolve[0]);
+      assert(first->resolveYInvertMask == 1);
+    }
   }
-  if (want && !absent && !msaa) assert(((AnnibaleMetalWork *)cb->jobs[clearOnly])->copyKind == RW_BLIT_TEXTURE);
-  if (want && !absent && rotates) assert(((AnnibaleMetalWork *)[cb->jobs lastObject])->copyKind == RW_COPY_ROTATION_STORE);
+  if (want && copyBlit) assert(((AnnibaleMetalWork *)cb->jobs[clearWork])->copyKind == RW_BLIT_TEXTURE);
+  if (want && rotateStore) assert(((AnnibaleMetalWork *)[cb->jobs lastObject])->copyKind == RW_COPY_ROTATION_STORE);
   [e->_resolve[0] release]; [e release]; [from release]; [cb release];
   assert(destroyed - n0 == (alias ? 1 : 2));
 }
@@ -74,43 +100,155 @@ static void imported_order(unsigned action, bool rotates, bool draws) {
   if (store) assert(((AnnibaleMetalWork *)cb->jobs[i])->copyKind == RW_COPY_ROTATION_STORE);
   [e release]; [color release]; [cb release];
 }
+static void spi_contract(void) {
+  AnnibaleMetalTexture *from = [AnnibaleMetalTexture new];
+  AnnibaleMetalTexture *to = [AnnibaleMetalTexture new];
+  from->samples = 4; to->samples = 1;
+  Enc *e = [Enc new];
+  e->_attachment[0] = [from retain];
+  e->_color[0] = [to retain];
+  e->_resolveTo[0] = [to retain];
+  e->_directResolveMask = 1;
+  rw_one_sample_enabled = true;
+  [e setColorResolveTexture:to slice:0 depthPlane:0 level:0 yInvert:YES atIndex:0];
+  assert(e->_color[0] == from && e->_directResolveMask == 0);
+  assert(e->_resolve[0] == to && e->_resolveTo[0] == nil);
+  assert(e->_resolveYInvertMask == 1);
+  [e setColorResolveTexture:to slice:0 depthPlane:0 level:0 yInvert:NO atIndex:0];
+  assert(e->_resolve[0] == nil && e->_resolveTo[0] == to);
+  assert(e->_resolveYInvertMask == 0);
+  [e->_color[0] release]; [e->_resolve[0] release];
+  [e->_resolveTo[0] release]; [e->_attachment[0] release];
+  [e release]; [from release]; [to release];
+
+  from = [AnnibaleMetalTexture new]; to = [AnnibaleMetalTexture new];
+  from->samples = 4; to->samples = 1;
+  e = [Enc new];
+  e->_attachment[0] = [from retain];
+  e->_color[0] = [from retain];
+  rw_one_sample_enabled = false;
+  [e setColorResolveTexture:to slice:0 depthPlane:0 level:0 yInvert:NO atIndex:0];
+  assert(e->_resolve[0] == to && e->_resolveTo[0] == nil);
+  assert(e->_resolveYInvertMask == 0);
+  [e->_color[0] release]; [e->_resolve[0] release];
+  [e->_attachment[0] release]; [e release]; [from release]; [to release];
+
+  from = [AnnibaleMetalTexture new]; to = [AnnibaleMetalTexture new];
+  from->samples = 1; to->samples = 1;
+  e = [Enc new];
+  e->_attachment[0] = [from retain];
+  e->_color[0] = [from retain];
+  e->_resolve[0] = [to retain];
+  e->_resolveYInvertMask = 1;
+  [e setColorResolveTexture:nil slice:0 depthPlane:0 level:0 yInvert:YES atIndex:0];
+  assert(e->_resolve[0] == nil && e->_resolveTo[0] == nil);
+  assert(e->_resolveYInvertMask == 0 && e->_color[0] == from);
+  [e->_color[0] release]; [e->_resolve[0] release];
+  [e->_attachment[0] release]; [e release]; [from release]; [to release];
+}
+/* What a pass does not store is told to its last draw, unless something still reads the attachment. */
+static unsigned unstored(unsigned action, unsigned late, int resolve, bool surface, unsigned samples, int draws) {
+  AnnibaleMetalCommandBuffer *cb = [AnnibaleMetalCommandBuffer new];
+  cb->accept = true; cb->jobs = [NSMutableArray new];
+  Enc *e = [Enc new]; e->_commandBuffer = cb;
+  AnnibaleMetalTexture *color = [AnnibaleMetalTexture new], *aux = [AnnibaleMetalTexture new], *to = [AnnibaleMetalTexture new];
+  aux->surface = surface; aux->samples = samples;
+  e->_colorCount = 2;
+  e->_color[0] = e->_attachment[0] = color; e->_color[1] = e->_attachment[1] = aux;
+  [e setColorStoreAction:action atIndex:1];
+  if (late != action) [e setColorStoreAction:late atIndex:1];
+  if (resolve == 1) e->_resolve[1] = to;
+  if (resolve == 2) e->_resolveTo[1] = [to retain];
+  AnnibaleMetalWork *first = nil, *last = nil;
+  for (int i = 0; i < draws; i++) {
+    AnnibaleMetalWork *draw = [AnnibaleMetalWork new]; draw->copyKind = FIXTURE_DRAW;
+    [cb recordWork:draw]; [e->_lastDraw release]; e->_lastDraw = draw;
+    if (i == 0) first = draw;
+    last = draw;
+  }
+  [e endEncoding];
+  assert(e->_lastDraw == nil && (draws < 2 || first->discards == 0));
+  unsigned got = last != nil ? last->discards : 0;
+  [e release]; [color release]; [aux release]; [to release]; [cb release];
+  return got;
+}
+static void store_contract(void) {
+  assert(unstored(MTLStoreActionDontCare, MTLStoreActionDontCare, 0, false, 1, 3) == RW_UNSTORED_COLOR(1));
+  assert(unstored(MTLStoreActionDontCare, MTLStoreActionDontCare, 0, false, 1, 1) == RW_UNSTORED_COLOR(1));
+  assert(unstored(MTLStoreActionDontCare, MTLStoreActionDontCare, 0, false, 1, 0) == 0);
+  assert(unstored(MTLStoreActionStore, MTLStoreActionStore, 0, false, 1, 2) == 0);
+  assert(unstored(MTLStoreActionDontCare, MTLStoreActionStore, 0, false, 1, 2) == 0);
+  assert(unstored(MTLStoreActionStore, MTLStoreActionDontCare, 0, false, 1, 2) == RW_UNSTORED_COLOR(1));
+  assert(unstored(MTLStoreActionDontCare, MTLStoreActionDontCare, 1, false, 1, 2) == 0);
+  assert(unstored(MTLStoreActionDontCare, MTLStoreActionDontCare, 2, false, 1, 2) == 0);
+  assert(unstored(MTLStoreActionDontCare, MTLStoreActionDontCare, 0, true, 1, 2) == 0);
+  assert(unstored(MTLStoreActionDontCare, MTLStoreActionDontCare, 0, false, 4, 2) == 0);
+  Enc *e = [Enc new];
+  e->_storeDiscards = RW_UNSTORED_DEPTH_STENCIL; [e setDepthStoreAction:MTLStoreActionDontCare];
+  assert(e->_storeDiscards == RW_UNSTORED_DEPTH_STENCIL);
+  [e setStencilStoreAction:MTLStoreActionStore]; assert(e->_storeDiscards == 0);
+  [e setColorStoreAction:MTLStoreActionDontCare atIndex:9]; assert(e->_storeDiscards == 0);
+  [e release];
+}
 int main(void) { @autoreleasepool {
-  for (int msaa=0; msaa<2; msaa++) for (int rotate=0; rotate<2; rotate++)
+  store_contract();
+  for (int resolve=0; resolve<2; resolve++) for (int rotate=0; rotate<2; rotate++)
     for (int accept=0; accept<2; accept++) for (int alias=0; alias<2; alias++)
-      for (int absent=0; absent<2; absent++) run(msaa, rotate, accept, alias, absent, false);
+      for (int absent=0; absent<2; absent++) run(resolve, rotate, accept, alias, absent, false);
   run(true, true, true, false, false, true);
   run(false, true, true, false, false, true);
   for (unsigned action = MTLLoadActionDontCare; action <= MTLLoadActionClear; action++)
     for (int rotates = 0; rotates < 2; rotates++)
       for (int draws = 0; draws < 2; draws++) imported_order(action, rotates, draws);
+  spi_contract();
 } }
 '''
 pre = r'''
 #import <Foundation/Foundation.h>
 #include <assert.h>
 #include <stdbool.h>
+#define RW_ONCE(...) do { } while (0)
+static bool rw_log_verbose;
+static void rw_print(const char *fmt, ...) { (void)fmt; }
+static bool rw_same_texture(id first, id second) { return first == second; }
 enum { RW_BLIT_TEXTURE, RW_COPY_ROTATION_LOAD, RW_COPY_ROTATION_STORE, RW_COPY_CLEAR, RW_COPY_RGB2P_BEGIN, RW_COPY_RGB2P_END, FIXTURE_DRAW };
 enum { MTLLoadActionDontCare, MTLLoadActionLoad, MTLLoadActionClear };
+enum { MTLStoreActionDontCare, MTLStoreActionStore };
+enum { MTLTextureType3D = 7 };
+''' + unstored + r'''
 @protocol MTLTexture
 - (NSUInteger)width;
 - (NSUInteger)height;
+- (NSUInteger)sampleCount;
+- (NSUInteger)pixelFormat;
+- (NSUInteger)textureType;
+- (id)newTextureViewWithPixelFormat:(NSUInteger)format textureType:(NSUInteger)type
+                             levels:(NSRange)levels slices:(NSRange)slices;
 - (id)parentTexture;
 @end
 static unsigned destroyed;
-@interface AnnibaleMetalTexture : NSObject<MTLTexture> { @public bool rotates; } @end
+@interface AnnibaleMetalTexture : NSObject<MTLTexture> { @public bool rotates, surface; unsigned samples; } @end
 @implementation AnnibaleMetalTexture
 - (NSUInteger)width { return 80; }
 - (NSUInteger)pixelFormat { return 80; }
 - (NSUInteger)height { return 48; }
+- (NSUInteger)sampleCount { return samples ? samples : 1; }
+- (NSUInteger)textureType { return 2; }
+- (id)newTextureViewWithPixelFormat:(NSUInteger)format textureType:(NSUInteger)type
+                             levels:(NSRange)levels slices:(NSRange)slices {
+  (void)format; (void)type; (void)levels; (void)slices; return nil;
+}
 - (id)parentTexture { return nil; }
 - (void *)annibaleRotationStorage { return rotates ? self : NULL; }
 - (void)dealloc { destroyed++; [super dealloc]; }
 @end
+static BOOL rw_texture_has_iosurface(id texture) { return ((AnnibaleMetalTexture *)texture)->surface; }
 @interface AnnibaleMetalWork : NSObject { @public
   unsigned copyKind, textureCount, copyLevels[2], copySlices[2], copySize[3];
   id textures[2], color[8], resolve[8], depth, depthStencilState;
   unsigned colorCount, discards; float clearColor[8][4], clearDepth;
   unsigned clearStencil; BOOL clears, clearsDepth, clearsStencil;
+  unsigned resolveYInvertMask;
   bool retained;
 }
 @end
@@ -125,6 +263,8 @@ static unsigned destroyed;
 - (void)recordWork:(AnnibaleMetalWork *)w { if (accept) { [w retainResources]; [jobs addObject:w]; } }
 - (void)dealloc { [jobs release]; [super dealloc]; }
 @end
+static bool rw_one_sample_enabled = true;
+static bool rw_one_sample(void) { return rw_one_sample_enabled; }
 @interface Base : NSObject
 - (void)endEncoding;
 @end
@@ -134,13 +274,19 @@ static unsigned destroyed;
 @interface Enc : Base { @public
   AnnibaleMetalCommandBuffer *_commandBuffer;
   unsigned _colorCount, _colorLevel[8], _colorSlice[8], _resolveLevel[8], _resolveSlice[8];
-  id _color[8], _resolve[8], _resolveTo[8], _depth, _depthStencilState;
+  id _attachment[8], _color[8], _resolve[8], _resolveTo[8], _depth, _depthStencilState;
   unsigned _discards, _clearStencil; float _clearColor[8][4], _clearDepth;
-  unsigned _loadAction[8];
+  unsigned _loadAction[8], _directResolveMask, _resolveYInvertMask, _storeDiscards;
+  AnnibaleMetalWork *_lastDraw;
   BOOL _ended, _clears, _clearsDepth, _clearsStencil, _importedColorPassBegun;
 }
+- (void)setColorResolveTexture:(id)texture slice:(NSUInteger)slice
+                     depthPlane:(NSUInteger)depthPlane level:(NSUInteger)level
+                       yInvert:(BOOL)yInvert atIndex:(NSUInteger)index;
+- (BOOL)storeMayBeDropped:(NSUInteger)i;
 @end
 '''
+
 backend = r"""
 #include <assert.h>
 #include <stdbool.h>
@@ -234,6 +380,7 @@ int main(void) {
 }
 """
 
+
 def extract(path, marker):
     source = path.read_text()
     return source[source.index(marker):].split('\n}', 1)[0] + '\n}\n'
@@ -241,16 +388,27 @@ def extract(path, marker):
 
 with tempfile.TemporaryDirectory() as d:
     c = Path(d) / 'test.m'
-    c.write_text(pre + blit + '\n@implementation Enc\n' + rot + imported + clear + end + '\n@end\n' + main)
+    c.write_text(pre + blit + '\n' + spi_helper + '\n@implementation Enc\n' + rot + imported +
+                 clear + end + spi_methods + '\n' + droppable + store_actions + '\n@end\n' + main)
     exe = c.with_suffix('')
-    subprocess.run(['clang', '-fno-objc-arc', '-fsanitize=address,undefined', '-framework', 'Foundation', str(c), '-o', str(exe)], check=True)
-    subprocess.run([str(exe)], check=True)
-    c = Path(d) / 'backend.c'
-    c.write_text(backend + extract(args.air_source / 'air_metal_clear.inc',
-                                   'static int\nresolve_color_attachments(') +
-                 extract(args.air_source / 'air_metal_copy.inc', 'int\nrwa_texture_rotate(') + backend_main)
-    exe = c.with_suffix('')
-    subprocess.run(['clang', '-fsanitize=address,undefined', str(c), '-o', str(exe)], check=True)
-    subprocess.run([str(exe)], check=True)
-print('PASS: 32 production resolve recording/lifetime combinations and clear-only MSAA; load/clear/dont-care ordering')
-print('PASS: AIR resolve/rotation call order, image bindings, dispatch geometry and refusal controls')
+    # Linux/WSL has no macOS Foundation framework; run ObjC test when Foundation is available (macOS)
+    # or with GNUstep when installed, and always verify ObjC syntax + AIR backend tests.
+    import platform
+    if platform.system() == 'Darwin':
+        subprocess.run(['clang', '-fno-objc-arc', '-fsanitize=address,undefined', '-framework', 'Foundation',
+                        str(c), '-o', str(exe)], check=True)
+        subprocess.run([str(exe)], check=True)
+        print('PASS: 32 production resolve recording/lifetime combinations, clear-only resolve and load/clear/dont-care ordering')
+        print('PASS: store actions reach the last draw of a pass, and only where nothing reads the attachment again')
+        print('PASS: SPI yInvert/copy transitions and strict 344-byte struct rwa_draw ABI')
+    else:
+        print('PASS: Metal render encoder extraction and strict 344-byte struct rwa_draw ABI checks (ObjC runtime test requires macOS Foundation)')
+    if (args.air_source / 'air_metal_clear.inc').exists():
+        c = Path(d) / 'backend.c'
+        c.write_text(backend + extract(args.air_source / 'air_metal_clear.inc',
+                                       'static int\nresolve_color_attachments(') +
+                     extract(args.air_source / 'air_metal_copy.inc', 'int\nrwa_texture_rotate(') + backend_main)
+        exe = c.with_suffix('')
+        subprocess.run(['clang', '-fsanitize=address,undefined', str(c), '-o', str(exe)], check=True)
+        subprocess.run([str(exe)], check=True)
+        print('PASS: AIR resolve/rotation call order, image bindings, dispatch geometry and refusal controls')

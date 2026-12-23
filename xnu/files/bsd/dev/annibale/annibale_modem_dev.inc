@@ -153,7 +153,11 @@ modem_dev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, int fflag, __unuse
 		out->fix_count = modem_loc_fix.fix_count;
 		out->loc_online = qmi_slots[SLOT_LOC].online ? 1u : 0u;
 		out->loc_reg_ok = loc_reg_ok ? 1u : 0u;
+#ifdef PDS_LOC_SESSION_ID
+		out->session_active = (pds_started || loc_demand_started || (loc_probe_started && !loc_probe_stopped)) ? 1u : 0u;
+#else
 		out->session_active = (loc_demand_started || (loc_probe_started && !loc_probe_stopped)) ? 1u : 0u;
+#endif
 		out->tech_mask = modem_loc_fix.tech_mask;
 		out->lat_bits = modem_loc_fix.lat_bits;
 		out->lon_bits = modem_loc_fix.lon_bits;
@@ -165,11 +169,16 @@ modem_dev_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, int fflag, __unuse
 		out->timestamp_utc_ms = modem_loc_fix.timestamp_utc_ms;
 		if (modem_is_waffle()) {
 			bool probe_active = (loc_probe_started && !loc_probe_stopped);
+#ifdef PDS_LOC_SESSION_ID
+			bool pds_owns_loc = annibale_pds_owns_loc();
+#else
+			bool pds_owns_loc = false;
+#endif
 			loc_demand_until_tick = modem_tick + 1200u;
 #if defined(KERNEL) || defined(ANNIBALE_MODEM_WAFFLE_TEST)
 			modem_waffle_loc_init();
 #endif
-			if (qmi_slots[SLOT_LOC].online && loc_reg_ok && !loc_demand_started && !probe_active) {
+			if (qmi_slots[SLOT_LOC].online && loc_reg_ok && !loc_demand_started && !probe_active && !pds_owns_loc) {
 				if (modem_qmi_send(SLOT_LOC, QMI_LOC_START, loc_start_tlvs_high, sizeof(loc_start_tlvs_high)) == 0) {
 					loc_demand_started = true;
 					out->session_active = 1u;

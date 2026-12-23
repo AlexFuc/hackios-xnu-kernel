@@ -63,6 +63,9 @@
  *                  touchscreen=0 and a host cold reset after any register write
  * adreno8_speed=N     fastest GX speed: 1 (160 MHz) stays at 160 MHz; 2 (222 MHz) or 3 (342 MHz)
  *                  lets the speed follow load and touches from 160 MHz up to it (adreno8_speed_tick)
+ * adreno8_touch_speed=N  the speed a touch asks for at least (default 6 K90 / 5 waffle; 0: adreno8_speed's)
+ * adreno8_hurry_speed=N  the speed asked for while frames miss their refresh by little (default 10 K90 / 11 waffle; 0: none)
+ * adreno8_target=N    the load, in thousandths, that the speed is chosen for (default 600)
  * adreno8_inflight=N  submissions the context queue may hold ahead of the GPU, 1 to 8 (default 4);
  *                  1 waits for each submission before the next, as stage 23 first did
  * adreno8_gmuclk=1    retain CX/MX votes, initialize GMU 650/HUB 200 MHz, then GMU 500
@@ -90,6 +93,16 @@
 #include "adreno8_memory_private.h"
 #include "adreno8_gpu_private.h"
 #include "adreno8_zap_private.h"
+#include <sys/sysctl.h>
+
+SYSCTL_DECL(_kern_annibale);
+SYSCTL_INT(_kern_annibale, OID_AUTO, gpu_touch_speed, CTLFLAG_RW | CTLFLAG_LOCKED, &adreno8_touch_speed, 0,
+    "The GPU speed a touch asks for at least (1 the slowest); 0: the fastest allowed");
+SYSCTL_INT(_kern_annibale, OID_AUTO, gpu_hurry_speed, CTLFLAG_RW | CTLFLAG_LOCKED, &adreno8_hurry_speed, 0,
+    "The GPU speed asked for while frames miss their refresh by little; 0: none");
+SYSCTL_INT(_kern_annibale, OID_AUTO, gpu_hurries, CTLFLAG_RD | CTLFLAG_LOCKED, &adreno8_hurries, 0, "How often that was asked");
+SYSCTL_INT(_kern_annibale, OID_AUTO, gpu_target, CTLFLAG_RW | CTLFLAG_LOCKED, &adreno8_target, 0,
+    "The GPU load the speed is chosen for, in thousandths");
 
 bool adreno8_gen7;                             /* the OnePlus 12's Adreno 750 (adreno8_private.h: A8G7) */
 
@@ -415,6 +428,9 @@ adreno8_init(void)
 		adreno8_gmu.phys = 0x03d68000;
 		adreno8_gmu.size = 0x37000;
 		adreno8_cx_gen7();
+		/* A750 OPP calibration: idx 5 = 500 MHz (0x50 corner), idx 11 = 834 MHz (0x140). */
+		adreno8_touch_speed = 5;
+		adreno8_hurry_speed = 11;
 		if (asked > ADRENO8_GEN7_STEPS) {
 			printf("adreno8: the A750 port reaches step %u so far: adreno8=%u taken as %u\n", ADRENO8_GEN7_STEPS, asked,
 			    ADRENO8_GEN7_STEPS);
@@ -427,6 +443,9 @@ adreno8_init(void)
 	PE_parse_boot_argn("adreno8_speed", &adreno8_speed_asked, sizeof(adreno8_speed_asked));
 	PE_parse_boot_argn("adreno8_floor", &adreno8_speed_floor, sizeof(adreno8_speed_floor));
 	PE_parse_boot_argn("adreno8_touch_ms", &adreno8_touch_ms, sizeof(adreno8_touch_ms));
+	PE_parse_boot_argn("adreno8_touch_speed", &adreno8_touch_speed, sizeof(adreno8_touch_speed));
+	PE_parse_boot_argn("adreno8_hurry_speed", &adreno8_hurry_speed, sizeof(adreno8_hurry_speed));
+	PE_parse_boot_argn("adreno8_target", &adreno8_target, sizeof(adreno8_target));
 	one = 0;
 	adreno8_uv = PE_parse_boot_argn("adreno8_uv", &one, sizeof(one)) && one != 0;
 	one = 0;

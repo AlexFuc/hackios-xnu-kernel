@@ -21,7 +21,7 @@
 	"fbwidth=1200 fbheight=2640 fbpitch=460 fb_threads=4 fb_idle_probe=3 " \
 	"waffle_audio=1 waffle_sensors=1 surf_rowalign=512 waffle_battmgr=1 " \
 	"pcie_power=1 pcie_sleep_clock=board pcie_smps_hpm=1 pcie_bt_en=1 " \
-	"pcie_aop_pdc=1 pcie_board=bdwlan.b0c wifi_mlo=1 wifi_station=1 wifi_idle_poll_ms=10 bt=4 " \
+	"pcie_aop_pdc=1 pcie_board=bdwlan.b0c wifi_mlo=1 wifi_station=1 wifi_ba=1 wifi_idle_poll_ms=10 bt=4 " \
 	"ufs_native_auto_hibern8=2 psci_idle=1 bb_radio_diag=1"
 
 #endif /* _WAFFLE_BOOT_DEFAULTS_H */

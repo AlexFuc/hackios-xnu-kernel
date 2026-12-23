@@ -104,6 +104,8 @@ linuxkpi_ieee80211_ifattach(struct ieee80211_hw *hw)
 	if (is_zero_ether_addr(hw->wiphy->perm_addr)) {
 		(void)lx_os_radio_address(hw->wiphy->perm_addr);
 	}
+	/* Use the same listen interval in the association request and WMI peer setup. */
+	hw->conf.listen_interval = hw->max_listen_interval ? hw->max_listen_interval : 5;
 	for (unsigned band = 0; band < NUM_NL80211_BANDS; band++) {
 		if (hw->wiphy->bands[band] != NULL) {
 			snprintf(bands + strlen(bands), sizeof(bands) - strlen(bands), " %d in band %u,", hw->wiphy->bands[band]->n_channels,
@@ -155,106 +157,9 @@ linuxkpi_wiphy_free(struct wiphy *wiphy)
 	kfree(radio->memory);
 }
 
-/* ---- the regulatory domain ------------------------------------------------------------------------ */
+/* ---- the regulatory domain & block ack RX --------------------------------------------------------- */
 
-/*
- * What cfg80211 does with a domain (Linux: net/wireless/reg.c, handle_channel()): a channel
- * may be used if a rule covers its 20 MHz, and takes the rule's limits; otherwise it is
- * disabled. The driver reads the result off the channels when it tells the firmware which it
- * may use (reg.c: ath12k_reg_update_chan_list()), and so does the scan below.
- */
-static void
-regd_apply(struct lx_radio *radio)
-{
-	const struct linuxkpi_ieee80211_regdomain *regd = radio->regd;
-	char said[160] = "";
-
-	for (unsigned band = 0; band < NUM_NL80211_BANDS; band++) {
-		struct ieee80211_supported_band *has = radio->wiphy->bands[band];
-		int allowed = 0;
-
-		for (int i = 0; has != NULL && i < has->n_channels; i++) {
-			struct linuxkpi_ieee80211_channel *channel = &has->channels[i];
-			const struct ieee80211_reg_rule *rule = NULL;
-
-			if (!radio->kept) {
-				channel->orig_flags = channel->flags;
-				channel->orig_mpwr = channel->max_power;
-			}
-			for (int r = 0; r < regd->n_reg_rules && rule == NULL; r++) {
-				if (regd->reg_rules[r].freq_range.start_freq_khz <= ((int)channel->center_freq - 10) * 1000 &&
-				    regd->reg_rules[r].freq_range.end_freq_khz >= ((int)channel->center_freq + 10) * 1000) {
-					rule = &regd->reg_rules[r];
-				}
-			}
-			channel->flags = channel->orig_flags & ~(IEEE80211_CHAN_DISABLED | IEEE80211_CHAN_NO_IR | IEEE80211_CHAN_RADAR);
-			if (rule == NULL) {
-				channel->flags |= IEEE80211_CHAN_DISABLED;
-				continue;
-			}
-			if (rule->flags & NL80211_RRF_NO_IR) {
-				channel->flags |= IEEE80211_CHAN_NO_IR;
-			}
-			if (rule->flags & NL80211_RRF_DFS) {
-				channel->flags |= IEEE80211_CHAN_RADAR;
-			}
-			channel->max_reg_power = rule->power_rule.max_eirp / 100;	/* (hundredths of a dBm) */
-			channel->max_antenna_gain = rule->power_rule.max_antenna_gain / 100;
-			channel->max_power = channel->orig_mpwr != 0 && channel->orig_mpwr < channel->max_reg_power ?
-			    channel->orig_mpwr : channel->max_reg_power;
-			allowed++;
-		}
-		if (has != NULL) {
-			snprintf(said + strlen(said), sizeof(said) - strlen(said), " %d of %d in band %u,", allowed, has->n_channels, band);
-		}
-	}
-	radio->kept = true;
-	printf("lx: the regulatory domain \"%c%c\" (%d rules) allows the radio's channels:%s\n", regd->alpha2[0], regd->alpha2[1],
-	    regd->n_reg_rules, said);
-}
-
-/*
- * The driver's domain for its radio (which it has from the firmware). It keeps its own copy and
- * may free it. The driver calls this from work of its own, one call at a time, and may be
- * waiting for that work to end while it holds the radio's lock: so that lock is not taken here.
- * A domain that comes when the radio is no longer registered is not applied (the firmware sends
- * one whenever the country changes, also while the driver is on its way down).
- */
-int
-linuxkpi_regulatory_set_wiphy_regd_sync(struct wiphy *wiphy, struct linuxkpi_ieee80211_regdomain *regd)
-{
-	struct lx_radio *radio = (struct lx_radio *)wiphy->priv;
-	struct linuxkpi_ieee80211_regdomain *copy, *old;
-	size_t size;
-
-	if (regd == NULL) {
-		return (-EINVAL);
-	}
-	size = sizeof(*regd) + regd->n_reg_rules * sizeof(regd->reg_rules[0]);
-	copy = kmalloc(size, GFP_KERNEL);
-	if (copy == NULL) {
-		return (-ENOMEM);
-	}
-	memcpy(copy, regd, size);
-	lx_os_lock();
-	if (!radio->registered) {
-		lx_os_unlock();
-		kfree(copy);
-		return (-ENODEV);
-	}
-	radio->applying++;
-	lx_os_unlock();
-	old = radio->regd;
-	radio->regd = copy;
-	wiphy->regd = copy;
-	regd_apply(radio);
-	lx_os_lock();
-	radio->applying--;
-	lx_os_wakeup(&radio->applying);
-	lx_os_unlock();
-	kfree(old);
-	return (0);
-}
+#include "lx_80211_ba.inc"
 
 /* IEEE 802.11-2020, Annex E: a channel's centre, in MHz */
 uint32_t
@@ -450,13 +355,44 @@ linuxkpi_ieee80211_free_txskb(struct ieee80211_hw *hw, struct sk_buff *skb, int 
 void
 linuxkpi_ieee80211_beacon_loss(struct ieee80211_vif *vif)
 {
+	struct lx_radio *radio = the_radio;
+
+	lx_os_lock();
+	if (radio != NULL && radio->vif == vif && radio->joined) {
+		radio->beacon_missed = true;
+	}
+	lx_os_unlock();
 	printf("lx: the driver reports beacons lost\n");
+}
+
+/* Stop accepting TX immediately. The station thread drains TX and removes the peer. */
+static bool
+station_lost_locked(struct lx_radio *radio)
+{
+	if (!radio->joined) {
+		return (false);
+	}
+	radio->joined = false;
+	lx_os_wakeup((const void *)&radio->joined);
+	radio->loss_pending = true;
+	radio->last_error = ECONNRESET;
+	radio->answer = ANSWER_GONE;
+	return (true);
 }
 
 void
 linuxkpi_ieee80211_connection_loss(struct ieee80211_vif *vif)
 {
+	struct lx_radio *radio = the_radio;
+	bool lost;
+
 	printf("lx: the driver reports the connection lost\n");
+	lx_os_lock();
+	lost = radio != NULL && radio->vif == vif && radio->beacon_missed && station_lost_locked(radio);
+	lx_os_unlock();
+	if (lost) {
+		lx_os_station_lost(ECONNRESET);
+	}
 }
 
 /* (the driver's recovery after its firmware has died, which nothing here goes through) */
@@ -523,6 +459,11 @@ heard(struct lx_radio *radio, const uint8_t *frame, unsigned length, const struc
 	const uint8_t *elements = frame + 36, *name = lx_element(elements, length - 36, 0);
 
 	lx_os_lock();
+	/* Ignore a delayed loss callback if the associated AP resumed beaconing. */
+	if (radio->beacon_missed && frame[0] == 0x80 && !(rx->flag & RX_FLAG_FAILED_FCS_CRC) &&
+	    memcmp(radio->target.address, frame + 16, ETH_ALEN) == 0) {
+		radio->beacon_missed = false;
+	}
 	if (name != NULL && radio->want_length != 0 && name[1] == radio->want_length &&
 	    memcmp(name + 2, radio->want, radio->want_length) == 0 && (!radio->target.found || signal > radio->target.signal) &&
 	    length - 36 <= ELEMENTS_MOST && radio->sta == NULL) {
@@ -846,7 +787,7 @@ management_received(struct lx_radio *radio, const uint8_t *f, unsigned length, c
 	int answer = ANSWER_NONE;
 	unsigned status = 0;
 
-	if (radio->sta == NULL || length < 26 || memcmp(f + 10, radio->target.address, ETH_ALEN) != 0 ||
+	if ((rx->flag & RX_FLAG_FAILED_FCS_CRC) || radio->sta == NULL || length < 26 || memcmp(f + 10, radio->target.address, ETH_ALEN) != 0 ||
 	    memcmp(f + 4, radio->vif->addr, ETH_ALEN) != 0) {
 		return;
 	}
@@ -886,46 +827,25 @@ management_received(struct lx_radio *radio, const uint8_t *f, unsigned length, c
 		memcpy(radio->answer_elements, f + 30, radio->answer_length);
 		lx_os_unlock();
 	} else if (f[0] == 0xd0 && length >= 28 && f[24] == 3 && radio->reached >= IEEE80211_STA_ASSOC && lx_os_option("wifi_ba")) {
-		/* an action frame, block ack's: ADDBA request (0) or DELBA (2); done on the driver's terms in ba_handle() */
-		unsigned tid;
-
-		lx_os_lock();
-		if (f[25] == 0 && length >= 33) {
-			unsigned params = f[27] | f[28] << 8;
-
-			tid = params >> 2 & 7;
-			radio->ba[tid].start = true;
-			radio->ba[tid].amsdu = params & 1;
-			radio->ba[tid].size = (uint16_t)(params >> 6);
-			radio->ba[tid].token = f[26];
-			radio->ba[tid].timeout = (uint16_t)(f[29] | f[30] << 8);
-			radio->ba[tid].ssn = (uint16_t)((f[31] | f[32] << 8) >> 4);
-			radio->ba_asked |= (uint8_t)(1u << tid);
-		} else if (f[25] == 2) {
-			tid = (f[26] | f[27] << 8) >> 12 & 7;
-			radio->ba[tid].start = false;
-			radio->ba_asked |= (uint8_t)(1u << tid);
-		}
-		lx_os_unlock();
-		queue_work(radio->work, &radio->ba_work);
+		ba_action_received(radio, f, length);
 		return;
 	} else if (f[0] == 0xc0 || f[0] == 0xa0) {	/* the access point shows us the door: with a reason */
 		status = f[24] | f[25] << 8;
 		answer = ANSWER_GONE;
 		lx_tell("lx: THE ACCESS POINT %s US, reason %u\n", f[0] == 0xc0 ? "DEAUTHENTICATES" : "DISASSOCIATES", status);
-		if (radio->joined) {
-			radio->joined = false;
-			radio->last_error = ECONNRESET;
-			lx_os_net_link(0);
-			lx_os_station_lost(ECONNRESET);
-		}
 	}
 	if (answer != ANSWER_NONE) {
+		bool lost;
+
 		lx_os_lock();
 		radio->answer = answer;
 		radio->answer_status = (uint16_t)status;
+		lost = answer == ANSWER_GONE && station_lost_locked(radio);
 		lx_os_wakeup(&radio->answer);
 		lx_os_unlock();
+		if (lost) {
+			lx_os_station_lost(ECONNRESET);
+		}
 	}
 }
 

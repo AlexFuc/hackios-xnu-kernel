@@ -351,9 +351,30 @@ rw_g31_trace_draw(AnnibaleMetalRenderPipeline *pipeline, id const *color, unsign
 
 #include "annibalemetal_g32_probe.inc"
 
+static BOOL
+rw_same_texture(id first, id second)
+{
+	if (first == second) return first != nil;
+	if (![first isKindOfClass:[AnnibaleMetalTexture class]] ||
+	    ![second isKindOfClass:[AnnibaleMetalTexture class]])
+		return NO;
+	struct rwa_texture *a = [(AnnibaleMetalTexture *)first mesaTexture];
+	struct rwa_texture *b = [(AnnibaleMetalTexture *)second mesaTexture];
+	return a != NULL && a == b;
+}
+
+static BOOL
+rw_texture_has_iosurface(id texture)
+{
+	SEL selector = sel_registerName("iosurface");
+	return texture != nil && [texture respondsToSelector:selector] &&
+	       ((void *(*)(id, SEL))objc_msgSend)(texture, selector) != NULL;
+}
+
 @implementation AnnibaleMetalRenderEncoder {
 	AnnibaleMetalCommandBuffer *_commandBuffer;   /* not retained: it owns the encoder */
 	AnnibaleMetalRenderPipeline *_pipeline;
+	id _attachment[8];
 	id _color[8];
 	unsigned _colorCount;
 	uint8_t _loadAction[8];
@@ -364,6 +385,8 @@ rw_g31_trace_draw(AnnibaleMetalRenderPipeline *pipeline, id const *color, unsign
 	float _clearColor[8][4];
 	BOOL _clears;
 	unsigned _discards;   /* MTLLoadActionDontCare (bit i), MTLLoadActionClear (bit 8 + i) */
+	unsigned _storeDiscards;   /* attachments that end the pass with MTLStoreActionDontCare; RW_UNSTORED_* */
+	AnnibaleMetalWork *_lastDraw;   /* the pass's last so far, retained */
 	id _depth;
 	id _depthStencilState;
 	float _clearDepth;
@@ -395,6 +418,7 @@ rw_g31_trace_draw(AnnibaleMetalRenderPipeline *pipeline, id const *color, unsign
 	unsigned _vertexBufferCount, _fragmentBufferCount;
 	unsigned _fragmentTextureCount, _fragmentSamplerCount, _vertexTextureCount, _vertexSamplerCount;
 	BOOL _ended, _complained, _importedColorPassBegun;
+	unsigned _directResolveMask;
 }
 
 - (instancetype)initWithAnnibaleCommandBuffer:(AnnibaleMetalCommandBuffer *)commandBuffer
@@ -435,33 +459,54 @@ rw_g31_trace_draw(AnnibaleMetalRenderPipeline *pipeline, id const *color, unsign
 					 (unsigned)[texture width], (unsigned)[texture height], i);
 			}
 		}
-		_color[i] = rw_attachment_view(texture, [attachment level], [attachment slice]);
+		BOOL yInvert = rw_descriptor_bool(attachment, "yInvert", NO);
+		if (yInvert) _resolveYInvertMask |= 1u << i;
+		_attachment[i] = rw_attachment_view(texture, [attachment level], [attachment slice]);
+		_color[i] = _attachment[i];
 		_colorCount = i + 1;
 		_colorLevel[i] = (unsigned)[attachment level];
 		_colorSlice[i] = (unsigned)[attachment slice];
-		_resolve[i] = [attachment resolveTexture];
+		id resolveTexture = [attachment resolveTexture];
 		NSUInteger store = [attachment storeAction];
-		if (_resolve[i] != nil && rw_one_sample() && [texture sampleCount] > 1) {
-			_color[i] = rw_attachment_view(_resolve[i], [attachment resolveLevel],
-						       [attachment resolveSlice]);
-			_resolve[i] = nil;
-		} else if (store == MTLStoreActionMultisampleResolve || store == MTLStoreActionStoreAndMultisampleResolve) {
-			if (_resolve[i] != nil) {
-				if ([texture sampleCount] <= 1 && [(id<MTLTexture>)_resolve[i] sampleCount] <= 1 &&
-				    [_resolve[i] pixelFormat] == [texture pixelFormat]) {
-					_resolveTo[i] = [_resolve[i] retain];
-					_resolveLevel[i] = (unsigned)[attachment resolveLevel];
-					_resolveSlice[i] = (unsigned)[attachment resolveSlice];
-					_resolve[i] = nil;
-				}
+		if (resolveTexture != nil) {
+			_resolveLevel[i] = (unsigned)[attachment resolveLevel];
+			_resolveSlice[i] = (unsigned)[attachment resolveSlice];
+			id resolveView = rw_attachment_view(resolveTexture, _resolveLevel[i],
+							   _resolveSlice[i]);
+			BOOL singleSample = [texture sampleCount] <= 1 || rw_one_sample();
+			if (!yInvert && rw_one_sample() && [texture sampleCount] > 1) {
+				_color[i] = resolveView;
+				_directResolveMask |= 1u << i;
+			} else if (!yInvert &&
+				   (store == MTLStoreActionMultisampleResolve ||
+				    store == MTLStoreActionStoreAndMultisampleResolve) &&
+				   singleSample && [(id<MTLTexture>)resolveTexture sampleCount] <= 1 &&
+				   [resolveTexture pixelFormat] == [texture pixelFormat]) {
+				_resolveTo[i] = [resolveTexture retain];
 			} else {
-				rw_print("colour attachment %u asks for storeAction %lu with no "
-				    "resolveTexture: attachment stored without resolve\n",
-				    i, (unsigned long)store);
+				_resolve[i] = resolveView;
 			}
+		} else if (store == MTLStoreActionMultisampleResolve ||
+			   store == MTLStoreActionStoreAndMultisampleResolve) {
+			rw_print("colour attachment %u asks for storeAction %lu with no "
+			    "resolveTexture: attachment stored without resolve\n",
+			    i, (unsigned long)store);
 		}
+		[_attachment[i] retain];
 		[_color[i] retain];
 		[_resolve[i] retain];
+		if (rw_log_verbose) {
+			static unsigned said_resolve;
+			if (said_resolve++ < 160)
+				rw_print("resolve setup colour %u texture %p %ux%u samples %lu store %lu "
+					 "yinvert %d resolve %p %ux%u direct %d copy %d air %d\n",
+					 i, texture, (unsigned)[texture width], (unsigned)[texture height],
+					 (unsigned long)[texture sampleCount], (unsigned long)store, yInvert ? 1 : 0,
+					 resolveTexture, resolveTexture != nil ? (unsigned)[(id<MTLTexture>)resolveTexture width] : 0u,
+					 resolveTexture != nil ? (unsigned)[(id<MTLTexture>)resolveTexture height] : 0u,
+					 (_directResolveMask >> i) & 1u, _resolveTo[i] != nil, _resolve[i] != nil);
+		}
+		if (store == MTLStoreActionDontCare && [self storeMayBeDropped:i]) _storeDiscards |= RW_UNSTORED_COLOR(i);
 		_loadAction[i] = (uint8_t)[attachment loadAction];
 		if ([attachment loadAction] == MTLLoadActionDontCare) _discards |= 1u << i;
 		if ([attachment loadAction] == MTLLoadActionClear) {
@@ -517,8 +562,23 @@ rw_g31_trace_draw(AnnibaleMetalRenderPipeline *pipeline, id const *color, unsign
 		BOOL zDontCare = (ztex == nil) || ([za storeAction] == MTLStoreActionDontCare);
 		BOOL sDontCare = (stex == nil) || ([sa storeAction] == MTLStoreActionDontCare);
 		_discardDepthAtEnd = (_depth != nil) && zDontCare && sDontCare;
+		/* Both aspects of one texture lie in one tile buffer: one that is kept keeps the other. */
+		if (_depth != nil && [_depth sampleCount] <= 1 &&
+		    (ztex == nil || ([za storeAction] == MTLStoreActionDontCare && [za resolveTexture] == nil)) &&
+		    (stex != nil ? [sa storeAction] == MTLStoreActionDontCare && [sa resolveTexture] == nil :
+		     [_depth pixelFormat] == MTLPixelFormatDepth32Float || [_depth pixelFormat] == MTLPixelFormatDepth16Unorm)) {
+			_storeDiscards |= RW_UNSTORED_DEPTH_STENCIL;
+		}
 	}
 	return self;
+}
+
+/* Whether attachment i's MTLStoreActionDontCare can be taken at its word: the plain case of a texture of
+ * this process, drawn into directly. A resolve or a surface goes through a copy that reads it. */
+- (BOOL)storeMayBeDropped:(NSUInteger)i
+{
+	return i < _colorCount && _color[i] != nil && _color[i] == _attachment[i] && _resolve[i] == nil &&
+	       _resolveTo[i] == nil && [_color[i] sampleCount] <= 1 && !rw_texture_has_iosurface(_color[i]);
 }
 
 - (id)device { return [_commandBuffer device]; }
@@ -721,11 +781,10 @@ rw_bind_slot(id *slots, unsigned *count, id object, NSUInteger index)
 	if (_ended) return;
 	unsigned resolveMask = 0;
 	if (ending && !_importedColorPassBegun) {
-		/* A pass without a draw still resolves the multisample attachment at its end. */
+		/* A pass without a draw still resolves a distinct attachment. */
 		for (unsigned i = 0; i < _colorCount; i++) {
-			AnnibaleMetalTexture *resolve = _resolve[i];
-			if (_color[i] != nil && [resolve isKindOfClass:[AnnibaleMetalTexture class]] &&
-			    [resolve annibaleRotationStorage])
+			if (_color[i] != nil && _resolve[i] != nil &&
+			    !rw_same_texture(_color[i], _resolve[i]))
 				resolveMask |= 1u << i;
 		}
 	}
@@ -842,7 +901,9 @@ rw_bind_slot(id *slots, unsigned *count, id object, NSUInteger index)
 	work->colorCount = _colorCount;
 	for (unsigned i = 0; i < _colorCount; i++) {
 		work->color[i] = _color[i];
-		work->resolve[i] = _resolve[i];
+		if (_resolve[i] != nil && !rw_same_texture(_color[i], _resolve[i])) {
+			work->resolve[i] = _resolve[i];
+		}
 	}
 	work->depth = _depth;
 	if (_depth != nil) {
@@ -932,7 +993,8 @@ rw_bind_slot(id *slots, unsigned *count, id object, NSUInteger index)
 		rw_g32_probe_draw(_pipeline, work);
 	}
 	[_commandBuffer recordWork:work];
-	[work release];
+	[_lastDraw release];
+	_lastDraw = work;
 }
 
 - (void)drawPrimitives:(NSUInteger)primitive

@@ -37,6 +37,7 @@ extern "C" {
 void annibale_bb_start(void);
 void annibale_bb_poll(void);
 int annibale_bb_pending(void);
+void annibale_modem_kick(void);         /* bsd/dev/annibale/annibale_modem.c: wake worker when requests queue */
 void annibale_bb_modem_reset(void);
 void annibale_bb_report(void);
 int annibale_bb_sahara_status(char *text, unsigned size);
@@ -64,6 +65,7 @@ struct bb_frame {
 	uint8_t *data;
 	int modem_slot;
 	uint64_t generation;
+	void *owner;                       /* non-NULL: readable only by this user client */
 };
 struct bb_read {
 	OSAsyncReference64 reference;
@@ -270,7 +272,7 @@ bb_trace(const char *dir, uint32_t channel, uint32_t service, uint32_t cid, cons
 /* ------------------------------------------------------------------ frame queues (bb_lock held) */
 
 static void
-bb_push(uint32_t channel, const uint8_t *data, uint32_t len, int modem_slot = -1)
+bb_push(uint32_t channel, const uint8_t *data, uint32_t len, int modem_slot = -1, void *owner = NULL)
 {
 	bb_channel *c = &bb_ch[channel];
 	uint8_t *copy = len != 0 && len <= BB_FRAME_MAX ? static_cast<uint8_t *>(IOMallocData(len)) : NULL;
@@ -287,7 +289,7 @@ bb_push(uint32_t channel, const uint8_t *data, uint32_t len, int modem_slot = -1
 	}
 	memcpy(copy, data, len);
 	uint64_t generation = modem_slot >= 0 ? bb_qmux.client[modem_slot].generation : 0;
-	c->frames[(c->head + c->count++) % BB_QUEUE] = { len, copy, modem_slot, generation };
+	c->frames[(c->head + c->count++) % BB_QUEUE] = { len, copy, modem_slot, generation, owner };
 	c->frames_out++;
 	c->bytes_out += len;
 	IOLockWakeup(bb_lock, c, false);
@@ -311,20 +313,73 @@ bb_pop(uint32_t channel)
 }
 
 static bool
-bb_frame_ready(uint32_t channel)
+bb_frame_current(const bb_frame &f)
+{
+	return f.modem_slot < 0 || bbq_queued_client_current(&bb_qmux, (unsigned)f.modem_slot, f.generation);
+}
+
+static bool
+bb_frame_matches(const bb_frame &f, void *owner)
+{
+	return f.owner == NULL || f.owner == owner;
+}
+
+static bool
+bb_frame_ready(uint32_t channel, void *owner = NULL)
 {
 	bb_channel *c = &bb_ch[channel];
 
-	while (c->count != 0) {
-		const bb_frame &f = c->frames[c->head];
-		if (f.modem_slot < 0 || bbq_queued_client_current(&bb_qmux, (unsigned)f.modem_slot, f.generation)) {
+	for (uint32_t i = 0; i < c->count;) {
+		bb_frame &f = c->frames[(c->head + i) % BB_QUEUE];
+		if (!bb_frame_current(f)) {
+			IOFreeData(f.data, f.len);
+			for (uint32_t j = i + 1; j < c->count; j++) {
+				c->frames[(c->head + j - 1u) % BB_QUEUE] = c->frames[(c->head + j) % BB_QUEUE];
+			}
+			c->count--;
+			c->frames[(c->head + c->count) % BB_QUEUE] = {};
+			c->dropped++;
+			continue;
+		}
+		if (bb_frame_matches(f, owner)) {
 			return true;
 		}
-		bb_frame stale = bb_pop(channel);
-		IOFreeData(stale.data, stale.len);
-		c->dropped++;
+		i++;
 	}
 	return false;
+}
+
+static bb_frame
+bb_take_frame(uint32_t channel, void *owner)
+{
+	bb_channel *c = &bb_ch[channel];
+	bb_frame f{};
+
+	for (uint32_t i = 0; i < c->count;) {
+		uint32_t at = (c->head + i) % BB_QUEUE;
+		if (!bb_frame_current(c->frames[at])) {
+			IOFreeData(c->frames[at].data, c->frames[at].len);
+			for (uint32_t j = i + 1; j < c->count; j++) {
+				c->frames[(c->head + j - 1u) % BB_QUEUE] = c->frames[(c->head + j) % BB_QUEUE];
+			}
+			c->count--;
+			c->frames[(c->head + c->count) % BB_QUEUE] = {};
+			c->dropped++;
+			continue;
+		}
+		if (!bb_frame_matches(c->frames[at], owner)) {
+			i++;
+			continue;
+		}
+		f = c->frames[at];
+		for (uint32_t j = i + 1; j < c->count; j++) {
+			c->frames[(c->head + j - 1u) % BB_QUEUE] = c->frames[(c->head + j) % BB_QUEUE];
+		}
+		c->count--;
+		c->frames[(c->head + c->count) % BB_QUEUE] = {};
+		return f;
+	}
+	return f;
 }
 
 static uint32_t
@@ -340,6 +395,13 @@ bb_find_server(void *context, uint32_t service, uint32_t *node, uint32_t *port)
 {
 	(void)context;
 	return annibale_qrtr_mpss_server_find(service, node, port);
+}
+
+static uint64_t
+bb_find_loc(void *context, uint32_t service, uint32_t *node, uint32_t *port)
+{
+	(void)context;
+	return service == BBQ_SERVICE_LOC ? annibale_qrtr_mpss_server_find(service, node, port) : 0u;
 }
 
 static bool
@@ -358,6 +420,7 @@ bb_queue_tx(const struct bbq_result &r, const uint8_t *sdu)
 	bb_txq[(bb_tx_head + bb_tx_count++) % BB_TX] = {
 		(uint32_t)r.slot, r.node, r.port, r.len, 0, r.cid, r.service, bb_qmux.client[r.slot].generation, copy,
 	};
+	annibale_modem_kick();
 	return true;
 }
 
@@ -571,6 +634,7 @@ bb_bsp(uint32_t channel, const struct bbq_result &r, const uint8_t *sdu)
 }
 
 #include "AnnibaleBasebandPolicy.inc"
+#include "AnnibaleBasebandPds.inc"
 
 /* Apple's other private messages: each (service, message) is logged once and answered unsupported. */
 static void
@@ -608,11 +672,26 @@ bb_private(uint32_t channel, const struct bbq_result &r, const uint8_t *sdu)
 }
 
 static void
-bb_host_qmux(uint32_t channel, const uint8_t *data, uint32_t len)
+bb_host_qmux(uint32_t channel, const uint8_t *data, uint32_t len, void *owner = NULL)
 {
 	uint32_t qmux = channel == BBB_QMUX1 ? 0u : 1u;
 	struct bbq_result r;
 
+	if (len >= BBQ_HDR && data[4] == 0 && data[0] == BBQ_IF_TYPE && bbq_rd16(data + 1) + 1u == len &&
+	    len >= BBQ_HDR + BBQ_CTL_HDR && data[BBQ_HDR] == BBQ_REQUEST && bbq_rd16(data + BBQ_HDR + 2) == BBQ_CTL_RELEASE_CLIENT_ID) {
+		uint32_t ctlen = bbq_rd16(data + BBQ_HDR + 4);
+		if (ctlen <= len - (BBQ_HDR + BBQ_CTL_HDR)) {
+			uint32_t vl = 0;
+			const uint8_t *v = bbq_tlv(data + BBQ_HDR + BBQ_CTL_HDR, ctlen, 0x01, &vl);
+			if (v != NULL && vl >= 2u) {
+				int slot = bbq_find_client(&bb_qmux, qmux, v[0], v[1]);
+				if (slot >= 0 && bb_qmux.client[slot].pds_proxy && bb_qmux.client[slot].owner != (uint64_t)(uintptr_t)owner) {
+					bb_qmux.dropped++;
+					return;
+				}
+			}
+		}
+	}
 	r = bbq_host(&bb_qmux, qmux, data, len, bb_out, sizeof(bb_out));
 
 	if (len >= BBQ_HDR) {
@@ -620,6 +699,10 @@ bb_host_qmux(uint32_t channel, const uint8_t *data, uint32_t len)
 	}
 	switch (r.action) {
 	case BBQ_REPLY:
+		if (data[4] == 0 && r.slot >= 0 && r.slot < (int)BBQ_MAX_CLIENTS && bb_qmux.client[r.slot].pds_proxy) {
+			bb_qmux.client[r.slot].owner = (uint64_t)(uintptr_t)owner;
+			bb_qmux.client[r.slot].pds_service = 1;
+		}
 		if (data[4] == 0 && bb_trace_lines < BB_TRACE_BUDGET) {
 			bb_trace_lines++;
 			IOLog("annibale-bb: ctl ch %u msg 0x%x service 0x%x cid %u slot %d\n", qmux + 1u, r.message, r.service, r.cid, r.slot);
@@ -635,7 +718,7 @@ bb_host_qmux(uint32_t channel, const uint8_t *data, uint32_t len)
 			}
 			IOLog("annibale-bb: svc 0x%x msg 0x%x from cid %u answered locally\n", r.service, r.message, r.cid);
 		}
-		bb_push(channel, bb_out, r.len);
+		bb_push(channel, bb_out, r.len, -1, owner);
 		break;
 	case BBQ_FORWARD: {
 		int8_t nas_bind_sub = -1;
@@ -661,6 +744,11 @@ bb_host_qmux(uint32_t channel, const uint8_t *data, uint32_t len)
 	}
 	case BBQ_PRIVATE:
 		bb_private(channel, r, data + BBQ_HDR);
+		break;
+	case BBQ_PDS:
+		if (bb_pds_request(channel, r, data + BBQ_HDR, (uint64_t)(uintptr_t)owner) == BB_PDS_REJECT) {
+			bb_qmux.dropped++;
+		}
 		break;
 	case BBQ_DROP:
 		break;
@@ -689,7 +777,7 @@ bb_sahara_open(uint32_t channel)
 
 /* One write from the host on a channel, after its bytes were copied in. */
 static bool
-bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
+bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len, void *owner)
 {
 	bb_channel *c = &bb_ch[channel];
 	bool completed = false;
@@ -697,7 +785,7 @@ bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
 	c->frames_in++;
 	c->bytes_in += len;
 	if (channel == BBB_QMUX1 || channel == BBB_QMUX2) {
-		bb_host_qmux(channel, data, len);
+		bb_host_qmux(channel, data, len, owner);
 		return false;
 	}
 	if (channel == BBB_SAHARA) {
@@ -715,6 +803,37 @@ bb_host_write(uint32_t channel, const uint8_t *data, uint32_t len)
 		    len >= 8 ? (uint32_t)(data[4] | data[5] << 8 | data[6] << 16 | (uint32_t)data[7] << 24) : 0u);
 	}
 	return completed;
+}
+
+/* The user client that owns a local service is going away (bb_lock held). */
+static void
+bb_owner_closed(uint32_t channel, void *owner)
+{
+	bb_channel *c = &bb_ch[channel];
+
+	for (uint32_t i = 0; i < c->count;) {
+		uint32_t at = (c->head + i) % BB_QUEUE;
+		if (c->frames[at].owner != owner) {
+			i++;
+			continue;
+		}
+		IOFreeData(c->frames[at].data, c->frames[at].len);
+		for (uint32_t j = i + 1; j < c->count; j++) {
+			c->frames[(c->head + j - 1u) % BB_QUEUE] = c->frames[(c->head + j) % BB_QUEUE];
+		}
+		c->count--;
+		c->frames[(c->head + c->count) % BB_QUEUE] = {};
+	}
+	if (channel == BBB_QMUX1 || channel == BBB_QMUX2) {
+		uint32_t qmux = channel == BBB_QMUX1 ? 0u : 1u;
+		for (unsigned i = 0; i < BBQ_MAX_CLIENTS; i++) {
+			struct bbq_client *client = &bb_qmux.client[i];
+			if (client->state == BBQ_OPEN && client->pds_proxy && client->channel == qmux &&
+			    client->owner == (uint64_t)(uintptr_t)owner) {
+				bbq_release(&bb_qmux, i);
+			}
+		}
+	}
 }
 
 static int bb_wds_format_status(void);
@@ -1482,6 +1601,7 @@ annibale_bb_poll(void)
 	IOLockUnlock(bb_lock);
 	bb_nas_rebind_poll();
 	bb_wds_format_step();
+	bb_pds_reconcile_modem();
 }
 
 /* The MPSS has stopped or restarted: every client is released and ABM is told with CTL Sync on both channels. */
@@ -1645,14 +1765,23 @@ bb_complete(thread_call_param_t, thread_call_param_t)
 		IOLockLock(bb_lock);
 		for (uint32_t c = 0; c < BBB_CHANNEL_COUNT; c++) {
 			bb_channel *ch = &bb_ch[c];
-			if (ch->reads_waiting == 0 || !bb_frame_ready(c)) {
+			if (ch->reads_waiting == 0) {
 				continue;
 			}
-			read = ch->reads[0];
-			memmove(&ch->reads[0], &ch->reads[1], (--ch->reads_waiting) * sizeof(ch->reads[0]));
-			frame = bb_pop(c);
-			channel = ch;
-			break;
+			for (uint32_t r = 0; r < ch->reads_waiting; r++) {
+				if (!bb_frame_ready(c, ch->reads[r].owner)) {
+					continue;
+				}
+				read = ch->reads[r];
+				memmove(&ch->reads[r], &ch->reads[r + 1], (ch->reads_waiting - r - 1) * sizeof(ch->reads[0]));
+				ch->reads_waiting--;
+				frame = bb_take_frame(c, read.owner);
+				channel = ch;
+				break;
+			}
+			if (channel != NULL) {
+				break;
+			}
 		}
 		IOLockUnlock(bb_lock);
 		if (channel == NULL) {

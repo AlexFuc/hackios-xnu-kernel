@@ -79,7 +79,8 @@ static bool ufs_bw_on;
 static uint64_t ufs_bw_ons;
 static uint64_t ufs_bw_on_since, ufs_bw_on_ticks, ufs_bw_vote_errors;
 static thread_call_t ufs_bw_idle_call;
-static uint64_t ufs_bw_idle_deadline;   /* protected by hc_lock */
+static uint64_t ufs_bw_idle_deadline;           /* these two under hc_lock */
+static bool ufs_bw_idle_armed;
 static vm_offset_t ufs_gcc_page;
 
 static int
@@ -210,9 +211,14 @@ ufshc_power_idle(__unused thread_call_param_t p0, __unused thread_call_param_t p
 {
 	lck_mtx_lock(&ufs_power_lock);
 	lck_mtx_lock(&hc_lock);
-	/* An older invocation may already be runnable when the last slot moves the deadline. */
-	bool drop = os_atomic_load(&ufs_bw_on, relaxed) && !hc_dead && !hc_closed && hc_in_flight == 0 &&
-	    mach_absolute_time() >= ufs_bw_idle_deadline;
+	/* With a request in flight, its end arms the call again. */
+	bool idle = os_atomic_load(&ufs_bw_on, relaxed) && !hc_dead && !hc_closed && hc_in_flight == 0;
+	bool drop = idle && mach_absolute_time() >= ufs_bw_idle_deadline;
+
+	ufs_bw_idle_armed = idle && !drop;
+	if (ufs_bw_idle_armed) {
+		thread_call_enter_delayed(ufs_bw_idle_call, ufs_bw_idle_deadline);
+	}
 	if (drop) {
 		/* A new slot must wait for ufs_power_lock once withdrawal starts. */
 		os_atomic_store(&ufs_bw_on, false, release);

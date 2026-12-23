@@ -68,6 +68,94 @@ panel_thread_start(thread_continue_t continuation, void * parameter, thread_t * 
 }
 
 /*
+ * Until the GPU is done with a surface, SWAP_GPU_MS at most. The frame before may be taken by the panel
+ * meanwhile, and its surface be the one the window server waits for: that is looked for as well.
+ */
+bool
+IOMobileFramebuffer::waitDrawn(MiniIOSurface * surface)
+{
+	uint64_t began = mach_absolute_time(), now = began, look, limit, ns;
+
+	nanoseconds_to_absolutetime(SWAP_GPU_MS * NSEC_PER_MSEC, &limit);
+	while (flip.pending && now - began < limit) {
+		look = flip_look_again();
+		absolutetime_to_nanoseconds(look > now ? look - now : 0, &ns);
+		if (MiniIOSurfaceDrawn(surface, (uint32_t) (ns / NSEC_PER_MSEC + 1))) {
+			return true;
+		}
+		if (MiniIOSurfaceGPUStopped()) {
+			return false;
+		}
+		flipWatchdog();
+		now = mach_absolute_time();
+	}
+	return MiniIOSurfaceDrawn(surface, SWAP_GPU_MS);
+}
+
+/*
+ * SWAP is on the panel (SHOWN: it is what the panel has now, and every swap before it is past) or
+ * never will be. Whoever waits for one looks again.
+ */
+void
+IOMobileFramebuffer::swapEnded(uint32_t swap, bool shown)
+{
+	IOLockLock(fSwapLock);
+	for (unsigned i = 0; i < fInFlightCount; i++) {
+		if (fInFlight[i] == swap) {
+			unsigned first = shown ? 0 : i;
+
+			fInFlightCount -= i + 1 - first;
+			memmove(&fInFlight[first], &fInFlight[i + 1], (fInFlightCount - first) * sizeof(fInFlight[0]));
+			break;
+		}
+	}
+	if (shown) {
+		fOnGlass = swap;
+	}
+	IOLockWakeup(fSwapLock, &fInFlightCount, false);
+	IOLockUnlock(fSwapLock);
+}
+
+/*
+ * SwapWait. CoreAnimation has three surfaces for the display and asks here which of them it may draw
+ * into (23G90 QuartzCore 0x183f747d8, 0x183f5631c). SWAP and FLAGS say what to wait for:
+ *   SWAP_WAIT_SHOWN   SWAP is on the panel: the surface of the swap before it is free
+ *   neither bit       SWAP has been on the panel and gone again: its own surface is free
+ *   SWAP_WAIT_ALL     no swap is on its way any more (SWAP is 0)
+ * With SWAP_WAIT_POLL it answers at once, kIOReturnBusy while the answer is no; without, a swap that the
+ * panel never takes ends the wait after SWAP_HELD_MS. One nobody handed over is not waited for.
+ */
+IOReturn
+IOMobileFramebuffer::swapWait(uint32_t swap, uint32_t flags)
+{
+	AbsoluteTime deadline;
+	IOReturn result = kIOReturnSuccess;
+
+	clock_interval_to_deadline(SWAP_HELD_MS, kMillisecondScale, &deadline);
+	IOLockLock(fSwapLock);
+	for (;;) {
+		bool busy = (flags & SWAP_WAIT_ALL) ? fInFlightCount != 0 : !(flags & SWAP_WAIT_SHOWN) && swap == fOnGlass;
+
+		for (unsigned i = 0; i < fInFlightCount && !busy; i++) {
+			busy = fInFlight[i] == swap;
+		}
+		if (!busy) {
+			break;
+		}
+		if (flags & SWAP_WAIT_POLL) {
+			result = kIOReturnBusy;
+			break;
+		}
+		if (IOLockSleepDeadline(fSwapLock, &fInFlightCount, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) {
+			result = kIOReturnTimeout;
+			break;
+		}
+	}
+	IOLockUnlock(fSwapLock);
+	return result;
+}
+
+/*
  * fb_filter=2: nearest neighbour while frames come, and the frame on the panel drawn again bilinear once
  * no other has come for SETTLE_MS, so what stands still on the screen is the filtered picture. During a
  * page swipe every row changes and fb_rows saves nothing: scaling took 5.4 ms a frame bilinear
@@ -125,10 +213,7 @@ IOMobileFramebuffer::presenter(void)
 					/* A flip out and nothing queued: the latch would otherwise go unlooked at
 					 * until a swap came -- which is what everything else may be waiting for.
 					 * (This thread alone writes flip.pending, so no lock for the condition.) */
-					AbsoluteTime watch;
-
-					clock_interval_to_deadline(FLIP_WATCH_MS, kMillisecondScale, &watch);
-					if (IOLockSleepDeadline(fSwapLock, fSwap, watch, THREAD_UNINT) == THREAD_TIMED_OUT &&
+					if (IOLockSleepDeadline(fSwapLock, fSwap, flip_look_again(), THREAD_UNINT) == THREAD_TIMED_OUT &&
 					    fSwapsWaiting == 0) {
 						IOLockUnlock(fSwapLock);
 						flipWatchdog();
