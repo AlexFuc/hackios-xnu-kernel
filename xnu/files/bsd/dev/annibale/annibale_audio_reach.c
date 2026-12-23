@@ -44,6 +44,8 @@ extern void annibale_audio_amp_set_volume(uint32_t below_eighths_db, bool muted)
 extern void annibale_audio_amp_status(const char *when);
 #if defined(KERNEL)
 extern bool annibale_platform_is_waffle(void);
+extern bool annibale_adsp_is_hw_up(void);
+extern bool annibale_mic_is_active(void);
 #endif
 
 #define say(...) printf("daudio: " __VA_ARGS__)
@@ -85,6 +87,7 @@ extern bool annibale_platform_is_waffle(void);
 #define OP_GRAPH_PREPARE        0x01001001u
 #define OP_GRAPH_START          0x01001002u
 #define OP_GRAPH_STOP           0x01001003u
+#define OP_GRAPH_CLOSE          0x01001004u
 #define OP_GRAPH_FLUSH          0x01001005u
 #define OP_SET_CFG              0x01001006u
 #define OP_MEM_MAP              0x0100100cu
@@ -135,6 +138,10 @@ void annibale_audio_reach_init(void);
 #define RING_MASK               (RING_FRAMES - 1u)
 #define PRIME_FRAMES            2880u           /* 60 ms (IN_FLIGHT periods) in the ring before a stream starts */
 #define WAFFLE_PRIME_FRAMES     1920u           /* 40 ms on waffle: cut software-volume-to-ear latency cleanly */
+#define WAFFLE_VOICE_PRIME_FRAMES PERIOD_FRAMES /* 20 ms on waffle during full-duplex voice/PlayAndRecord */
+#define WAFFLE_DUPLEX_WARMUP_SLOTS 4u           /* 80 ms silence warmup when mic capture is active (preserves GLINK intents) */
+#define WAFFLE_INLINE_SUBMIT_RETRIES 5u         /* inline 2 ms retries on transient full-duplex GLINK intent shortage */
+#define WAFFLE_MAX_SUBMIT_RETRIES 5u            /* outer loop retries before stopping if ADSP remains up */
 #define FADE_IN_FRAMES          96u             /* 2 ms */
 #define RESTART_MS              80u
 #define FADE_OUT_FRAMES         240u            /* 5 ms */
@@ -505,8 +512,16 @@ annibale_audio_reach_send_cmd(const void *raw_pkt, uint32_t raw_len, const char 
 	memcpy(&request_opcode, p.buf + 20, sizeof(request_opcode));
 	/* DSP startup can delay the shared-buffer mapping. Use the full control timeout for it. */
 	bool long_control = request_opcode == APM_CMD_GET_SPF_STATE || request_opcode == OP_MEM_MAP || raw_len > 512u;
-	uint32_t wait_ms = long_control ? 5000u :
-	    (request_opcode == OP_GRAPH_STOP || request_opcode == OP_GRAPH_FLUSH) ? 1000u : 250u;
+	bool graph_control = (request_opcode == OP_GRAPH_STOP || request_opcode == OP_GRAPH_FLUSH);
+#if defined(KERNEL)
+	/* Full-duplex VoiceChat/PhoneCall/PlayAndRecord opens/closes SG_MIC/SG_CAPTURE while SG_PLAY streams. */
+	if (annibale_platform_is_waffle() &&
+	    (request_opcode == OP_GRAPH_OPEN || request_opcode == OP_GRAPH_PREPARE ||
+	     request_opcode == OP_GRAPH_START || request_opcode == OP_GRAPH_CLOSE)) {
+		graph_control = true;
+	}
+#endif
+	uint32_t wait_ms = long_control ? 5000u : (graph_control ? 1000u : 250u);
 	uint32_t rop = 0;
 	uint32_t rwords[16] = { 0 };
 	bool ok = annibale_adsp_gpr_send(p.buf, p.len, wait_ms, &rop, rwords, 16);
@@ -1141,7 +1156,8 @@ take_period(int16_t *out, uint32_t frames)
 			absolutetime_to_nanoseconds(now - stream.prime_since, &age);
 		}
 #if defined(KERNEL)
-		const uint32_t prime_frames = annibale_platform_is_waffle() ? WAFFLE_PRIME_FRAMES : PRIME_FRAMES;
+		const uint32_t prime_frames = annibale_platform_is_waffle() ?
+		    (annibale_mic_is_active() ? WAFFLE_VOICE_PRIME_FRAMES : WAFFLE_PRIME_FRAMES) : PRIME_FRAMES;
 #else
 		const uint32_t prime_frames = PRIME_FRAMES;
 #endif
@@ -1284,6 +1300,9 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 	bool stall_armed = false;
 	uint64_t stall_since_ns = 0;
 	uint32_t consecutive_recoveries = 0;
+	uint32_t submit_retries = 0;
+	bool retry_slot_pending = false;
+	bool retry_slot_settling = false;
 #endif
 
 	say("feeder thread running, waiting for LPASS ADSP GPR channel...\n");
@@ -1311,6 +1330,12 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 			/* A fresh non-zero PCM write (ringtone/alert) keeps the amplifiers awake. */
 			quiet_count = 0;
 		}
+#if defined(KERNEL)
+		/* Keep already-powered speaker amps awake across >15 s remote pauses during full-duplex calls. */
+		if (annibale_platform_is_waffle() && amp_powered && !vol_muted && annibale_mic_is_active()) {
+			quiet_count = 0;
+		}
+#endif
 		if (__atomic_load_n(&reach_write_failed, __ATOMIC_ACQUIRE)) {
 			__atomic_store_n(&reach_stream_active, false, __ATOMIC_RELAXED);
 			(void)annibale_audio_amp_power(false);
@@ -1400,6 +1425,9 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 				amp_retry_cooldown = 0;
 				next = 0;
 				stall_armed = false;
+				submit_retries = 0;
+				retry_slot_pending = false;
+				retry_slot_settling = false;
 				continue;
 			}
 		}
@@ -1421,8 +1449,13 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 
 		while (inflight < IN_FLIGHT && !slot_busy) {
 			/* with the amplifiers on, silence goes out between streams: the DSP's stream never breaks off */
+#if defined(KERNEL)
+			bool have_work = retry_slot_pending || post_start_silence != 0 || backlog > 0 ||
+			    (amp_powered && quiet_count < QUIET_PERIODS);
+#else
 			bool have_work = post_start_silence != 0 || backlog > 0 ||
 			    (amp_powered && quiet_count < QUIET_PERIODS);
+#endif
 			if (!have_work) {
 				break;
 			}
@@ -1448,8 +1481,14 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 
 				if (non_silent) {
 					/* Pre-queue full ring of silence periods (160 ms) so SG_PLAY never underruns during amp start. */
+					uint32_t warm_target = SLOTS;
+#if defined(KERNEL)
+					if (annibale_platform_is_waffle() && annibale_mic_is_active()) {
+						warm_target = WAFFLE_DUPLEX_WARMUP_SLOTS;
+					}
+#endif
 					for (uint32_t warm_idx = 0;
-					    warm_idx < SLOTS && inflight < SLOTS && !slot_busy;
+					    warm_idx < warm_target && inflight < warm_target && !slot_busy;
 					    warm_idx++) {
 						uint32_t warm_slot = next % SLOTS;
 						if (reach_buffer != NULL) {
@@ -1458,6 +1497,14 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 						bool warm_ok = reach_sync_mode != 0 ?
 						    send_audio_period(warm_slot) : queue_audio_period_async(warm_slot);
 						if (!warm_ok) {
+#if defined(KERNEL)
+							if (annibale_platform_is_waffle() && annibale_adsp_is_hw_up() &&
+							    inflight >= IN_FLIGHT) {
+								say("audioreach: warmup stopped early at inflight=%u under full-duplex load\n",
+								    inflight);
+								break;
+							}
+#endif
 							__atomic_store_n(&reach_write_failed, true, __ATOMIC_RELEASE);
 							__atomic_store_n(&reach_stream_active, false, __ATOMIC_RELAXED);
 							(void)annibale_audio_amp_power(false);
@@ -1497,6 +1544,11 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 			uint32_t slot = next % SLOTS;
 			bool settling = post_start_silence != 0;
 			bool loud = false;
+#if defined(KERNEL)
+			if (retry_slot_pending) {
+				settling = retry_slot_settling;
+			} else
+#endif
 			if (settling) {
 				if (reach_buffer != NULL) {
 					bzero(__DEVOLATILE(void *, reach_buffer + slot * PERIOD_BYTES), PERIOD_BYTES);
@@ -1524,6 +1576,35 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 
 			bool ok = reach_sync_mode != 0 ?
 			    send_audio_period(slot) : queue_audio_period_async(slot);
+#if defined(KERNEL)
+			if (!ok && reach_sync_mode == 0 && annibale_platform_is_waffle()) {
+				/* Retry briefly on transient full-duplex GLINK intent contention without dropping PCM. */
+				for (uint32_t retry = 0;
+				    retry < WAFFLE_INLINE_SUBMIT_RETRIES && annibale_adsp_is_hw_up() &&
+				    !__atomic_load_n(&reach_write_failed, __ATOMIC_ACQUIRE);
+				    retry++) {
+					delay_for_interval(2, NSEC_PER_MSEC);
+					ok = queue_audio_period_async(slot);
+					if (ok) {
+						break;
+					}
+				}
+			}
+			if (ok) {
+				submit_retries = 0;
+				retry_slot_pending = false;
+				retry_slot_settling = false;
+			} else if (annibale_platform_is_waffle() && annibale_adsp_is_hw_up() &&
+			    ++submit_retries < WAFFLE_MAX_SUBMIT_RETRIES) {
+				retry_slot_pending = true;
+				retry_slot_settling = settling;
+				if (submit_retries == 1u) {
+					say("audioreach: transient PCM submit contention (slot %u inflight %u); retrying\n",
+					    slot, inflight);
+				}
+				break;
+			}
+#endif
 			if (!ok) {
 				__atomic_store_n(&reach_write_failed, true, __ATOMIC_RELEASE);
 				__atomic_store_n(&reach_stream_active, false, __ATOMIC_RELAXED);
@@ -1556,6 +1637,11 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 		}
 
 		uint32_t wait_ms = active ? 5u : 25u;
+#if defined(KERNEL)
+		if (retry_slot_pending) {
+			wait_ms = 5u;
+		}
+#endif
 		uint64_t deadline = 0;
 		clock_interval_to_deadline(wait_ms, NSEC_PER_MSEC, &deadline);
 		assert_wait_deadline((event_t)__DEVOLATILE(void *, &in_flight_mask), THREAD_UNINT, deadline);
@@ -1569,6 +1655,11 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 		    (amp_powered && quiet_count < QUIET_PERIODS));
 		lck_spin_unlock(audio_spin_lock);
 
+#if defined(KERNEL)
+		if (retry_slot_pending && annibale_adsp_is_hw_up()) {
+			can_feed = false;
+		}
+#endif
 		if (can_feed || __atomic_load_n(&reach_write_failed, __ATOMIC_ACQUIRE)) {
 			clear_wait(current_thread(), THREAD_AWAKENED);
 		} else {

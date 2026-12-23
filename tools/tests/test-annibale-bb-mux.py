@@ -1306,7 +1306,7 @@ int main() {
         nr_sdu[off++] = 0x2e; bbq_wr16(nr_sdu + off, 4); off += 2; bbq_wr32(nr_sdu + off, 633984u); off += 4;
         uint8_t t2f[22] = {
             0x64, 0xf0, 0x11,                   /* MCC=460, MNC=11 */
-            0x56, 0x34, 0x12,                   /* 24-bit TAC = 0x123456 */
+            0x00, 0x57, 0x2a,                   /* 3GPP big-endian 24-bit TAC = 0x00572a */
             0x11, 0x22, 0x33, 0x44, 0x05, 0, 0, 0, /* 64-bit NCI = 0x0544332211 */
             0x33, 0x02,                         /* PCI = 563 */
             0x5b, 0xff, 0x8a, 0xfb, 0x7b, 0x00,
@@ -1328,7 +1328,7 @@ int main() {
         bbq_wr16(expect_e4 + 1 + 0x02, 460u);
         bbq_wr16(expect_e4 + 1 + 0x04, 11u);
         bbq_wr16(expect_e4 + 1 + 0x06, 78u); /* direct n78, NO -1 */
-        bbq_wr32(expect_e4 + 1 + 0x08, 0x123456u);
+        bbq_wr32(expect_e4 + 1 + 0x08, 0x00572au);
         bb_wr64(expect_e4 + 1 + 0x0c, 0x0000000544332211ULL);
         bbq_wr32(expect_e4 + 1 + 0x14, 633984u);
         bbq_wr16(expect_e4 + 1 + 0x18, 563u);
@@ -1346,7 +1346,7 @@ int main() {
         expect_e5[1 + 0x0b] = 1u; /* is_sa */
         assert(memcmp(e5, expect_e5, sizeof(expect_e5)) == 0);
 
-        /* 3) Both LTE + NR5G together in one 0x0043 response -> both 0xd3 and 0xe4 emitted */
+        /* 3) Both LTE + NR5G together in one 0x0043 response (with invalid TLV 0x1e=0xffffffff & NR TAC 0xffffff->0) */
         host(0, q, qmi_request(q, 0x03, p0.cid, 215, 0x5556u));
         annibale_bb_poll();
         assert(sends == b0 + 5 && sent[b0 + 4].port == pri_port);
@@ -1355,8 +1355,12 @@ int main() {
         off = BBQ_SDU_HDR;
         both_sdu[off++] = 0x02; bbq_wr16(both_sdu + off, 4); off += 2; bbq_wr16(both_sdu + off, 0); off += 2; bbq_wr16(both_sdu + off, 0); off += 2;
         both_sdu[off++] = 0x13; bbq_wr16(both_sdu + off, sizeof(t13)); off += 2; memcpy(both_sdu + off, t13, sizeof(t13)); off += sizeof(t13);
+        both_sdu[off++] = 0x1e; bbq_wr16(both_sdu + off, 4); off += 2; bbq_wr32(both_sdu + off, 0xffffffffu); off += 4; /* invalid ext_earfcn ignored */
         both_sdu[off++] = 0x2e; bbq_wr16(both_sdu + off, 4); off += 2; bbq_wr32(both_sdu + off, 504990u); off += 4; /* n41 */
-        both_sdu[off++] = 0x2f; bbq_wr16(both_sdu + off, sizeof(t2f)); off += 2; memcpy(both_sdu + off, t2f, sizeof(t2f)); off += sizeof(t2f);
+        uint8_t t2f_unk[22];
+        memcpy(t2f_unk, t2f, sizeof(t2f_unk));
+        t2f_unk[3] = 0xffu; t2f_unk[4] = 0xffu; t2f_unk[5] = 0xffu; /* unknown NR TAC -> 0 */
+        both_sdu[off++] = 0x2f; bbq_wr16(both_sdu + off, sizeof(t2f_unk)); off += 2; memcpy(both_sdu + off, t2f_unk, sizeof(t2f_unk)); off += sizeof(t2f_unk);
         both_sdu[0] = BBQ_RESPONSE; bbq_wr16(both_sdu + 1, mtxn); bbq_wr16(both_sdu + 3, 0x0043u); bbq_wr16(both_sdu + 5, off - BBQ_SDU_HDR);
         pri_port->receive(pri_port->context, 0, 41, both_sdu, off);
         assert(drain_one_raw(0, raw, sizeof(raw), &raw_len));
@@ -1365,7 +1369,7 @@ int main() {
         d3 = bbq_tlv(r_tlvs, r_tlen, 0xd3u, &vlen);
         assert(d3 != NULL && vlen == 51u && d3[1 + 0x06] == 0u && bbq_rd32(d3 + 1 + 0x0f) == 100u); /* Band 1 - 1 = 0 */
         e4 = bbq_tlv(r_tlvs, r_tlen, 0xe4u, &vlen);
-        assert(e4 != NULL && vlen == 57u && bbq_rd16(e4 + 1 + 0x06) == 41u); /* direct n41 */
+        assert(e4 != NULL && vlen == 57u && bbq_rd16(e4 + 1 + 0x06) == 41u && bbq_rd32(e4 + 1 + 0x08) == 0u); /* direct n41, TAC 0xffffff->0 */
 
         /* 4) INFO_UNAVAILABLE (0x004a) -> BBQ_ERR_NONE (0) with 0 cell TLVs */
         host(0, q, qmi_request(q, 0x03, p0.cid, 216, 0x5556u));
@@ -1891,7 +1895,7 @@ int main() {
             resp[off++] = 0x2e; bbq_wr16(resp + off, 4); off += 2; bbq_wr32(resp + off, arfcn); off += 4;
             uint8_t t2f[22] = {};
             memcpy(t2f, plmn, 3);
-            t2f[3] = 0x56; t2f[4] = 0x34; t2f[5] = 0x12;
+            t2f[3] = 0x00; t2f[4] = 0x57; t2f[5] = 0x2a;
             bb_wr64(t2f + 6, nci);
             bbq_wr16(t2f + 14, 300u);
             bbq_wr16(t2f + 16, (uint16_t)(int16_t)-120); /* rsrq -12.0 dB -> -12 */
@@ -1930,7 +1934,7 @@ int main() {
         const uint8_t *t_tlvs = raw + BBQ_HDR + BBQ_SDU_HDR;
         uint32_t t_tlen = bbq_rd16(raw + 11);
         const uint8_t *e4_cn = bbq_tlv(t_tlvs, t_tlen, 0xe4u, &vlen);
-        assert(e4_cn != NULL && vlen == 57u && bbq_rd16(e4_cn + 1 + 0x06) == 41u); /* China MCC 460 -> n41 */
+        assert(e4_cn != NULL && vlen == 57u && bbq_rd16(e4_cn + 1 + 0x06) == 41u && bbq_rd32(e4_cn + 1 + 0x08) == 0x00572au); /* China MCC 460 -> n41, BE TAC */
         assert(bbq_rd32(e4_cn + 1 + 0x1a) == 0u && bbq_rd32(e4_cn + 1 + 0x1e) == 0u); /* lat/lon untouched! */
         const uint8_t *e5_nb = bbq_tlv(t_tlvs, t_tlen, 0xe5u, &vlen);
         assert(e5_nb != NULL && vlen == 1u + 2u * 26u && e5_nb[0] == 2u);

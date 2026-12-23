@@ -67,6 +67,7 @@ dpu_scale_enabled(void)
 #define FLIP_QSEED3_OP_BLEND_CFG        (1u << 31)
 #define FLIP_QSEED3_PRELOAD_QSEED4      ((4u << 0) | (2u << 8) | (4u << 16) | (2u << 24))
 #define FLIP_DPU_SCALE_SLOT_BYTES       0x1000000u      /* 16 MiB per A/B slot inside 43 MiB splash_region */
+#define FLIP_DPU_TRIPLE_SLOT_BYTES      0xe00000u       /* 14 MiB per A/B/C slot inside 43 MiB waffle splash */
 #define FLIP_FOURCC_BGRA                0x42475241u     /* 'BGRA' */
 #define FLIP_FOURCC_L10R                0x6c313072u     /* 'l10r' (BGR10A2Unorm) */
 
@@ -306,13 +307,30 @@ flip_config_scale(uint32_t src_w, uint32_t src_h, uint32_t stride, uint32_t fmt)
 	if (!dpu_scale_enabled() || !flip.ready || !dpuScale.capable) {
 		return false;
 	}
-	if ((uint64_t) src_h * (uint64_t) stride > (uint64_t) flip.slot_bytes) {
+#ifndef FB_DPU_SCALE_HOST_TEST
+	uint32_t slot_limit = flip.triple ? flip.dpu_slot_bytes : flip.slot_bytes;
+#else
+	uint32_t slot_limit = flip.slot_bytes;
+#endif
+	if ((uint64_t) src_h * (uint64_t) stride > (uint64_t) slot_limit) {
 		return false;
 	}
 	if (dpuScale.active && dpuScale.src_w == src_w && dpuScale.src_h == src_h &&
 	    dpuScale.stride == stride && dpuScale.fmt == fmt) {
 		return true;
 	}
+#ifndef FB_DPU_SCALE_HOST_TEST
+	/* Wait for any prior pending 3x-overlap flip to latch before reprogramming SSPP/QSEED3 shadow registers. */
+	if (flip.pending) {
+		if (!flip_taken(40000, true)) {
+			flip.late++;
+			return false;
+		}
+		flip.pending = false;
+		flip.scanning = flip.shown;
+		flip.scanning_3x = flip.shown_3x;
+	}
+#endif
 	if (!dpu_scale_plan(src_w, src_h, dpuScale.dst_w[0], dpuScale.dst_w[1], dpuScale.dst_h,
 	    stride, fmt, dpuScale.boot[0].src_format, dpuScale.boot[0].unpack_pattern, dpuScale.allow_upscale,
 	    &plan)) {
@@ -478,14 +496,56 @@ flip_dpu_scale_restore(bool poweroff)
 		flip_restore_boot_scale();
 		memset(flip.va[0], 0, flip.bytes);
 		memset(flip.va[1], 0, flip.bytes);
+#ifndef FB_DPU_SCALE_HOST_TEST
+		if (flip.triple) {
+			if (flip.dpu_va[1] != NULL) {
+				memset(flip.dpu_va[1], 0, flip.dpu_slot_bytes);
+			}
+			if (flip.dpu_va[2] != NULL) {
+				memset(flip.dpu_va[2], 0, flip.dpu_slot_bytes);
+			}
+		}
+#endif
 		return true;
 	}
 	uint32_t panel_w = dpuScale.dst_w[0] + dpuScale.dst_w[1];
 	uint32_t panel_h = dpuScale.dst_h;
 	uint32_t dst_stride = dpuScale.boot[0].ystride0;
-	const uint8_t * src_buf = flip.va[flip.shown];
-	uint8_t * tmp_buf = flip.va[flip.shown ^ 1];
 	bool is_l10r = dpuScale.fmt == FLIP_FOURCC_L10R;
+	const uint8_t * src_buf;
+	uint8_t * tmp_buf;
+	bool copy_to_va0;
+
+#ifndef FB_DPU_SCALE_HOST_TEST
+	if (flip.shown_3x) {
+		if (flip.shown == 1) {
+			/* Slot 1 ([14..28 MiB)) overlaps va[0] ([0..17.4)) and va[1] ([18..35.4)):
+			 * move live DPU frame to disjoint slot 2 ([28..42 MiB)) before writing va[0]. */
+			uint64_t copy_len64 = (uint64_t) dpuScale.src_h * (uint64_t) dpuScale.stride;
+			size_t copy_len = (copy_len64 == 0 || copy_len64 > flip.dpu_slot_bytes)
+			    ? (size_t) flip.dpu_slot_bytes : (size_t) copy_len64;
+			memcpy(flip.dpu_va[2], flip.dpu_va[1], copy_len);
+			flip_point_slot(2, true);
+			flip_taken(40000, false);
+			src_buf = flip.dpu_va[2];
+			tmp_buf = flip.va[0];
+			copy_to_va0 = false;
+		} else if (flip.shown == 2) {
+			src_buf = flip.dpu_va[2];
+			tmp_buf = flip.va[0];
+			copy_to_va0 = false;
+		} else {
+			src_buf = flip.dpu_va[0];
+			tmp_buf = flip.va[1];
+			copy_to_va0 = true;
+		}
+	} else
+#endif
+	{
+		src_buf = flip.va[flip.shown];
+		tmp_buf = flip.va[flip.shown ^ 1];
+		copy_to_va0 = (flip.shown == 0);
+	}
 
 	if (src_buf != NULL && tmp_buf != NULL && dst_stride >= panel_w * 4u &&
 	    (uint64_t) panel_h * dst_stride <= flip.bytes) {
@@ -499,7 +559,7 @@ flip_dpu_scale_restore(bool poweroff)
 				drow[x] = is_l10r ? dpu_scale_l10r_to_bgra(srow[sx]) : srow[sx];
 			}
 		}
-		if (flip.shown == 0) {
+		if (copy_to_va0) {
 			memcpy(flip.va[0], tmp_buf, flip.bytes);
 		}
 	}

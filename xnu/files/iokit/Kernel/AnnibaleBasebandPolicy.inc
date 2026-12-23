@@ -424,8 +424,11 @@ bb_waffle_nas_translate_0043_to_5556(struct bbq_result *r, uint8_t *frame, uint3
 			if (tag == 0x13u && lte == NULL && len >= 19u && len == 19u + 10u * (uint32_t)v[18]) {
 				lte = v;
 			} else if (tag == 0x1eu && len == 4u) {
-				ext_earfcn = bbq_rd32(v);
-				has_ext_earfcn = true;
+				uint32_t a = bbq_rd32(v);
+				if (a > 0u && a <= 262143u) {
+					ext_earfcn = a;
+					has_ext_earfcn = true;
+				}
 			} else if (tag == 0x2eu && len == 4u) {
 				uint32_t a = bbq_rd32(v);
 				if (a <= 3279165u) {
@@ -498,8 +501,11 @@ bb_waffle_nas_translate_0043_to_5556(struct bbq_result *r, uint8_t *frame, uint3
 			uint64_t nr_nci = bb_rd64(nr_info + 6u);
 			nr_nci_valid = (nr_nci > 0ULL && nr_nci < 0xfffffffffULL);
 			if (bb_decode_plmn_bcd(nr_info, &nr_mcc, &nr_mnc) && nr_pci <= 1007u && nr_nci_valid) {
-				uint32_t nr_tac = (uint32_t)nr_info[3] | ((uint32_t)nr_info[4] << 8) |
-				    ((uint32_t)nr_info[5] << 16);
+				uint32_t nr_tac = ((uint32_t)nr_info[3] << 16) | ((uint32_t)nr_info[4] << 8) |
+				    (uint32_t)nr_info[5];
+				if (nr_tac == 0xffffffu) {
+					nr_tac = 0u;
+				}
 				int16_t nr_rsrq = (int16_t)bbq_rd16(nr_info + 16u);
 				int16_t nr_rsrp = (int16_t)bbq_rd16(nr_info + 18u);
 				uint8_t e4[1u + 56u];

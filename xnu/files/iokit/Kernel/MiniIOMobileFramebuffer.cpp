@@ -334,7 +334,7 @@ public:
 	uint64_t *      fRowHash;
 	uint32_t *      fRowChanged;
 	uint32_t        fRowHashSize, fRowHashRows;
-	uint32_t        fRowSeq, fAllChangedSeq, fBufferSeq[2];
+	uint32_t        fRowSeq, fAllChangedSeq, fBufferSeq[3];
 	int32_t         fRowHashGeometry[11];
 	uint64_t        fBandAt;                /* when the frame before came; frames in a row that changed whole, frames unhashed since */
 	uint32_t        fWholeFrames, fUnhashed, fStatUnhashed, fLastChangedRows;
@@ -407,6 +407,7 @@ public:
 	void compositeLayerOver(MiniIOSurface * s, const int32_t * src, const int32_t * dst);
 	void showLayers(const uint8_t * swap, MiniIOSurface ** surfaces, uint32_t set, bool report,
 	    uint32_t * layersOut, MiniIOSurface ** recordedOut, bool * clearedBlackOut, RowTiming * timing);
+	bool swapCanDpuScale(const uint8_t * swap, MiniIOSurface ** surfaces);
 	bool drawDpuScaled(MiniIOSurface * s, int32_t sx, int32_t sy, int32_t sw, int32_t sh, int32_t px0, int32_t py0, int32_t px1, int32_t py1, RowTiming * timing);
 	void copyDpuRows(const RowJob * job, int32_t y, int32_t end, uint32_t * islandRow);
 	void runHelperRows(struct RowJob * job, uint32_t * blendRow);
@@ -772,6 +773,65 @@ IOMobileFramebuffer::noteLatch(uint64_t frame_when)
 	}
 }
 
+/* Pure read-only check matching flip_dpu_scale_prepare() + dpu_scale_plan() so flip_target_mode()
+ * knows whether this single-layer swap will draw into a 14 MiB waffle 3x DPU slot before locking target. */
+bool
+IOMobileFramebuffer::swapCanDpuScale(const uint8_t * swap, MiniIOSurface ** surfaces)
+{
+	if (!flip.ready || !flip.triple || !dpu_scale_enabled() || !dpuScale.capable ||
+	    fWidth == 0 || fHeight == 0) {
+		return false;
+	}
+	if (swapWord(swap, SWAP_SURFACE(0)) == 0 || surfaces[0] == NULL) {
+		return false;
+	}
+	for (unsigned layer = 1; layer < SWAP_LAYERS; layer++) {
+		if (swapWord(swap, SWAP_SURFACE(layer)) != 0) {
+			return false;
+		}
+	}
+	MiniIOSurface * s = surfaces[0];
+	if (s->info.bytesPerElement != 4 || s->info.planeCount != 0 || s->pixels() == NULL) {
+		return false;
+	}
+	int32_t src[4], dst[4];
+	memcpy(src, swap + SWAP_SOURCE(0), sizeof(src));
+	memcpy(dst, swap + SWAP_DEST(0), sizeof(dst));
+	int32_t sx = src[0], sy = src[1], sw = src[2], sh = src[3];
+	int32_t dx = dst[0], dy = dst[1], dw = dst[2], dh = dst[3];
+	if (sw <= 0 || sh <= 0) {
+		sx = sy = 0;
+		sw = (int32_t) s->info.width;
+		sh = (int32_t) s->info.height;
+	}
+	if (dw <= 0 || dh <= 0) {
+		dx = dy = 0;
+		dw = (int32_t) fWidth;
+		dh = (int32_t) fHeight;
+	}
+	if (sx < 0 || sy < 0 || sw <= 0 || sh <= 0 ||
+	    (int64_t) sx + (int64_t) sw > (int64_t) s->info.width ||
+	    (int64_t) sy + (int64_t) sh > (int64_t) s->info.height) {
+		return false;
+	}
+	int32_t px0 = (int32_t) ((int64_t) dx * fPanelWidth / fWidth);
+	int32_t py0 = (int32_t) ((int64_t) dy * fPanelHeight / fHeight);
+	int32_t px1 = (int32_t) (((int64_t) dx + (int64_t) dw) * fPanelWidth / fWidth);
+	int32_t py1 = (int32_t) (((int64_t) dy + (int64_t) dh) * fPanelHeight / fHeight);
+	if (px0 != 0 || py0 != 0 || px1 != (int32_t) fPanelWidth || py1 != (int32_t) fPanelHeight) {
+		return false;
+	}
+	bool whole = (sx == 0 && sy == 0 && (uint32_t) sw == s->info.width);
+	uint32_t copy_stride = whole ? s->info.bytesPerRow : (uint32_t) sw * 4u;
+	if ((uint64_t) sh * (uint64_t) copy_stride > (uint64_t) flip.dpu_slot_bytes) {
+		return false;
+	}
+	struct dpu_scale_plan_t plan;
+	return dpu_scale_plan((uint32_t) sw, (uint32_t) sh, dpuScale.dst_w[0], dpuScale.dst_w[1], dpuScale.dst_h,
+	    copy_stride, s->info.pixelFormat, dpuScale.boot[0].src_format, dpuScale.boot[0].unpack_pattern,
+	    dpuScale.allow_upscale, &plan);
+}
+
 /* A swap's surfaces onto the panel, once the GPU is done with them. */
 void
 IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
@@ -844,8 +904,10 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	}
 	copy_began = began;
 	IOLockLock(fLock);
+	bool want_3x = swapCanDpuScale(swap, surfaces);
+	bool reset_seqs = false;
 	uint8_t * target;
-	while ((target = flip_target(fBase)) == NULL) {
+	while ((target = flip_target_mode(fBase, want_3x, &reset_seqs)) == NULL) {
 		bool refresh_failed = __atomic_load_n(&flip.probe_auto, __ATOMIC_ACQUIRE) != 0;
 		IOLockUnlock(fLock);
 		IOLockLock(fSwapLock);
@@ -859,6 +921,13 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		IOLockLock(fLock);
 	}
 	fBase = target;
+	if (reset_seqs) {
+		fBufferSeq[0] = fBufferSeq[1] = fBufferSeq[2] = 0;
+		fRowHashRows = 0;
+		fAllChangedSeq = ++fRowSeq;
+		flip.stale0 = 0;
+		flip.stale1 = (int32_t) flip.rows;
+	}
 	report = fSwapsShown < 8;
 	fSingleLayer = swapWord(swap, SWAP_SURFACE(0)) != 0;
 	for (unsigned layer = 1; layer < SWAP_LAYERS; layer++) {
@@ -873,7 +942,7 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		    swapWord(swap, SWAP_SURFACE(2)), swapWord(swap, SWAP_SURFACE(3)), set, swapWord(swap, SWAP_LAYERS_CLEARED));
 	}
 	fLastBy0 = fLastBy1 = -1;
-	fLastBufSeqBefore = fLastBufSeqAfter = fBufferSeq[flip.ready ? (flip.shown ^ 1) : 0];
+	fLastBufSeqBefore = fLastBufSeqAfter = fBufferSeq[flip_target_slot()];
 	fLastAllDirty = false;
 	noteLatch(copy_began);
 	RowTiming row_timing = {};
@@ -881,7 +950,14 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	showLayers(swap, surfaces, set, report, &layers, &recorded, &cleared_black, source_tl ? &row_timing : NULL);
 	source_end = source_tl ? mach_absolute_time() : 0;
 	drew_panel = flip.ready ? flip.drew : (layers != 0 || cleared_black);
-	flip_present(swap_id);
+	if (flip.ready) {
+		if (flip_prepare_present()) {
+			if (flip.taken_valid) {
+				noteLatch(mach_absolute_time());
+			}
+			flip_present(swap_id);
+		}
+	}
 	drawn = mach_absolute_time();
 	/*
 	 * What a black window is made of, for the batch 8 evidence gap: a surface is on the panel
@@ -1038,6 +1114,8 @@ IOMobileFramebuffer::flipWatchdog(void)
 	IOLockLock(fLock);
 	if (flip_taken(0, false)) {
 		flip.pending = false;
+		flip.scanning = flip.shown;
+		flip.scanning_3x = flip.shown_3x;
 		noteLatch(now);
 		flip.watch_began = 0;
 		IOLockUnlock(fLock);
@@ -1069,6 +1147,8 @@ IOMobileFramebuffer::flipWatchdog(void)
 		if (flip_taken(0, false)) {
 			/* (the 200 ms the dump took was itself enough: latched, and no pointing again needed) */
 			flip.pending = false;
+			flip.scanning = flip.shown;
+			flip.scanning_3x = flip.shown_3x;
 			noteLatch(mach_absolute_time());
 			flip.watch_began = 0;
 		} else {

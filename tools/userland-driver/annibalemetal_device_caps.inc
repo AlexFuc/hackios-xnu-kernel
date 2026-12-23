@@ -1,3 +1,8 @@
+/* Tracks whether this process has created any compute pipeline or argument encoder so
+ * annibalemetal_blit.inc can avoid synchronous mesa.finish() on pure CPU-staging uploads. */
+static volatile uint32_t rw_compute_ever_created;
+static volatile uint32_t rw_argbuf_ever_created;
+
 /* _MTLDevice's own newCommandQueue and newCommandQueueWithMaxCommandBufferCount: are real
  * and both end here, where its body is `mov x0, #0; ret` (0x181aac688) -- a refusal that
  * announces itself as nothing at all. */
@@ -87,6 +92,7 @@
 		 * is named by (set, id) exactly as the application named it. */
 		layout.members[i].index = ~0u;
 	}
+	__atomic_store_n(&rw_argbuf_ever_created, 1u, __ATOMIC_RELEASE);
 	return [[AnnibaleMetalArgumentEncoder alloc] initWithAnnibaleDevice:self layout:&layout
 							      fromModule:NO];
 }
@@ -259,6 +265,7 @@ rw_flatten_argbuf_struct(MTLStructType *st, unsigned baseOffset,
 	if (len < 8u)
 		len = 8u;
 	layout.encoded_length = (len + 7u) & ~7u;
+	__atomic_store_n(&rw_argbuf_ever_created, 1u, __ATOMIC_RELEASE);
 	return [[AnnibaleMetalArgumentEncoder alloc] initWithAnnibaleDevice:self layout:&layout
 							      fromModule:NO];
 }
@@ -304,6 +311,7 @@ rw_flatten_argbuf_struct(MTLStructType *st, unsigned baseOffset,
 		if (sets[i].metal_index != (unsigned)index) {
 			continue;
 		}
+		__atomic_store_n(&rw_argbuf_ever_created, 1u, __ATOMIC_RELEASE);
 		return [[AnnibaleMetalArgumentEncoder alloc] initWithAnnibaleDevice:self
 									  layout:&sets[i]
 								      fromModule:YES];
@@ -475,10 +483,13 @@ rw_flatten_argbuf_struct(MTLStructType *st, unsigned baseOffset,
 			    mesa.compute_create;
 			compute = create_fn(_mesa, [air bytes], [air length],
 				[[function name] UTF8String], &info, why, sizeof(why));
-			if (compute != NULL)
+			if (compute != NULL) {
 				rw_compute_pipe_keep(_mesa, key, compute, &info);
-			else
+				rw_compute_harvest_record(key, [air bytes], [air length],
+				    [[function name] UTF8String]);
+			} else {
 				air_dump([air bytes], [air length], "compute", [[function name] UTF8String], false);   /* (not counted: MapKit takes the four at boot) */
+			}
 		}
 	}
 	if (compute == NULL) {
@@ -491,6 +502,7 @@ rw_flatten_argbuf_struct(MTLStructType *st, unsigned baseOffset,
 		 * which construct it refused, and an application can act on that. */
 		return [self fail:error with:[NSString stringWithUTF8String:why]];
 	}
+	__atomic_store_n(&rw_compute_ever_created, 1u, __ATOMIC_RELEASE);
 	static unsigned compute_created_logged;
 	if (__atomic_fetch_add(&compute_created_logged, 1, __ATOMIC_RELAXED) < 64) {
 		rw_print("compute pipeline %p is %s\n", (void *)compute, [[function name] UTF8String]);

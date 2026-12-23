@@ -369,6 +369,7 @@ rw_g31_trace_draw(AnnibaleMetalRenderPipeline *pipeline, id const *color, unsign
 	float _clearDepth;
 	unsigned _clearStencil;
 	BOOL _clearsDepth, _clearsStencil;
+	BOOL _discardDepthAtEnd, _depthTouched;
 	unsigned _stencilReference[2];
 	float _depthRange[2];
 	BOOL _hasDepthRange;
@@ -511,6 +512,11 @@ rw_g31_trace_draw(AnnibaleMetalRenderPipeline *pipeline, id const *color, unsign
 			_clearStencil = (unsigned)[sa clearStencil];
 			_clearsStencil = YES;
 		}
+		/* Depth/stencil-only MTLStoreActionDontCare invalidation at endEncoding: require
+		 * every attached aspect to explicitly ask for DontCare (never Unknown/Store, never color). */
+		BOOL zDontCare = (ztex == nil) || ([za storeAction] == MTLStoreActionDontCare);
+		BOOL sDontCare = (stex == nil) || ([sa storeAction] == MTLStoreActionDontCare);
+		_discardDepthAtEnd = (_depth != nil) && zDontCare && sDontCare;
 	}
 	return self;
 }
@@ -723,32 +729,50 @@ rw_bind_slot(id *slots, unsigned *count, id object, NSUInteger index)
 				resolveMask |= 1u << i;
 		}
 	}
-	if (!_clears && !_clearsDepth && !_clearsStencil && !resolveMask) return;
-	[self recordImportedColorPass:YES];
-	AnnibaleMetalWork *work = [[AnnibaleMetalWork alloc] init];
-	work->copyKind = RW_COPY_CLEAR;
-	work->colorCount = _colorCount;
-	for (unsigned i = 0; i < _colorCount; i++) {
-		work->color[i] = _color[i];
-		if (resolveMask & (1u << i)) work->resolve[i] = _resolve[i];
+	if (_clears || _clearsDepth || _clearsStencil || resolveMask) {
+		[self recordImportedColorPass:YES];
+		AnnibaleMetalWork *work = [[AnnibaleMetalWork alloc] init];
+		work->copyKind = RW_COPY_CLEAR;
+		work->colorCount = _colorCount;
+		for (unsigned i = 0; i < _colorCount; i++) {
+			work->color[i] = _color[i];
+			if (resolveMask & (1u << i)) work->resolve[i] = _resolve[i];
+		}
+		work->clears = _clears;
+		work->discards = _discards;
+		for (unsigned i = 0; i < 8; i++) {
+			for (unsigned c = 0; c < 4; c++)
+				work->clearColor[i][c] = _clearColor[i][c];
+		}
+		work->depth = _depth;
+		work->depthStencilState = _depthStencilState;
+		work->clearDepth = _clearDepth;
+		work->clearStencil = _clearStencil;
+		work->clearsDepth = _clearsDepth;
+		work->clearsStencil = _clearsStencil;
+		work->resolveYInvertMask = _resolveYInvertMask;
+#ifdef RW_DISCARD_DEPTH_STORE_BIT
+		if (_depth != nil && (_clearsDepth || _clearsStencil)) {
+			_depthTouched = YES;
+		}
+#endif
+		_clears = _clearsDepth = _clearsStencil = NO;
+		_discards = 0;
+		[_commandBuffer recordWork:work];
+		[work release];
 	}
-	work->clears = _clears;
-	work->discards = _discards;
-	for (unsigned i = 0; i < 8; i++) {
-		for (unsigned c = 0; c < 4; c++)
-			work->clearColor[i][c] = _clearColor[i][c];
+#ifdef RW_DISCARD_DEPTH_STORE_BIT
+	if (ending && _depth != nil && _discardDepthAtEnd && _depthTouched &&
+	    rw_has_texture_invalidate()) {
+		AnnibaleMetalWork *inv = [[AnnibaleMetalWork alloc] init];
+		inv->copyKind = RW_COPY_CLEAR;
+		inv->depth = _depth;
+		inv->discards = RW_DISCARD_DEPTH_STORE_BIT;
+		_depthTouched = NO;
+		[_commandBuffer recordWork:inv];
+		[inv release];
 	}
-	work->depth = _depth;
-	work->depthStencilState = _depthStencilState;
-	work->clearDepth = _clearDepth;
-	work->clearStencil = _clearStencil;
-	work->clearsDepth = _clearsDepth;
-	work->clearsStencil = _clearsStencil;
-	work->resolveYInvertMask = _resolveYInvertMask;
-	_clears = _clearsDepth = _clearsStencil = NO;
-	_discards = 0;
-	[_commandBuffer recordWork:work];
-	[work release];
+#endif
 }
 
 - (void)recordDraw:(NSUInteger)primitive
@@ -787,8 +811,24 @@ rw_bind_slot(id *slots, unsigned *count, id object, NSUInteger index)
 		[work release];
 		return;
 	}
-	[self recordPassClearBeforeEnding:NO];
 	[self recordImportedColorPass:YES];
+	/* Fold pass-start clear/discard directly into the first draw so rwa_render_draw() runs
+	 * clear_bound_attachments() inside the same framebuffer bind & GMEM batch instead of
+	 * emitting a separate RW_COPY_CLEAR work item (~90% of backboardd copy works).
+	 * Clear-only passes (0 draws) still emit RW_COPY_CLEAR in -endEncoding. */
+	if (_clears || _clearsDepth || _clearsStencil || _discards != 0) {
+		work->clears = _clears;
+		work->discards = _discards;
+		if (_clears) {
+			memcpy(work->clearColor, _clearColor, sizeof(work->clearColor));
+		}
+		work->clearDepth = _clearDepth;
+		work->clearStencil = _clearStencil;
+		work->clearsDepth = _clearsDepth;
+		work->clearsStencil = _clearsStencil;
+		_clears = _clearsDepth = _clearsStencil = NO;
+		_discards = 0;
+	}
 	/* Said at the draw and not at the pass, because it is the pipeline that knows:
 	 * Metal drops a [[depth]] write when there is no depth attachment, and so does
 	 * this -- but a caller measuring such a shader would otherwise be left reading a
@@ -799,14 +839,15 @@ rw_bind_slot(id *slots, unsigned *count, id object, NSUInteger index)
 		_complained = YES;
 	}
 	work->render = _pipeline;
-	work->discards = _discards;
-	_discards = 0;
 	work->colorCount = _colorCount;
 	for (unsigned i = 0; i < _colorCount; i++) {
 		work->color[i] = _color[i];
 		work->resolve[i] = _resolve[i];
 	}
 	work->depth = _depth;
+	if (_depth != nil) {
+		_depthTouched = YES;
+	}
 	work->depthStencilState = _depthStencilState;
 	work->stencilReference[0] = _stencilReference[0];
 	work->stencilReference[1] = _stencilReference[1];
@@ -842,14 +883,25 @@ rw_bind_slot(id *slots, unsigned *count, id object, NSUInteger index)
 	work->instanceCount = (unsigned)instances;
 	work->baseInstance = (unsigned)baseInstance;
 	work->vertexBufferCount = _vertexBufferCount;
+	unsigned streamMask = [_pipeline vertexStreamMask];
 	for (unsigned i = 0; i < _vertexBufferCount; i++) {
 		work->vertexBuffers[i] = _vertexBuffers[i];
 		work->vertexBufferOffsets[i] = (size_t)_vertexBufferOffsets[i];
+#ifdef RW_DISCARD_DEPTH_STORE_BIT
+		if (_vertexBuffers[i] != nil && (i >= 32u || (streamMask & (1u << i)) == 0)) {
+			rw_buf_mark_render_dirty(_vertexBuffers[i]);
+		}
+#endif
 	}
 	work->count = _fragmentBufferCount;
 	for (unsigned i = 0; i < _fragmentBufferCount; i++) {
 		work->buffers[i] = _fragmentBuffers[i];
 		work->bufferOffsets[i] = (size_t)_fragmentBufferOffsets[i];
+#ifdef RW_DISCARD_DEPTH_STORE_BIT
+		if (_fragmentBuffers[i] != nil) {
+			rw_buf_mark_render_dirty(_fragmentBuffers[i]);
+		}
+#endif
 	}
 	work->textureCount = _fragmentTextureCount;
 	memcpy(work->textures, _fragmentTextures, _fragmentTextureCount * sizeof(id));

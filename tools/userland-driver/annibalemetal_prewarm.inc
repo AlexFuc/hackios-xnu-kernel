@@ -600,6 +600,215 @@ done:
 }
 
 /*
+ * Sidecar compute pipeline harvest and prewarm replay (<proc>.comp.harvest).
+ * Uses a separate file and magic ("ANNHC001") so existing render .harvest files remain untouched.
+ * Record layout: { magic 'CHRC', length, sha256[32], air_len, name_len, name, air_bytes, fnv1a_crc }.
+ */
+#define RW_COMP_HARVEST_MAGIC     "ANNHC001"
+#define RW_COMP_HARVEST_REC_MAGIC 0x43485243u   /* 'CHRC' little-endian */
+#define RW_COMP_HARVEST_VERSION   1u
+#define RW_COMP_HARVEST_MAX       512u
+#define RW_COMP_HARVEST_FIXED     48u
+#define RW_COMP_HARVEST_MAX_NAME  4096u
+
+struct rw_comp_harvest_header {
+	char magic[8];
+	uint32_t version;
+	uint32_t reserved;
+};
+
+static int rw_comp_harvest_fd = -1;
+static bool rw_comp_harvest_off, rw_comp_harvest_ready;
+static unsigned char (*rw_comp_harvest_keys)[CC_SHA256_DIGEST_LENGTH];
+static unsigned rw_comp_harvest_nkeys;
+static pthread_mutex_t rw_comp_harvest_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void
+rw_compute_harvest_open(void)
+{
+	char path[256];
+
+	if (getenv("ANNIBALE_HARVEST_OFF") != NULL) {
+		rw_comp_harvest_off = true;
+		return;
+	}
+	snprintf(path, sizeof(path), "%s/%s.comp.harvest", RW_HARVEST_DIR, getprogname());
+	if (mkdir(RW_HARVEST_DIR, 0777) != 0 && errno != EEXIST) {
+		rw_comp_harvest_off = true;
+		return;
+	}
+	chmod(RW_HARVEST_DIR, 0777);
+	int fd = open(path, O_RDWR | O_CREAT | O_APPEND, 0666);
+
+	if (fd < 0) {
+		rw_print("prewarm compute harvest: cannot open %s: %s\n", path, strerror(errno));
+		rw_comp_harvest_off = true;
+		return;
+	}
+	fchmod(fd, 0666);
+	struct stat st;
+
+	if (fstat(fd, &st) != 0) {
+		close(fd);
+		rw_comp_harvest_off = true;
+		return;
+	}
+	rw_comp_harvest_keys = malloc(RW_COMP_HARVEST_MAX * sizeof(*rw_comp_harvest_keys));
+	if (rw_comp_harvest_keys == NULL) {
+		close(fd);
+		rw_comp_harvest_off = true;
+		return;
+	}
+	off_t size = st.st_size, good = 0;
+	bool header_ok = false;
+
+	if (size >= (off_t)sizeof(struct rw_comp_harvest_header)) {
+		struct rw_comp_harvest_header header;
+
+		header_ok = pread(fd, &header, sizeof(header), 0) == (ssize_t)sizeof(header) &&
+		    memcmp(header.magic, RW_COMP_HARVEST_MAGIC, 8) == 0 &&
+		    header.version == RW_COMP_HARVEST_VERSION;
+	}
+	if (header_ok) {
+		uint8_t fixed[RW_COMP_HARVEST_FIXED];
+		off_t at = sizeof(struct rw_comp_harvest_header);
+
+		good = at;
+		while (at + (off_t)RW_COMP_HARVEST_FIXED + 4 <= size &&
+		       pread(fd, fixed, sizeof(fixed), at) == (ssize_t)sizeof(fixed) &&
+		       rw_harvest_u32(fixed) == RW_COMP_HARVEST_REC_MAGIC) {
+			uint32_t length = rw_harvest_u32(fixed + 4);
+
+			if (length < RW_COMP_HARVEST_FIXED + 4 || length > RW_HARVEST_MAX_BLOB ||
+			    at + (off_t)length > size) {
+				break;
+			}
+			if (rw_comp_harvest_nkeys < RW_COMP_HARVEST_MAX) {
+				memcpy(rw_comp_harvest_keys[rw_comp_harvest_nkeys++], fixed + 8,
+				       CC_SHA256_DIGEST_LENGTH);
+			}
+			at += (off_t)length;
+			good = at;
+		}
+	}
+	if (!header_ok || good != size) {
+		if (ftruncate(fd, header_ok ? good : 0) != 0) {
+			free(rw_comp_harvest_keys);
+			rw_comp_harvest_keys = NULL;
+			close(fd);
+			rw_comp_harvest_off = true;
+			return;
+		}
+	}
+	if (!header_ok) {
+		struct rw_comp_harvest_header header = { .version = RW_COMP_HARVEST_VERSION };
+
+		memcpy(header.magic, RW_COMP_HARVEST_MAGIC, 8);
+		if (pwrite(fd, &header, sizeof(header), 0) != (ssize_t)sizeof(header)) {
+			free(rw_comp_harvest_keys);
+			rw_comp_harvest_keys = NULL;
+			close(fd);
+			rw_comp_harvest_off = true;
+			return;
+		}
+	}
+	rw_comp_harvest_fd = fd;
+	if (rw_comp_harvest_nkeys != 0) {
+		rw_print("prewarm compute harvest: %u compute pipelines harvested in earlier boots, %lld bytes in %s\n",
+			 rw_comp_harvest_nkeys, (long long)good, path);
+	}
+}
+
+static void
+rw_compute_harvest_record(const unsigned char key[CC_SHA256_DIGEST_LENGTH],
+			  const void *air, size_t air_len, const char *entry_name)
+{
+	if (air == NULL || air_len == 0 || entry_name == NULL) {
+		return;
+	}
+	size_t name_len = strlen(entry_name);
+	if (name_len == 0 || name_len > RW_COMP_HARVEST_MAX_NAME || air_len > RW_HARVEST_MAX_BLOB) {
+		return;
+	}
+	pthread_mutex_lock(&rw_comp_harvest_lock);
+	if (!rw_comp_harvest_ready) {
+		rw_comp_harvest_ready = true;
+		rw_compute_harvest_open();
+	}
+	if (rw_comp_harvest_off) {
+		goto done;
+	}
+	for (unsigned i = 0; i < rw_comp_harvest_nkeys; i++) {
+		if (memcmp(rw_comp_harvest_keys[i], key, CC_SHA256_DIGEST_LENGTH) == 0) {
+			goto done;
+		}
+	}
+	if (rw_comp_harvest_nkeys >= RW_COMP_HARVEST_MAX) {
+		static BOOL said;
+
+		if (!said) {
+			said = YES;
+			rw_print("prewarm compute harvest: %u records is the cap; further compute pipelines are not recorded\n",
+				 (unsigned)RW_COMP_HARVEST_MAX);
+		}
+		goto done;
+	}
+	{
+		uint64_t wide = (uint64_t)RW_COMP_HARVEST_FIXED + (uint64_t)name_len + (uint64_t)air_len + 4u;
+
+		if (wide > RW_HARVEST_MAX_BLOB) {
+			goto done;
+		}
+		uint32_t length = (uint32_t)wide;
+		uint8_t *record = malloc(length);
+
+		if (record == NULL) {
+			goto done;
+		}
+		uint32_t head[2] = { RW_COMP_HARVEST_REC_MAGIC, length };
+		uint32_t lens[2] = { (uint32_t)air_len, (uint32_t)name_len };
+		uint8_t *p = record;
+
+		memcpy(p, head, sizeof(head));
+		memcpy(p + 8, key, CC_SHA256_DIGEST_LENGTH);
+		memcpy(p + 40, lens, sizeof(lens));
+		p += RW_COMP_HARVEST_FIXED;
+		memcpy(p, entry_name, name_len);
+		p += name_len;
+		memcpy(p, air, air_len);
+		p += air_len;
+		uint32_t checksum = rw_harvest_fnv1a(record, length - 4);
+		memcpy(p, &checksum, 4);
+
+		size_t written = 0;
+		bool failed = false;
+		while (written < length && !failed) {
+			ssize_t n = write(rw_comp_harvest_fd, record + written, length - written);
+
+			if (n <= 0) {
+				failed = true;
+			} else {
+				written += (size_t)n;
+			}
+		}
+		free(record);
+		if (failed) {
+			rw_print("prewarm compute harvest: write failed: %s; recording stops here\n",
+				 strerror(errno));
+			rw_comp_harvest_off = true;
+			goto done;
+		}
+		memcpy(rw_comp_harvest_keys[rw_comp_harvest_nkeys++], key, CC_SHA256_DIGEST_LENGTH);
+		if ((rw_comp_harvest_nkeys & (rw_comp_harvest_nkeys - 1)) == 0) {
+			rw_print("prewarm compute harvest: %u compute pipelines recorded\n",
+				 rw_comp_harvest_nkeys);
+		}
+	}
+done:
+	pthread_mutex_unlock(&rw_comp_harvest_lock);
+}
+
+/*
  * The prewarm side. One thread per process, started by the first device that can build: reads
  * the harvest file of this process and rebuilds every record into the pipeline cache. The
  * thread holds the device object for its own lifetime: the device closes the compiler library's
@@ -612,14 +821,12 @@ struct rw_prewarm_job {
 	struct rwa_device *device;
 };
 
-static void *
-rw_prewarm_thread(void *arg)
+static void
+rw_prewarm_render(struct rw_prewarm_job *job)
 {
-	struct rw_prewarm_job *job = arg;
 	char path[256];
 	uint64_t began = mach_absolute_time();
 
-	pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
 	snprintf(path, sizeof(path), "%s/%s.harvest", RW_HARVEST_DIR, getprogname());
 	int fd = open(path, O_RDONLY);
 
@@ -627,135 +834,272 @@ rw_prewarm_thread(void *arg)
 		if (errno != ENOENT) {
 			rw_print("prewarm: cannot read %s: %s\n", path, strerror(errno));
 		}
-		goto out;
+		return;
 	}
-	{
-		struct stat st;
-		off_t size;
+	struct stat st;
+	off_t size;
 
-		if (fstat(fd, &st) != 0 || (size = st.st_size) < (off_t)sizeof(struct rw_harvest_header) ||
-		    size >= (off_t)1 << 30) {
-			close(fd);
-			goto out;
-		}
-		uint8_t *bytes = malloc((size_t)size);
-
-		if (bytes == NULL || pread(fd, bytes, (size_t)size, 0) != size) {
-			free(bytes);
-			close(fd);
-			goto out;
-		}
+	if (fstat(fd, &st) != 0 || (size = st.st_size) < (off_t)sizeof(struct rw_harvest_header) ||
+	    size >= (off_t)1 << 30) {
 		close(fd);
-		struct rw_harvest_header header;
+		return;
+	}
+	uint8_t *bytes = malloc((size_t)size);
 
-		memcpy(&header, bytes, sizeof(header));
-		if (memcmp(header.magic, RW_HARVEST_MAGIC, 8) != 0 ||
-		    header.shape_size != sizeof(struct rwa_render_shape)) {
-			free(bytes);
-			goto out;
-		}
-		unsigned records = 0, replayed = 0, cached = 0, theirs = 0, failed = 0, bad = 0;
-		const uint8_t *at = bytes + sizeof(struct rw_harvest_header), *end = bytes + size;
-
-		while ((size_t)(end - at) >= RW_HARVEST_FIXED + 4) {
-			struct rw_harvest_rec rec;
-			size_t length = rw_harvest_parse(at, end, &rec);
-
-			if (length == 0) {
-				break;
-			}
-			at += length;
-			records++;
-			unsigned char key[CC_SHA256_DIGEST_LENGTH];
-
-			/* the recomputed key, because the cache lookup and the in-flight exclusion
-			 * both run on it: a record whose materialised inputs do not hash back to
-			 * its key would populate the cache under a key nobody asks for */
-			rw_pipe_key_bytes(key, rec.vair, rec.vair_len, rec.vname,
-					  rec.fair, rec.fair_len, rec.fname,
-					  &rec.shape, rec.num_linked != 0 ? rec.linked : NULL,
-					  rec.num_linked);
-			if (memcmp(key, rec.key, sizeof(key)) != 0) {
-				bad++;
-				rw_harvest_free_rec(&rec);
-				continue;
-			}
-			if (rw_pipe_present(job->device, key)) {
-				cached++;
-				rw_harvest_free_rec(&rec);
-				continue;
-			}
-			if (!rw_pipe_inflight_enter(job->device, key)) {
-				/* a real request is building or just built this one: the cache is
-				 * or will be served without this thread's copy of the work */
-				theirs++;
-				rw_harvest_free_rec(&rec);
-				continue;
-			}
-			struct rwa_render_info info = { 0 };
-			char why[256] = { 0 };
-			struct rwa_render *render = NULL;
-			/* a stage the record does not carry is a NULL module pointer, matching
-			 * the request path's nil NSData: the library reads a non-NULL pointer as
-			 * a stage present, whatever its length */
-			const void *vair = rec.vair_len != 0 ? rec.vair : NULL;
-			const void *fair = rec.fair_len != 0 ? rec.fair : NULL;
-
-			/* Step aside briefly when a foreground commit is active so prewarm does
-			 * not contend for CPU cores with SpringBoard/backboardd frame submission;
-			 * zero wait when commit_in_flight == 0. */
-			for (unsigned tries = 0;
-			     tries < 4u &&
-			     __builtin_expect(__atomic_load_n(&commit_in_flight, __ATOMIC_ACQUIRE) != 0, 0);
-			     tries++) {
-				usleep(2000);
-			}
-
-			if (rec.num_linked != 0 && mesa.render_create_linked == NULL) {
-				/* a record with a linked graph cannot be built without the linked
-				 * entry point: caching the graphless build under the graph's key
-				 * would answer a real request with the wrong shader */
-				snprintf(why, sizeof(why), "the compiler library has no linked creation");
-			} else {
-				render = mesa.render_create_linked != NULL
-				    ? mesa.render_create_linked(job->device, vair, rec.vair_len,
-					  rec.vname, fair, rec.fair_len, rec.fname,
-					  rec.linked, rec.num_linked, &rec.shape, &info, why, sizeof(why))
-				    : mesa.render_create(job->device, vair, rec.vair_len, rec.vname,
-					  fair, rec.fair_len, rec.fname, &rec.shape, &info,
-					  why, sizeof(why));
-			}
-			if (render != NULL) {
-				rw_pipe_keep(job->device, key, render, &info);
-			}
-			/* as in the request path: the keep precedes the leave, or a woken waiter
-			 * reads an empty cache and builds the pipeline a second time */
-			rw_pipe_inflight_leave(job->device, key);
-			if (render != NULL) {
-				rw_pipe_release(render);
-				replayed++;
-			} else {
-				failed++;
-				if (failed <= 4) {
-					rw_print("prewarm: a replayed pipeline is refused: %s\n", why);
-				}
-			}
-			rw_harvest_free_rec(&rec);
-		}
+	if (bytes == NULL || pread(fd, bytes, (size_t)size, 0) != size) {
 		free(bytes);
-		if (records != 0) {
-			struct mach_timebase_info tb;
-			uint64_t ms;
+		close(fd);
+		return;
+	}
+	close(fd);
+	struct rw_harvest_header header;
 
-			mach_timebase_info(&tb);
-			ms = (mach_absolute_time() - began) * tb.numer / tb.denom / 1000000;
-			rw_print("prewarm: %u replayed, %u already cached, %u left to their callers, "
-				 "%u refused, %u corrupt of %u harvested in %llu ms\n",
-				 replayed, cached, theirs, failed, bad, records,
-				 (unsigned long long)ms);
+	memcpy(&header, bytes, sizeof(header));
+	if (memcmp(header.magic, RW_HARVEST_MAGIC, 8) != 0 ||
+	    header.shape_size != sizeof(struct rwa_render_shape)) {
+		free(bytes);
+		return;
+	}
+	unsigned records = 0, replayed = 0, cached = 0, theirs = 0, failed = 0, bad = 0;
+	const uint8_t *at = bytes + sizeof(struct rw_harvest_header), *end = bytes + size;
+
+	while ((size_t)(end - at) >= RW_HARVEST_FIXED + 4) {
+		struct rw_harvest_rec rec;
+		size_t length = rw_harvest_parse(at, end, &rec);
+
+		if (length == 0) {
+			break;
+		}
+		at += length;
+		records++;
+		unsigned char key[CC_SHA256_DIGEST_LENGTH];
+
+		/* the recomputed key, because the cache lookup and the in-flight exclusion
+		 * both run on it: a record whose materialised inputs do not hash back to
+		 * its key would populate the cache under a key nobody asks for */
+		rw_pipe_key_bytes(key, rec.vair, rec.vair_len, rec.vname,
+				  rec.fair, rec.fair_len, rec.fname,
+				  &rec.shape, rec.num_linked != 0 ? rec.linked : NULL,
+				  rec.num_linked);
+		if (memcmp(key, rec.key, sizeof(key)) != 0) {
+			bad++;
+			rw_harvest_free_rec(&rec);
+			continue;
+		}
+		if (rw_pipe_present(job->device, key)) {
+			cached++;
+			rw_harvest_free_rec(&rec);
+			continue;
+		}
+		if (!rw_pipe_inflight_enter(job->device, key)) {
+			/* a real request is building or just built this one: the cache is
+			 * or will be served without this thread's copy of the work */
+			theirs++;
+			rw_harvest_free_rec(&rec);
+			continue;
+		}
+		struct rwa_render_info info = { 0 };
+		char why[256] = { 0 };
+		struct rwa_render *render = NULL;
+		/* a stage the record does not carry is a NULL module pointer, matching
+		 * the request path's nil NSData: the library reads a non-NULL pointer as
+		 * a stage present, whatever its length */
+		const void *vair = rec.vair_len != 0 ? rec.vair : NULL;
+		const void *fair = rec.fair_len != 0 ? rec.fair : NULL;
+
+		/* Step aside briefly when a foreground commit is active so prewarm does
+		 * not contend for CPU cores with SpringBoard/backboardd frame submission;
+		 * zero wait when commit_in_flight == 0. */
+		for (unsigned tries = 0;
+		     tries < 4u &&
+		     __builtin_expect(__atomic_load_n(&commit_in_flight, __ATOMIC_ACQUIRE) != 0, 0);
+		     tries++) {
+			usleep(2000);
+		}
+
+		if (rec.num_linked != 0 && mesa.render_create_linked == NULL) {
+			/* a record with a linked graph cannot be built without the linked
+			 * entry point: caching the graphless build under the graph's key
+			 * would answer a real request with the wrong shader */
+			snprintf(why, sizeof(why), "the compiler library has no linked creation");
+		} else {
+			render = mesa.render_create_linked != NULL
+			    ? mesa.render_create_linked(job->device, vair, rec.vair_len,
+				  rec.vname, fair, rec.fair_len, rec.fname,
+				  rec.linked, rec.num_linked, &rec.shape, &info, why, sizeof(why))
+			    : mesa.render_create(job->device, vair, rec.vair_len, rec.vname,
+				  fair, rec.fair_len, rec.fname, &rec.shape, &info,
+				  why, sizeof(why));
+		}
+		if (render != NULL) {
+			rw_pipe_keep(job->device, key, render, &info);
+		}
+		/* as in the request path: the keep precedes the leave, or a woken waiter
+		 * reads an empty cache and builds the pipeline a second time */
+		rw_pipe_inflight_leave(job->device, key);
+		if (render != NULL) {
+			rw_pipe_release(render);
+			replayed++;
+		} else {
+			failed++;
+			if (failed <= 4) {
+				rw_print("prewarm: a replayed pipeline is refused: %s\n", why);
+			}
+		}
+		rw_harvest_free_rec(&rec);
+	}
+	free(bytes);
+	if (records != 0) {
+		struct mach_timebase_info tb;
+		uint64_t ms;
+
+		mach_timebase_info(&tb);
+		ms = (mach_absolute_time() - began) * tb.numer / tb.denom / 1000000;
+		rw_print("prewarm: %u replayed, %u already cached, %u left to their callers, "
+			 "%u refused, %u corrupt of %u harvested in %llu ms\n",
+			 replayed, cached, theirs, failed, bad, records,
+			 (unsigned long long)ms);
+	}
+}
+
+static void
+rw_prewarm_compute(struct rw_prewarm_job *job)
+{
+	char path[256];
+	uint64_t began = mach_absolute_time();
+
+	if (mesa.compute_create == NULL) {
+		return;
+	}
+	snprintf(path, sizeof(path), "%s/%s.comp.harvest", RW_HARVEST_DIR, getprogname());
+	int fd = open(path, O_RDONLY);
+
+	if (fd < 0) {
+		if (errno != ENOENT) {
+			rw_print("prewarm compute: cannot read %s: %s\n", path, strerror(errno));
+		}
+		return;
+	}
+	struct stat st;
+	off_t size;
+
+	if (fstat(fd, &st) != 0 || (size = st.st_size) < (off_t)sizeof(struct rw_comp_harvest_header) ||
+	    size >= (off_t)1 << 30) {
+		close(fd);
+		return;
+	}
+	uint8_t *bytes = malloc((size_t)size);
+
+	if (bytes == NULL || pread(fd, bytes, (size_t)size, 0) != size) {
+		free(bytes);
+		close(fd);
+		return;
+	}
+	close(fd);
+	struct rw_comp_harvest_header header;
+
+	memcpy(&header, bytes, sizeof(header));
+	if (memcmp(header.magic, RW_COMP_HARVEST_MAGIC, 8) != 0 ||
+	    header.version != RW_COMP_HARVEST_VERSION) {
+		free(bytes);
+		return;
+	}
+	unsigned records = 0, replayed = 0, cached = 0, failed = 0, bad = 0;
+	const uint8_t *at = bytes + sizeof(struct rw_comp_harvest_header), *end = bytes + size;
+
+	while ((size_t)(end - at) >= RW_COMP_HARVEST_FIXED + 4) {
+		if (rw_harvest_u32(at) != RW_COMP_HARVEST_REC_MAGIC) {
+			break;
+		}
+		uint32_t length = rw_harvest_u32(at + 4);
+
+		if (length < RW_COMP_HARVEST_FIXED + 4 || (size_t)length > (size_t)(end - at)) {
+			break;
+		}
+		if (rw_harvest_fnv1a(at, length - 4) != rw_harvest_u32(at + length - 4)) {
+			break;
+		}
+		uint32_t air_len = rw_harvest_u32(at + 40);
+		uint32_t name_len = rw_harvest_u32(at + 44);
+
+		if (air_len == 0 || air_len > RW_HARVEST_MAX_BLOB ||
+		    name_len == 0 || name_len > RW_COMP_HARVEST_MAX_NAME ||
+		    (uint64_t)RW_COMP_HARVEST_FIXED + (uint64_t)name_len + (uint64_t)air_len + 4u != length) {
+			break;
+		}
+		const uint8_t *rec_key = at + 8;
+		const uint8_t *name_ptr = at + RW_COMP_HARVEST_FIXED;
+		const uint8_t *air_ptr = name_ptr + name_len;
+
+		at += length;
+		records++;
+
+		char *name = malloc((size_t)name_len + 1u);
+		if (name == NULL) {
+			break;
+		}
+		memcpy(name, name_ptr, name_len);
+		name[name_len] = '\0';
+
+		unsigned char key[CC_SHA256_DIGEST_LENGTH];
+		rw_compute_pipe_key(key, air_ptr, air_len, name);
+		if (memcmp(key, rec_key, CC_SHA256_DIGEST_LENGTH) != 0) {
+			bad++;
+			free(name);
+			continue;
+		}
+		struct rwa_compute_info info = { 0 };
+		struct rwa_compute *existing = rw_compute_pipe_find(job->device, key, &info);
+		if (existing != NULL) {
+			rw_compute_pipe_release(existing);
+			cached++;
+			free(name);
+			continue;
+		}
+		for (unsigned tries = 0;
+		     tries < 4u &&
+		     __builtin_expect(__atomic_load_n(&commit_in_flight, __ATOMIC_ACQUIRE) != 0, 0);
+		     tries++) {
+			usleep(2000);
+		}
+		char why[256] = { 0 };
+		/* Call eager mesa.compute_create (not deferred) on the background utility thread
+		 * so Tier-2 NIR + Tier-3 IR3 variants compile/load before the first dispatch. */
+		struct rwa_compute *compute = mesa.compute_create(job->device, air_ptr, air_len,
+		    name, &info, why, sizeof(why));
+		free(name);
+		if (compute != NULL) {
+			rw_compute_pipe_keep(job->device, key, compute, &info);
+			rw_compute_pipe_release(compute);
+			replayed++;
+		} else {
+			failed++;
+			if (failed <= 4) {
+				rw_print("prewarm compute: a replayed compute pipeline is refused: %s\n", why);
+			}
 		}
 	}
-out:
+	free(bytes);
+	if (records != 0) {
+		struct mach_timebase_info tb;
+		uint64_t ms;
+
+		mach_timebase_info(&tb);
+		ms = (mach_absolute_time() - began) * tb.numer / tb.denom / 1000000;
+		rw_print("prewarm compute: %u replayed, %u already cached, %u refused, "
+			 "%u corrupt of %u harvested in %llu ms\n",
+			 replayed, cached, failed, bad, records, (unsigned long long)ms);
+	}
+}
+
+static void *
+rw_prewarm_thread(void *arg)
+{
+	struct rw_prewarm_job *job = arg;
+
+	pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+	rw_prewarm_render(job);
+	rw_prewarm_compute(job);
 	[job->device_object release];
 	free(job);
 	return NULL;

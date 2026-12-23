@@ -29,6 +29,7 @@ extern "C" void loader_set_scanout_mode(uint64_t pa, uint32_t width, uint32_t he
 static void dpu_scale_report_scanout(uint64_t pa);
 
 static TUNABLE(uint32_t, gFlip, "fb_flip", 0);
+static TUNABLE(uint32_t, gFlip3x, "fb_flip_3x", 1); /* waffle: 3x14 MiB DPU-scale splash slots (0 disables) */
 /* fb_idle_probe=1 exposes readback, 2 permits manual pauses, and 3 follows screen power requests. */
 static TUNABLE(uint32_t, gFBIdleProbe, "fb_idle_probe", 0);
 static uint32_t gFBIdleProbeIntf;
@@ -106,12 +107,21 @@ static struct {
 	uint32_t        offset[FLIP_PIPES];     /* where each pipe reads, from the start of a buffer */
 	uint64_t        pa[2];                  /* A, the boot framebuffer, and B */
 	uint8_t *       va[2];
+	uint64_t        dpu_pa[3];              /* waffle 3x14 MiB DPU-scale slots inside 43 MiB splash */
+	uint8_t *       dpu_va[3];
 	uint32_t        bytes, slot_bytes, rows;
+	uint32_t        dpu_slot_bytes;
 	int             shown;                  /* the buffer the pipes were last pointed at */
+	int             scanning;               /* the buffer actively scanned out before pending flush latches */
+	int             target;                 /* the buffer chosen by flip_target_mode() for this frame */
+	bool            triple;                 /* waffle 3-slot DPU splash enabled */
+	bool            shown_3x;               /* flip.shown indexes dpu_pa/dpu_va */
+	bool            scanning_3x;            /* flip.scanning indexes dpu_pa/dpu_va */
+	bool            target_3x;              /* flip.target indexes dpu_pa/dpu_va */
 	bool            ready, needStart, pending, drew;
 	int32_t         band0, band1;           /* the panel rows this frame changed */
 	int32_t         stale0, stale1;         /* the rows the buffer off screen lacks: what the last flip changed */
-	uint64_t        flips, late;
+	uint64_t        flips, late, triple_overlaps;
 	uint32_t        pending_swap;             /* the swap whose flush the panel has not taken yet */
 	uint64_t        taken;                    /* mach_absolute_time when CTL_FLUSH was observed clear */
 	uint32_t        taken_frame;              /* INTF_FRAME_COUNT at that same observation */
@@ -127,6 +137,38 @@ static struct {
 	thread_call_t   probe_timer;
 	uint64_t        probe_deadline;
 } flip;
+
+#define FLIP_TARGET_SLOT_DEFINED 1
+
+static inline uint64_t
+flip_slot_pa(int which, bool is_3x)
+{
+	return is_3x ? flip.dpu_pa[which] : flip.pa[which];
+}
+
+static inline uint8_t *
+flip_slot_va(int which, bool is_3x)
+{
+	return is_3x ? flip.dpu_va[which] : flip.va[which];
+}
+
+static inline int
+flip_target_slot(void)
+{
+	return flip.ready ? flip.target : 0;
+}
+
+static inline uint8_t *
+flip_shown_va(void)
+{
+	return flip.ready ? flip_slot_va(flip.shown, flip.shown_3x) : (uint8_t *) vinfo.v_baseaddr;
+}
+
+static inline int
+flip_next_3x(int cur)
+{
+	return cur == 2 ? 0 : cur + 1;
+}
 
 static inline uint32_t
 flip_rd(uint32_t off)
@@ -332,12 +374,13 @@ static void flip_vrr_start_wait(void);
 
 /* The pipes onto buffer WHICH, taken at the next refresh. */
 static void
-flip_program(int which)
+flip_program_slot(int which, bool is_3x)
 {
+	uint64_t pa = flip_slot_pa(which, is_3x);
 	__builtin_arm_dsb(0xf);         /* (the frame's writes out of the write buffers before the display reads them) */
 	for (unsigned p = 0; p < FLIP_PIPES; p++) {
 		if (flip.pipes & (1u << p)) {
-			flip_wr(FLIP_MDP + flipPipe[p].base + FLIP_SSPP_SRC0_ADDR, (uint32_t) (flip.pa[which] + flip.offset[p]));
+			flip_wr(FLIP_MDP + flipPipe[p].base + FLIP_SSPP_SRC0_ADDR, (uint32_t) (pa + flip.offset[p]));
 		}
 	}
 	flip_wr(FLIP_CTL(flip.ctl) + FLIP_CTL_FLUSH, flip.flush);
@@ -350,11 +393,24 @@ flip_program(int which)
 }
 
 static void
+flip_program(int which)
+{
+	flip_program_slot(which, false);
+}
+
+static void
+flip_point_slot(int which, bool is_3x)
+{
+	flip_program_slot(which, is_3x);
+	flip.shown = which;
+	flip.shown_3x = is_3x;
+	dpu_scale_report_scanout(flip_slot_pa(which, is_3x));
+}
+
+static void
 flip_point(int which)
 {
-	flip_program(which);
-	flip.shown = which;
-	dpu_scale_report_scanout(flip.pa[which]);
+	flip_point_slot(which, false);
 }
 
 static bool flip_resume_probe_locked(const char * reason, bool retry_brightness);
@@ -379,7 +435,7 @@ flip_kick(void)
 {
 	int alpha;
 
-	flip_point(flip.shown);
+	flip_point_slot(flip.shown, flip.shown_3x);
 	if (dim.ready && dim.ctl == flip.ctl && (alpha = MiniIOMobileFramebufferDimShown()) >= 0) {
 		dim_write(alpha);
 	}
@@ -426,15 +482,32 @@ flip_start(uint64_t fb, uint8_t * fbBase, uint32_t bytes, uint32_t rows)
 	if (gFlip < 2 || fb < FLIP_SPLASH_PHYS || b + slot_bytes > FLIP_SPLASH_PHYS + FLIP_SPLASH_SIZE) {
 		return;
 	}
-	/* the pipes that read A, or B where a kernel before this one left them */
+	uint64_t dpu1 = fb + FLIP_DPU_TRIPLE_SLOT_BYTES;
+	uint64_t dpu2 = fb + 2ULL * FLIP_DPU_TRIPLE_SLOT_BYTES;
+	bool waffle_3x_fits = waffle && gFlip3x != 0 && dpu_scale_enabled() &&
+	    dpu2 + FLIP_DPU_TRIPLE_SLOT_BYTES <= FLIP_SPLASH_PHYS + FLIP_SPLASH_SIZE;
+
+	/* the pipes that read A, B, or waffle DPU slots where a kernel before this one left them;
+	 * check in descending base order (dpu2 > b > dpu1 > fb) so overlapping ranges keep offset 0 */
 	for (unsigned p = 0; p < FLIP_PIPES; p++) {
 		uint32_t at = flip_rd(FLIP_MDP + flipPipe[p].base + FLIP_SSPP_SRC0_ADDR);
 
-		if (flip_rd(FLIP_MDP + flipPipe[p].base + FLIP_SSPP_SRC_SIZE) != 0 && at != 0 &&
-		    ((at >= fb && at < fb + slot_bytes) || (at >= b && at < b + slot_bytes))) {
-			flip.pipes |= 1u << p;
-			flip.flush |= flipPipe[p].flush;
-			flip.offset[p] = (uint32_t) (at - (at >= b ? b : fb));
+		if (flip_rd(FLIP_MDP + flipPipe[p].base + FLIP_SSPP_SRC_SIZE) != 0 && at != 0) {
+			uint64_t base_hit = 0;
+			if (waffle_3x_fits && at >= dpu2 && at < dpu2 + FLIP_DPU_TRIPLE_SLOT_BYTES) {
+				base_hit = dpu2;
+			} else if (at >= b && at < b + slot_bytes) {
+				base_hit = b;
+			} else if (waffle_3x_fits && at >= dpu1 && at < dpu1 + FLIP_DPU_TRIPLE_SLOT_BYTES) {
+				base_hit = dpu1;
+			} else if (at >= fb && at < fb + slot_bytes) {
+				base_hit = fb;
+			}
+			if (base_hit != 0) {
+				flip.pipes |= 1u << p;
+				flip.flush |= flipPipe[p].flush;
+				flip.offset[p] = (uint32_t) (at - base_hit);
+			}
 		}
 	}
 	for (flip.ctl = 0; flip.ctl < 6 && !(flip_rd(FLIP_CTL(flip.ctl) + FLIP_CTL_INTF_ACTIVE) & 0x6); flip.ctl++) {
@@ -465,11 +538,36 @@ flip_start(uint64_t fb, uint8_t * fbBase, uint32_t bytes, uint32_t rows)
 	flip.va[1] = (uint8_t *) ml_io_map_wcomb((vm_offset_t) b, slot_bytes);
 	flip.bytes = bytes;
 	flip.slot_bytes = slot_bytes;
+	flip.dpu_slot_bytes = slot_bytes;
 	flip.rows = rows;
 	if (flip.va[1] == NULL) {
 		return;
 	}
 	dpu_scale_init();
+	if (waffle_3x_fits && dpuScale.capable && slot_bytes >= FLIP_DPU_TRIPLE_SLOT_BYTES) {
+		bool range_free = true;
+		for (uint64_t at = (b + slot_bytes + 0xfffffULL) & ~0xfffffULL;
+		     at < dpu2 + FLIP_DPU_TRIPLE_SLOT_BYTES; at += 0x100000) {
+			if (pmap_valid_address(at)) {
+				range_free = false;
+				break;
+			}
+		}
+		if (range_free) {
+			uint8_t * v1 = (uint8_t *) ml_io_map_wcomb((vm_offset_t) dpu1, FLIP_DPU_TRIPLE_SLOT_BYTES);
+			uint8_t * v2 = (uint8_t *) ml_io_map_wcomb((vm_offset_t) dpu2, FLIP_DPU_TRIPLE_SLOT_BYTES);
+			if (v1 != NULL && v2 != NULL) {
+				flip.dpu_pa[0] = fb;
+				flip.dpu_pa[1] = dpu1;
+				flip.dpu_pa[2] = dpu2;
+				flip.dpu_va[0] = flip.va[0];
+				flip.dpu_va[1] = v1;
+				flip.dpu_va[2] = v2;
+				flip.dpu_slot_bytes = FLIP_DPU_TRIPLE_SLOT_BYTES;
+				flip.triple = true;
+			}
+		}
+	}
 	/* A on screen, as the loader had it; does a flush alone get taken, or does each refresh need a start? */
 	flip_point(0);
 	if (!flip_taken(50000, true)) {
@@ -485,27 +583,160 @@ flip_start(uint64_t fb, uint8_t * fbBase, uint32_t bytes, uint32_t rows)
 	flip.stale1 = (int32_t) rows;
 	flip.band0 = INT32_MAX;
 	flip.band1 = INT32_MIN;
+	flip.scanning = 0;
+	flip.scanning_3x = false;
+	flip.target = 1;
+	flip.target_3x = false;
 	flip.ready = true;
-	IOLog("MiniIOMobileFramebuffer: flip: ctl%u, pipes %#x (flush %#x%s); frames flip between %#llx and %#llx\n",
-	    flip.ctl, flip.pipes, flip.flush, flip.needStart ? ", a start each" : "", fb, b);
+	IOLog("MiniIOMobileFramebuffer: flip: ctl%u, pipes %#x (flush %#x%s); native %#llx/%#llx%s\n",
+	    flip.ctl, flip.pipes, flip.flush, flip.needStart ? ", a start each" : "", fb, b,
+	    flip.triple ? "; waffle 3x14 MiB DPU splash active" : "");
+	if (flip.triple) {
+		IOLog("MiniIOMobileFramebuffer: flip: waffle 3-slot DPU splash %#llx / %#llx / %#llx (%u MiB each)\n",
+		    flip.dpu_pa[0], flip.dpu_pa[1], flip.dpu_pa[2], flip.dpu_slot_bytes >> 20);
+	}
 }
 
-/* Where the next frame is drawn: the buffer off screen, once the last flip has been taken. */
+/* Where the next frame is drawn: free third DPU slot (0 us wait) or disjoint off-screen buffer. */
 static uint8_t *
-flip_target(uint8_t * base)
+flip_target_mode(uint8_t * base, bool want_3x, bool * reset_seqs_out)
 {
+	if (reset_seqs_out != NULL) {
+		*reset_seqs_out = false;
+	}
 	if (!flip.ready) {
 		return base;
 	}
 	if (!flip_resume_probe("swap")) {
 		return NULL;
 	}
+	bool use_3x = want_3x && flip.triple;
+
+	/* Hot path: steady-state waffle 3-slot DPU scale. Pick the 3rd free slot without blocking on TE. */
+	if (use_3x && flip.shown_3x) {
+		if (flip.pending && flip_taken(0, false)) {
+			flip.pending = false;
+			flip.scanning = flip.shown;
+			flip.scanning_3x = flip.shown_3x;
+		}
+		int next = flip_next_3x(flip.shown);
+		/* Wait if the prior flip has not left native scanout yet (!scanning_3x overlaps dpu slots)
+		 * or if the candidate 3x slot is still actively being scanned out. */
+		if (flip.pending && (!flip.scanning_3x || next == flip.scanning)) {
+			if (!flip_taken(40000, true)) {
+				flip.late++;
+				return NULL;
+			}
+			flip.pending = false;
+			flip.scanning = flip.shown;
+			flip.scanning_3x = flip.shown_3x;
+		}
+		if (flip.pending) {
+			flip.triple_overlaps++;
+		}
+		flip.target = next;
+		flip.target_3x = true;
+		return flip.dpu_va[next];
+	}
+
+	/* Mode transition or 2-slot native mode: wait for any pending flip before selecting target. */
 	if (flip.pending && !flip_taken(40000, true)) {
 		flip.late++;
 		return NULL;
 	}
 	flip.pending = false;
-	return flip.va[flip.shown ^ 1];
+	flip.scanning = flip.shown;
+	flip.scanning_3x = flip.shown_3x;
+
+	if (use_3x && !flip.shown_3x) {
+		/* Native 2x -> DPU 3x: pick strictly disjoint 14 MiB slot (0 -> slot 2 [28..42), 1 -> slot 0 [0..14)). */
+		int next = (flip.shown == 0) ? 2 : 0;
+		flip.target = next;
+		flip.target_3x = true;
+		if (reset_seqs_out != NULL) {
+			*reset_seqs_out = true;
+		}
+		return flip.dpu_va[next];
+	}
+	if (!use_3x && flip.shown_3x) {
+		/* DPU 3x -> Native 2x: ensure target native slot does not overlap active 14 MiB scanout. */
+		int next;
+		if (flip.shown == 0) {
+			next = 1; /* dpu[0]=[0..14), native[1]=[18..35.4) */
+		} else if (flip.shown == 2) {
+			next = 0; /* dpu[2]=[28..42), native[0]=[0..17.4) */
+		} else {
+			/* dpu[1]=[14..28) overlaps both native slots: copy live DPU frame to dpu[2] and latch first. */
+			uint64_t copy_len64 = (uint64_t) dpuScale.src_h * (uint64_t) dpuScale.stride;
+			size_t copy_len = (copy_len64 == 0 || copy_len64 > flip.dpu_slot_bytes)
+			    ? (size_t) flip.dpu_slot_bytes : (size_t) copy_len64;
+			memcpy(flip.dpu_va[2], flip.dpu_va[1], copy_len);
+			flip_point_slot(2, true);
+			flip.scanning = 1;
+			flip.scanning_3x = true;
+			flip.pending = true;
+			if (!flip_taken(40000, true)) {
+				flip.late++;
+				return NULL;
+			}
+			flip.pending = false;
+			flip.scanning = 2;
+			flip.scanning_3x = true;
+			next = 0; /* dpu[2]=[28..42), native[0]=[0..17.4) */
+		}
+		flip.target = next;
+		flip.target_3x = false;
+		if (reset_seqs_out != NULL) {
+			*reset_seqs_out = true;
+		}
+		return flip.va[next];
+	}
+
+	/* Steady-state 2-slot native (100% of K90, plus waffle multi-layer/YUV/fallback). */
+	flip.target = flip.shown ^ 1;
+	flip.target_3x = false;
+	return flip.va[flip.target];
+}
+
+static uint8_t *
+flip_target(uint8_t * base)
+{
+	return flip_target_mode(base, false, NULL);
+}
+
+/* Defensive safety net: if drawDpuScaled() ever declined after flip_target_mode(..., true),
+ * switch target cleanly to a disjoint native slot before software drawRows() writes flip.bytes. */
+static bool
+flip_fallback_to_native(uint8_t ** base_io)
+{
+	if (!flip.ready || !flip.target_3x) {
+		return true;
+	}
+	uint8_t * native = flip_target_mode(*base_io, false, NULL);
+	if (native == NULL) {
+		return false;
+	}
+	*base_io = native;
+	return true;
+}
+
+/* Before presenting a 3-slot overlapped frame, ensure the prior flush latched so VRR/CTL_START
+ * and flip.pending_swap remain strictly ordered (latch is then consumed by noteLatch()). */
+static bool
+flip_prepare_present(void)
+{
+	if (!flip.ready || !flip.drew || !flip.pending) {
+		return true;
+	}
+	if (!flip_taken(40000, true)) {
+		flip.late++;
+		flip.drew = false;
+		return false;
+	}
+	flip.pending = false;
+	flip.scanning = flip.shown;
+	flip.scanning_3x = flip.shown_3x;
+	return true;
 }
 
 /* A band of rows drawn into the buffer off screen: widened by the rows that buffer missed. */
@@ -543,7 +774,9 @@ flip_present(uint32_t swap)
 	if (!flip.ready || !flip.drew) {
 		return;
 	}
-	flip_point(flip.shown ^ 1);
+	flip.scanning = flip.shown;
+	flip.scanning_3x = flip.shown_3x;
+	flip_point_slot(flip.target, flip.target_3x);
 	flip.pending = true;
 	flip.pending_swap = swap;
 	flip.stale0 = flip.band0;
@@ -552,8 +785,8 @@ flip_present(uint32_t swap)
 	flip.band1 = INT32_MIN;
 	flip.drew = false;
 	if (++flip.flips % 4096 == 1) {
-		IOLog("MiniIOMobileFramebuffer: flip: %llu frames flipped, %llu flips not taken within 40 ms%s, %llu starts "
-		    "waited for the last frame\n", flip.flips, flip.late, flip.vrr ? "; frames on demand" : "", flip.vrr_waits);
+		IOLog("MiniIOMobileFramebuffer: flip: %llu frames flipped, %llu late, %llu 3x-overlaps%s, %llu starts waited\n",
+		    flip.flips, flip.late, flip.triple_overlaps, flip.vrr ? "; frames on demand" : "", flip.vrr_waits);
 	}
 }
 
@@ -794,7 +1027,7 @@ flip_vrr_engage_locked(void)
 	uint32_t f1 = flip_rd(base + FLIP_INTF_FRAME_COUNT);
 	IOSleep(100);
 	uint32_t f2 = flip_rd(base + FLIP_INTF_FRAME_COUNT);
-	flip_point(flip.shown);
+	flip_point_slot(flip.shown, flip.shown_3x);
 	bool taken = flip_taken(50000, true);
 	IOSleep(30);
 	uint32_t f3 = flip_rd(base + FLIP_INTF_FRAME_COUNT);
@@ -848,10 +1081,11 @@ MiniIOMobileFramebufferQuiesce(void)
 		return false;
 	}
 	bool scaled = flip_dpu_scale_restore(false);
-	if (!scaled && flip.shown == 1) {
-		memcpy(flip.va[0], flip.va[1], flip.bytes);
+	if (!scaled && flip.shown != 0) {
+		size_t copy_bytes = flip.shown_3x && flip.dpu_slot_bytes < flip.bytes ? flip.dpu_slot_bytes : flip.bytes;
+		memmove(flip.va[0], flip_slot_va(flip.shown, flip.shown_3x), copy_bytes);
 	}
-	if (scaled || flip.shown == 1) {
+	if (scaled || flip.shown != 0 || flip.shown_3x) {
 		flip_program(0);
 		if (!flip_taken(wait_us, false)) {
 			annibale_tl("fb return: boot framebuffer flush still pending\n");
@@ -877,6 +1111,11 @@ MiniIOMobileFramebufferQuiesce(void)
 	}
 	loader_set_scanout_pa(0);
 	flip.shown = 0;
+	flip.shown_3x = false;
+	flip.scanning = 0;
+	flip.scanning_3x = false;
+	flip.target = 0;
+	flip.target_3x = false;
 	flip.ready = false;
 	return true;
 }
@@ -893,9 +1132,21 @@ MiniIOMobileFramebufferPowerOff(void)
 		if (!flip_dpu_scale_restore(true)) {
 			bzero(flip.va[0], flip.bytes);
 			bzero(flip.va[1], flip.bytes);
+			if (flip.triple) {
+				if (flip.dpu_va[1] != NULL) {
+					bzero(flip.dpu_va[1], flip.dpu_slot_bytes);
+				}
+				if (flip.dpu_va[2] != NULL) {
+					bzero(flip.dpu_va[2], flip.dpu_slot_bytes);
+				}
+			}
 		}
-		flip_point(0);
+		flip_point_slot(0, false);
 		flip_taken(40000, false);
+		flip.scanning = 0;
+		flip.scanning_3x = false;
+		flip.target = 0;
+		flip.target_3x = false;
 		flip.ready = false;
 	} else {
 		if (flip.va[0] != NULL && flip.bytes != 0) {
@@ -918,17 +1169,36 @@ MiniIOMobileFramebufferPowerOff(void)
 extern "C" void
 MiniIOMobileFramebufferShow(const uint8_t * pixels, uint32_t width, uint32_t height, uint32_t rowBytes)
 {
-	uint32_t columns = width < vinfo.v_width ? width : (uint32_t) vinfo.v_width;
-	uint32_t rows = height < vinfo.v_height ? height : (uint32_t) vinfo.v_height;
-	uint8_t * base = flip.ready ? flip.va[flip.shown] : (uint8_t *) vinfo.v_baseaddr;
-
 	if (vinfo.v_baseaddr == 0 || vinfo.v_depth != 32) {
 		return;
 	}
+	uint8_t * base = flip_shown_va();
+	uint32_t dstW = (uint32_t) vinfo.v_width;
+	uint32_t dstH = (uint32_t) vinfo.v_height;
+	uint32_t dstRowBytes = (uint32_t) vinfo.v_rowbytes;
+	if (flip.ready && flip.shown_3x) {
+		if (dpuScale.active && dpuScale.src_w != 0 && dpuScale.src_h != 0 && dpuScale.stride != 0) {
+			dstW = dpuScale.src_w;
+			dstH = dpuScale.src_h;
+			dstRowBytes = dpuScale.stride;
+		}
+		if (dstRowBytes == 0) {
+			return;
+		}
+		uint32_t maxRows = flip.dpu_slot_bytes / dstRowBytes;
+		if (dstH > maxRows) {
+			dstH = maxRows;
+		}
+	}
+	uint32_t columns = width < dstW ? width : dstW;
+	uint32_t rows = height < dstH ? height : dstH;
+	if (base == NULL || (size_t) columns * 4u > dstRowBytes) {
+		return;
+	}
 	for (uint32_t y = 0; y < rows; y++) {
-		memcpy(base + (size_t) y * vinfo.v_rowbytes, pixels + (size_t) y * rowBytes, (size_t) columns * 4);
+		memcpy(base + (size_t) y * dstRowBytes, pixels + (size_t) y * rowBytes, (size_t) columns * 4);
 	}
 	if (flip.ready && flip.vrr && !flip.pending) {
-		flip_program(flip.shown);       /* (no auto-refresh to take it to the panel) */
+		flip_program_slot(flip.shown, flip.shown_3x); /* (no auto-refresh to take it to the panel) */
 	}
 }

@@ -33,6 +33,7 @@ kern_return_t psci_smp_start_cpu(int cpu);
 void psci_smp_cpu_running(void);
 void psci_smp_cpu_off(void) __dead2;
 void gic_v3_irq_signal(uint32_t phys_id);
+bool annibale_platform_is_waffle(void);
 }
 
 /*
@@ -253,6 +254,87 @@ publishHapticsNode(IORegistryEntry * dtRoot)
 	OSSafeReleaseNULL(existing);
 }
 
+static IORegistryEntry *
+ensureDTChild(IORegistryEntry * parent, const char * fullPath, const char * childName)
+{
+	IORegistryEntry * node = IORegistryEntry::fromPath(fullPath, gIODTPlane);
+
+	if (node != NULL) {
+		return node;
+	}
+	if (parent == NULL) {
+		return NULL;
+	}
+	node = new IORegistryEntry;
+	if (node != NULL && node->init()) {
+		OSData * nameData = OSData::withBytes(childName, (unsigned int)(strlen(childName) + 1));
+
+		if (nameData != NULL) {
+			node->setProperty("name", nameData);
+			nameData->release();
+		}
+		node->setName(childName, gIODTPlane);
+		node->setName(childName);
+		node->attachToParent(parent, gIODTPlane);
+		return node;
+	}
+	OSSafeReleaseNULL(node);
+	return NULL;
+}
+
+static void
+setDTPropIfAbsent(IORegistryEntry * entry, const char * key, const void * bytes, unsigned int len)
+{
+	if (entry == NULL || entry->getProperty(key) != NULL) {
+		return;
+	}
+	OSData * data = OSData::withBytes(bytes, len);
+
+	if (data != NULL) {
+		entry->setProperty(key, data);
+		data->release();
+	}
+}
+
+/*
+ * Waffle-only MobileGestalt IODeviceTree capabilities (K90 is 100% untouched):
+ *  - /arm-io/accel & /arm-io/gyro: accelerometer & gyroscope capabilities
+ *  - /arm-io soc-generation="H18": performance-gaming-tier, arkit, a12+
+ *  - /arm-io/isp camera-front=1: front-facing-camera
+ *  - /product/camera auto-focus=1: auto-focus-camera
+ */
+static void
+publishWaffleCapabilities(void)
+{
+	static const char socGen[] = "H18";
+	static const uint8_t oneLE[4] = { 1, 0, 0, 0 };
+
+	if (!annibale_platform_is_waffle()) {
+		return;
+	}
+	IORegistryEntry * armio = IORegistryEntry::fromPath("/arm-io", gIODTPlane);
+	if (armio != NULL) {
+		IORegistryEntry * accel = ensureDTChild(armio, "/arm-io/accel", "accel");
+		OSSafeReleaseNULL(accel);
+		IORegistryEntry * gyro = ensureDTChild(armio, "/arm-io/gyro", "gyro");
+		OSSafeReleaseNULL(gyro);
+		setDTPropIfAbsent(armio, "soc-generation", socGen, sizeof(socGen));
+
+		IORegistryEntry * isp = ensureDTChild(armio, "/arm-io/isp", "isp");
+		setDTPropIfAbsent(isp, "camera-front", oneLE, sizeof(oneLE));
+		OSSafeReleaseNULL(isp);
+		armio->release();
+	}
+	IORegistryEntry * product = IORegistryEntry::fromPath("/product", gIODTPlane);
+	if (product != NULL) {
+		IORegistryEntry * camera = ensureDTChild(product, "/product/camera", "camera");
+		setDTPropIfAbsent(camera, "auto-focus", oneLE, sizeof(oneLE));
+		OSSafeReleaseNULL(camera);
+		product->release();
+	}
+	IOLog("GenericARMPE: waffle MobileGestalt DT capabilities published\n");
+}
+
 bool
 GenericARMPE::start(IOService * provider)
 {
@@ -340,6 +422,7 @@ GenericARMPE::start(IOService * provider)
 
 	publishWifiAddress();
 	publishHapticsNode(provider);
+	publishWaffleCapabilities();
 	/* BSD looks the platform expert up by class (IOSecureBSDRoot). */
 	registerService();
 

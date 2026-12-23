@@ -5,9 +5,13 @@
  * for OnePlus 12 (waffle / SM8650) on iOS 26 (23G90).
  *
  * Strictly process-gated via getprogname():
- *   - locationd: ensures runtime cache directories exist and initializes
- *     LocationServicesEnabledIn8.0 = true when unset on fresh boot. Zero background threads.
+ *   - locationd: ensures runtime cache directories exist, initializes
+ *     LocationServicesEnabledIn8.0 = true when unset on fresh boot, and arms cellular
+ *     HTTP/3+QUIC opt-out + bounded zero-PII task completion diagnostics. Zero sensor hooks/threads.
+ *   - geod: arms cellular HTTP/3+QUIC opt-out (plus cellular/expensive access) + bounded zero-PII
+ *     task completion diagnostics. Zero GNSS/CoreMotion hooks or sensor threads.
  *   - Compass / Maps / Weather / Measure:
+ *     0. Maps & Weather also arm cellular HTTP/3+QUIC opt-out on NSURLSession/NSMutableURLRequest.
  *     1. Captures each CLLocationManager's private callback dispatch_queue_t from
  *        initWithEffectiveBundle{Identifier,Path,}:delegate:onQueue: / ...:silo: and retains
  *        the manager across async dispatch so Weather/Maps never hit dispatch_assert_queue SIGTRAP.
@@ -1439,6 +1443,7 @@ wc_swizzle(Class cls, const char *sel_name, IMP rep, IMP *orig, bool is_class)
 	SEL s = sel_registerName(sel_name);
 	Method m = is_class ? class_getClassMethod(cls, s) : class_getInstanceMethod(cls, s);
 	if (m) {
+		if (orig) *orig = method_getImplementation(m);
 		IMP prev = method_setImplementation(m, rep);
 		if (orig) *orig = prev;
 	}
@@ -1542,23 +1547,55 @@ wc_try_hook_all(void)
 	}
 }
 
-/* ---- locationd cellular HTTP/3+QUIC opt-out & zero-PII network diagnostics ---- */
+/* ---- Cellular HTTP/3+QUIC opt-out & bounded zero-PII completion diagnostics ---- */
 
-static IMP g_orig_nsusc_default, g_orig_nsusc_ephemeral, g_orig_nsus_datatask_cb;
-static volatile uint32_t g_locd_net_log_cnt = 0u;
+#define WC_NET_LOG_LIMIT 24u
+
+static IMP g_orig_nsusc_default, g_orig_nsusc_ephemeral, g_orig_nsusc_bg;
+static IMP g_orig_nsus_datatask, g_orig_nsus_datatask_cb;
+static IMP g_orig_nsus_upload_data, g_orig_nsus_upload_data_cb;
+static IMP g_orig_nsmur_init_url, g_orig_nsmur_set_url;
+static IMP g_orig_task_did_finish;
+static bool g_net_fix_armed, g_net_is_geod, g_net_is_diag, g_task_finish_hooked;
+static volatile uint32_t g_net_log_cnt = 0u;
 
 static void
 wc_disable_cfg_http3(id cfg)
 {
 	if (!cfg) return;
+	SEL s_resp = sel_registerName("respondsToSelector:");
 	SEL s_h3 = sel_registerName("set_allowsHTTP3:");
 	SEL s_q = sel_registerName("set_allowsQUIC:");
-	SEL s_resp = sel_registerName("respondsToSelector:");
 	if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(cfg, s_resp, s_h3)) {
 		((void (*)(id, SEL, BOOL))objc_msgSend)(cfg, s_h3, NO);
 	}
 	if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(cfg, s_resp, s_q)) {
 		((void (*)(id, SEL, BOOL))objc_msgSend)(cfg, s_q, NO);
+	}
+	if (g_net_is_geod) {
+		SEL s_cell = sel_registerName("setAllowsCellularAccess:");
+		SEL s_exp = sel_registerName("setAllowsExpensiveNetworkAccess:");
+		if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(cfg, s_resp, s_cell)) {
+			((void (*)(id, SEL, BOOL))objc_msgSend)(cfg, s_cell, YES);
+		}
+		if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(cfg, s_resp, s_exp)) {
+			((void (*)(id, SEL, BOOL))objc_msgSend)(cfg, s_exp, YES);
+		}
+	}
+}
+
+static void
+wc_disable_req_http3(id req)
+{
+	if (!req) return;
+	SEL s_resp = sel_registerName("respondsToSelector:");
+	SEL s_h3 = sel_registerName("setAssumesHTTP3Capable:");
+	SEL s_q = sel_registerName("set_allowsQUIC:");
+	if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(req, s_resp, s_h3)) {
+		((void (*)(id, SEL, BOOL))objc_msgSend)(req, s_h3, NO);
+	}
+	if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(req, s_resp, s_q)) {
+		((void (*)(id, SEL, BOOL))objc_msgSend)(req, s_q, NO);
 	}
 }
 
@@ -1578,6 +1615,34 @@ wc_nsusc_ephemeral(id self, SEL cmd)
 	return cfg;
 }
 
+static id
+wc_nsusc_bg(id self, SEL cmd, id ident)
+{
+	id cfg = g_orig_nsusc_bg ? ((id (*)(id, SEL, id))g_orig_nsusc_bg)(self, cmd, ident) : nil;
+	wc_disable_cfg_http3(cfg);
+	return cfg;
+}
+
+static id
+wc_nsmur_init_url(id self, SEL cmd, id url, uintptr_t policy, double timeout)
+{
+	id r = g_orig_nsmur_init_url ?
+	    ((id (*)(id, SEL, id, uintptr_t, double))g_orig_nsmur_init_url)(self, cmd, url, policy, timeout) : nil;
+	if (r) {
+		wc_disable_req_http3(r);
+	}
+	return r;
+}
+
+static void
+wc_nsmur_set_url(id self, SEL cmd, id url)
+{
+	if (g_orig_nsmur_set_url) {
+		((void (*)(id, SEL, id))g_orig_nsmur_set_url)(self, cmd, url);
+	}
+	wc_disable_req_http3(self);
+}
+
 static void
 wc_copy_nsstr_utf8(id nsstr, char *dst, size_t cap)
 {
@@ -1592,90 +1657,232 @@ wc_copy_nsstr_utf8(id nsstr, char *dst, size_t cap)
 	if (p) strlcpy(dst, p, cap);
 }
 
-struct wc_locd_net_meta {
+struct wc_net_meta {
 	char host[72];
 	char path[48];
 };
+
+static void
+wc_extract_req_host_path(id req, struct wc_net_meta *meta)
+{
+	memset(meta, 0, sizeof(*meta));
+	strlcpy(meta->host, "none", sizeof(meta->host));
+	if (!req) return;
+	SEL s_resp = sel_registerName("respondsToSelector:");
+	SEL s_url = sel_registerName("URL");
+	if (!((BOOL (*)(id, SEL, SEL))objc_msgSend)(req, s_resp, s_url)) return;
+	id url = ((id (*)(id, SEL))objc_msgSend)(req, s_url);
+	if (!url) return;
+	SEL s_host = sel_registerName("host");
+	SEL s_path = sel_registerName("path");
+	if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(url, s_resp, s_host)) {
+		id h = ((id (*)(id, SEL))objc_msgSend)(url, s_host);
+		if (h) wc_copy_nsstr_utf8(h, meta->host, sizeof(meta->host));
+	}
+	if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(url, s_resp, s_path)) {
+		id p = ((id (*)(id, SEL))objc_msgSend)(url, s_path);
+		if (p) {
+			wc_copy_nsstr_utf8(p, meta->path, sizeof(meta->path));
+			char *cut = strpbrk(meta->path, "?#");
+			if (cut) *cut = '\0';
+		}
+	}
+}
+
+static void
+wc_log_net_completion(const struct wc_net_meta *meta, id resp, unsigned long long bytes, id err)
+{
+	SEL s_resp = sel_registerName("respondsToSelector:");
+	long http_st = 0L;
+	if (resp && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(resp, s_resp, sel_registerName("statusCode"))) {
+		http_st = (long)((intptr_t (*)(id, SEL))objc_msgSend)(resp, sel_registerName("statusCode"));
+	}
+	char edom[48] = "none";
+	long ecode = 0L;
+	if (err && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(err, s_resp, sel_registerName("code"))) {
+		ecode = (long)((intptr_t (*)(id, SEL))objc_msgSend)(err, sel_registerName("code"));
+		if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(err, s_resp, sel_registerName("domain"))) {
+			id d = ((id (*)(id, SEL))objc_msgSend)(err, sel_registerName("domain"));
+			if (d) wc_copy_nsstr_utf8(d, edom, sizeof(edom));
+		}
+	}
+	char lbuf[240];
+	snprintf(lbuf, sizeof(lbuf),
+	    "waffle_compass26(%s): net host=%.64s path=%.40s http=%ld bytes=%llu err=%.40s:%ld\n",
+	    g_prog, meta->host, meta->path, http_st, bytes, edom, ecode);
+	wc_log(lbuf);
+}
+
+static id
+wc_nsus_datatask(id self, SEL cmd, id req)
+{
+	wc_disable_req_http3(req);
+	id task = g_orig_nsus_datatask ? ((id (*)(id, SEL, id))g_orig_nsus_datatask)(self, cmd, req) : nil;
+	wc_disable_req_http3(task);
+	return task;
+}
 
 static id
 wc_nsus_datatask_cb(id self, SEL cmd, id req, id cb)
 {
 	if (!g_orig_nsus_datatask_cb) return nil;
-	if (req && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(req, sel_registerName("respondsToSelector:"),
-	    sel_registerName("setAssumesHTTP3Capable:"))) {
-		((void (*)(id, SEL, BOOL))objc_msgSend)(req, sel_registerName("setAssumesHTTP3Capable:"), NO);
+	wc_disable_req_http3(req);
+	if (!g_net_is_diag || g_task_finish_hooked || !cb ||
+	    __atomic_load_n(&g_net_log_cnt, __ATOMIC_RELAXED) >= WC_NET_LOG_LIMIT) {
+		id task = ((id (*)(id, SEL, id, id))g_orig_nsus_datatask_cb)(self, cmd, req, cb);
+		wc_disable_req_http3(task);
+		return task;
 	}
-	if (!cb || __atomic_load_n(&g_locd_net_log_cnt, __ATOMIC_RELAXED) >= 16u) {
-		return ((id (*)(id, SEL, id, id))g_orig_nsus_datatask_cb)(self, cmd, req, cb);
-	}
-	struct wc_locd_net_meta meta;
-	memset(&meta, 0, sizeof(meta));
-	strlcpy(meta.host, "none", sizeof(meta.host));
-	if (req && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(req, sel_registerName("respondsToSelector:"),
-	    sel_registerName("URL"))) {
-		id url = ((id (*)(id, SEL))objc_msgSend)(req, sel_registerName("URL"));
-		if (url) {
-			id h = ((id (*)(id, SEL))objc_msgSend)(url, sel_registerName("host"));
-			id p = ((id (*)(id, SEL))objc_msgSend)(url, sel_registerName("path"));
-			if (h) wc_copy_nsstr_utf8(h, meta.host, sizeof(meta.host));
-			if (p) wc_copy_nsstr_utf8(p, meta.path, sizeof(meta.path));
-		}
-	}
+	struct wc_net_meta meta;
+	wc_extract_req_host_path(req, &meta);
 	typedef void (^wc_dt_cb_t)(id data, id resp, id err);
 	wc_dt_cb_t orig_cb = (wc_dt_cb_t)Block_copy(cb);
 	__block int cb_done = 0;
 	wc_dt_cb_t wrapped = ^(id data, id resp, id err) {
-		if (__atomic_fetch_add(&g_locd_net_log_cnt, 1u, __ATOMIC_RELAXED) < 16u) {
-			long http_st = 0L;
-			if (resp && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(resp,
-			    sel_registerName("respondsToSelector:"), sel_registerName("statusCode"))) {
-				http_st = (long)((intptr_t (*)(id, SEL))objc_msgSend)(resp, sel_registerName("statusCode"));
-			}
-			char edom[48] = "none";
-			long ecode = 0L;
-			if (err && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(err,
-			    sel_registerName("respondsToSelector:"), sel_registerName("code"))) {
-				ecode = (long)((intptr_t (*)(id, SEL))objc_msgSend)(err, sel_registerName("code"));
-				id d = ((id (*)(id, SEL))objc_msgSend)(err, sel_registerName("domain"));
-				if (d) wc_copy_nsstr_utf8(d, edom, sizeof(edom));
-			}
-			size_t dlen = 0u;
+		if (__atomic_load_n(&g_net_log_cnt, __ATOMIC_RELAXED) < WC_NET_LOG_LIMIT &&
+		    __atomic_fetch_add(&g_net_log_cnt, 1u, __ATOMIC_RELAXED) < WC_NET_LOG_LIMIT) {
+			unsigned long long dlen = 0ULL;
 			if (data && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(data,
 			    sel_registerName("respondsToSelector:"), sel_registerName("length"))) {
-				dlen = (size_t)((uintptr_t (*)(id, SEL))objc_msgSend)(data, sel_registerName("length"));
+				dlen = (unsigned long long)((uintptr_t (*)(id, SEL))objc_msgSend)(data, sel_registerName("length"));
 			}
-			char lbuf[224];
-			snprintf(lbuf, sizeof(lbuf),
-			    "waffle_compass26(locationd): net host=%.64s path=%.40s http=%ld bytes=%zu err=%.40s:%ld\n",
-			    meta.host, meta.path, http_st, dlen, edom, ecode);
-			wc_log(lbuf);
+			wc_log_net_completion(&meta, resp, dlen, err);
 		}
 		if (__atomic_exchange_n(&cb_done, 1, __ATOMIC_ACQ_REL) == 0 && orig_cb) {
 			orig_cb(data, resp, err);
 			Block_release(orig_cb);
 		}
 	};
-	return ((id (*)(id, SEL, id, id))g_orig_nsus_datatask_cb)(self, cmd, req, (id)wrapped);
+	id task = ((id (*)(id, SEL, id, id))g_orig_nsus_datatask_cb)(self, cmd, req, (id)wrapped);
+	wc_disable_req_http3(task);
+	return task;
+}
+
+static id
+wc_nsus_upload_data(id self, SEL cmd, id req, id body)
+{
+	wc_disable_req_http3(req);
+	id task = g_orig_nsus_upload_data ? ((id (*)(id, SEL, id, id))g_orig_nsus_upload_data)(self, cmd, req, body) : nil;
+	wc_disable_req_http3(task);
+	return task;
+}
+
+static id
+wc_nsus_upload_data_cb(id self, SEL cmd, id req, id body, id cb)
+{
+	wc_disable_req_http3(req);
+	id task = g_orig_nsus_upload_data_cb ?
+	    ((id (*)(id, SEL, id, id, id))g_orig_nsus_upload_data_cb)(self, cmd, req, body, cb) : nil;
+	wc_disable_req_http3(task);
+	return task;
 }
 
 static void
-wc_arm_locationd_net(void)
+wc_task_did_finish(id self, SEL cmd, id err)
 {
+	if (g_net_is_diag && self &&
+	    __atomic_load_n(&g_net_log_cnt, __ATOMIC_RELAXED) < WC_NET_LOG_LIMIT &&
+	    __atomic_fetch_add(&g_net_log_cnt, 1u, __ATOMIC_RELAXED) < WC_NET_LOG_LIMIT) {
+		SEL s_resp = sel_registerName("respondsToSelector:");
+		id req = nil;
+		SEL s_cur = sel_registerName("currentRequest");
+		SEL s_orig = sel_registerName("originalRequest");
+		if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(self, s_resp, s_cur)) {
+			req = ((id (*)(id, SEL))objc_msgSend)(self, s_cur);
+		}
+		if (!req && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(self, s_resp, s_orig)) {
+			req = ((id (*)(id, SEL))objc_msgSend)(self, s_orig);
+		}
+		struct wc_net_meta meta;
+		wc_extract_req_host_path(req, &meta);
+
+		id resp = nil;
+		SEL s_r = sel_registerName("response");
+		if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(self, s_resp, s_r)) {
+			resp = ((id (*)(id, SEL))objc_msgSend)(self, s_r);
+		}
+		unsigned long long rx_bytes = 0ULL;
+		SEL s_rx = sel_registerName("countOfBytesReceived");
+		if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(self, s_resp, s_rx)) {
+			int64_t rx = ((int64_t (*)(id, SEL))objc_msgSend)(self, s_rx);
+			if (rx > 0) rx_bytes = (unsigned long long)rx;
+		}
+		id eobj = err;
+		if (!eobj) {
+			SEL s_err = sel_registerName("error");
+			if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(self, s_resp, s_err)) {
+				eobj = ((id (*)(id, SEL))objc_msgSend)(self, s_err);
+			}
+		}
+		wc_log_net_completion(&meta, resp, rx_bytes, eobj);
+	}
+	if (g_orig_task_did_finish) {
+		((void (*)(id, SEL, id))g_orig_task_did_finish)(self, cmd, err);
+	}
+}
+
+static void
+wc_arm_cellular_net_fix(const char *prog)
+{
+	if (!prog || g_net_fix_armed) return;
+	g_net_fix_armed = true;
+	g_net_is_geod = (strcmp(prog, "geod") == 0);
+	g_net_is_diag = (strcmp(prog, "locationd") == 0 || g_net_is_geod);
+
 	int armed = 0;
+	int total = g_net_is_diag ? 10 : 9;
 	Class cfg_cls = objc_getClass("NSURLSessionConfiguration");
 	if (cfg_cls) {
 		wc_swizzle(cfg_cls, "defaultSessionConfiguration", (IMP)wc_nsusc_default, &g_orig_nsusc_default, true);
 		if (g_orig_nsusc_default) armed++;
 		wc_swizzle(cfg_cls, "ephemeralSessionConfiguration", (IMP)wc_nsusc_ephemeral, &g_orig_nsusc_ephemeral, true);
 		if (g_orig_nsusc_ephemeral) armed++;
+		wc_swizzle(cfg_cls, "backgroundSessionConfigurationWithIdentifier:", (IMP)wc_nsusc_bg, &g_orig_nsusc_bg, true);
+		if (g_orig_nsusc_bg) armed++;
 	}
 	Class sess_cls = objc_getClass("NSURLSession");
 	if (sess_cls) {
+		wc_swizzle(sess_cls, "dataTaskWithRequest:", (IMP)wc_nsus_datatask, &g_orig_nsus_datatask, false);
+		if (g_orig_nsus_datatask) armed++;
 		wc_swizzle(sess_cls, "dataTaskWithRequest:completionHandler:", (IMP)wc_nsus_datatask_cb, &g_orig_nsus_datatask_cb, false);
 		if (g_orig_nsus_datatask_cb) armed++;
+		wc_swizzle(sess_cls, "uploadTaskWithRequest:fromData:", (IMP)wc_nsus_upload_data, &g_orig_nsus_upload_data, false);
+		if (g_orig_nsus_upload_data) armed++;
+		wc_swizzle(sess_cls, "uploadTaskWithRequest:fromData:completionHandler:", (IMP)wc_nsus_upload_data_cb, &g_orig_nsus_upload_data_cb, false);
+		if (g_orig_nsus_upload_data_cb) armed++;
 	}
-	char buf[128];
-	snprintf(buf, sizeof(buf), "waffle_compass26(locationd): cellular HTTP/3 opt-out armed (%d/3)\n", armed);
+	Class req_cls = objc_getClass("NSMutableURLRequest");
+	if (req_cls) {
+		SEL s_init = sel_registerName("initWithURL:cachePolicy:timeoutInterval:");
+		Method m_init = class_getInstanceMethod(req_cls, s_init);
+		if (m_init && method_getNumberOfArguments(m_init) == 5u) {
+			g_orig_nsmur_init_url = method_getImplementation(m_init);
+			g_orig_nsmur_init_url = method_setImplementation(m_init, (IMP)wc_nsmur_init_url);
+			if (g_orig_nsmur_init_url) armed++;
+		}
+		wc_swizzle(req_cls, "setURL:", (IMP)wc_nsmur_set_url, &g_orig_nsmur_set_url, false);
+		if (g_orig_nsmur_set_url) armed++;
+	}
+	if (g_net_is_diag) {
+		Class task_cls = objc_getClass("__NSCFLocalSessionTask");
+		if (task_cls) {
+			SEL s_fin = sel_registerName("_onqueue_didFinishWithError:");
+			Method m_fin = class_getInstanceMethod(task_cls, s_fin);
+			const char *enc = m_fin ? method_getTypeEncoding(m_fin) : NULL;
+			if (m_fin && enc && strcmp(enc, "v24@0:8@16") == 0) {
+				g_orig_task_did_finish = method_getImplementation(m_fin);
+				g_orig_task_did_finish = method_setImplementation(m_fin, (IMP)wc_task_did_finish);
+				if (g_orig_task_did_finish) {
+					g_task_finish_hooked = true;
+					armed++;
+				}
+			}
+		}
+	}
+	char buf[160];
+	snprintf(buf, sizeof(buf),
+	    "waffle_compass26(%s): cellular HTTP/3 opt-out armed (%d/%d, diag=%d)\n",
+	    prog, armed, total, g_task_finish_hooked ? 1 : 0);
 	wc_log(buf);
 }
 
@@ -1723,7 +1930,7 @@ waffle_compass26_init(void)
 			}
 			CFRelease(any_h);
 		}
-		wc_arm_locationd_net();
+		wc_arm_cellular_net_fix(prog);
 		char buf[160];
 		snprintf(buf, sizeof(buf),
 		    "waffle_compass26: locationd active (LocationServicesEnabledIn8.0 seeded cur=%d any=%d val=%d/%d)\n",
@@ -1731,9 +1938,16 @@ waffle_compass26_init(void)
 		wc_log(buf);
 		return;
 	}
+	if (strcmp(prog, "geod") == 0) {
+		wc_arm_cellular_net_fix(prog);
+		return;
+	}
 	if (strcmp(prog, "Compass") != 0 && strcmp(prog, "Maps") != 0 &&
 	    strcmp(prog, "Weather") != 0 && strcmp(prog, "Measure") != 0) {
 		return;
+	}
+	if (strcmp(prog, "Maps") == 0 || strcmp(prog, "Weather") == 0) {
+		wc_arm_cellular_net_fix(prog);
 	}
 	if (strcmp(prog, "Measure") == 0) {
 		g_fast_poll = true;

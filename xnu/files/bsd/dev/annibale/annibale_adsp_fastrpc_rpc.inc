@@ -70,13 +70,16 @@
 #define ADSP_FASTRPC_CLIENT_ID      1
 #define ADSP_FASTRPC_SNS_CLIENT_ID  2
 #define ADSP_FASTRPC_AUDIO_CLIENT_ID 3
+#define ADSP_FASTRPC_OIS_CLIENT_ID  4
 #define ADSP_FASTRPC_ROOT_PD        0u
 #define ADSP_FASTRPC_AUDIO_PD       1u
 #define ADSP_FASTRPC_SENSORS_PD     2u
+#define ADSP_FASTRPC_OIS_PD         3u
 
 #define ADSP_FASTRPC_HEAP_SIZE      0x00c00000u /* 12 MiB, annibale.dts adsp_mem_heap */
 #define ADSP_FASTRPC_INVOKE_BUF_SZ  0x00010000u /* 64 KiB invoke + reverse-RPC staging per session */
-#define ADSP_FASTRPC_STAGING_SZ     (3u * ADSP_FASTRPC_INVOKE_BUF_SZ) /* root, sensors, audio */
+#define ADSP_FASTRPC_STAGING_SZ     (3u * ADSP_FASTRPC_INVOKE_BUF_SZ) /* root, sensors, audio (K90) */
+#define ADSP_FASTRPC_WAFFLE_STAGING_SZ (4u * ADSP_FASTRPC_INVOKE_BUF_SZ) /* + oispd slot on waffle */
 #define ADSP_FASTRPC_IO_MAX_BYTES   (ADSP_FASTRPC_INVOKE_BUF_SZ / 2u)
 #define ADSP_FASTRPC_VMID_LPASS     0x16u
 #define ADSP_FASTRPC_VMID_ADSP_HEAP 0x25u
@@ -213,6 +216,10 @@ static struct adsp_fastrpc_sess adsp_fastrpc_root = {
 static struct adsp_fastrpc_sess adsp_fastrpc_sns = {
 	.name = "sensors", .pd = ADSP_FASTRPC_SENSORS_PD, .client_id = ADSP_FASTRPC_SNS_CLIENT_ID,
 };
+static struct adsp_fastrpc_sess adsp_fastrpc_ois = {
+	.name = "oispd", .pd = ADSP_FASTRPC_OIS_PD, .client_id = ADSP_FASTRPC_OIS_CLIENT_ID,
+};
+static bool adsp_fastrpc_ois_attached;
 
 static uint64_t adsp_fastrpc_heap_va;
 static uint64_t adsp_fastrpc_heap_pa;
@@ -245,18 +252,19 @@ adsp_fastrpc_lowdma_pick(uint64_t low, uint64_t mb,
 	if (modem_safe < top_limit) {
 		top_limit = modem_safe;
 	}
-	if (top_limit < ADSP_FASTRPC_HEAP_SIZE + ADSP_FASTRPC_STAGING_SZ) {
+	uint32_t staging_sz = annibale_platform_is_waffle() ? ADSP_FASTRPC_WAFFLE_STAGING_SZ : ADSP_FASTRPC_STAGING_SZ;
+	if (top_limit < ADSP_FASTRPC_HEAP_SIZE + staging_sz) {
 		return false;
 	}
 	uint64_t heap_pa = (top_limit - ADSP_FASTRPC_HEAP_SIZE) & ~0x3fffffULL;
-	uint64_t buf_pa = (heap_pa + ADSP_FASTRPC_HEAP_SIZE + ADSP_FASTRPC_STAGING_SZ <= top_limit)
+	uint64_t buf_pa = (heap_pa + ADSP_FASTRPC_HEAP_SIZE + staging_sz <= top_limit)
 	    ? (heap_pa + ADSP_FASTRPC_HEAP_SIZE)
-	    : (heap_pa - ADSP_FASTRPC_STAGING_SZ);
+	    : (heap_pa - staging_sz);
 	uint64_t region_min = buf_pa < heap_pa ? buf_pa : heap_pa;
 
 	if (heap_pa < wifi_ceiling || region_min < wifi_ceiling ||
 	    heap_pa + ADSP_FASTRPC_HEAP_SIZE > top_limit ||
-	    buf_pa + ADSP_FASTRPC_STAGING_SZ > top_limit) {
+	    buf_pa + staging_sz > top_limit) {
 		return false;
 	}
 	*heap_pa_out = heap_pa;
@@ -409,12 +417,30 @@ adsp_fastrpc_ensure_sns_buf(void)
 	return adsp_fastrpc_map_slot(&adsp_fastrpc_sns, staging_pa + ADSP_FASTRPC_INVOKE_BUF_SZ);
 }
 
+static bool
+adsp_fastrpc_ensure_ois_buf(void)
+{
+	uint64_t heap_pa = 0, staging_pa = 0;
+
+	if (!annibale_platform_is_waffle()) {
+		return false;
+	}
+	if (adsp_fastrpc_ois.buf_ready) {
+		return true;
+	}
+	if (!adsp_fastrpc_lowdma(&heap_pa, &staging_pa)) {
+		say("fastrpc: oispd invoke buffer needs the loader's lowdma window\n");
+		return false;
+	}
+	return adsp_fastrpc_map_slot(&adsp_fastrpc_ois, staging_pa + 3u * ADSP_FASTRPC_INVOKE_BUF_SZ);
+}
+
 static void
 adsp_fastrpc_free_buf(void)
 {
-	struct adsp_fastrpc_sess *sess[2] = { &adsp_fastrpc_root, &adsp_fastrpc_sns };
+	struct adsp_fastrpc_sess *sess[3] = { &adsp_fastrpc_root, &adsp_fastrpc_sns, &adsp_fastrpc_ois };
 
-	for (uint32_t i = 0; i < 2u; i++) {
+	for (uint32_t i = 0; i < 3u; i++) {
 		struct adsp_fastrpc_sess *s = sess[i];
 		if (s->buf_ready && s->buf_va != 0) {
 			if (s->buf_from_lowdma) {
@@ -428,6 +454,10 @@ adsp_fastrpc_free_buf(void)
 		s->buf_from_lowdma = false;
 		s->buf_ready = false;
 	}
+	adsp_fastrpc_ois.inflight_ctx = 0;
+	adsp_fastrpc_ois.stage = FASTRPC_STAGE_IDLE;
+	adsp_fastrpc_ois.pending_tx = FASTRPC_TX_NONE;
+	__atomic_store_n(&adsp_fastrpc_ois_attached, false, __ATOMIC_RELEASE);
 }
 
 static bool
@@ -681,6 +711,105 @@ adsp_fastrpc_dispatch_rev(uint32_t handle, uint32_t sc, const uint8_t *inbufs, u
 	}
 	say("fastrpc: reverse handle %#x method %u not served -> ENOENT\n", handle, ADSP_SC_METHOD(sc));
 	return ENOENT;
+}
+
+/*
+ * OnePlus 12 (waffle) DW9828C SOIS static PD ("oispd", adsp.b09 0xf0279e10) fail-soft attach/detach.
+ * Strictly waffle-only and non-blocking: returns false immediately if ADSP FastRPC is not ready or
+ * disabled via waffle_cam_ois=0, and never stalls camera bring-up or loader return.
+ */
+static bool adsp_fastrpc_ready;
+static void adsp_fastrpc_svc_lock(void);
+static void adsp_fastrpc_svc_unlock(void);
+static bool adsp_fastrpc_send_invoke(struct adsp_fastrpc_sess *s, uint32_t handle, uint32_t sc,
+    uint32_t pkt_size, bool kernel_msg);
+
+bool annibale_adsp_oispd_attach(void);
+void annibale_adsp_oispd_detach(void);
+void annibale_adsp_oispd_quiesce(void);
+bool annibale_adsp_oispd_is_attached(void);
+
+static bool
+adsp_fastrpc_build_create_static(struct adsp_fastrpc_sess *s, const char *pd_name, uint32_t *pkt_size_out)
+{
+	uint32_t name_len = (uint32_t)strlen(pd_name) + 1u;
+	uint32_t prim_in[2] = { (uint32_t)s->client_id, name_len };
+	uint64_t mem_desc[2] = { 0ULL, 0ULL };
+	struct adsp_fastrpc_host_arg args[3] = {
+		{ prim_in, NULL, sizeof(prim_in) },
+		{ pd_name, NULL, name_len },
+		{ mem_desc, NULL, sizeof(mem_desc) },
+	};
+	uint32_t sc = ADSP_FASTRPC_SCALARS(ADSP_FASTRPC_RMID_INIT_CREATE_STATIC, 3, 0);
+
+	return adsp_fastrpc_build_invoke(s, sc, args, NULL, pkt_size_out);
+}
+
+bool
+annibale_adsp_oispd_attach(void)
+{
+	if (!annibale_platform_is_waffle()) {
+		return false;
+	}
+#ifndef ADSP_FASTRPC_HOST_TEST
+	uint32_t ois_en = 1u;
+	(void)PE_parse_boot_argn("waffle_cam_ois", &ois_en, sizeof(ois_en));
+	if (ois_en == 0u) {
+		return false;
+	}
+#endif
+	adsp_fastrpc_svc_lock();
+	if (__atomic_load_n(&adsp_fastrpc_ois_attached, __ATOMIC_ACQUIRE)) {
+		adsp_fastrpc_svc_unlock();
+		return true;
+	}
+	if (!adsp_fastrpc_ready || !adsp_fastrpc_smmu_ready || !adsp_fastrpc_heap_ready ||
+	    !adsp_fastrpc_ensure_ois_buf()) {
+		adsp_fastrpc_svc_unlock();
+		return false;
+	}
+	uint32_t sc = ADSP_FASTRPC_SCALARS(ADSP_FASTRPC_RMID_INIT_CREATE_STATIC, 3, 0);
+	uint32_t pkt_sz = 0;
+	bool ok = adsp_fastrpc_build_create_static(&adsp_fastrpc_ois, "oispd", &pkt_sz) &&
+	    adsp_fastrpc_send_invoke(&adsp_fastrpc_ois, ADSP_FASTRPC_INIT_HANDLE, sc, pkt_sz, true);
+	if (ok) {
+		adsp_fastrpc_ois.init_attempts++;
+		adsp_fastrpc_ois.stage = FASTRPC_STAGE_WAIT_INIT_ROOT;
+		__atomic_store_n(&adsp_fastrpc_ois_attached, true, __ATOMIC_RELEASE);
+		say("fastrpc: oispd static PD attach sent (pd=%u cid=%d, fail-soft)\n",
+		    adsp_fastrpc_ois.pd, adsp_fastrpc_ois.client_id);
+	} else {
+		say("fastrpc: oispd static PD attach skipped (channel busy/unready, non-fatal)\n");
+	}
+	adsp_fastrpc_svc_unlock();
+	return ok;
+}
+
+void
+annibale_adsp_oispd_detach(void)
+{
+	if (!annibale_platform_is_waffle()) {
+		return;
+	}
+	adsp_fastrpc_svc_lock();
+	adsp_fastrpc_ois.inflight_ctx = 0;
+	adsp_fastrpc_ois.stage = FASTRPC_STAGE_IDLE;
+	adsp_fastrpc_ois.pending_tx = FASTRPC_TX_NONE;
+	__atomic_store_n(&adsp_fastrpc_ois_attached, false, __ATOMIC_RELEASE);
+	adsp_fastrpc_svc_unlock();
+}
+
+void
+annibale_adsp_oispd_quiesce(void)
+{
+	/* Lockless orderly-return cleanup: never block on ADSP/FastRPC locks. */
+	__atomic_store_n(&adsp_fastrpc_ois_attached, false, __ATOMIC_RELEASE);
+}
+
+bool
+annibale_adsp_oispd_is_attached(void)
+{
+	return __atomic_load_n(&adsp_fastrpc_ois_attached, __ATOMIC_ACQUIRE);
 }
 
 #endif /* _ANNIBALE_ADSP_FASTRPC_RPC_INC_ */

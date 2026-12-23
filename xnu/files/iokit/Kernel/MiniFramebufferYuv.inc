@@ -353,7 +353,7 @@ IOMobileFramebuffer::drawYuvLayer(MiniIOSurface * s, const int32_t * src, const 
 		fIslandFresh = fIslandFresh || (clearBg && islandCovers(px0, py0, px1, py1));
 		flip_whole();
 		fAllChangedSeq = ++fRowSeq;
-		fBufferSeq[flip.ready ? (flip.shown ^ 1) : 0] = fRowSeq;
+		fBufferSeq[flip_target_slot()] = fRowSeq;
 		fLastBy0 = 0; fLastBy1 = (int32_t) fPanelHeight; fLastBufSeqAfter = fRowSeq; fLastAllDirty = true;
 	}
 }
@@ -385,7 +385,7 @@ IOMobileFramebuffer::compositeLayerOver(MiniIOSurface * s, const int32_t * src, 
 	    sx, sy, sw, sh, px0, py0, px1, py1)) {
 		flip_whole();
 		fAllChangedSeq = ++fRowSeq;
-		fBufferSeq[flip.ready ? (flip.shown ^ 1) : 0] = fRowSeq;
+		fBufferSeq[flip_target_slot()] = fRowSeq;
 		fLastBy0 = 0; fLastBy1 = (int32_t) fPanelHeight; fLastBufSeqAfter = fRowSeq; fLastAllDirty = true;
 	}
 }
@@ -418,7 +418,7 @@ IOMobileFramebuffer::showLayers(const uint8_t * swap, MiniIOSurface ** surfaces,
 			}
 			flip_whole();
 			fAllChangedSeq = ++fRowSeq;
-			fBufferSeq[flip.ready ? (flip.shown ^ 1) : 0] = fRowSeq;
+			fBufferSeq[flip_target_slot()] = fRowSeq;
 			*clearedBlackOut = true;
 			fLastBy0 = 0; fLastBy1 = (int32_t) fPanelHeight; fLastBufSeqAfter = fRowSeq; fLastAllDirty = true;
 		}

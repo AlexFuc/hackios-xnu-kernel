@@ -6,15 +6,19 @@
  * on iOS 26.6.2 (23G90).
  *
  * Strictly process-gated via getprogname():
- *   Store procs: appstored, AppStore, Music, Podcasts, Stocks, itunesstored,
- *                amsengagementd, amsaccountsd, jetpackassetd, storekitd
+ *   Store procs: appstored, AppStore, Games, Music, Podcasts, Books, AppleTV,
+ *                Stocks, StocksWidget, itunesstored, amsengagementd, amsaccountsd,
+ *                jetpackassetd, storekitd
  *   Auth/Account/UI daemons: accountsd, akd, Preferences, appleaccountd, ind,
  *                familycircled, AccountAuthenticationDialog, AuthKitUIService,
  *                AuthenticationServicesAgent
  *   FairPlay guard only: itunescloudd, absd
  *   CDP guard only: cdpd
- *   Keychain akpu->cku + HTTP/3 opt-out: cloudd
- *   Keychain akpu->cku only: com.apple.sbd, ProtectedCloudKeySyncing
+ *   CloudKit C2/Persona + HTTP/3 opt-out + Keychain akpu->cku: cloudd
+ *   Standalone APNs P12 loader + Keychain akpu->cku: apsd
+ *   Keychain akpu->cku only: com.apple.sbd, ProtectedCloudKeySyncing,
+ *                dataaccessd, calaccessd, cloudphotod, photolibraryd,
+ *                bookdatastored, findmydeviced
  *
  * Public frameworks only (Foundation, CoreFoundation, Security, libobjc); zero PrivateFrameworks.
  */
@@ -27,6 +31,7 @@
 #include <fcntl.h>
 #include <mach/mach.h>
 #include <mach-o/dyld.h>
+#include <math.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <os/lock.h>
@@ -51,6 +56,7 @@
 #define WS_ANISETTE_DEFAULT_RINFO     17106176ULL
 #define WS_SAPD_SIGN_URL              "http://127.0.0.1:8099/sign"
 #define WS_APPSTORE_PROXY_SENTINEL    "waffle-appstore-proxy"
+#define WS_STOCKS_BRIDGE_SIG          "waffle-stocks-bridge-sig"
 #define WS_WEB_JWT_UA                 "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
 
 static const char *const kWsAbsintheRequestsJSON =
@@ -74,6 +80,8 @@ static bool g_is_store_proc = false;
 static bool g_is_appstore = false;
 static bool g_is_music = false;
 static bool g_is_podcasts = false;
+static bool g_is_books = false;
+static bool g_is_stocks = false;
 static bool g_is_media_token_app = false;
 static bool g_is_store_diag_proc = false;
 static bool g_is_accountsd = false;
@@ -86,8 +94,20 @@ static bool g_is_ind = false;
 static bool g_is_fp_guard_only = false;
 static bool g_is_cdpd = false;
 static bool g_is_cloudd = false;
+static bool g_is_apsd = false;
 static bool g_fp_ipc_guard = false;
 static bool g_needs_kc_compat = false;
+static volatile int g_sapd_native_ok = 0;
+
+static bool ws_has_native_api_token(void);
+static void ws_attach_stocks_protocol(id cfg);
+
+static inline bool
+ws_stocks_bridge_active(void)
+{
+	return g_is_stocks && !ws_has_native_api_token() &&
+	       __atomic_load_n(&g_sapd_native_ok, __ATOMIC_ACQUIRE) == 0;
+}
 
 static volatile uint32_t g_late_image_epoch = 0u;
 static volatile int g_in_add_image_register = 0;
@@ -115,6 +135,8 @@ typedef id (*ws_aa_resp_init_media_fn_t)(__attribute__((ns_consumed)) id, SEL, i
 typedef id (*ws_ams_sess_init_fn_t)(__attribute__((ns_consumed)) id, SEL, id, id, id)
     __attribute__((ns_returns_retained));
 typedef id (*ws_url_result_init4_fn_t)(__attribute__((ns_consumed)) id, SEL, id, id, id, id)
+    __attribute__((ns_returns_retained));
+typedef id (*ws_ckp_init_id_type_fn_t)(__attribute__((ns_consumed)) id, SEL, NSString *, NSUInteger)
     __attribute__((ns_returns_retained));
 
 /* Atomic acquire load for saved original IMPs (paired with release store before swizzle) */
@@ -455,8 +477,12 @@ ws_host_should_disable_http3(const char *host)
 		"music.apple.com",
 		"itunes.apple.com",
 		"podcasts.apple.com",
+		"books.apple.com",
+		"uts-api.itunes.apple.com",
 		"stocks-data-service",
 		"stocks-edge",
+		"query1.finance.yahoo.com",
+		"query2.finance.yahoo.com",
 		"news-client",
 		"apple-cloudkit",
 		"icloud.com",
@@ -1322,7 +1348,10 @@ hook_cfg_default(id self, SEL cmd)
 {
 	__typeof__(orig_cfg_default) orig = WS_LOAD_ORIG(orig_cfg_default);
 	id cfg = orig ? orig(self, cmd) : nil;
-	if (cfg != nil) ws_disable_http3_on_config(cfg);
+	if (cfg != nil) {
+		ws_disable_http3_on_config(cfg);
+		ws_attach_stocks_protocol(cfg);
+	}
 	return cfg;
 }
 
@@ -1332,7 +1361,10 @@ hook_cfg_ephemeral(id self, SEL cmd)
 {
 	__typeof__(orig_cfg_ephemeral) orig = WS_LOAD_ORIG(orig_cfg_ephemeral);
 	id cfg = orig ? orig(self, cmd) : nil;
-	if (cfg != nil) ws_disable_http3_on_config(cfg);
+	if (cfg != nil) {
+		ws_disable_http3_on_config(cfg);
+		ws_attach_stocks_protocol(cfg);
+	}
 	return cfg;
 }
 
@@ -1539,7 +1571,11 @@ ws_sapd_sign(id dataObj)
 	} else {
 		ws_cb_fail(&g_sapd_cb_mu, &g_sapd_cb, 30000LL, 120000LL);
 	}
-	return (status == 200 && body.length > 0) ? body : nil;
+	if (status == 200 && body.length > 0) {
+		__atomic_store_n(&g_sapd_native_ok, 1, __ATOMIC_RELEASE);
+		return body;
+	}
+	return nil;
 }
 
 static NSError *
@@ -1590,6 +1626,10 @@ hook_mescal_session_signErr(id self, SEL cmd, id data, id bag, NSError *__autore
 		return sig;
 	}
 	if (!ws_fp_can_probe_native()) {
+		if (ws_stocks_bridge_active()) {
+			if (error != NULL) *error = nil;
+			return [NSData dataWithBytes:WS_STOCKS_BRIDGE_SIG length:sizeof(WS_STOCKS_BRIDGE_SIG) - 1u];
+		}
 		if (error != NULL) *error = ws_mescal_unavailable_error();
 		return nil;
 	}
@@ -1616,6 +1656,11 @@ hook_mescal_session_signBag(id self, SEL cmd, id data, id bag)
 		}
 	}
 	if (!ws_fp_can_probe_native()) {
+		if (ws_stocks_bridge_active() && promiseCls != Nil) {
+			NSData *s = [NSData dataWithBytes:WS_STOCKS_BRIDGE_SIG length:sizeof(WS_STOCKS_BRIDGE_SIG) - 1u];
+			id p = ((id (*)(id, SEL, id))objc_msgSend)((id)promiseCls, sel_registerName("promiseWithResult:"), s);
+			if (p != nil) return p;
+		}
 		id fp = ws_ams_failed_promise(nil);
 		if (fp != nil) return fp;
 	}
@@ -1645,6 +1690,14 @@ hook_mescal_sigPromise(id self, SEL cmd, id data, NSInteger type, id bag)
 		}
 	}
 	if (!ws_fp_can_probe_native()) {
+		if (ws_stocks_bridge_active() && promiseCls != Nil) {
+			NSData *s = [NSData dataWithBytes:WS_STOCKS_BRIDGE_SIG length:sizeof(WS_STOCKS_BRIDGE_SIG) - 1u];
+			NSString *b64 = [s base64EncodedStringWithOptions:0];
+			id p = b64.length > 0
+			    ? ((id (*)(id, SEL, id))objc_msgSend)((id)promiseCls, sel_registerName("promiseWithResult:"), b64)
+			    : nil;
+			if (p != nil) return p;
+		}
 		id fp = ws_ams_failed_promise(nil);
 		if (fp != nil) return fp;
 	}
@@ -1668,6 +1721,10 @@ hook_fp_signData(id self, SEL cmd, id data, NSError *__autoreleasing *error)
 		return sig;
 	}
 	if (objc_getAssociatedObject(self, kWsFpStubKey) != nil || !ws_fp_can_probe_native()) {
+		if (ws_stocks_bridge_active()) {
+			if (error != NULL) *error = nil;
+			return [NSData dataWithBytes:WS_STOCKS_BRIDGE_SIG length:sizeof(WS_STOCKS_BRIDGE_SIG) - 1u];
+		}
 		if (error != NULL) *error = ws_mescal_unavailable_error();
 		return nil;
 	}
@@ -2457,7 +2514,9 @@ ws_fetch_public_web_jwt(const char *app_host)
 
 	@autoreleasepool {
 		char browse_url_c[256];
-		int bw = snprintf(browse_url_c, sizeof(browse_url_c), "https://%s/cn/browse", app_host);
+		bool is_books_host = (strcmp(app_host, "books.apple.com") == 0);
+		int bw = snprintf(browse_url_c, sizeof(browse_url_c),
+		    is_books_host ? "https://%s/us" : "https://%s/cn/browse", app_host);
 		NSURL *browseURL = (bw > 0 && (size_t)bw < sizeof(browse_url_c))
 		    ? [NSURL URLWithString:[NSString stringWithUTF8String:browse_url_c]] : nil;
 		if (browseURL != nil) {
@@ -2471,7 +2530,11 @@ ws_fetch_public_web_jwt(const char *app_host)
 			NSData *htmlData = ws_sync_http_request_ms(ws_web_jwt_session(), hreq,
 			    9000LL, 6u * 1024u * 1024u, &hst);
 			char js_url_c[512] = "";
-			if (hst == 200 && htmlData != nil && htmlData.length > 0 &&
+			if (hst == 200 && htmlData != nil && htmlData.length >= 120u &&
+			    ws_extract_es256_jwt((const char *)htmlData.bytes, htmlData.length,
+			        found_jwt, sizeof(found_jwt))) {
+				ok = true;
+			} else if (hst == 200 && htmlData != nil && htmlData.length > 0 &&
 			    ws_extract_web_js_url((const char *)htmlData.bytes, htmlData.length,
 			        app_host, js_url_c, sizeof(js_url_c))) {
 				NSURL *jsURL = [NSURL URLWithString:[NSString stringWithUTF8String:js_url_c]];
@@ -2647,7 +2710,7 @@ ws_prepare_catalog_request(id req)
 		return req;
 	}
 
-	if ((g_is_music || g_is_podcasts) && !ws_has_native_api_token()) {
+	if ((g_is_music || g_is_podcasts || g_is_books) && !ws_has_native_api_token()) {
 		const char *hostC = host.UTF8String;
 		NSString *wantOrigin = nil;
 		if (g_is_music && hostC != NULL &&
@@ -2658,32 +2721,67 @@ ws_prepare_catalog_request(id req)
 		    ws_strcasestr_ascii(hostC, "amp-api") &&
 		    ws_strcasestr_ascii(hostC, "podcasts.apple.com")) {
 			wantOrigin = @"https://podcasts.apple.com";
+		} else if (g_is_books && hostC != NULL &&
+		    ws_strcasestr_ascii(hostC, "amp-api") &&
+		    ws_strcasestr_ascii(hostC, "books.apple.com")) {
+			wantOrigin = @"https://books.apple.com";
 		}
 		if (wantOrigin != nil) {
 			NSString *curOrigin = [urlReq valueForHTTPHeaderField:@"Origin"];
 			bool needOrigin = (curOrigin == nil || [curOrigin caseInsensitiveCompare:wantOrigin] != NSOrderedSame);
 			NSURL *patchedURL = nil;
-			/* Clean-room Podcasts /groupings compatibility: web JWT rejects platform=ios or views= */
-			if (g_is_podcasts && url.path != nil && [url.path containsString:@"/groupings"]) {
+			/* Clean-room Podcasts compatibility: strip transcripts on include[...]/extend[...]/with,
+			 * and on /groupings drop views= and map platform=ios -> iphone. */
+			if (g_is_podcasts) {
+				bool isGroupings = (url.path != nil && [url.path containsString:@"/groupings"]);
 				NSURLComponents *comps = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
 				if (comps != nil && comps.queryItems.count > 0) {
 					NSMutableArray<NSURLQueryItem *> *kept = [NSMutableArray arrayWithCapacity:comps.queryItems.count];
 					bool changed = false;
 					for (NSURLQueryItem *qi in comps.queryItems) {
-						if ([qi.name isEqualToString:@"views"]) {
+						NSString *qname = qi.name;
+						NSString *qval = qi.value;
+						if (isGroupings && [qname isEqualToString:@"views"]) {
 							changed = true;
 							continue;
 						}
-						if ([qi.name isEqualToString:@"platform"] && qi.value != nil &&
-						    [qi.value caseInsensitiveCompare:@"ios"] == NSOrderedSame) {
+						if (isGroupings && [qname isEqualToString:@"platform"] && qval != nil &&
+						    [qval caseInsensitiveCompare:@"ios"] == NSOrderedSame) {
 							[kept addObject:[NSURLQueryItem queryItemWithName:@"platform" value:@"iphone"]];
 							changed = true;
 							continue;
 						}
+						bool isTranscriptParam = (qname != nil && (
+						    [qname isEqualToString:@"with"] ||
+						    [qname hasPrefix:@"include["] ||
+						    [qname hasPrefix:@"extend["]));
+						if (isTranscriptParam && qval.length > 0) {
+							NSArray<NSString *> *parts = [qval componentsSeparatedByString:@","];
+							NSMutableArray<NSString *> *filtered = [NSMutableArray arrayWithCapacity:parts.count];
+							bool itemChanged = false;
+							for (NSString *part in parts) {
+								NSString *trimmed = [part stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+								if ([trimmed caseInsensitiveCompare:@"transcripts"] == NSOrderedSame) {
+									itemChanged = true;
+									continue;
+								}
+								if (part.length > 0) {
+									[filtered addObject:part];
+								}
+							}
+							if (itemChanged) {
+								changed = true;
+								if (filtered.count > 0) {
+									[kept addObject:[NSURLQueryItem queryItemWithName:qname
+									                                            value:[filtered componentsJoinedByString:@","]]];
+								}
+								continue;
+							}
+						}
 						[kept addObject:qi];
 					}
 					if (changed) {
-						comps.queryItems = kept;
+						comps.queryItems = (kept.count > 0) ? kept : nil;
 						patchedURL = comps.URL;
 					}
 				}
@@ -2794,6 +2892,10 @@ ws_translate_itunes_search_to_amp(NSData *rawData, ws_search_kind_t kind, NSStri
 		NSString *contentRating = ws_nonempty_str(r[@"contentAdvisoryRating"])
 		    ? (NSString *)r[@"contentAdvisoryRating"] : @"4+";
 		NSString *versionStr = ws_nonempty_str(r[@"version"]) ? (NSString *)r[@"version"] : @"1.0";
+		NSString *minOS = ws_nonempty_str(r[@"minimumOsVersion"])
+		    ? (NSString *)r[@"minimumOsVersion"]
+		    : (ws_nonempty_str(r[@"minimumOSVersion"]) ? (NSString *)r[@"minimumOSVersion"] : @"14.0");
+		NSArray<NSString *> *deviceFamilies = @[ @"iphone", @"ipad" ];
 
 		NSMutableArray<NSString *> *genreNames = [NSMutableArray array];
 		if ([r[@"genres"] isKindOfClass:[NSArray class]]) {
@@ -2822,6 +2924,8 @@ ws_translate_itunes_search_to_amp(NSData *rawData, ws_search_kind_t kind, NSStri
 			@"artwork": artwork,
 			@"offers": @[ offer ],
 			@"versionHistory": @[ @{ @"versionDisplay": versionStr } ],
+			@"deviceFamilies": deviceFamilies,
+			@"minimumOSVersion": minOS,
 		}];
 		if ([r[@"screenshotUrls"] isKindOfClass:[NSArray class]]) {
 			iosPlat[@"screenshotUrls"] = r[@"screenshotUrls"];
@@ -2838,6 +2942,8 @@ ws_translate_itunes_search_to_amp(NSData *rawData, ws_search_kind_t kind, NSStri
 			@"contentRating": contentRating,
 			@"artwork": artwork,
 			@"offers": @[ offer ],
+			@"deviceFamilies": deviceFamilies,
+			@"minimumOSVersion": minOS,
 			@"platformAttributes": @{ @"ios": iosPlat },
 		}];
 		if ([r[@"averageUserRating"] isKindOfClass:[NSNumber class]] &&
@@ -3303,6 +3409,12 @@ hook_fetch_media_token(id self, SEL cmd)
 						made = ws_make_media_token_from_string(jwt);
 						if (made != nil) fbKind = "web_jwt";
 					}
+				} else if (g_is_books) {
+					NSString *jwt = ws_fetch_public_web_jwt("books.apple.com");
+					if (jwt != nil) {
+						made = ws_make_media_token_from_string(jwt);
+						if (made != nil) fbKind = "web_jwt";
+					}
 				} else if (g_is_appstore) {
 					made = ws_make_media_token_from_string(@WS_APPSTORE_PROXY_SENTINEL);
 					if (made != nil) fbKind = "appstore_proxy";
@@ -3479,8 +3591,31 @@ ws_hook_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attrs)
 	return st;
 }
 
+static OSStatus
+ws_hook_SecItemCopyMatching(CFDictionaryRef query, CFTypeRef *result)
+{
+	if (!g_needs_kc_compat || t_in_sec_item > 0) {
+		return SecItemCopyMatching(query, result);
+	}
+	t_in_sec_item++;
+	CFDictionaryRef adj = ws_adjust_kc_dict(query);
+	OSStatus st;
+	if (adj != NULL) {
+		st = SecItemCopyMatching(adj, result);
+		CFRelease(adj);
+		if (st == errSecItemNotFound) {
+			st = SecItemCopyMatching(query, result);
+		}
+	} else {
+		st = SecItemCopyMatching(query, result);
+	}
+	t_in_sec_item--;
+	return st;
+}
+
 WS_DYLD_INTERPOSE(ws_hook_SecItemAdd, SecItemAdd)
 WS_DYLD_INTERPOSE(ws_hook_SecItemUpdate, SecItemUpdate)
+WS_DYLD_INTERPOSE(ws_hook_SecItemCopyMatching, SecItemCopyMatching)
 
 /* ---- C-Level FairPlay IPC Interposers (zero launchd lookup storms when fairplayd is absent) ---- */
 
@@ -5814,6 +5949,1671 @@ hook_cdpd_allow_enroll(id self, SEL cmd)
 }
 
 /* ============================================================================
+ * PART 3A: Clean-Room Stocks (Stocks / StocksWidget) Yahoo Finance Bridge
+ *   Strictly gated to ws_stocks_bridge_active() (g_is_stocks && !native token && !sapd).
+ *   100% public Foundation NSURLProtocol + dedicated Yahoo NSURLSession + 15s TTL cache.
+ * ============================================================================ */
+
+#define WS_STOCKS_CACHE_CAP    64u
+#define WS_STOCKS_CACHE_TTL_MS 15000LL
+
+static pthread_mutex_t g_stocks_cache_mu = PTHREAD_MUTEX_INITIALIZER;
+static NSMutableDictionary<NSString *, NSDictionary *> *g_stocks_cache_map = nil;
+static volatile uint32_t g_stocks_log_cnt = 0u;
+
+static NSURLSession *
+ws_stocks_yahoo_session(void)
+{
+	static NSURLSession *session = nil;
+	static dispatch_once_t onceToken;
+	dispatch_once(&onceToken, ^{
+		__typeof__(orig_cfg_ephemeral) orig = WS_LOAD_ORIG(orig_cfg_ephemeral);
+		NSURLSessionConfiguration *cfg = (orig != NULL)
+		    ? (NSURLSessionConfiguration *)orig([NSURLSessionConfiguration class],
+		          @selector(ephemeralSessionConfiguration))
+		    : [NSURLSessionConfiguration ephemeralSessionConfiguration];
+		if (cfg == nil) {
+			cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+		}
+		cfg.protocolClasses = @[];
+		ws_disable_http3_on_config(cfg);
+		cfg.timeoutIntervalForRequest = 10.0;
+		cfg.timeoutIntervalForResource = 12.0;
+		cfg.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+		cfg.HTTPShouldSetCookies = NO;
+		cfg.HTTPCookieStorage = nil;
+		cfg.URLCache = nil;
+		cfg.HTTPMaximumConnectionsPerHost = 4;
+		session = [NSURLSession sessionWithConfiguration:cfg];
+	});
+	return session;
+}
+
+static dispatch_semaphore_t
+ws_stocks_fetch_sem(void)
+{
+	static dispatch_semaphore_t sem = nil;
+	static dispatch_once_t onceToken;
+	dispatch_once(&onceToken, ^{
+		sem = dispatch_semaphore_create(4);
+	});
+	return sem;
+}
+
+static NSString *
+ws_stocks_iso8601_from_unix(int64_t ts)
+{
+	time_t t = (time_t)(ts > 0 ? ts : time(NULL));
+	struct tm tm_utc;
+	if (gmtime_r(&t, &tm_utc) == NULL) {
+		return @"1970-01-01T00:00:00Z";
+	}
+	char buf[32];
+	snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02dZ",
+	    tm_utc.tm_year + 1900, tm_utc.tm_mon + 1, tm_utc.tm_mday,
+	    tm_utc.tm_hour, tm_utc.tm_min, tm_utc.tm_sec);
+	return [NSString stringWithUTF8String:buf];
+}
+
+static void
+ws_stocks_map_range(NSString *rawRange, NSString *__autoreleasing *yRangeOut,
+    NSString *__autoreleasing *yIntOut)
+{
+	NSString *r = (rawRange != nil) ? [rawRange lowercaseString] : @"";
+	NSString *yr = @"1d";
+	NSString *yi = @"5m";
+	if ([r isEqualToString:@"1w"] || [r isEqualToString:@"oneweek"] || [r isEqualToString:@"5d"]) {
+		yr = @"5d"; yi = @"15m";
+	} else if ([r isEqualToString:@"1m"] || [r isEqualToString:@"onemonth"] || [r isEqualToString:@"1mo"]) {
+		yr = @"1mo"; yi = @"1h";
+	} else if ([r isEqualToString:@"3m"] || [r isEqualToString:@"threemonths"] || [r isEqualToString:@"3mo"]) {
+		yr = @"3mo"; yi = @"1d";
+	} else if ([r isEqualToString:@"6m"] || [r isEqualToString:@"sixmonths"] || [r isEqualToString:@"6mo"]) {
+		yr = @"6mo"; yi = @"1d";
+	} else if ([r isEqualToString:@"ytd"]) {
+		yr = @"ytd"; yi = @"1d";
+	} else if ([r isEqualToString:@"1y"] || [r isEqualToString:@"oneyear"]) {
+		yr = @"1y"; yi = @"1d";
+	} else if ([r isEqualToString:@"2y"] || [r isEqualToString:@"twoyears"]) {
+		yr = @"2y"; yi = @"1wk";
+	} else if ([r isEqualToString:@"5y"] || [r isEqualToString:@"fiveyears"]) {
+		yr = @"5y"; yi = @"1wk";
+	} else if ([r isEqualToString:@"10y"] || [r isEqualToString:@"tenyears"]) {
+		yr = @"10y"; yi = @"1mo";
+	} else if ([r isEqualToString:@"all"] || [r isEqualToString:@"max"]) {
+		yr = @"max"; yi = @"1mo";
+	}
+	if (yRangeOut != NULL) *yRangeOut = yr;
+	if (yIntOut != NULL) *yIntOut = yi;
+}
+
+static NSString *
+ws_stocks_normalize_sym_type(NSString *rawType)
+{
+	if (!ws_nonempty_str(rawType)) return @"UNKNOWN";
+	NSString *up = [rawType uppercaseString];
+	if ([up isEqualToString:@"EQUITY"]) return @"EQUITY";
+	if ([up isEqualToString:@"ETF"]) return @"ETF";
+	if ([up isEqualToString:@"INDEX"]) return @"INDEX";
+	if ([up isEqualToString:@"CURRENCY"]) return @"CURRENCY";
+	if ([up isEqualToString:@"CRYPTOCURRENCY"] || [up isEqualToString:@"CRYPTO_CURRENCY"]) return @"CRYPTO_CURRENCY";
+	if ([up isEqualToString:@"FUTURE"] || [up isEqualToString:@"FUTURES"]) return @"FUTURES";
+	if ([up isEqualToString:@"MUTUALFUND"] || [up isEqualToString:@"MUTUAL_FUND"]) return @"MUTUAL_FUND";
+	return @"UNKNOWN";
+}
+
+static NSDictionary *
+ws_stocks_sds_metadata(void)
+{
+	return @{
+		@"source": @{
+			@"name": @"Yahoo Finance",
+			@"homeUrl": @"https://finance.yahoo.com",
+			@"logos": @[
+				@{ @"url": @"https://stocks-data-service.apple.com/resources/images/NewYahoo-Light.pdf", @"variant": @"light" },
+				@{ @"url": @"https://stocks-data-service.apple.com/resources/images/NewYahoo-Dark.pdf", @"variant": @"dark" },
+			],
+		},
+	};
+}
+
+static bool
+ws_stocks_num_double(id obj, double *out)
+{
+	if (![obj isKindOfClass:[NSNumber class]]) return false;
+	double v = [(NSNumber *)obj doubleValue];
+	if (!isfinite(v)) return false;
+	if (out != NULL) *out = v;
+	return true;
+}
+
+static NSData *
+ws_stocks_read_request_body(NSURLRequest *req)
+{
+	if (req == nil) return nil;
+	if (req.HTTPBody != nil && req.HTTPBody.length > 0) {
+		return req.HTTPBody;
+	}
+	NSInputStream *stream = req.HTTPBodyStream;
+	if (stream == nil) return nil;
+	NSMutableData *buf = [NSMutableData data];
+	uint8_t chunk[4096];
+	[stream open];
+	while (buf.length < 262144u) {
+		NSInteger n = [stream read:chunk maxLength:sizeof(chunk)];
+		if (n <= 0) break;
+		[buf appendBytes:chunk length:(NSUInteger)n];
+	}
+	[stream close];
+	return buf;
+}
+
+static NSDictionary *
+ws_stocks_fetch_yahoo_chart(NSString *sym, NSString *yRange, NSString *yInterval)
+{
+	if (!ws_nonempty_str(sym) || !ws_nonempty_str(yRange) || !ws_nonempty_str(yInterval)) {
+		return nil;
+	}
+	NSString *cacheKey = [NSString stringWithFormat:@"%@|%@|%@", sym, yRange, yInterval];
+
+	int64_t nowMs = ws_monotonic_ms();
+	pthread_mutex_lock(&g_stocks_cache_mu);
+	if (g_stocks_cache_map != nil) {
+		NSDictionary *entry = g_stocks_cache_map[cacheKey];
+		if ([entry isKindOfClass:[NSDictionary class]]) {
+			NSNumber *tsNum = entry[@"ts"];
+			NSDictionary *hit = entry[@"chart"];
+			if ([tsNum isKindOfClass:[NSNumber class]] && [hit isKindOfClass:[NSDictionary class]]) {
+				int64_t tsMs = [tsNum longLongValue];
+				if (nowMs >= tsMs && (nowMs - tsMs) < WS_STOCKS_CACHE_TTL_MS) {
+					pthread_mutex_unlock(&g_stocks_cache_mu);
+					return hit;
+				}
+			}
+		}
+	}
+	pthread_mutex_unlock(&g_stocks_cache_mu);
+
+	NSMutableCharacterSet *allowed = [[NSCharacterSet URLPathAllowedCharacterSet] mutableCopy];
+	[allowed removeCharactersInString:@"/?#&="];
+	NSString *encSym = [sym stringByAddingPercentEncodingWithAllowedCharacters:allowed];
+	if (encSym.length == 0) return nil;
+	NSString *urlStr = [NSString stringWithFormat:
+	    @"https://query1.finance.yahoo.com/v8/finance/chart/%@?range=%@&interval=%@&includePrePost=true",
+	    encSym, yRange, yInterval];
+	NSURL *yURL = [NSURL URLWithString:urlStr];
+	if (yURL == nil) return nil;
+
+	NSMutableURLRequest *yReq = [NSMutableURLRequest requestWithURL:yURL];
+	yReq.HTTPMethod = @"GET";
+	yReq.timeoutInterval = 10.0;
+	[yReq setValue:@"Mozilla/5.0" forHTTPHeaderField:@"User-Agent"];
+	[yReq setValue:@"application/json" forHTTPHeaderField:@"Accept"];
+	[NSURLProtocol setProperty:@YES forKey:@"WSStocksBridgeHandled" inRequest:yReq];
+
+	dispatch_semaphore_t sem = ws_stocks_fetch_sem();
+	dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+	long hst = 0;
+	NSData *body = ws_sync_http_request_ms(ws_stocks_yahoo_session(), yReq, 10000LL, 2u * 1024u * 1024u, &hst);
+	dispatch_semaphore_signal(sem);
+	if (hst != 200 || body == nil || body.length == 0) {
+		return nil;
+	}
+
+	id parsed = [NSJSONSerialization JSONObjectWithData:body options:0 error:nil];
+	if (![parsed isKindOfClass:[NSDictionary class]]) return nil;
+	id chartObj = ((NSDictionary *)parsed)[@"chart"];
+	if (![chartObj isKindOfClass:[NSDictionary class]]) return nil;
+	id resArr = ((NSDictionary *)chartObj)[@"result"];
+	if (![resArr isKindOfClass:[NSArray class]] || [(NSArray *)resArr count] == 0) return nil;
+	id first = ((NSArray *)resArr)[0];
+	if (![first isKindOfClass:[NSDictionary class]]) return nil;
+	NSDictionary *chartDict = (NSDictionary *)first;
+
+	int64_t doneMs = ws_monotonic_ms();
+	pthread_mutex_lock(&g_stocks_cache_mu);
+	if (g_stocks_cache_map == nil) {
+		g_stocks_cache_map = [NSMutableDictionary dictionaryWithCapacity:WS_STOCKS_CACHE_CAP];
+	}
+	if (g_stocks_cache_map[cacheKey] == nil && g_stocks_cache_map.count >= WS_STOCKS_CACHE_CAP) {
+		NSString *oldestKey = nil;
+		int64_t oldestTs = INT64_MAX;
+		for (NSString *k in g_stocks_cache_map) {
+			NSDictionary *e = g_stocks_cache_map[k];
+			int64_t t = [e[@"ts"] isKindOfClass:[NSNumber class]] ? [e[@"ts"] longLongValue] : 0LL;
+			if (t < oldestTs) {
+				oldestTs = t;
+				oldestKey = k;
+			}
+		}
+		if (oldestKey != nil) {
+			[g_stocks_cache_map removeObjectForKey:oldestKey];
+		}
+	}
+	g_stocks_cache_map[cacheKey] = @{ @"ts": @(doneMs), @"chart": chartDict };
+	pthread_mutex_unlock(&g_stocks_cache_mu);
+	return chartDict;
+}
+
+static NSDictionary *
+ws_stocks_build_quote_item(NSString *reqSym, NSDictionary *chartDict, bool wantChart)
+{
+	if (![chartDict isKindOfClass:[NSDictionary class]]) return nil;
+	id metaObj = chartDict[@"meta"];
+	if (![metaObj isKindOfClass:[NSDictionary class]]) return nil;
+	NSDictionary *meta = (NSDictionary *)metaObj;
+
+	NSString *sym = ws_nonempty_str(meta[@"symbol"]) ? (NSString *)meta[@"symbol"] : reqSym;
+	if (!ws_nonempty_str(sym)) return nil;
+	NSString *longName = ws_nonempty_str(meta[@"longName"]) ? (NSString *)meta[@"longName"] : nil;
+	NSString *shortName = ws_nonempty_str(meta[@"shortName"]) ? (NSString *)meta[@"shortName"] : nil;
+	NSString *name = longName != nil ? longName : (shortName != nil ? shortName : sym);
+	NSString *sName = shortName != nil ? shortName : name;
+	NSString *exchange = ws_nonempty_str(meta[@"fullExchangeName"])
+	    ? (NSString *)meta[@"fullExchangeName"]
+	    : (ws_nonempty_str(meta[@"exchangeName"]) ? (NSString *)meta[@"exchangeName"] : @"");
+	NSString *symType = ws_stocks_normalize_sym_type(
+	    [meta[@"instrumentType"] isKindOfClass:[NSString class]] ? (NSString *)meta[@"instrumentType"] : nil);
+	NSString *currency = ws_nonempty_str(meta[@"currency"]) ? (NSString *)meta[@"currency"] : @"USD";
+	NSString *tzCode = ws_nonempty_str(meta[@"timezone"]) ? (NSString *)meta[@"timezone"] : @"UTC";
+	int64_t gmtOffset = [meta[@"gmtoffset"] isKindOfClass:[NSNumber class]]
+	    ? [(NSNumber *)meta[@"gmtoffset"] longLongValue] : 0LL;
+	int64_t mktTime = [meta[@"regularMarketTime"] isKindOfClass:[NSNumber class]]
+	    ? [(NSNumber *)meta[@"regularMarketTime"] longLongValue] : (int64_t)time(NULL);
+	NSString *nowIso = ws_stocks_iso8601_from_unix((int64_t)time(NULL));
+	NSString *srcIso = ws_stocks_iso8601_from_unix(mktTime);
+
+	double price = 0.0;
+	bool hasPrice = ws_stocks_num_double(meta[@"regularMarketPrice"], &price);
+	double prevClose = 0.0;
+	bool hasPrev = ws_stocks_num_double(meta[@"chartPreviousClose"], &prevClose) ||
+	               ws_stocks_num_double(meta[@"previousClose"], &prevClose);
+	if (!hasPrev && hasPrice) {
+		prevClose = price;
+		hasPrev = true;
+	}
+
+	/* Sanitize OHLCV entries and derive day open/high/low fallbacks if needed */
+	NSMutableArray<NSDictionary *> *entries = [NSMutableArray array];
+	int64_t startTs = 0LL, endTs = 0LL;
+	double firstOpen = 0.0;
+	bool hasFirstOpen = false;
+	id tsArrObj = chartDict[@"timestamp"];
+	id indObj = chartDict[@"indicators"];
+	NSDictionary *q0 = nil;
+	if ([indObj isKindOfClass:[NSDictionary class]]) {
+		id qArr = ((NSDictionary *)indObj)[@"quote"];
+		if ([qArr isKindOfClass:[NSArray class]] && [(NSArray *)qArr count] > 0 &&
+		    [((NSArray *)qArr)[0] isKindOfClass:[NSDictionary class]]) {
+			q0 = (NSDictionary *)((NSArray *)qArr)[0];
+		}
+	}
+	if ([tsArrObj isKindOfClass:[NSArray class]] && q0 != nil) {
+		NSArray *tsArr = (NSArray *)tsArrObj;
+		NSArray *opens = [q0[@"open"] isKindOfClass:[NSArray class]] ? (NSArray *)q0[@"open"] : nil;
+		NSArray *highs = [q0[@"high"] isKindOfClass:[NSArray class]] ? (NSArray *)q0[@"high"] : nil;
+		NSArray *lows = [q0[@"low"] isKindOfClass:[NSArray class]] ? (NSArray *)q0[@"low"] : nil;
+		NSArray *closes = [q0[@"close"] isKindOfClass:[NSArray class]] ? (NSArray *)q0[@"close"] : nil;
+		NSArray *vols = [q0[@"volume"] isKindOfClass:[NSArray class]] ? (NSArray *)q0[@"volume"] : nil;
+		NSUInteger count = tsArr.count;
+		for (NSUInteger i = 0u; i < count; i++) {
+			if (![tsArr[i] isKindOfClass:[NSNumber class]]) continue;
+			if (closes == nil || i >= closes.count) continue;
+			double c = 0.0;
+			if (!ws_stocks_num_double(closes[i], &c)) continue;
+			int64_t ts = [(NSNumber *)tsArr[i] longLongValue];
+			double o = c, h = c, l = c, v = 0.0;
+			if (opens != nil && i < opens.count) (void)ws_stocks_num_double(opens[i], &o);
+			if (highs != nil && i < highs.count) (void)ws_stocks_num_double(highs[i], &h);
+			if (lows != nil && i < lows.count) (void)ws_stocks_num_double(lows[i], &l);
+			if (vols != nil && i < vols.count && ws_stocks_num_double(vols[i], &v) && v < 0.0) {
+				v = 0.0;
+			}
+			if (!hasFirstOpen) {
+				firstOpen = o;
+				hasFirstOpen = true;
+			}
+			if (startTs == 0LL || ts < startTs) startTs = ts;
+			if (ts > endTs) endTs = ts;
+			if (!hasPrice) {
+				price = c;
+			}
+			if (wantChart) {
+				[entries addObject:@{
+					@"referenceDate": @(ts),
+					@"open": @(o),
+					@"high": @(h),
+					@"low": @(l),
+					@"close": @(c),
+					@"volume": @(v),
+				}];
+			}
+		}
+	}
+
+	/* Exchange status from currentTradingPeriod */
+	NSString *exchStatus = @"CLOSED";
+	int64_t regStart = 0LL, regEnd = 0LL;
+	id ctpObj = meta[@"currentTradingPeriod"];
+	if ([ctpObj isKindOfClass:[NSDictionary class]]) {
+		NSDictionary *ctp = (NSDictionary *)ctpObj;
+		int64_t nowSec = (int64_t)time(NULL);
+		NSDictionary *pre = [ctp[@"pre"] isKindOfClass:[NSDictionary class]] ? (NSDictionary *)ctp[@"pre"] : nil;
+		NSDictionary *reg = [ctp[@"regular"] isKindOfClass:[NSDictionary class]] ? (NSDictionary *)ctp[@"regular"] : nil;
+		NSDictionary *post = [ctp[@"post"] isKindOfClass:[NSDictionary class]] ? (NSDictionary *)ctp[@"post"] : nil;
+		if (reg != nil && [reg[@"start"] isKindOfClass:[NSNumber class]] && [reg[@"end"] isKindOfClass:[NSNumber class]]) {
+			regStart = [(NSNumber *)reg[@"start"] longLongValue];
+			regEnd = [(NSNumber *)reg[@"end"] longLongValue];
+			if (nowSec >= regStart && nowSec <= regEnd) {
+				exchStatus = @"OPEN";
+			}
+		}
+		if ([exchStatus isEqualToString:@"CLOSED"] && pre != nil &&
+		    [pre[@"start"] isKindOfClass:[NSNumber class]] && [pre[@"end"] isKindOfClass:[NSNumber class]]) {
+			int64_t ps = [(NSNumber *)pre[@"start"] longLongValue];
+			int64_t pe = [(NSNumber *)pre[@"end"] longLongValue];
+			if (nowSec >= ps && nowSec <= pe) exchStatus = @"PRE_MARKET";
+		}
+		if ([exchStatus isEqualToString:@"CLOSED"] && post != nil &&
+		    [post[@"start"] isKindOfClass:[NSNumber class]] && [post[@"end"] isKindOfClass:[NSNumber class]]) {
+			int64_t ps = [(NSNumber *)post[@"start"] longLongValue];
+			int64_t pe = [(NSNumber *)post[@"end"] longLongValue];
+			if (nowSec >= ps && nowSec <= pe) exchStatus = @"AFTER_HOURS";
+		}
+	}
+
+	NSMutableDictionary *qd = [NSMutableDictionary dictionary];
+	if (isfinite(price)) qd[@"price"] = @(price);
+	if (hasPrev && isfinite(price - prevClose)) qd[@"priceChange"] = @(price - prevClose);
+	double dVal = 0.0;
+	if (hasFirstOpen && isfinite(firstOpen)) qd[@"dayOpenPrice"] = @(firstOpen);
+	if (ws_stocks_num_double(meta[@"regularMarketDayHigh"], &dVal)) qd[@"dayHighPrice"] = @(dVal);
+	if (ws_stocks_num_double(meta[@"regularMarketDayLow"], &dVal)) qd[@"dayLowPrice"] = @(dVal);
+	if (ws_stocks_num_double(meta[@"fiftyTwoWeekHigh"], &dVal)) qd[@"yearHighPrice"] = @(dVal);
+	if (ws_stocks_num_double(meta[@"fiftyTwoWeekLow"], &dVal)) qd[@"yearLowPrice"] = @(dVal);
+	if ([meta[@"regularMarketVolume"] isKindOfClass:[NSNumber class]]) {
+		int64_t vol = [(NSNumber *)meta[@"regularMarketVolume"] longLongValue];
+		qd[@"volume"] = @(vol >= 0LL ? vol : 0LL);
+	}
+	qd[@"currencyCode"] = currency;
+	NSMutableCharacterSet *urlSymAllowed = [[NSCharacterSet URLPathAllowedCharacterSet] mutableCopy];
+	[urlSymAllowed removeCharactersInString:@"/?#&="];
+	NSString *encDetailSym = [sym stringByAddingPercentEncodingWithAllowedCharacters:urlSymAllowed];
+	if (encDetailSym.length == 0) encDetailSym = @"AAPL";
+	qd[@"detailsURL"] = [NSString stringWithFormat:@"https://finance.yahoo.com/quote/%@", encDetailSym];
+	qd[@"exchangeStatus"] = exchStatus;
+	qd[@"priceSource"] = @"GENERIC_REALTIME";
+	qd[@"exchangeTimeZone"] = @{ @"offset": @(gmtOffset) };
+	if (regStart > 0LL) qd[@"exchangeOpen"] = ws_stocks_iso8601_from_unix(regStart);
+	if (regEnd > 0LL) qd[@"exchangeClose"] = ws_stocks_iso8601_from_unix(regEnd);
+
+	NSMutableDictionary *item = [NSMutableDictionary dictionaryWithDictionary:@{
+		@"symbol": sym,
+		@"name": name,
+		@"shortName": sName,
+		@"compactName": sName,
+		@"exchange": exchange,
+		@"symbolType": symType,
+		@"createdAt": nowIso,
+		@"sourceCreatedAt": srcIso,
+		@"quoteDetail": qd,
+	}];
+
+	if (wantChart) {
+		if (startTs == 0LL) startTs = mktTime;
+		if (endTs == 0LL) endTs = mktTime;
+		NSMutableDictionary *ch = [NSMutableDictionary dictionaryWithDictionary:@{
+			@"dateRange": @{ @"startDate": @(startTs), @"endDate": @(endTs) },
+			@"entries": entries,
+			@"marketTimeZone": @{ @"code": tzCode, @"offset": @(gmtOffset) },
+		}];
+		if (hasPrev && isfinite(prevClose)) {
+			ch[@"previousClose"] = @(prevClose);
+		}
+		item[@"chart"] = ch;
+	}
+	return item;
+}
+
+static NSDictionary *
+ws_stocks_build_sparkline_series(NSString *reqSym, NSDictionary *chartDict)
+{
+	if (![chartDict isKindOfClass:[NSDictionary class]]) return nil;
+	NSDictionary *meta = [chartDict[@"meta"] isKindOfClass:[NSDictionary class]]
+	    ? (NSDictionary *)chartDict[@"meta"] : @{};
+	NSString *sym = ws_nonempty_str(meta[@"symbol"]) ? (NSString *)meta[@"symbol"] : reqSym;
+	double prevClose = 0.0;
+	if (!ws_stocks_num_double(meta[@"chartPreviousClose"], &prevClose)) {
+		(void)ws_stocks_num_double(meta[@"previousClose"], &prevClose);
+	}
+	int64_t gmtOffset = [meta[@"gmtoffset"] isKindOfClass:[NSNumber class]]
+	    ? [(NSNumber *)meta[@"gmtoffset"] longLongValue] : 0LL;
+
+	NSMutableArray<NSDictionary *> *points = [NSMutableArray array];
+	NSArray *tsArr = [chartDict[@"timestamp"] isKindOfClass:[NSArray class]]
+	    ? (NSArray *)chartDict[@"timestamp"] : nil;
+	NSArray *closes = nil;
+	id indObj = chartDict[@"indicators"];
+	if ([indObj isKindOfClass:[NSDictionary class]]) {
+		id qArr = ((NSDictionary *)indObj)[@"quote"];
+		if ([qArr isKindOfClass:[NSArray class]] && [(NSArray *)qArr count] > 0 &&
+		    [((NSArray *)qArr)[0] isKindOfClass:[NSDictionary class]]) {
+			id cObj = ((NSDictionary *)((NSArray *)qArr)[0])[@"close"];
+			if ([cObj isKindOfClass:[NSArray class]]) closes = (NSArray *)cObj;
+		}
+	}
+	if (tsArr != nil && closes != nil) {
+		NSUInteger cnt = tsArr.count < closes.count ? tsArr.count : closes.count;
+		for (NSUInteger i = 0u; i < cnt; i++) {
+			if (![tsArr[i] isKindOfClass:[NSNumber class]]) continue;
+			double c = 0.0;
+			if (!ws_stocks_num_double(closes[i], &c)) continue;
+			int64_t ts = [(NSNumber *)tsArr[i] longLongValue];
+			[points addObject:@{
+				@"ref": [NSString stringWithFormat:@"%lld", ts],
+				@"v": @[ [NSString stringWithFormat:@"%.4f", c] ],
+			}];
+		}
+	}
+	return @{
+		@"values-meta": @{ @"value": @[ @{ @"id": @"close" } ] },
+		@"reference-meta": @{ @"type": @"Timestamp" },
+		@"series": @{ @"p": points },
+		@"meta": @{
+			@"feature": @[
+				@{ @"name": @"ticker", @"content": sym != nil ? sym : @"" },
+				@{ @"name": @"previous_close", @"content": [NSString stringWithFormat:@"%.4f", prevClose] },
+				@{ @"name": @"gmtoffset", @"content": [NSString stringWithFormat:@"%lld", gmtOffset] },
+			],
+		},
+	};
+}
+
+static NSArray<NSString *> *
+ws_stocks_extract_symbols(NSURLComponents *comps, NSString *path)
+{
+	NSMutableArray<NSString *> *syms = [NSMutableArray array];
+	NSMutableSet<NSString *> *seen = [NSMutableSet set];
+	for (NSURLQueryItem *qi in comps.queryItems) {
+		NSString *n = qi.name != nil ? [qi.name lowercaseString] : @"";
+		if (([n isEqualToString:@"symbols"] || [n isEqualToString:@"symbol"] ||
+		     [n isEqualToString:@"tickers"] || [n isEqualToString:@"ticker"]) &&
+		    qi.value.length > 0) {
+			NSArray<NSString *> *parts = [qi.value componentsSeparatedByString:@","];
+			for (NSString *p in parts) {
+				NSString *s = [p stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+				if (s.length > 0 && ![seen containsObject:s]) {
+					[seen addObject:s];
+					[syms addObject:s];
+				}
+			}
+		}
+	}
+	if (syms.count == 0 && path.length > 0) {
+		NSRange r = [path rangeOfString:@"/quote/"];
+		if (r.location != NSNotFound && NSMaxRange(r) < path.length) {
+			NSString *tail = [path substringFromIndex:NSMaxRange(r)];
+			NSArray<NSString *> *parts = [tail componentsSeparatedByString:@","];
+			for (NSString *p in parts) {
+				NSString *s = [p stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+				if (s.length > 0 && ![s containsString:@"/"] && ![seen containsObject:s]) {
+					[seen addObject:s];
+					[syms addObject:s];
+				}
+			}
+		}
+	}
+	return syms;
+}
+
+@interface WSStocksBridgeURLProtocol : NSURLProtocol {
+	volatile int _cancelled;
+}
+@end
+
+@implementation WSStocksBridgeURLProtocol
+
++ (BOOL)canInitWithRequest:(NSURLRequest *)request
+{
+	if (!ws_stocks_bridge_active() || request == nil) {
+		return NO;
+	}
+	if ([NSURLProtocol propertyForKey:@"WSStocksBridgeHandled" inRequest:request] != nil) {
+		return NO;
+	}
+	NSURL *url = request.URL;
+	NSString *host = url.host;
+	NSString *path = url.path;
+	if (host == nil || [host caseInsensitiveCompare:@"stocks-data-service.apple.com"] != NSOrderedSame) {
+		return NO;
+	}
+	if (path != nil && [path hasPrefix:@"/resources/"]) {
+		return NO;
+	}
+	return YES;
+}
+
++ (NSURLRequest *)canonicalRequestForRequest:(NSURLRequest *)request
+{
+	return request;
+}
+
+- (void)stopLoading
+{
+	@synchronized(self) {
+		__atomic_store_n(&_cancelled, 1, __ATOMIC_RELEASE);
+	}
+}
+
+- (void)ws_deliverJSON:(NSDictionary *)obj status:(NSInteger)status
+{
+	if (__atomic_load_n(&_cancelled, __ATOMIC_ACQUIRE) != 0) return;
+	NSData *jsonData = (obj != nil)
+	    ? [NSJSONSerialization dataWithJSONObject:obj options:0 error:nil] : nil;
+	if (jsonData == nil) {
+		jsonData = [NSData dataWithBytes:"{}" length:2u];
+	}
+	NSURL *url = self.request.URL;
+	if (url == nil) return;
+	NSHTTPURLResponse *resp = [[NSHTTPURLResponse alloc]
+	    initWithURL:url
+	     statusCode:status
+	    HTTPVersion:@"HTTP/1.1"
+	   headerFields:@{
+		@"Content-Type": @"application/json; charset=utf-8",
+		@"Content-Length": [NSString stringWithFormat:@"%lu", (unsigned long)jsonData.length],
+	   }];
+	@synchronized(self) {
+		if (__atomic_load_n(&_cancelled, __ATOMIC_ACQUIRE) != 0) return;
+		id<NSURLProtocolClient> c = self.client;
+		if (c == nil) return;
+		[c URLProtocol:self didReceiveResponse:resp cacheStoragePolicy:NSURLCacheStorageNotAllowed];
+		[c URLProtocol:self didLoadData:jsonData];
+		[c URLProtocolDidFinishLoading:self];
+	}
+}
+
+- (void)startLoading
+{
+	NSURLRequest *req = self.request;
+	NSURL *url = req.URL;
+	NSString *path = url.path != nil ? url.path : @"";
+	NSURLComponents *comps = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
+
+	if (__atomic_fetch_add(&g_stocks_log_cnt, 1u, __ATOMIC_RELAXED) < 16u) {
+		NSMutableArray<NSString *> *qKeys = [NSMutableArray array];
+		for (NSURLQueryItem *qi in comps.queryItems) {
+			if (qi.name.length > 0 && qKeys.count < 10u) [qKeys addObject:qi.name];
+		}
+		NSString *qKeyStr = qKeys.count > 0 ? [qKeys componentsJoinedByString:@","] : @"none";
+		char safePath[96];
+		ws_format_safe_url_path(url.absoluteString.UTF8String, safePath, sizeof(safePath));
+		char lbuf[256];
+		snprintf(lbuf, sizeof(lbuf), "waffle_store26(%s): stocks_bridge %s keys=%s\n",
+		    g_prog, safePath, qKeyStr.UTF8String != NULL ? qKeyStr.UTF8String : "none");
+		ws_log(lbuf);
+	}
+
+	/* POST /api/v1/sign: synthesize SDSSignResponse immediately */
+	if ([path hasSuffix:@"/sign"]) {
+		NSData *body = ws_stocks_read_request_body(req);
+		NSMutableArray<NSDictionary *> *items = [NSMutableArray array];
+		if (body.length > 0) {
+			id parsed = [NSJSONSerialization JSONObjectWithData:body options:0 error:nil];
+			if ([parsed isKindOfClass:[NSDictionary class]]) {
+				id urlsObj = ((NSDictionary *)parsed)[@"urls"];
+				if ([urlsObj isKindOfClass:[NSArray class]]) {
+					for (id u in (NSArray *)urlsObj) {
+						if (ws_nonempty_str(u)) {
+							[items addObject:@{
+								@"url": (NSString *)u,
+								@"accessKey": @"waffle-stocks-bridge",
+							}];
+						}
+					}
+				}
+			}
+		}
+		[self ws_deliverJSON:@{ @"signResponseItems": items } status:200];
+		return;
+	}
+
+	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+		@autoreleasepool {
+			if (__atomic_load_n(&self->_cancelled, __ATOMIC_ACQUIRE) != 0) return;
+
+			/* GET /api/v1/quote */
+			if ([path containsString:@"/quote"]) {
+				NSArray<NSString *> *syms = ws_stocks_extract_symbols(comps, path);
+				NSString *rawRange = nil;
+				NSString *dataSet = nil;
+				for (NSURLQueryItem *qi in comps.queryItems) {
+					NSString *n = qi.name != nil ? [qi.name lowercaseString] : @"";
+					if (([n isEqualToString:@"range"] || [n isEqualToString:@"chartrange"]) && qi.value.length > 0) {
+						rawRange = qi.value;
+					} else if ([n isEqualToString:@"dataset"] && qi.value.length > 0) {
+						dataSet = [qi.value lowercaseString];
+					}
+				}
+				NSString *yRange = @"1d", *yInt = @"5m";
+				ws_stocks_map_range(rawRange, &yRange, &yInt);
+				bool wantChart = (dataSet == nil || [dataSet containsString:@"chart"] || rawRange != nil);
+
+				NSUInteger count = syms.count > 40u ? 40u : syms.count;
+				NSMutableArray<id> *results = [NSMutableArray arrayWithCapacity:count];
+				for (NSUInteger i = 0u; i < count; i++) [results addObject:[NSNull null]];
+
+				if (count > 1u) {
+					dispatch_group_t grp = dispatch_group_create();
+					dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+					for (NSUInteger i = 0u; i < count; i++) {
+						NSString *sym = syms[i];
+						dispatch_group_async(grp, q, ^{
+							if (__atomic_load_n(&self->_cancelled, __ATOMIC_ACQUIRE) != 0) return;
+							NSDictionary *ch = ws_stocks_fetch_yahoo_chart(sym, yRange, yInt);
+							NSDictionary *qiDict = ws_stocks_build_quote_item(sym, ch, wantChart);
+							if (qiDict != nil) {
+								@synchronized(results) {
+									results[i] = qiDict;
+								}
+							}
+						});
+					}
+					dispatch_group_wait(grp, dispatch_time(DISPATCH_TIME_NOW, 12LL * NSEC_PER_SEC));
+				} else if (count == 1u) {
+					NSDictionary *ch = ws_stocks_fetch_yahoo_chart(syms[0], yRange, yInt);
+					NSDictionary *qiDict = ws_stocks_build_quote_item(syms[0], ch, wantChart);
+					if (qiDict != nil) results[0] = qiDict;
+				}
+
+				NSMutableArray<NSDictionary *> *quotes = [NSMutableArray arrayWithCapacity:count];
+				@synchronized(results) {
+					for (id obj in results) {
+						if ([obj isKindOfClass:[NSDictionary class]]) [quotes addObject:(NSDictionary *)obj];
+					}
+				}
+				[self ws_deliverJSON:@{
+					@"quotes": quotes,
+					@"sdsMetadata": ws_stocks_sds_metadata(),
+				} status:200];
+				return;
+			}
+
+			/* GET /sparklines */
+			if ([path containsString:@"/sparklines"]) {
+				NSArray<NSString *> *syms = ws_stocks_extract_symbols(comps, path);
+				NSUInteger count = syms.count > 40u ? 40u : syms.count;
+				NSMutableArray<id> *results = [NSMutableArray arrayWithCapacity:count];
+				for (NSUInteger i = 0u; i < count; i++) [results addObject:[NSNull null]];
+
+				dispatch_group_t grp = dispatch_group_create();
+				dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+				for (NSUInteger i = 0u; i < count; i++) {
+					NSString *sym = syms[i];
+					dispatch_group_async(grp, q, ^{
+						if (__atomic_load_n(&self->_cancelled, __ATOMIC_ACQUIRE) != 0) return;
+						NSDictionary *ch = ws_stocks_fetch_yahoo_chart(sym, @"1d", @"5m");
+						NSDictionary *ser = ws_stocks_build_sparkline_series(sym, ch);
+						if (ser != nil) {
+							@synchronized(results) {
+								results[i] = ser;
+							}
+						}
+					});
+				}
+				dispatch_group_wait(grp, dispatch_time(DISPATCH_TIME_NOW, 12LL * NSEC_PER_SEC));
+
+				NSMutableArray<NSDictionary *> *seriesArr = [NSMutableArray arrayWithCapacity:count];
+				@synchronized(results) {
+					for (id obj in results) {
+						if ([obj isKindOfClass:[NSDictionary class]]) [seriesArr addObject:(NSDictionary *)obj];
+					}
+				}
+				[self ws_deliverJSON:@{ @"data": @{ @"data-series": seriesArr } } status:200];
+				return;
+			}
+
+			/* GET /api/v1/search */
+			if ([path containsString:@"/search"]) {
+				NSString *term = nil;
+				for (NSURLQueryItem *qi in comps.queryItems) {
+					NSString *n = qi.name != nil ? [qi.name lowercaseString] : @"";
+					if (([n isEqualToString:@"query"] || [n isEqualToString:@"q"] ||
+					     [n isEqualToString:@"term"]) && qi.value.length > 0) {
+						term = qi.value;
+						break;
+					}
+				}
+				NSMutableArray<NSDictionary *> *items = [NSMutableArray array];
+				if (term.length > 0) {
+					NSURLComponents *yc = [[NSURLComponents alloc] init];
+					yc.scheme = @"https";
+					yc.host = @"query2.finance.yahoo.com";
+					yc.path = @"/v1/finance/search";
+					yc.queryItems = @[
+						[NSURLQueryItem queryItemWithName:@"q" value:term],
+						[NSURLQueryItem queryItemWithName:@"quotesCount" value:@"20"],
+						[NSURLQueryItem queryItemWithName:@"newsCount" value:@"0"],
+					];
+					NSURL *yURL = yc.URL;
+					if (yURL != nil) {
+						NSMutableURLRequest *yReq = [NSMutableURLRequest requestWithURL:yURL];
+						yReq.HTTPMethod = @"GET";
+						yReq.timeoutInterval = 8.0;
+						[yReq setValue:@"Mozilla/5.0" forHTTPHeaderField:@"User-Agent"];
+						[yReq setValue:@"application/json" forHTTPHeaderField:@"Accept"];
+						[NSURLProtocol setProperty:@YES forKey:@"WSStocksBridgeHandled" inRequest:yReq];
+						long hst = 0;
+						NSData *body = ws_sync_http_request_ms(ws_stocks_yahoo_session(), yReq, 8000LL, 1024u * 1024u, &hst);
+						if (hst == 200 && body.length > 0) {
+							id parsed = [NSJSONSerialization JSONObjectWithData:body options:0 error:nil];
+							if ([parsed isKindOfClass:[NSDictionary class]]) {
+								id quotesObj = ((NSDictionary *)parsed)[@"quotes"];
+								if ([quotesObj isKindOfClass:[NSArray class]]) {
+									for (id q in (NSArray *)quotesObj) {
+										if (![q isKindOfClass:[NSDictionary class]]) continue;
+										NSDictionary *qd = (NSDictionary *)q;
+										NSString *sym = ws_nonempty_str(qd[@"symbol"]) ? (NSString *)qd[@"symbol"] : nil;
+										if (sym == nil) continue;
+										NSString *ln = ws_nonempty_str(qd[@"longname"]) ? (NSString *)qd[@"longname"] : nil;
+										NSString *sn = ws_nonempty_str(qd[@"shortname"]) ? (NSString *)qd[@"shortname"] : nil;
+										NSString *name = ln != nil ? ln : (sn != nil ? sn : sym);
+										NSString *exch = ws_nonempty_str(qd[@"exchDisp"])
+										    ? (NSString *)qd[@"exchDisp"]
+										    : (ws_nonempty_str(qd[@"exchange"]) ? (NSString *)qd[@"exchange"] : @"");
+										NSString *stype = ws_stocks_normalize_sym_type(
+										    [qd[@"quoteType"] isKindOfClass:[NSString class]] ? (NSString *)qd[@"quoteType"] : nil);
+										[items addObject:@{
+											@"symbol": sym,
+											@"name": name,
+											@"shortName": sn != nil ? sn : name,
+											@"compactName": sn != nil ? sn : sym,
+											@"exchange": exch,
+											@"symbolType": stype,
+										}];
+									}
+								}
+							}
+						}
+					}
+				}
+				[self ws_deliverJSON:@{ @"searchItems": items } status:200];
+				return;
+			}
+
+			/* GET /api/v1/currencies */
+			if ([path containsString:@"/currencies"]) {
+				NSArray<NSString *> *syms = ws_stocks_extract_symbols(comps, path);
+				NSMutableArray<NSDictionary *> *cItems = [NSMutableArray array];
+				NSString *nowIso = ws_stocks_iso8601_from_unix((int64_t)time(NULL));
+				for (NSString *rawPair in syms) {
+					NSString *clean = [rawPair stringByReplacingOccurrencesOfString:@"=X" withString:@""];
+					clean = [clean stringByReplacingOccurrencesOfString:@"-" withString:@""];
+					if (clean.length < 6u) continue;
+					NSString *cFrom = [[clean substringToIndex:3u] uppercaseString];
+					NSString *cTo = [[clean substringWithRange:NSMakeRange(3u, 3u)] uppercaseString];
+					NSString *ySym = [NSString stringWithFormat:@"%@%@=X", cFrom, cTo];
+					NSDictionary *ch = ws_stocks_fetch_yahoo_chart(ySym, @"1d", @"5m");
+					NSDictionary *meta = [ch[@"meta"] isKindOfClass:[NSDictionary class]]
+					    ? (NSDictionary *)ch[@"meta"] : nil;
+					double px = 0.0;
+					if (meta != nil && ws_stocks_num_double(meta[@"regularMarketPrice"], &px)) {
+						int64_t ts = [meta[@"regularMarketTime"] isKindOfClass:[NSNumber class]]
+						    ? [(NSNumber *)meta[@"regularMarketTime"] longLongValue] : (int64_t)time(NULL);
+						[cItems addObject:@{
+							@"currencyFrom": cFrom,
+							@"currencyTo": cTo,
+							@"price": @(px),
+							@"timestamp": ws_stocks_iso8601_from_unix(ts),
+						}];
+					}
+				}
+				[self ws_deliverJSON:@{
+					@"currencyItems": cItems,
+					@"createdAt": nowIso,
+					@"sourceCreatedAt": nowIso,
+					@"sdsMetadata": ws_stocks_sds_metadata(),
+				} status:200];
+				return;
+			}
+
+			/* GET /api/v1/news */
+			if ([path containsString:@"/news"]) {
+				NSArray<NSString *> *syms = ws_stocks_extract_symbols(comps, path);
+				NSMutableArray<NSDictionary *> *newsItems = [NSMutableArray array];
+				if (syms.count > 0) {
+					NSURLComponents *yc = [[NSURLComponents alloc] init];
+					yc.scheme = @"https";
+					yc.host = @"query2.finance.yahoo.com";
+					yc.path = @"/v1/finance/search";
+					yc.queryItems = @[
+						[NSURLQueryItem queryItemWithName:@"q" value:syms[0]],
+						[NSURLQueryItem queryItemWithName:@"quotesCount" value:@"0"],
+						[NSURLQueryItem queryItemWithName:@"newsCount" value:@"10"],
+					];
+					NSURL *yURL = yc.URL;
+					if (yURL != nil) {
+						NSMutableURLRequest *yReq = [NSMutableURLRequest requestWithURL:yURL];
+						yReq.HTTPMethod = @"GET";
+						yReq.timeoutInterval = 8.0;
+						[yReq setValue:@"Mozilla/5.0" forHTTPHeaderField:@"User-Agent"];
+						[yReq setValue:@"application/json" forHTTPHeaderField:@"Accept"];
+						[NSURLProtocol setProperty:@YES forKey:@"WSStocksBridgeHandled" inRequest:yReq];
+						long hst = 0;
+						NSData *body = ws_sync_http_request_ms(ws_stocks_yahoo_session(), yReq, 8000LL, 1024u * 1024u, &hst);
+						if (hst == 200 && body.length > 0) {
+							id parsed = [NSJSONSerialization JSONObjectWithData:body options:0 error:nil];
+							if ([parsed isKindOfClass:[NSDictionary class]]) {
+								id nArr = ((NSDictionary *)parsed)[@"news"];
+								if ([nArr isKindOfClass:[NSArray class]]) {
+									for (id nObj in (NSArray *)nArr) {
+										if (![nObj isKindOfClass:[NSDictionary class]]) continue;
+										NSDictionary *nd = (NSDictionary *)nObj;
+										NSString *title = ws_nonempty_str(nd[@"title"]) ? (NSString *)nd[@"title"] : nil;
+										NSString *link = ws_nonempty_str(nd[@"link"]) ? (NSString *)nd[@"link"] : nil;
+										if (title == nil || link == nil) continue;
+										NSString *pub = ws_nonempty_str(nd[@"publisher"]) ? (NSString *)nd[@"publisher"] : @"Yahoo Finance";
+										int64_t pts = [nd[@"providerPublishTime"] isKindOfClass:[NSNumber class]]
+										    ? [(NSNumber *)nd[@"providerPublishTime"] longLongValue] : (int64_t)time(NULL);
+										[newsItems addObject:@{
+											@"provider": pub,
+											@"publishDate": ws_stocks_iso8601_from_unix(pts),
+											@"summary": title,
+											@"title": title,
+											@"url": link,
+										}];
+									}
+								}
+							}
+						}
+					}
+				}
+				[self ws_deliverJSON:@{
+					@"newsItems": newsItems,
+					@"sdsMetadata": ws_stocks_sds_metadata(),
+				} status:200];
+				return;
+			}
+
+			[self ws_deliverJSON:@{} status:200];
+		}
+	});
+}
+
+@end
+
+static void
+ws_attach_stocks_protocol(id cfg)
+{
+	if (!ws_stocks_bridge_active() || cfg == nil ||
+	    ![cfg isKindOfClass:[NSURLSessionConfiguration class]]) {
+		return;
+	}
+	NSURLSessionConfiguration *sc = (NSURLSessionConfiguration *)cfg;
+	Class protoCls = [WSStocksBridgeURLProtocol class];
+	NSArray<Class> *existing = sc.protocolClasses;
+	if (existing != nil && [existing containsObject:protoCls]) {
+		return;
+	}
+	NSMutableArray<Class> *list = [NSMutableArray arrayWithCapacity:(existing != nil ? existing.count : 0u) + 1u];
+	[list addObject:protoCls];
+	if (existing != nil) {
+		[list addObjectsFromArray:existing];
+	}
+	sc.protocolClasses = list;
+}
+
+/* ============================================================================
+ * PART 3B: Settings -> Battery 24h Usage Graph Fail-Closed Fallback (Preferences)
+ *   Strictly gated to g_is_preferences && powerlogHelperd Mach service absent.
+ *   Resolves IOKit lazily via dlopen (zero PrivateFrameworks / static IOKit link).
+ * ============================================================================ */
+
+static volatile int g_bui_fallback_logged = 0;
+static volatile int g_bui_image_logged = 0;
+
+static void
+ws_read_live_battery(int *out_level, int *out_charging)
+{
+	typedef CFTypeRef (*iops_copy_info_fn)(void);
+	typedef CFArrayRef (*iops_copy_list_fn)(CFTypeRef);
+	typedef CFDictionaryRef (*iops_get_desc_fn)(CFTypeRef, CFTypeRef);
+	static iops_copy_info_fn fn_info = NULL;
+	static iops_copy_list_fn fn_list = NULL;
+	static iops_get_desc_fn fn_desc = NULL;
+	static dispatch_once_t onceToken;
+	dispatch_once(&onceToken, ^{
+		void *h = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY | RTLD_LOCAL);
+		if (h != NULL) {
+			fn_info = (iops_copy_info_fn)dlsym(h, "IOPSCopyPowerSourcesInfo");
+			fn_list = (iops_copy_list_fn)dlsym(h, "IOPSCopyPowerSourcesList");
+			fn_desc = (iops_get_desc_fn)dlsym(h, "IOPSGetPowerSourceDescription");
+		}
+	});
+	int level = 100;
+	int charging = 0;
+	if (fn_info != NULL && fn_list != NULL && fn_desc != NULL) {
+		CFTypeRef info = fn_info();
+		if (info != NULL) {
+			CFArrayRef list = fn_list(info);
+			if (list != NULL) {
+				if (CFArrayGetCount(list) > 0) {
+					CFDictionaryRef d = fn_desc(info, CFArrayGetValueAtIndex(list, 0));
+					if (d != NULL) {
+						CFTypeRef v = CFDictionaryGetValue(d, CFSTR("Current Capacity"));
+						if (v != NULL && CFGetTypeID(v) == CFNumberGetTypeID()) {
+							int tmp = 100;
+							if (CFNumberGetValue((CFNumberRef)v, kCFNumberIntType, &tmp) &&
+							    tmp >= 0 && tmp <= 100) {
+								level = tmp;
+							}
+						}
+						v = CFDictionaryGetValue(d, CFSTR("Is Charging"));
+						if (v != NULL && CFGetTypeID(v) == CFBooleanGetTypeID()) {
+							charging = CFBooleanGetValue((CFBooleanRef)v) ? 1 : 0;
+						}
+					}
+				}
+				CFRelease(list);
+			}
+			CFRelease(info);
+		}
+	}
+	if (out_level != NULL) *out_level = level;
+	if (out_charging != NULL) *out_charging = charging;
+}
+
+static bool
+ws_powerlog_helper_available(void)
+{
+	mach_port_t bp = bootstrap_port;
+	bool dealloc_bp = false;
+	if (bp == MACH_PORT_NULL) {
+		if (task_get_special_port(mach_task_self(), TASK_BOOTSTRAP_PORT, &bp) == KERN_SUCCESS &&
+		    bp != MACH_PORT_NULL) {
+			dealloc_bp = true;
+		}
+	}
+	bool avail = false;
+	if (bp != MACH_PORT_NULL) {
+		mach_port_t port = MACH_PORT_NULL;
+		kern_return_t kr = ws_real_bootstrap_look_up(bp, "com.apple.powerlogHelperd.XPCService.xpc", &port);
+		if (kr == KERN_SUCCESS) {
+			avail = true;
+			if (port != MACH_PORT_NULL) {
+				(void)mach_port_deallocate(mach_task_self(), port);
+			}
+		}
+	}
+	if (dealloc_bp) {
+		(void)mach_port_deallocate(mach_task_self(), bp);
+	}
+	return avail;
+}
+
+static NSDictionary *
+ws_make_battery_fallback_response(void)
+{
+	int level = 100, charging = 0;
+	ws_read_live_battery(&level, &charging);
+	(void)charging;
+	double nowTs = (double)time(NULL);
+	NSDictionary *pt = @{
+		@"PLBatteryUITimestampKey": @(nowTs),
+		@"PLBatteryUIBatteryLevelsKey": @(level),
+	};
+	return @{
+		@"PLBatteryUIXPCVersionKey": @1.0,
+		@"PLBatteryUIQueryTime": @(nowTs),
+		@"PLBatteryUIAppArrayKey": @[],
+		@"PLBatteryUISuggestionArrayKey": @[],
+		@"PLBatteryUILastChargeKey": pt,
+		@"PLBatteryUIGraph24hrs": @{
+			@"PLBatteryUIAppArrayKey": @[],
+			@"PLBatteryUIGraphKey": @{
+				@"PLBatteryUIBatteryLevelsKey": @[ pt ],
+				@"PLBatteryUIQueryTime": @(nowTs),
+				@"PLBatteryUIGraphScreenOnUsageTimeKey": @0,
+				@"PLBatteryUIGraphScreenOffUsageTimeKey": @0,
+			},
+		},
+		@"PLBatteryUIGraphDays": @{
+			@"PLBatteryUIAppArrayKey": @[],
+			@"PLBatteryUIGraphKey": @{},
+		},
+	};
+}
+
+static void (*orig_bui_run_query)(id, SEL);
+static void
+hook_bui_run_query(id self, SEL cmd)
+{
+	if (g_is_preferences && !ws_powerlog_helper_available()) {
+		NSDictionary *resp = ws_make_battery_fallback_response();
+		SEL setResSel = sel_registerName("setQueryResult:");
+		if (resp != nil && [self respondsToSelector:setResSel]) {
+			((void (*)(id, SEL, id))objc_msgSend)(self, setResSel, resp);
+		}
+		if (__atomic_exchange_n(&g_bui_fallback_logged, 1, __ATOMIC_ACQ_REL) == 0) {
+			ws_log("waffle_store26(Preferences): BatteryUsageUI fallback active (powerlogHelperd absent)\n");
+		}
+		return;
+	}
+	__typeof__(orig_bui_run_query) orig = WS_LOAD_ORIG(orig_bui_run_query);
+	if (orig != NULL) orig(self, cmd);
+}
+
+static void (*orig_bui_query_backend)(id, SEL, id, void (^)(id));
+static void
+hook_bui_query_backend(id self, SEL cmd, id query, void (^completion)(id))
+{
+	if (g_is_preferences && !ws_powerlog_helper_available()) {
+		if (__atomic_exchange_n(&g_bui_fallback_logged, 1, __ATOMIC_ACQ_REL) == 0) {
+			ws_log("waffle_store26(Preferences): BatteryUsageUI fallback active (powerlogHelperd absent)\n");
+		}
+		if (completion != nil) {
+			void (^cb)(id) = [completion copy];
+			dispatch_async(dispatch_get_main_queue(), ^{
+				@autoreleasepool {
+					cb(ws_make_battery_fallback_response());
+				}
+			});
+		}
+		return;
+	}
+	__typeof__(orig_bui_query_backend) orig = WS_LOAD_ORIG(orig_bui_query_backend);
+	if (orig != NULL) orig(self, cmd, query, completion);
+}
+
+/* ============================================================================
+ * PART 3C: cloudd C2RequestOptions Alignment & Dynamic Persona Guard
+ *   Strictly gated to WS_SCOPE_CLOUDD (g_is_cloudd).
+ * ============================================================================ */
+
+#define WS_LEGACY_SYNTH_PERSONA_UUID      "11111111-1111-4111-8111-000000000501"
+#define WS_REAL_PERSONAL_PERSONA_FALLBACK "FEEDEEEE-DDDD-CCCC-BBBB-0000000001F5"
+
+static pthread_mutex_t g_cloudd_persona_mu = PTHREAD_MUTEX_INITIALIZER;
+static bool g_cloudd_persona_resolved = false;
+static char g_cloudd_real_persona[64] = "";
+static NSUInteger g_cloudd_real_persona_type = 1u;
+static _Thread_local int t_in_cloudd_persona = 0;
+static volatile uint32_t g_cloudd_persona_log_cnt = 0u;
+static volatile uint32_t g_cloudd_c2_log_cnt = 0u;
+
+static bool
+ws_cloudd_is_legacy_synth_persona(const char *s)
+{
+	static const char k_legacy[] = WS_LEGACY_SYNTH_PERSONA_UUID;
+	const size_t klen = sizeof(k_legacy) - 1u;
+	if (s == NULL) return false;
+	for (size_t i = 0u; i < klen; i++) {
+		if (s[i] == '\0' || ws_ascii_tolower((unsigned char)s[i]) != ws_ascii_tolower((unsigned char)k_legacy[i])) {
+			return false;
+		}
+	}
+	return s[klen] == '\0';
+}
+
+static NSString *
+ws_cloudd_resolve_real_persona(NSUInteger *type_out)
+{
+	char cached[64] = "";
+	NSUInteger cached_type = 1u;
+	pthread_mutex_lock(&g_cloudd_persona_mu);
+	if (g_cloudd_persona_resolved && g_cloudd_real_persona[0] != '\0') {
+		strlcpy(cached, g_cloudd_real_persona, sizeof(cached));
+		cached_type = g_cloudd_real_persona_type;
+	}
+	pthread_mutex_unlock(&g_cloudd_persona_mu);
+	if (cached[0] != '\0') {
+		if (type_out != NULL) *type_out = cached_type;
+		return [NSString stringWithUTF8String:cached];
+	}
+	if (t_in_cloudd_persona > 0) {
+		if (type_out != NULL) *type_out = 1u;
+		return @WS_REAL_PERSONAL_PERSONA_FALLBACK;
+	}
+
+	t_in_cloudd_persona++;
+	NSString *found = nil;
+	NSUInteger found_type = 0u;
+
+	Class ckpCls = objc_getClass("CKPersona");
+	if (ckpCls != Nil) {
+		SEL sels[2] = { sel_registerName("launchPersona"), sel_registerName("currentPersona") };
+		SEL idSel = sel_registerName("identifier");
+		SEL typeSel = sel_registerName("type");
+		SEL dsSel = sel_registerName("isDataSeparated");
+		for (size_t i = 0u; i < 2u && found == nil; i++) {
+			if (![(id)ckpCls respondsToSelector:sels[i]]) continue;
+			id p = ((id (*)(id, SEL))objc_msgSend)((id)ckpCls, sels[i]);
+			if (p == nil || ![p respondsToSelector:idSel]) continue;
+			if ([p respondsToSelector:dsSel]) {
+				NSInteger ds = ((NSInteger (*)(id, SEL))objc_msgSend)(p, dsSel);
+				if (ds == 1) continue;
+			}
+			id pid = ((id (*)(id, SEL))objc_msgSend)(p, idSel);
+			if (ws_nonempty_str(pid)) {
+				const char *u = ((NSString *)pid).UTF8String;
+				if (u != NULL && u[0] != '\0' && !ws_cloudd_is_legacy_synth_persona(u)) {
+					found = (NSString *)pid;
+					if ([p respondsToSelector:typeSel]) {
+						found_type = ((NSUInteger (*)(id, SEL))objc_msgSend)(p, typeSel);
+					}
+				}
+			}
+		}
+	}
+
+	if (found == nil) {
+		Class umAttrCls = objc_getClass("UMUserPersonaAttributes");
+		SEL attrSel = sel_registerName("personaAttributesForPersonaType:");
+		SEL uniqSel = sel_registerName("userPersonaUniqueString");
+		if (umAttrCls != Nil && [(id)umAttrCls respondsToSelector:attrSel]) {
+			id attrs = ((id (*)(id, SEL, NSUInteger))objc_msgSend)((id)umAttrCls, attrSel, (NSUInteger)0);
+			if (attrs != nil && [attrs respondsToSelector:uniqSel]) {
+				id pid = ((id (*)(id, SEL))objc_msgSend)(attrs, uniqSel);
+				if (ws_nonempty_str(pid)) {
+					const char *u = ((NSString *)pid).UTF8String;
+					if (u != NULL && u[0] != '\0' && !ws_cloudd_is_legacy_synth_persona(u)) {
+						found = (NSString *)pid;
+					}
+				}
+			}
+		}
+	}
+	t_in_cloudd_persona--;
+
+	const char *final_utf8 = WS_REAL_PERSONAL_PERSONA_FALLBACK;
+	if (found != nil && found.UTF8String != NULL && found.UTF8String[0] != '\0' &&
+	    !ws_cloudd_is_legacy_synth_persona(found.UTF8String)) {
+		final_utf8 = found.UTF8String;
+	}
+	if (found_type == 0u) found_type = 1u;
+
+	pthread_mutex_lock(&g_cloudd_persona_mu);
+	if (!g_cloudd_persona_resolved) {
+		strlcpy(g_cloudd_real_persona, final_utf8, sizeof(g_cloudd_real_persona));
+		g_cloudd_real_persona_type = found_type;
+		g_cloudd_persona_resolved = true;
+	}
+	strlcpy(cached, g_cloudd_real_persona, sizeof(cached));
+	cached_type = g_cloudd_real_persona_type;
+	pthread_mutex_unlock(&g_cloudd_persona_mu);
+
+	if (type_out != NULL) *type_out = cached_type;
+	return [NSString stringWithUTF8String:cached];
+}
+
+static NSString *
+ws_cloudd_maybe_normalize_persona(NSString *maybe_str, NSUInteger *type_out, const char *site)
+{
+	if (!g_is_cloudd || !ws_nonempty_str(maybe_str)) return maybe_str;
+	if (!ws_cloudd_is_legacy_synth_persona(maybe_str.UTF8String)) return maybe_str;
+	NSUInteger real_type = 0u;
+	NSString *real_ns = ws_cloudd_resolve_real_persona(&real_type);
+	if (type_out != NULL) *type_out = real_type;
+	if (__atomic_fetch_add(&g_cloudd_persona_log_cnt, 1u, __ATOMIC_RELAXED) < 8u) {
+		char lbuf[160];
+		snprintf(lbuf, sizeof(lbuf), "waffle_store26(cloudd): normalized synthetic persona via %s\n",
+		    site != NULL ? site : "unknown");
+		ws_log(lbuf);
+	}
+	return real_ns != nil ? real_ns : maybe_str;
+}
+
+static id (*orig_ckp_with_id_err)(id, SEL, NSString *, NSError *__autoreleasing *);
+static id
+hook_ckp_with_id_err(id self, SEL cmd, NSString *identifier, NSError *__autoreleasing *error)
+{
+	NSString *eff = ws_cloudd_maybe_normalize_persona(identifier, NULL, "CKPersona.withIdErr");
+	__typeof__(orig_ckp_with_id_err) orig = WS_LOAD_ORIG(orig_ckp_with_id_err);
+	return orig != NULL ? orig(self, cmd, eff, error) : nil;
+}
+
+static ws_ckp_init_id_type_fn_t orig_ckp_init_id_type = NULL;
+__attribute__((ns_returns_retained))
+static id
+hook_ckp_init_id_type(__attribute__((ns_consumed)) id self, SEL cmd, NSString *identifier, NSUInteger type)
+{
+	NSUInteger eff_type = type;
+	NSUInteger resolved_type = 0u;
+	NSString *eff = ws_cloudd_maybe_normalize_persona(identifier, &resolved_type, "CKPersona.initIdType");
+	if (eff != identifier && eff_type == 0u && resolved_type != 0u) {
+		eff_type = resolved_type;
+	}
+	ws_ckp_init_id_type_fn_t orig = WS_LOAD_ORIG(orig_ckp_init_id_type);
+	return orig != NULL ? orig(self, cmd, eff, eff_type) : nil;
+}
+
+static id (*orig_um_attr_for_str)(id, SEL, NSString *);
+static id
+hook_um_attr_for_str(id self, SEL cmd, NSString *uniqueStr)
+{
+	NSString *eff = ws_cloudd_maybe_normalize_persona(uniqueStr, NULL, "UMAttr.str");
+	__typeof__(orig_um_attr_for_str) orig = WS_LOAD_ORIG(orig_um_attr_for_str);
+	return orig != NULL ? orig(self, cmd, eff) : nil;
+}
+
+static id (*orig_um_attr_for_str_err)(id, SEL, NSString *, NSError *__autoreleasing *);
+static id
+hook_um_attr_for_str_err(id self, SEL cmd, NSString *uniqueStr, NSError *__autoreleasing *error)
+{
+	NSString *eff = ws_cloudd_maybe_normalize_persona(uniqueStr, NULL, "UMAttr.strErr");
+	__typeof__(orig_um_attr_for_str_err) orig = WS_LOAD_ORIG(orig_um_attr_for_str_err);
+	return orig != NULL ? orig(self, cmd, eff, error) : nil;
+}
+
+static id (*orig_ckd_acct_primary_for_persona)(id, SEL, NSString *);
+static id
+hook_ckd_acct_primary_for_persona(id self, SEL cmd, NSString *personaID)
+{
+	NSString *eff = ws_cloudd_maybe_normalize_persona(personaID, NULL, "CKDAccountStore.primary");
+	__typeof__(orig_ckd_acct_primary_for_persona) orig = WS_LOAD_ORIG(orig_ckd_acct_primary_for_persona);
+	return orig != NULL ? orig(self, cmd, eff) : nil;
+}
+
+static bool
+ws_cloudd_url_is_icloud_content(id maybe_url)
+{
+	if (maybe_url == nil || ![maybe_url isKindOfClass:[NSURL class]]) return false;
+	NSString *host = ((NSURL *)maybe_url).host;
+	return host != nil && host.UTF8String != NULL &&
+	       ws_strcasestr_ascii(host.UTF8String, "icloud-content.com");
+}
+
+static bool
+ws_cloudd_c2_opts_is_icloud_content(id c2_opts)
+{
+	if (c2_opts == nil) return false;
+	SEL origHostSel = sel_registerName("originalHost");
+	if ([c2_opts respondsToSelector:origHostSel]) {
+		id h = ((id (*)(id, SEL))objc_msgSend)(c2_opts, origHostSel);
+		if (ws_nonempty_str(h) && ((NSString *)h).UTF8String != NULL &&
+		    ws_strcasestr_ascii(((NSString *)h).UTF8String, "icloud-content.com")) {
+			return true;
+		}
+	}
+	SEL invUrlSel = sel_registerName("invokedURL");
+	if ([c2_opts respondsToSelector:invUrlSel]) {
+		id u = ((id (*)(id, SEL))objc_msgSend)(c2_opts, invUrlSel);
+		if (ws_cloudd_url_is_icloud_content(u)) return true;
+	}
+	return false;
+}
+
+static void
+ws_cloudd_apply_task_http3_optout(id task)
+{
+	if (task == nil) return;
+	SEL setH3 = sel_registerName("set_assumesHTTP3Capable:");
+	if ([task respondsToSelector:setH3]) {
+		((void (*)(id, SEL, BOOL))objc_msgSend)(task, setH3, NO);
+	}
+	SEL setQuic = sel_registerName("set_allowsQUIC:");
+	if ([task respondsToSelector:setQuic]) {
+		((void (*)(id, SEL, BOOL))objc_msgSend)(task, setQuic, NO);
+	}
+}
+
+typedef id (*ws_c2_copy_decorate_req_fn_t)(id, SEL, id) __attribute__((ns_returns_retained));
+static ws_c2_copy_decorate_req_fn_t orig_c2_copy_decorate_req;
+static id __attribute__((ns_returns_retained))
+hook_c2_copy_decorate_req(id self, SEL cmd, id req)
+{
+	ws_c2_copy_decorate_req_fn_t orig = WS_LOAD_ORIG(orig_c2_copy_decorate_req);
+	id decorated = orig != NULL ? orig(self, cmd, req) : nil;
+	if (g_is_cloudd && decorated != nil) {
+		if ([decorated isKindOfClass:[NSMutableURLRequest class]]) {
+			NSMutableURLRequest *mreq = (NSMutableURLRequest *)decorated;
+			NSString *uStr = mreq.URL.absoluteString;
+			if (uStr != nil && ws_url_is_icloud_host(uStr.UTF8String) &&
+			    ws_anisette_configured_url() != nil) {
+				NSString *gsaCi = nil;
+				NSString *gsaDevId = nil;
+				if (ws_get_cached_gsa_identity(&gsaCi, &gsaDevId, NULL, NULL) &&
+				    gsaCi.length > 0 && gsaDevId.length > 0) {
+					[mreq setValue:gsaCi forHTTPHeaderField:@"X-MMe-Client-Info"];
+					if ([mreq valueForHTTPHeaderField:@"X-CloudKit-DeviceID"] != nil) {
+						[mreq setValue:gsaDevId forHTTPHeaderField:@"X-CloudKit-DeviceID"];
+					}
+					if ([mreq valueForHTTPHeaderField:@"X-Mme-Device-Id"] != nil) {
+						[mreq setValue:gsaDevId forHTTPHeaderField:@"X-Mme-Device-Id"];
+					}
+					if ([mreq valueForHTTPHeaderField:@"X-Apple-Device-Id"] != nil) {
+						[mreq setValue:gsaDevId forHTTPHeaderField:@"X-Apple-Device-Id"];
+					}
+					if (__atomic_fetch_add(&g_cloudd_c2_log_cnt, 1u, __ATOMIC_RELAXED) < 8u) {
+						char safePath[96];
+						ws_format_safe_url_path(uStr.UTF8String, safePath, sizeof(safePath));
+						char lbuf[192];
+						snprintf(lbuf, sizeof(lbuf),
+						    "waffle_store26(cloudd): C2 aligned=1 target=%s\n", safePath);
+						ws_log(lbuf);
+					}
+				}
+			}
+		}
+		bool disableH3 = ws_cloudd_c2_opts_is_icloud_content(self) ||
+		    ([decorated isKindOfClass:[NSURLRequest class]] &&
+		     ws_cloudd_url_is_icloud_content(((NSURLRequest *)decorated).URL));
+		if (disableH3) {
+			SEL setAssumesH3 = sel_registerName("setAssumesHTTP3Capable:");
+			if ([decorated respondsToSelector:setAssumesH3]) {
+				((void (*)(id, SEL, BOOL))objc_msgSend)(decorated, setAssumesH3, NO);
+			}
+		}
+	}
+	return decorated;
+}
+
+static id (*orig_c2_decorate_task)(id, SEL, id);
+static id
+hook_c2_decorate_task(id self, SEL cmd, id task)
+{
+	__typeof__(orig_c2_decorate_task) orig = WS_LOAD_ORIG(orig_c2_decorate_task);
+	id ret = orig != NULL ? orig(self, cmd, task) : nil;
+	if (g_is_cloudd && (task != nil || ret != nil)) {
+		bool disableH3 = ws_cloudd_c2_opts_is_icloud_content(self);
+		id probe = (task != nil) ? task : ret;
+		if (!disableH3 && [probe isKindOfClass:[NSURLSessionTask class]]) {
+			NSURLSessionTask *st = (NSURLSessionTask *)probe;
+			disableH3 = ws_cloudd_url_is_icloud_content(st.originalRequest.URL) ||
+			            ws_cloudd_url_is_icloud_content(st.currentRequest.URL);
+		}
+		if (disableH3) {
+			ws_cloudd_apply_task_http3_optout(task);
+			if (ret != nil && ret != task) {
+				ws_cloudd_apply_task_http3_optout(ret);
+			}
+		}
+	}
+	return ret;
+}
+
+/* ============================================================================
+ * PART 3D: Standalone apsd P12 Client Identity Loader (strictly WS_SCOPE_APSD)
+ *   Loads /private/var/waffle_anisetted/apns_identity.p12 (strict 0600, O_NOFOLLOW)
+ *   in-memory via SecPKCS12Import; zero-impact passthrough if absent.
+ * ============================================================================ */
+
+#define WS_APSD_P12_PRIMARY   "/private/var/waffle_anisetted/apns_identity.p12"
+#define WS_APSD_P12_FALLBACK  "/private/var/mobile/Library/ApplePushService/apns_identity.p12"
+#define WS_APSD_PASS_PRIMARY  "/private/var/waffle_anisetted/apns_identity.pass"
+#define WS_APSD_PASS_FALLBACK "/private/var/mobile/Library/ApplePushService/apns_identity.pass"
+#define WS_APSD_P12_MIN_BYTES 64LL
+#define WS_APSD_P12_MAX_BYTES 65536LL
+#define WS_APSD_PASS_MAX_BYTES 256LL
+#define WS_APSD_RETRY_TTL_MS  5000LL
+
+static pthread_mutex_t g_apsd_id_mu = PTHREAD_MUTEX_INITIALIZER;
+static SecIdentityRef g_apsd_identity = NULL;
+static int64_t g_apsd_last_attempt_ms = 0LL;
+static bool g_apsd_logged_miss = false;
+
+static void
+ws_apsd_secure_zero(void *buf, size_t len)
+{
+	volatile unsigned char *p = (volatile unsigned char *)buf;
+	for (size_t i = 0u; i < len; i++) {
+		p[i] = 0u;
+	}
+}
+
+static bool
+ws_apsd_read_file_strict0600(const char *path, int64_t min_bytes, int64_t max_bytes,
+    uint8_t *buf, size_t cap, size_t *out_len, int *out_errno)
+{
+	if (out_len != NULL) *out_len = 0u;
+	if (out_errno != NULL) *out_errno = 0;
+	if (path == NULL || buf == NULL || cap == 0u) return false;
+	int fd = ws_open_retry(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC, 0);
+	if (fd < 0) {
+		if (out_errno != NULL) *out_errno = errno;
+		return false;
+	}
+	struct stat st;
+	if (fstat(fd, &st) != 0) {
+		if (out_errno != NULL) *out_errno = errno;
+		close(fd);
+		return false;
+	}
+	/* Strict 0600 regular file check: reject non-regular, exec bits, or any group/other bits. */
+	if (!S_ISREG(st.st_mode) ||
+	    (st.st_mode & (S_IRWXG | S_IRWXO | S_IXUSR)) != 0 ||
+	    (int64_t)st.st_size < min_bytes ||
+	    (int64_t)st.st_size > max_bytes ||
+	    (size_t)st.st_size > cap) {
+		if (out_errno != NULL) *out_errno = EACCES;
+		close(fd);
+		return false;
+	}
+	size_t target = (size_t)st.st_size;
+	size_t off = 0u;
+	while (off < target) {
+		ssize_t r = read(fd, buf + off, target - off);
+		if (r < 0 && errno == EINTR) continue;
+		if (r <= 0) {
+			if (out_errno != NULL) *out_errno = (r < 0) ? errno : EIO;
+			close(fd);
+			return false;
+		}
+		off += (size_t)r;
+	}
+	close(fd);
+	if (out_len != NULL) *out_len = off;
+	return true;
+}
+
+static bool
+ws_apsd_parse_passphrase(const char *raw, size_t len, char *out, size_t cap)
+{
+	if (out == NULL || cap == 0u) return false;
+	out[0] = '\0';
+	if (raw == NULL || len == 0u) return true;
+	size_t n = len;
+	if (n > 0u && raw[n - 1u] == '\n') {
+		n--;
+		if (n > 0u && raw[n - 1u] == '\r') n--;
+	}
+	if (n >= cap) return false;
+	for (size_t i = 0u; i < n; i++) {
+		if (raw[i] == '\0' || raw[i] == '\r' || raw[i] == '\n') return false;
+		out[i] = raw[i];
+	}
+	out[n] = '\0';
+	return true;
+}
+
+static void
+ws_apsd_load_p12_locked(void)
+{
+	static const char *const k_p12_paths[2] = { WS_APSD_P12_PRIMARY, WS_APSD_P12_FALLBACK };
+	static const char *const k_pass_paths[2] = { WS_APSD_PASS_PRIMARY, WS_APSD_PASS_FALLBACK };
+	uint8_t *p12_buf = (uint8_t *)malloc((size_t)WS_APSD_P12_MAX_BYTES);
+	if (p12_buf == NULL) return;
+
+	size_t p12_len = 0u;
+	int chosen = -1;
+	int last_err = ENOENT;
+	for (int i = 0; i < 2; i++) {
+		int err = 0;
+		if (ws_apsd_read_file_strict0600(k_p12_paths[i], WS_APSD_P12_MIN_BYTES,
+		        WS_APSD_P12_MAX_BYTES, p12_buf, (size_t)WS_APSD_P12_MAX_BYTES, &p12_len, &err)) {
+			chosen = i;
+			break;
+		}
+		if (err != 0) last_err = err;
+	}
+	if (chosen < 0) {
+		ws_apsd_secure_zero(p12_buf, (size_t)WS_APSD_P12_MAX_BYTES);
+		free(p12_buf);
+		if (!g_apsd_logged_miss && last_err != ENOENT) {
+			g_apsd_logged_miss = true;
+			char lbuf[128];
+			snprintf(lbuf, sizeof(lbuf), "waffle_store26(apsd): P12 unreadable (errno=%d)\n", last_err);
+			ws_log(lbuf);
+		}
+		return;
+	}
+
+	char pass_raw[(size_t)WS_APSD_PASS_MAX_BYTES];
+	char pass_clean[(size_t)WS_APSD_PASS_MAX_BYTES + 1u];
+	pass_clean[0] = '\0';
+	size_t pass_len = 0u;
+	if (ws_apsd_read_file_strict0600(k_pass_paths[chosen], 0LL, WS_APSD_PASS_MAX_BYTES,
+	        (uint8_t *)pass_raw, sizeof(pass_raw), &pass_len, NULL)) {
+		if (!ws_apsd_parse_passphrase(pass_raw, pass_len, pass_clean, sizeof(pass_clean))) {
+			pass_clean[0] = '\0';
+		}
+	}
+
+	@autoreleasepool {
+		NSData *p12Data = [NSData dataWithBytes:p12_buf length:p12_len];
+		NSString *p12Pass = [NSString stringWithUTF8String:pass_clean];
+		NSDictionary *opts = @{
+			(__bridge id)kSecImportExportPassphrase: (p12Pass != nil ? p12Pass : @""),
+		};
+		CFArrayRef items = NULL;
+		OSStatus st = SecPKCS12Import((__bridge CFDataRef)p12Data,
+		    (__bridge CFDictionaryRef)opts, &items);
+		if (st == errSecSuccess && items != NULL) {
+			CFIndex cnt = CFArrayGetCount(items);
+			for (CFIndex idx = 0; idx < cnt; idx++) {
+				CFTypeRef elem = CFArrayGetValueAtIndex(items, idx);
+				if (elem == NULL || CFGetTypeID(elem) != CFDictionaryGetTypeID()) continue;
+				CFTypeRef val = CFDictionaryGetValue((CFDictionaryRef)elem, kSecImportItemIdentity);
+				if (val == NULL || CFGetTypeID(val) != SecIdentityGetTypeID()) continue;
+				SecIdentityRef ident = (SecIdentityRef)val;
+				SecCertificateRef cert = NULL;
+				SecKeyRef pkey = NULL;
+				OSStatus c_st = SecIdentityCopyCertificate(ident, &cert);
+				OSStatus k_st = SecIdentityCopyPrivateKey(ident, &pkey);
+				if (c_st == errSecSuccess && cert != NULL && k_st == errSecSuccess && pkey != NULL) {
+					g_apsd_identity = (SecIdentityRef)CFRetain(ident);
+					char lbuf[160];
+					snprintf(lbuf, sizeof(lbuf),
+					    "waffle_store26(apsd): loaded standalone P12 identity (p12_bytes=%zu)\n", p12_len);
+					ws_log(lbuf);
+				}
+				if (cert != NULL) CFRelease(cert);
+				if (pkey != NULL) CFRelease(pkey);
+				if (g_apsd_identity != NULL) break;
+			}
+			CFRelease(items);
+		} else {
+			char lbuf[160];
+			snprintf(lbuf, sizeof(lbuf),
+			    "waffle_store26(apsd): SecPKCS12Import failed (status=%d p12_bytes=%zu)\n",
+			    (int)st, p12_len);
+			ws_log(lbuf);
+		}
+	}
+
+	ws_apsd_secure_zero(pass_raw, sizeof(pass_raw));
+	ws_apsd_secure_zero(pass_clean, sizeof(pass_clean));
+	ws_apsd_secure_zero(p12_buf, (size_t)WS_APSD_P12_MAX_BYTES);
+	free(p12_buf);
+}
+
+static SecIdentityRef
+ws_apsd_copy_cached_identity(void)
+{
+	if (!g_is_apsd) return NULL;
+	pthread_mutex_lock(&g_apsd_id_mu);
+	if (g_apsd_identity != NULL) {
+		SecIdentityRef out = (SecIdentityRef)CFRetain(g_apsd_identity);
+		pthread_mutex_unlock(&g_apsd_id_mu);
+		return out;
+	}
+	int64_t now_ms = ws_monotonic_ms();
+	if (g_apsd_last_attempt_ms == 0LL || now_ms < g_apsd_last_attempt_ms ||
+	    (now_ms - g_apsd_last_attempt_ms) >= WS_APSD_RETRY_TTL_MS) {
+		g_apsd_last_attempt_ms = now_ms;
+		ws_apsd_load_p12_locked();
+	}
+	SecIdentityRef out = (g_apsd_identity != NULL) ? (SecIdentityRef)CFRetain(g_apsd_identity) : NULL;
+	pthread_mutex_unlock(&g_apsd_id_mu);
+	return out;
+}
+
+static bool
+ws_apsd_has_identity(void)
+{
+	SecIdentityRef ident = ws_apsd_copy_cached_identity();
+	if (ident != NULL) {
+		CFRelease(ident);
+		return true;
+	}
+	return false;
+}
+
+static BOOL (*orig_aps_util_baa_enabled)(id, SEL);
+static BOOL
+hook_aps_util_baa_enabled(id self, SEL cmd)
+{
+	if (g_is_apsd && ws_apsd_has_identity()) return NO;
+	__typeof__(orig_aps_util_baa_enabled) orig = WS_LOAD_ORIG(orig_aps_util_baa_enabled);
+	return orig != NULL ? orig(self, cmd) : NO;
+}
+
+static BOOL (*orig_aps_util_use_multi)(id, SEL);
+static BOOL
+hook_aps_util_use_multi(id self, SEL cmd)
+{
+	if (g_is_apsd && ws_apsd_has_identity()) return NO;
+	__typeof__(orig_aps_util_use_multi) orig = WS_LOAD_ORIG(orig_aps_util_use_multi);
+	return orig != NULL ? orig(self, cmd) : NO;
+}
+
+static BOOL (*orig_aps_util_dev_id_supported)(id, SEL);
+static BOOL
+hook_aps_util_dev_id_supported(id self, SEL cmd)
+{
+	if (g_is_apsd && ws_apsd_has_identity()) return NO;
+	__typeof__(orig_aps_util_dev_id_supported) orig = WS_LOAD_ORIG(orig_aps_util_dev_id_supported);
+	return orig != NULL ? orig(self, cmd) : NO;
+}
+
+static BOOL (*orig_aps_util_albert_supported)(id, SEL);
+static BOOL
+hook_aps_util_albert_supported(id self, SEL cmd)
+{
+	if (g_is_apsd && ws_apsd_has_identity()) return YES;
+	__typeof__(orig_aps_util_albert_supported) orig = WS_LOAD_ORIG(orig_aps_util_albert_supported);
+	return orig != NULL ? orig(self, cmd) : NO;
+}
+
+static void (*orig_aps_kc_copy_identity)(id, SEL, SecIdentityRef *);
+static void
+hook_aps_kc_copy_identity(id self, SEL cmd, SecIdentityRef *outIdentity)
+{
+	if (g_is_apsd) {
+		SecIdentityRef ident = ws_apsd_copy_cached_identity();
+		if (ident != NULL) {
+			if (outIdentity != NULL) {
+				*outIdentity = ident;
+			} else {
+				CFRelease(ident);
+			}
+			return;
+		}
+	}
+	__typeof__(orig_aps_kc_copy_identity) orig = WS_LOAD_ORIG(orig_aps_kc_copy_identity);
+	if (orig != NULL) orig(self, cmd, outIdentity);
+}
+
+static BOOL (*orig_aps_kc_has_underlying_changed)(id, SEL);
+static BOOL
+hook_aps_kc_has_underlying_changed(id self, SEL cmd)
+{
+	if (g_is_apsd && ws_apsd_has_identity()) return NO;
+	__typeof__(orig_aps_kc_has_underlying_changed) orig = WS_LOAD_ORIG(orig_aps_kc_has_underlying_changed);
+	return orig != NULL ? orig(self, cmd) : NO;
+}
+
+/* ============================================================================
  * PART 4: Hook Table, NSBundle Synchronous Rehook & Dyld Image Observer
  * ============================================================================ */
 
@@ -5827,6 +7627,7 @@ hook_cdpd_allow_enroll(id self, SEL cmd)
 #define WS_SCOPE_FP_GUARD      (1u << 7)
 #define WS_SCOPE_CDPD          (1u << 8)
 #define WS_SCOPE_CLOUDD        (1u << 9)
+#define WS_SCOPE_APSD          (1u << 10)
 #define WS_SCOPE_ALL           (WS_SCOPE_STORE | WS_SCOPE_ACCOUNTSD | WS_SCOPE_AKD | \
                                 WS_SCOPE_PREFS | WS_SCOPE_APPLEACCOUNTD | \
                                 WS_SCOPE_AUTH_UI | WS_SCOPE_AA_DAEMON)
@@ -5869,6 +7670,13 @@ static struct ws_hook g_hooks[] = {
 	{ "NSURLSessionConfiguration",  "backgroundSessionConfigurationWithIdentifier:",               true,  WS_SCOPE_HTTP3_CFG, (IMP)hook_cfg_background,  (IMP *)&orig_cfg_background,  false },
 	{ "AMSURLSession",              "initWithConfiguration:delegate:delegateQueue:",               false, WS_SCOPE_STORE | WS_SCOPE_ACCOUNTSD, (IMP)hook_ams_sess_init_cfg, (IMP *)&orig_ams_sess_init_cfg, false },
 	{ "C2RequestOptions",           "sessionConfigurationWithName:",                               false, WS_SCOPE_CLOUDD,    (IMP)hook_c2_sess_cfg_name,(IMP *)&orig_c2_sess_cfg_name,false },
+	{ "C2RequestOptions",           "copyAndDecorateRequest:",                                     false, WS_SCOPE_CLOUDD,    (IMP)hook_c2_copy_decorate_req, (IMP *)&orig_c2_copy_decorate_req, false },
+	{ "C2RequestOptions",           "decorateTask:",                                               false, WS_SCOPE_CLOUDD,    (IMP)hook_c2_decorate_task, (IMP *)&orig_c2_decorate_task, false },
+	{ "CKPersona",                  "personaWithIdentifier:error:",                                true,  WS_SCOPE_CLOUDD,    (IMP)hook_ckp_with_id_err,  (IMP *)&orig_ckp_with_id_err,  false },
+	{ "CKPersona",                  "initWithIdentifier:type:",                                    false, WS_SCOPE_CLOUDD,    (IMP)hook_ckp_init_id_type, (IMP *)&orig_ckp_init_id_type, false },
+	{ "UMUserPersonaAttributes",    "personaAttributesForPersonaUniqueString:",                    true,  WS_SCOPE_CLOUDD,    (IMP)hook_um_attr_for_str,  (IMP *)&orig_um_attr_for_str,  false },
+	{ "UMUserPersonaAttributes",    "personaAttributesForPersonaUniqueString:withError:",          true,  WS_SCOPE_CLOUDD,    (IMP)hook_um_attr_for_str_err, (IMP *)&orig_um_attr_for_str_err, false },
+	{ "CKDAccountStore",            "primaryAccountWithPersonaIdentifier:",                        false, WS_SCOPE_CLOUDD,    (IMP)hook_ckd_acct_primary_for_persona, (IMP *)&orig_ckd_acct_primary_for_persona, false },
 
 	/* Storefront apiToken capture + accountsd /auth/v1/native->fast + MediaToken + Icon fix + PAT + BagShim + ACD seed */
 	{ "AMSURLSession",              "createDataTaskWithRequest:signpostID:activity:dataTaskCreationCompletionHandler:requestCompletionHandler:", false, WS_SCOPE_STORE | WS_SCOPE_ACCOUNTSD, (IMP)hook_sess_create, (IMP *)&orig_sess_create, false },
@@ -6009,6 +7817,18 @@ static struct ws_hook g_hooks[] = {
 	{ "CDPDClientHandler", "shouldPerformSilentEscrowRecordRepairWithContext:usingCache:completion:", false, WS_SCOPE_CDPD, (IMP)hook_cdpd_should_silent_escrow, (IMP *)&orig_cdpd_should_silent_escrow, false },
 	{ "CDPDClientHandler", "postFollowUpWithContext:completion:",                                  false, WS_SCOPE_CDPD, (IMP)hook_cdpd_post_followup,       (IMP *)&orig_cdpd_post_followup,        false },
 	{ "CDPDStateMachine",  "shouldAllowCDPEnrollment",                                             false, WS_SCOPE_CDPD, (IMP)hook_cdpd_allow_enroll,        (IMP *)&orig_cdpd_allow_enroll,         false },
+
+	/* Settings -> Battery 24h Usage Graph fail-closed fallback (Preferences only) */
+	{ "BatteryUsageQueryModule", "queryBackend:withCompletion:",                                   false, WS_SCOPE_PREFS, (IMP)hook_bui_query_backend,       (IMP *)&orig_bui_query_backend,         false },
+	{ "PLBatteryUIBackendModel", "runQuery",                                                       false, WS_SCOPE_PREFS, (IMP)hook_bui_run_query,           (IMP *)&orig_bui_run_query,             false },
+
+	/* Standalone apsd P12 client identity & BAA opt-out (apsd only) */
+	{ "APSIdentityUtilities",              "baaPushIdentityEnabled",                               false, WS_SCOPE_APSD,  (IMP)hook_aps_util_baa_enabled,    (IMP *)&orig_aps_util_baa_enabled,      false },
+	{ "APSIdentityUtilities",              "useMultiIdentityProvider",                             false, WS_SCOPE_APSD,  (IMP)hook_aps_util_use_multi,      (IMP *)&orig_aps_util_use_multi,        false },
+	{ "APSIdentityUtilities",              "deviceIdentitySupported",                              false, WS_SCOPE_APSD,  (IMP)hook_aps_util_dev_id_supported,(IMP *)&orig_aps_util_dev_id_supported, false },
+	{ "APSIdentityUtilities",              "albertIdentitySupported",                              false, WS_SCOPE_APSD,  (IMP)hook_aps_util_albert_supported,(IMP *)&orig_aps_util_albert_supported, false },
+	{ "APSKeychainClientIdentityProvider", "_copyClientIdentityFromKeychain:",                     false, WS_SCOPE_APSD,  (IMP)hook_aps_kc_copy_identity,    (IMP *)&orig_aps_kc_copy_identity,      false },
+	{ "APSKeychainClientIdentityProvider", "hasUnderlyingIdentityChanged",                         false, WS_SCOPE_APSD,  (IMP)hook_aps_kc_has_underlying_changed, (IMP *)&orig_aps_kc_has_underlying_changed, false },
 };
 
 static unsigned
@@ -6023,7 +7843,8 @@ ws_current_scope_mask(void)
 	       (g_is_aa_daemon ? WS_SCOPE_AA_DAEMON : 0u) |
 	       (g_is_fp_guard_only ? WS_SCOPE_FP_GUARD : 0u) |
 	       (g_is_cdpd ? WS_SCOPE_CDPD : 0u) |
-	       (g_is_cloudd ? WS_SCOPE_CLOUDD : 0u);
+	       (g_is_cloudd ? WS_SCOPE_CLOUDD : 0u) |
+	       (g_is_apsd ? WS_SCOPE_APSD : 0u);
 }
 
 static unsigned
@@ -6179,9 +8000,21 @@ ws_install_bundle_rehook(void)
 }
 
 static void
-ws_on_image_added(const struct mach_header *hdr __unused, intptr_t slide __unused)
+ws_on_image_added(const struct mach_header *hdr, intptr_t slide __unused)
 {
 	if (__atomic_load_n(&g_in_add_image_register, __ATOMIC_ACQUIRE) != 0) return;
+	if (g_is_preferences && hdr != NULL) {
+		Dl_info dli;
+		if (dladdr(hdr, &dli) != 0 && dli.dli_fname != NULL) {
+			static const char k_bui[] = "/BatteryUsageUI";
+			size_t flen = strlen(dli.dli_fname);
+			size_t klen = sizeof(k_bui) - 1u;
+			if (flen >= klen && strcmp(dli.dli_fname + (flen - klen), k_bui) == 0 &&
+			    __atomic_exchange_n(&g_bui_image_logged, 1, __ATOMIC_ACQ_REL) == 0) {
+				ws_log("waffle_store26(Preferences): detected /BatteryUsageUI load\n");
+			}
+		}
+	}
 	__atomic_fetch_add(&g_late_image_epoch, 1u, __ATOMIC_ACQ_REL);
 	ws_rehook_and_log();
 	if (__atomic_exchange_n(&g_late_retry_armed, 1, __ATOMIC_ACQ_REL) == 0) {
@@ -6205,13 +8038,21 @@ waffle_store26_init(void)
 	g_prog = prog;
 
 	if (strcmp(prog, "com.apple.sbd") == 0 ||
-	    strcmp(prog, "ProtectedCloudKeySyncing") == 0) {
+	    strcmp(prog, "ProtectedCloudKeySyncing") == 0 ||
+	    strcmp(prog, "dataaccessd") == 0 ||
+	    strcmp(prog, "calaccessd") == 0 ||
+	    strcmp(prog, "cloudphotod") == 0 ||
+	    strcmp(prog, "photolibraryd") == 0 ||
+	    strcmp(prog, "bookdatastored") == 0 ||
+	    strcmp(prog, "findmydeviced") == 0) {
 		g_needs_kc_compat = true;
 		return;
 	}
 
 	if (strcmp(prog, "cloudd") == 0) {
 		g_is_cloudd = true;
+	} else if (strcmp(prog, "apsd") == 0) {
+		g_is_apsd = true;
 	} else if (strcmp(prog, "akd") == 0) {
 		g_is_akd = true;
 	} else if (strcmp(prog, "accountsd") == 0) {
@@ -6236,21 +8077,28 @@ waffle_store26_init(void)
 		g_is_fp_guard_only = true;
 	} else if (strcmp(prog, "appstored") == 0 ||
 	    strcmp(prog, "AppStore") == 0 ||
+	    strcmp(prog, "Games") == 0 ||
 	    strcmp(prog, "Music") == 0 ||
 	    strcmp(prog, "Podcasts") == 0 ||
+	    strcmp(prog, "Books") == 0 ||
+	    strcmp(prog, "AppleTV") == 0 ||
 	    strcmp(prog, "Stocks") == 0 ||
+	    strcmp(prog, "StocksWidget") == 0 ||
 	    strcmp(prog, "itunesstored") == 0 ||
 	    strcmp(prog, "amsengagementd") == 0 ||
 	    strcmp(prog, "amsaccountsd") == 0 ||
 	    strcmp(prog, "jetpackassetd") == 0 ||
 	    strcmp(prog, "storekitd") == 0) {
 		g_is_store_proc = true;
-		g_is_appstore = (strcmp(prog, "AppStore") == 0);
+		g_is_appstore = (strcmp(prog, "AppStore") == 0 || strcmp(prog, "Games") == 0);
 		g_is_music = (strcmp(prog, "Music") == 0);
 		g_is_podcasts = (strcmp(prog, "Podcasts") == 0);
-		g_is_media_token_app = g_is_appstore || g_is_music || g_is_podcasts;
+		g_is_books = (strcmp(prog, "Books") == 0);
+		g_is_stocks = (strcmp(prog, "Stocks") == 0 || strcmp(prog, "StocksWidget") == 0);
+		g_is_media_token_app = g_is_appstore || g_is_music || g_is_podcasts || g_is_books;
 		g_is_store_diag_proc = g_is_media_token_app ||
-		    strcmp(prog, "Stocks") == 0 ||
+		    g_is_stocks ||
+		    strcmp(prog, "AppleTV") == 0 ||
 		    strcmp(prog, "appstored") == 0 ||
 		    strcmp(prog, "amsaccountsd") == 0 ||
 		    strcmp(prog, "amsengagementd") == 0;
@@ -6262,6 +8110,10 @@ waffle_store26_init(void)
 	g_needs_kc_compat = !g_is_fp_guard_only;
 	g_storefront = @WS_DEFAULT_STOREFRONT;
 	g_fp_devtype = @WS_FALLBACK_FP_DEVTYPE;
+
+	if (g_is_stocks) {
+		[NSURLProtocol registerClass:[WSStocksBridgeURLProtocol class]];
+	}
 
 	ws_install_bundle_rehook();
 	ws_rehook_and_log();

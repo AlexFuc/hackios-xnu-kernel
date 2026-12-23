@@ -25,8 +25,9 @@
  *   1  reads only: the pins' TLMM configuration and levels, the supplies' RPMh addresses
  *   2  supplies on (RPMh votes for ldob1 and ldob2), the pins to open-drain GPIOs, then each
  *      sensor's device id
- *   3  each sensor reset and set measuring, then a thread polls both every 100 ms; changes go to
- *      the log and to sysctl kern.annibale.tri_state (0 not known, 1..3)
+ *   3  each sensor reset and set measuring, then a thread_call timer polls both adaptively
+ *      (50 ms for 2 s after boot or any transition, smoothly backing off to 450 ms when idle);
+ *      changes go to the log and to sysctl kern.annibale.tri_state (0 not known, 1..3)
  *
  * Each settled change also goes to the input queue (/dev/annibale-touch) as ANNIBALE_BUTTON_DOWN of
  * ANNIBALE_BUTTON_ALERT_SLIDER with the position in x; the input service turns it into iOS's silent mode
@@ -35,7 +36,7 @@
 
 #include <kern/clock.h>
 #include <kern/locks.h>
-#include <kern/thread.h>
+#include <kern/thread_call.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <pexpert/pexpert.h>
@@ -48,6 +49,7 @@
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 
 void annibale_waffle_trikey_init(void);
+void annibale_waffle_trikey_quiesce(void);
 
 #define TLMM_PHYS               0x0f100000UL
 #define TLMM_SIZE               0x00150000UL
@@ -69,12 +71,24 @@ void annibale_waffle_trikey_init(void);
 #define M1120_DID               0x9cu
 #define M1120_OPF_MEASURE       0x41u           /* 80 Hz, 10 bits, HSSON */
 
+#define TRIKEY_POLL_FAST_MS     50u             /* crisp 50 ms poll after boot or movement */
+#define TRIKEY_POLL_IDLE_MS     450u            /* idle steady-state poll (~4.5x fewer wakeups than 100 ms) */
+#define TRIKEY_FAST_WINDOW_MS   2000u           /* hold fast polling for 2 s after boot or state change */
+#define TRIKEY_BACKOFF_STEP_MS  50u             /* smooth linear ramp from 50 ms to 450 ms once idle */
+
 static vm_offset_t tlmm;
 static uint32_t trikey_step;
 /* Real-device verified on OnePlus 12 (R33): physical bottom (ring) reads up=154 down=52 (diff=+102). */
 static int32_t trikey_center[3] = { -87, 8, 109 };
 static int trikey_state;                        /* sysctl: 0 not known, 1 top, 2 middle, 3 bottom */
 static const char *const trikey_names[4] = { "not known", "top (silent)", "middle (vibrate)", "bottom (ring)" };
+
+static thread_call_t trikey_poll_call;
+static volatile bool trikey_quiesced;
+static uint32_t trikey_reads, trikey_failed, trikey_changes;
+static int trikey_candidate, trikey_seen;
+static uint32_t trikey_poll_ms = TRIKEY_POLL_FAST_MS;
+static uint64_t trikey_fast_until;
 
 SYSCTL_DECL(_kern_annibale);
 SYSCTL_INT(_kern_annibale, OID_AUTO, tri_state, CTLFLAG_RD | CTLFLAG_LOCKED, &trikey_state, 0,
@@ -403,50 +417,91 @@ trikey_position(int32_t diff)
 }
 
 static void
-trikey_thread(void *arg __unused, wait_result_t wr __unused)
+trikey_arm_fast_window(void)
 {
-	uint32_t reads = 0, failed = 0, changes = 0;
-	int candidate = 0, seen = 0;
+	trikey_poll_ms = TRIKEY_POLL_FAST_MS;
+	clock_interval_to_deadline(TRIKEY_FAST_WINDOW_MS, NSEC_PER_MSEC, &trikey_fast_until);
+}
 
-	for (;;) {
-		int32_t up, down;
+static void
+trikey_poll_tick(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+{
+	int32_t up, down;
+	bool active = false;
 
-		reads++;
-		if (!m1120_field(ADDR_UP, &up) || !m1120_field(ADDR_DOWN, &down)) {
-			if (++failed <= 5 || (failed % 600) == 0) {
-				printf("trikey: a read failed (%u of %u)\n", failed, reads);
-			}
-			if (failed % 10 == 0) {
-				(void)i2c_bus_recover_and_check();
-			}
+	if (__atomic_load_n(&trikey_quiesced, __ATOMIC_ACQUIRE)) {
+		return;
+	}
+
+	trikey_reads++;
+	if (!m1120_field(ADDR_UP, &up) || !m1120_field(ADDR_DOWN, &down)) {
+		if (++trikey_failed <= 5 || (trikey_failed % 600) == 0) {
+			printf("trikey: a read failed (%u of %u)\n", trikey_failed, trikey_reads);
+		}
+		if (trikey_failed % 10 == 0) {
+			(void)i2c_bus_recover_and_check();
+		}
+	} else {
+		int position = trikey_position(up - down);
+
+		/* two looks in a row before a change counts: the magnet passes the middle on its way */
+		if (position == trikey_candidate) {
+			trikey_seen++;
 		} else {
-			int position = trikey_position(up - down);
+			trikey_candidate = position;
+			trikey_seen = 1;
+		}
+		if (position != trikey_state) {
+			/* Any unsettled movement immediately restores 50 ms polling so confirmation lands fast. */
+			active = true;
+		}
+		if (trikey_seen == 2 && position != trikey_state) {
+			/* a move, not the first reading: a click, as an iPhone's switch gives (iOS plays none for it here) */
+			if (trikey_state != 0) {
+				annibale_haptic_click(6);
+			}
+			trikey_changes++;
+			printf("trikey: %s (up %d, down %d, difference %d); change %u\n", trikey_names[position], up, down,
+			    up - down, trikey_changes);
+			trikey_state = position;
+			/* to iOS (input26): the slider's place in x, 1 top .. 3 bottom; buttons with no record are ignored there */
+			annibale_touch_post(ANNIBALE_BUTTON_DOWN, ANNIBALE_BUTTON_ALERT_SLIDER, (uint32_t)position, 0);
+			active = true;
+		}
+	}
 
-			/* two looks in a row before a change counts: the magnet passes the middle on its way */
-			if (position == candidate) {
-				seen++;
-			} else {
-				candidate = position;
-				seen = 1;
-			}
-			if (seen == 2 && position != trikey_state) {
-				/* a move, not the first reading: a click, as an iPhone's switch gives (iOS plays none for it here) */
-				if (trikey_state != 0) {
-					annibale_haptic_click(6);
-				}
-				changes++;
-				printf("trikey: %s (up %d, down %d, difference %d); change %u\n", trikey_names[position], up, down,
-				    up - down, changes);
-				trikey_state = position;
-				/* to iOS (input26): the slider's place in x, 1 top .. 3 bottom; buttons with no record are ignored there */
-				annibale_touch_post(ANNIBALE_BUTTON_DOWN, ANNIBALE_BUTTON_ALERT_SLIDER, (uint32_t)position, 0);
-			}
+	if (active) {
+		trikey_arm_fast_window();
+	} else if (mach_absolute_time() < trikey_fast_until) {
+		trikey_poll_ms = TRIKEY_POLL_FAST_MS;
+	} else if (trikey_poll_ms + TRIKEY_BACKOFF_STEP_MS < TRIKEY_POLL_IDLE_MS) {
+		trikey_poll_ms += TRIKEY_BACKOFF_STEP_MS;
+	} else {
+		trikey_poll_ms = TRIKEY_POLL_IDLE_MS;
+	}
+
+	if (trikey_reads % 1200 == 0) {
+		printf("trikey: so far %u reads of both sensors, %u failed, %u changes, poll %u ms; now %s\n",
+		    trikey_reads, trikey_failed, trikey_changes, trikey_poll_ms, trikey_names[trikey_state]);
+	}
+
+	if (!__atomic_load_n(&trikey_quiesced, __ATOMIC_SEQ_CST) && trikey_poll_call != NULL) {
+		uint64_t deadline = 0;
+
+		clock_interval_to_deadline(trikey_poll_ms, NSEC_PER_MSEC, &deadline);
+		thread_call_enter_delayed(trikey_poll_call, deadline);
+		if (__atomic_load_n(&trikey_quiesced, __ATOMIC_SEQ_CST)) {
+			(void)thread_call_cancel(trikey_poll_call);
 		}
-		if (reads % 3000 == 0) {
-			printf("trikey: so far %u reads of both sensors, %u failed, %u changes; now %s\n", reads, failed, changes,
-			    trikey_names[trikey_state]);
-		}
-		delay_for_interval(100, NSEC_PER_MSEC);
+	}
+}
+
+void
+annibale_waffle_trikey_quiesce(void)
+{
+	__atomic_store_n(&trikey_quiesced, true, __ATOMIC_SEQ_CST);
+	if (trikey_poll_call != NULL) {
+		(void)thread_call_cancel(trikey_poll_call);
 	}
 }
 
@@ -454,7 +509,6 @@ static bool
 trikey_step_measure(void)
 {
 	static const uint8_t addrs[2] = { ADDR_DOWN, ADDR_UP };
-	thread_t thread;
 
 	for (unsigned i = 0; i < 2; i++) {
 		if (!m1120_write(addrs[i], M1120_REG_SRST, 1u)) {
@@ -474,13 +528,24 @@ trikey_step_measure(void)
 		printf("trikey: 3: sensor %#x measuring (opf %#x)\n", addrs[i], opf);
 	}
 	delay_for_interval(50, NSEC_PER_MSEC);
-	if (kernel_thread_start(trikey_thread, NULL, &thread) != KERN_SUCCESS) {
-		printf("trikey: 3: no thread\n");
+	if (trikey_poll_call == NULL) {
+		trikey_poll_call = thread_call_allocate(trikey_poll_tick, NULL);
+	}
+	if (trikey_poll_call == NULL) {
+		printf("trikey: 3: no poll timer\n");
 		return false;
 	}
-	thread_deallocate(thread);
-	printf("trikey: 3: polling both sensors every 100 ms; centres %d %d %d\n", trikey_center[0], trikey_center[1],
-	    trikey_center[2]);
+	trikey_reads = 0;
+	trikey_failed = 0;
+	trikey_changes = 0;
+	trikey_candidate = 0;
+	trikey_seen = 0;
+	__atomic_store_n(&trikey_quiesced, false, __ATOMIC_RELEASE);
+	trikey_arm_fast_window();
+	thread_call_enter(trikey_poll_call);
+	printf("trikey: 3: adaptive polling %u..%u ms (fast window %u ms); centres %d %d %d\n",
+	    TRIKEY_POLL_FAST_MS, TRIKEY_POLL_IDLE_MS, TRIKEY_FAST_WINDOW_MS,
+	    trikey_center[0], trikey_center[1], trikey_center[2]);
 	return true;
 }
 

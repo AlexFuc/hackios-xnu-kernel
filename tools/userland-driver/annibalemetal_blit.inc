@@ -1,12 +1,182 @@
+/* Depth/stencil-only end-of-pass MTLStoreActionDontCare invalidation tag on RW_COPY_CLEAR. */
+#define RW_DISCARD_DEPTH_STORE_BIT (1u << 16)
+
+typedef void (*rw_texture_invalidate_fn_t)(struct rwa_device *, struct rwa_texture *);
+typedef int (*rw_buffer_to_texture_nowait_fn_t)(struct rwa_buffer *, size_t, size_t,
+	struct rwa_texture *, unsigned, unsigned, const unsigned[3], const unsigned[3],
+	char *, size_t);
+
+static rw_texture_invalidate_fn_t
+rw_texture_invalidate_sym(void)
+{
+	static rw_texture_invalidate_fn_t fn;
+	static uint32_t looked;
+	static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+
+	if (__builtin_expect(__atomic_load_n(&looked, __ATOMIC_ACQUIRE) == 0, 0)) {
+		os_unfair_lock_lock(&lock);
+		if (looked == 0) {
+			if (mesa.handle != NULL) {
+				*(void **)&fn = dlsym(mesa.handle, "rwa_texture_invalidate");
+			}
+			__atomic_store_n(&looked, 1u, __ATOMIC_RELEASE);
+		}
+		os_unfair_lock_unlock(&lock);
+	}
+	return fn;
+}
+
+static bool
+rw_has_texture_invalidate(void)
+{
+	return rw_texture_invalidate_sym() != NULL;
+}
+
+static rw_buffer_to_texture_nowait_fn_t
+rw_buffer_to_texture_nowait_sym(void)
+{
+	static rw_buffer_to_texture_nowait_fn_t fn;
+	static uint32_t looked;
+	static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+
+	if (__builtin_expect(__atomic_load_n(&looked, __ATOMIC_ACQUIRE) == 0, 0)) {
+		os_unfair_lock_lock(&lock);
+		if (looked == 0) {
+			if (mesa.handle != NULL) {
+				*(void **)&fn = dlsym(mesa.handle, "rwa_buffer_to_texture_nowait");
+			}
+			__atomic_store_n(&looked, 1u, __ATOMIC_RELEASE);
+		}
+		os_unfair_lock_unlock(&lock);
+	}
+	return fn;
+}
+
+static bool
+rw_blit_force_finish(void)
+{
+	static int forced = -1;
+
+	if (__builtin_expect(forced < 0, 0)) {
+		const char *val = getenv("ANNIBALE_BLIT_FINISH");
+		forced = (val != NULL && val[0] != '\0' && strcmp(val, "0") != 0) ? 1 : 0;
+	}
+	return forced != 0;
+}
+
+/* Tracks buffers potentially written by queued GPU work so pure CPU-staging
+ * copyFromBuffer:toTexture: blits can skip synchronous mesa.finish().
+ * Keep execute-time marks (RW_COPY_FILL/RW_COPY_BUFFER, serialized under rw_commit_lock and
+ * cleared on mesa.finish()) separate from encode-time non-stream render shader buffer marks
+ * (sticky, never cleared by an unrelated command buffer's mesa.finish() to prevent races). */
+#define RW_BUF_EXEC_DIRTY_CAP 256u
+#define RW_BUF_RENDER_DIRTY_CAP 1024u
+static os_unfair_lock rw_buf_dirty_lock = OS_UNFAIR_LOCK_INIT;
+static uintptr_t rw_buf_exec_dirty_set[RW_BUF_EXEC_DIRTY_CAP];
+static unsigned rw_buf_exec_dirty_count;
+static bool rw_buf_exec_dirty_overflow;
+static uintptr_t rw_buf_render_dirty_set[RW_BUF_RENDER_DIRTY_CAP];
+static unsigned rw_buf_render_dirty_count;
+static bool rw_buf_render_dirty_overflow;
+
+static void
+rw_buf_set_insert(uintptr_t *set, unsigned *count, bool *overflow, unsigned cap, uintptr_t key)
+{
+	if (*overflow) {
+		return;
+	}
+	for (unsigned i = 0; i < *count; i++) {
+		if (set[i] == key) {
+			return;
+		}
+	}
+	if (*count < cap) {
+		set[(*count)++] = key;
+	} else {
+		*overflow = true;
+	}
+}
+
+static bool
+rw_buf_set_contains(const uintptr_t *set, unsigned count, bool overflow, uintptr_t key)
+{
+	if (overflow) {
+		return true;
+	}
+	for (unsigned i = 0; i < count; i++) {
+		if (set[i] == key) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static void
+rw_buf_mark_gpu_dirty(id buffer)
+{
+	uintptr_t key = (uintptr_t)buffer;
+
+	if (key == 0) {
+		return;
+	}
+	os_unfair_lock_lock(&rw_buf_dirty_lock);
+	rw_buf_set_insert(rw_buf_exec_dirty_set, &rw_buf_exec_dirty_count,
+	    &rw_buf_exec_dirty_overflow, RW_BUF_EXEC_DIRTY_CAP, key);
+	os_unfair_lock_unlock(&rw_buf_dirty_lock);
+}
+
+static void
+rw_buf_mark_render_dirty(id buffer)
+{
+	uintptr_t key = (uintptr_t)buffer;
+
+	if (key == 0) {
+		return;
+	}
+	os_unfair_lock_lock(&rw_buf_dirty_lock);
+	rw_buf_set_insert(rw_buf_render_dirty_set, &rw_buf_render_dirty_count,
+	    &rw_buf_render_dirty_overflow, RW_BUF_RENDER_DIRTY_CAP, key);
+	os_unfair_lock_unlock(&rw_buf_dirty_lock);
+}
+
+static bool
+rw_buf_is_gpu_dirty(id buffer)
+{
+	uintptr_t key = (uintptr_t)buffer;
+	bool dirty = false;
+
+	if (key == 0) {
+		return false;
+	}
+	os_unfair_lock_lock(&rw_buf_dirty_lock);
+	dirty = rw_buf_set_contains(rw_buf_exec_dirty_set, rw_buf_exec_dirty_count,
+	        rw_buf_exec_dirty_overflow, key) ||
+	    rw_buf_set_contains(rw_buf_render_dirty_set, rw_buf_render_dirty_count,
+	        rw_buf_render_dirty_overflow, key);
+	os_unfair_lock_unlock(&rw_buf_dirty_lock);
+	return dirty;
+}
+
+static void
+rw_buf_gpu_dirty_clear(void)
+{
+	os_unfair_lock_lock(&rw_buf_dirty_lock);
+	rw_buf_exec_dirty_count = 0;
+	rw_buf_exec_dirty_overflow = false;
+	os_unfair_lock_unlock(&rw_buf_dirty_lock);
+}
+
 /* Blit calls only record work. The command buffer executes these entries in the
  * same list as draws and dispatches, with the same resource ownership. */
 static int
 rw_run_copy(AnnibaleMetalWork *work, char *why, size_t why_size)
 {
 	if (work->copyKind == RW_COPY_FILL) {
-		if (mesa.buffer_fill_nowait != NULL && !rw_sync_draws())
+		if (mesa.buffer_fill_nowait != NULL && !rw_sync_draws()) {
+			rw_buf_mark_gpu_dirty(work->buffers[0]);
 			return mesa.buffer_fill_nowait([work->buffers[0] mesaBuffer], work->copyOffsets[0],
 			    work->copyLength, (uint8_t)work->copySize[0], why, why_size);
+		}
 		if (mesa.buffer_fill)
 			return mesa.buffer_fill([work->buffers[0] mesaBuffer], work->copyOffsets[0],
 			    work->copyLength, (uint8_t)work->copySize[0], why, why_size);
@@ -26,6 +196,19 @@ rw_run_copy(AnnibaleMetalWork *work, char *why, size_t why_size)
 		    work->copyKind == RW_COPY_ROTATION_LOAD, why, why_size);
 	}
 	if (work->copyKind == RW_COPY_CLEAR) {
+		/* Depth/stencil-only end-of-pass MTLStoreActionDontCare invalidation: avoids
+		 * GMEM->LPDDR5X depth/stencil writeback while leaving color attachments untouched. */
+		if (work->colorCount == 0 && work->depth != nil &&
+		    !work->clears && !work->clearsDepth && !work->clearsStencil &&
+		    (work->discards & RW_DISCARD_DEPTH_STORE_BIT) != 0) {
+			rw_texture_invalidate_fn_t inv = rw_texture_invalidate_sym();
+			struct rwa_texture *depth = [work->depth mesaTexture];
+			struct rwa_device *dev = [[work->depth device] mesaDevice];
+			if (inv != NULL && dev != NULL && depth != NULL) {
+				inv(dev, depth);
+			}
+			return 0;
+		}
 		struct rwa_texture *color[8] = { 0 }, *resolve[8] = { 0 };
 		id owner = work->depth;
 		for (unsigned i = 0; i < work->colorCount; i++) {
@@ -55,6 +238,7 @@ rw_run_copy(AnnibaleMetalWork *work, char *why, size_t why_size)
 	}
 	if (work->copyKind == RW_COPY_BUFFER) {
 		if (mesa.buffer_copy_nowait != NULL && !rw_sync_draws()) {
+			rw_buf_mark_gpu_dirty(work->buffers[1]);
 			return mesa.buffer_copy_nowait([work->buffers[0] mesaBuffer], work->copyOffsets[0],
 				[work->buffers[1] mesaBuffer], work->copyOffsets[1], work->copyLength,
 				why, why_size);
@@ -75,12 +259,25 @@ rw_run_copy(AnnibaleMetalWork *work, char *why, size_t why_size)
 	}
 	/* Written by the processor from the buffer's memory when the command buffer reaches it,
 	 * which is how -replaceRegion: fills a texture; MercuryPosterExtension uploads its KTX
-	 * textures this way. */
+	 * textures this way. Skip synchronous mesa.finish() when the source is a pure CPU-staging
+	 * buffer (Gallium's pipe->texture_subdata stages/syncs destination texture hazards). */
 	if (work->copyKind == RW_COPY_BUFFER_TEXTURE && mesa.texture_write) {
+		rw_buffer_to_texture_nowait_fn_t nowait_fn =
+		    (!rw_sync_draws() && !rw_blit_force_finish()) ? rw_buffer_to_texture_nowait_sym() : NULL;
+		if (nowait_fn != NULL && [work->buffers[0] mesaBuffer] != NULL) {
+			return nowait_fn([work->buffers[0] mesaBuffer], work->copyOffsets[0],
+				work->copyLength, [work->textures[0] mesaTexture], work->copyLevels[1],
+				work->copySlices[1], work->copyOrigins[1], work->copySize, why, why_size);
+		}
 		id owner = work->textures[0] ? (id)work->textures[0] : (id)work->buffers[0];
-		if (mesa.finish != NULL) {
+		bool need_finish = rw_sync_draws() || rw_blit_force_finish() ||
+		    __atomic_load_n(&rw_compute_ever_created, __ATOMIC_ACQUIRE) != 0 ||
+		    __atomic_load_n(&rw_argbuf_ever_created, __ATOMIC_ACQUIRE) != 0 ||
+		    rw_buf_is_gpu_dirty(work->buffers[0]);
+		if (need_finish && mesa.finish != NULL) {
 			if (mesa.finish([[owner device] mesaDevice], why, why_size) != 0)
 				return -1;
+			rw_buf_gpu_dirty_clear();
 		}
 		const char *bytes = [work->buffers[0] contents];
 

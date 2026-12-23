@@ -536,6 +536,14 @@ publishAccelerator(IOService * provider)
 			accelerator->setProperty(kAcceleratorPluginClassNameKey, "AnnibaleMetalDevice");
 			accelerator->setProperty(kAcceleratorGLESMetalBundleNameKey, "AppleMetalGLRenderer");
 		}
+		if (annibale_platform_is_waffle()) {
+			static const uint8_t opengl_std[4] = { 0x00, 0x00, 0x03, 0x00 };
+			OSData * glData = OSData::withBytes(opengl_std, sizeof(opengl_std));
+			if (glData != NULL) {
+				accelerator->setProperty("opengl-standard", glData);
+				glData->release();
+			}
+		}
 		accelerator->registerService();
 		if (gAcceleratorTakesProperties) {
 			IOLog("IOAcceleratorES: metal=%u metal_native=%u: service published\n",

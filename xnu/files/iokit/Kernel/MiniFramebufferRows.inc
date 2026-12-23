@@ -4,6 +4,14 @@
  * has to draw at all (dirtyBand). Included by MiniIOMobileFramebuffer.cpp.
  */
 
+#ifndef FLIP_TARGET_SLOT_DEFINED
+static inline int
+flip_target_slot(void)
+{
+	return flip.ready ? (flip.shown ^ 1) : 0;
+}
+#endif
+
 /*
  * Where the middle of the `i`th of `out` pixels falls among `in` of them, in 256ths of a pixel,
  * kept within the first and the last.
@@ -598,7 +606,7 @@ IOMobileFramebuffer::dirtyBand(RowJob * job)
 		fUnhashed = 0;
 	}
 	/*
-	 * A double-buffered panel draws into the buffer that was last written two frames ago (or
+	 * A double- or triple-buffered panel draws into a buffer written two or three frames ago (or
 	 * earlier): the rows this frame must draw are every row whose source changed since that
 	 * buffer's fBufferSeq, i.e. the union of the dirty rows of all frames since then, not just
 	 * the rows that differ from the immediately preceding frame. Otherwise a change at frame
@@ -692,12 +700,9 @@ IOMobileFramebuffer::drawDpuScaled(MiniIOSurface * s, int32_t sx, int32_t sy, in
 	if (!flip_dpu_scale_prepare(fBase, s->pixels(), s->info.width, s->info.height,
 	    s->info.bytesPerRow, s->info.pixelFormat, sx, sy, sw, sh, px0, py0, px1, py1,
 	    fPanelWidth, fPanelHeight, &copyStride, &wholeSurf)) {
-		if (flip_dpu_scale_fallback()) {
-			fRowHashRows = 0;
-			fAllChangedSeq = ++fRowSeq;
-		}
 		return false;
 	}
+	unsigned targetBuf = (unsigned) flip_target_slot();
 	RowJob job = {};
 	job.dstBase = fBase;
 	job.pixels = s->pixels();
@@ -710,7 +715,7 @@ IOMobileFramebuffer::drawDpuScaled(MiniIOSurface * s, int32_t sx, int32_t sy, in
 	job.sh = sh;
 	job.px1 = sw;
 	job.py1 = sh;
-	job.bufferSeq = fBufferSeq[flip.shown ^ 1];
+	job.bufferSeq = fBufferSeq[targetBuf];
 	job.dpuScaleCopy = true;
 	job.dpuScaleWhole = wholeSurf;
 
@@ -740,7 +745,7 @@ IOMobileFramebuffer::drawDpuScaled(MiniIOSurface * s, int32_t sx, int32_t sy, in
 	} else {
 		copyDpuRows(&job, 0, sh, fIslandRow[0]);
 	}
-	fBufferSeq[flip.shown ^ 1] = fRowSeq;
+	fBufferSeq[targetBuf] = fRowSeq;
 	flip_dpu_scale_finish();
 	if (timing) {
 		timing->draw = mach_absolute_time() - began;
@@ -760,7 +765,7 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	int32_t sx = src[0], sy = src[1], sw = src[2], sh = src[3];
 	int32_t dx = dst[0], dy = dst[1], dw = dst[2], dh = dst[3];
 	int32_t px0, py0, px1, py1, cx0, cx1;
-	unsigned targetBuf = flip.ready ? (unsigned) (flip.shown ^ 1) : 0;
+	unsigned targetBuf = (unsigned) flip_target_slot();
 	/* fb_filter=2's nearest frames + delayed settle redraw are retired: always filter. */
 	bool filter = gFilter != 0;
 	RowJob job = {};
@@ -789,6 +794,11 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	/* An animated base can leave the viewport entirely. Never turn
 	 * a negative edge into an unsigned full-panel span. */
 	if (px1 <= 0 || py1 <= 0 || px0 >= (int32_t)fPanelWidth || py0 >= (int32_t)fPanelHeight) {
+#ifdef FLIP_TARGET_SLOT_DEFINED
+		if (flip.ready && flip.target_3x && !flip_fallback_to_native(&fBase)) {
+			return;
+		}
+#endif
 		flip_dpu_scale_fallback();
 		for (uint32_t y = 0; y < fPanelHeight; y++) {
 			bzero(fBase + (size_t)y * fRowBytes, (size_t)fPanelWidth * 4);
@@ -802,7 +812,20 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	if (fSingleLayer && drawDpuScaled(s, sx, sy, sw, sh, px0, py0, px1, py1, timing)) {
 		return;
 	}
-	if (!fSingleLayer && flip_dpu_scale_fallback()) {
+#ifdef FLIP_TARGET_SLOT_DEFINED
+	/* Must switch off 3x target BEFORE flip_dpu_scale_fallback() restores native SSPP
+	 * registers, because bouncing slot 1 -> slot 2 flushes SSPP_SRC0_ADDR at dpu_pa[2]. */
+	if (flip.ready && flip.target_3x) {
+		if (!flip_fallback_to_native(&fBase)) {
+			return;
+		}
+		targetBuf = (unsigned) flip_target_slot();
+		fBufferSeq[0] = fBufferSeq[1] = fBufferSeq[2] = 0;
+		fRowHashRows = 0;
+		fAllChangedSeq = ++fRowSeq;
+	}
+#endif
+	if (flip_dpu_scale_fallback()) {
 		fRowHashRows = 0;
 		fAllChangedSeq = ++fRowSeq;
 	}

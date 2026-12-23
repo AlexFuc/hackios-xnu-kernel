@@ -318,21 +318,44 @@ int main(void){
             inj_src = work / 'inject.conf'
             inj_src.write_text(
                 '/annibale/lib/libannibale-app.dylib Preferences\n'
+                '/annibale/lib/libannibale-statusbar.dylib SpringBoard Preferences\n'
                 '/annibale/lib/libannibale-store26.dylib appstored AppStore\n'
                 '/annibale/lib/libannibale-store26.dylib akd\n',
                 encoding='utf-8',
             )
             etc_dir.children['inject.conf'] = mkapfs.Node('inject.conf', stat.S_IFREG | 0o644, source=inj_src)
 
+            ld_dir = tree.children['LaunchDaemons'] = mkapfs.Node('LaunchDaemons', stat.S_IFDIR | 0o755)
+            for ld_name in ('com.apple.powerlogHelperd.plist', 'com.apple.PerfPowerServicesExtended.plist',
+                            'com.apple.apsd.plist'):
+                ld_dir.children[ld_name] = mkapfs.Node(ld_name, stat.S_IFREG | 0o644, source=dummy)
+
             xpc_dir = tree.children['xpc'] = mkapfs.Node('xpc', stat.S_IFDIR | 0o755)
             lp_src = work / 'launchd.plist'
             lp_src.write_bytes(plistlib.dumps({
                 'LaunchDaemons': {
                     '/System/Library/LaunchDaemons/com.apple.mobile.lockdown.plist': {'Label': 'com.apple.mobile.lockdown'},
+                    '/System/Library/LaunchDaemons/com.apple.powerlogHelperd.plist': {'Label': 'com.apple.powerlogHelperd'},
+                    '/System/Library/LaunchDaemons/com.apple.PerfPowerServicesExtended.plist': {'Label': 'com.apple.PerfPowerServicesExtended'},
+                    '/System/Library/LaunchDaemons/com.apple.apsd.plist': {'Label': 'com.apple.apsd'},
+                    '/System/Library/LaunchDaemons/com.apple.SecureBackupDaemon.plist': {'Label': 'com.apple.SecureBackupDaemon'},
+                    '/System/Library/LaunchDaemons/com.apple.ckdiscretionaryd.plist': {'Label': 'com.apple.ckdiscretionaryd'},
                     '/System/Library/LaunchDaemons/com.annibale.input26.plist': {'Label': 'com.annibale.input26'},
                 }
             }, fmt=plistlib.FMT_BINARY))
             xpc_dir.children['launchd.plist'] = mkapfs.Node('launchd.plist', stat.S_IFREG | 0o644, source=lp_src)
+
+            bin_dir = tree.children.setdefault('bin', mkapfs.Node('bin', stat.S_IFDIR | 0o755))
+            for b in ('camera_test', 'net_test', 'metal_test', 'store_test', 'battery_test', 'mg_test',
+                      'hello_dyn', 'bluetool', 'bbfw_extract', 'trollstorehelper', 'child',
+                      'record_test', 'video_encode_test', 'video_decode_test', 'video_player_test',
+                      'sound_test', 'haptic_test'):
+                bin_dir.children[b] = mkapfs.Node(b, stat.S_IFREG | 0o755, source=dummy)
+            share_dir = tree.children.setdefault('share', mkapfs.Node('share', stat.S_IFDIR | 0o755))
+            share_dir.children['pattern.bin'] = mkapfs.Node('pattern.bin', stat.S_IFREG | 0o644, source=dummy)
+            lib_dir = tree.children.setdefault('lib', mkapfs.Node('lib', stat.S_IFDIR | 0o755))
+            for old_lib in ('libannibale-fairplay.dylib', 'libannibale-tweaks.dylib'):
+                lib_dir.children[old_lib] = mkapfs.Node(old_lib, stat.S_IFREG | 0o755, source=dummy)
 
             artifacts = work / 'input26'
             artifacts.mkdir()
@@ -349,8 +372,10 @@ int main(void){
                     f'{hashlib.sha256(payload).hexdigest()}  {name}\n', encoding='ascii')
 
             store_payload = b'fake-libannibale-store26-macho'
+            compass_payload = b'fake-libannibale-compass26-macho'
             ani_payload = b'fake-waffle-anisetted-macho'
             for fname, payload in (('libannibale-store26.dylib', store_payload),
+                                   ('libannibale-compass26.dylib', compass_payload),
                                    ('waffle_anisetted', ani_payload)):
                 (artifacts / fname).write_bytes(payload)
                 (artifacts / (fname + '.sha256')).write_text(
@@ -394,11 +419,20 @@ int main(void){
             inj_raw = result.inode(result.lookup('/etc/inject.conf')[0]).contents()
             self.assertLess(len(inj_raw), 4095)
             inj_lines = inj_raw.decode('utf-8').splitlines()
+            expected_compass_line = (
+                '/annibale/lib/libannibale-compass26.dylib '
+                'locationd geod Compass Maps Weather Measure'
+            )
+            self.assertEqual(inj_lines.count(expected_compass_line), 1)
+            expected_sb_line = '/annibale/lib/libannibale-statusbar.dylib SpringBoard Preferences Games AppleTV'
+            self.assertEqual(inj_lines.count(expected_sb_line), 1)
             expected_store_line = (
                 '/annibale/lib/libannibale-store26.dylib '
-                'appstored AppStore Music Podcasts Stocks itunesstored amsengagementd amsaccountsd '
-                'accountsd akd Preferences appleaccountd jetpackassetd storekitd itunescloudd absd '
-                'cdpd ind familycircled cloudd com.apple.sbd ProtectedCloudKeySyncing '
+                'appstored AppStore Games Music Podcasts Books AppleTV Stocks StocksWidget '
+                'itunesstored amsengagementd amsaccountsd accountsd akd Preferences appleaccountd '
+                'jetpackassetd storekitd itunescloudd absd cdpd ind familycircled cloudd apsd '
+                'com.apple.sbd ProtectedCloudKeySyncing dataaccessd calaccessd cloudphotod '
+                'photolibraryd bookdatastored findmydeviced '
                 'AccountAuthenticationDialog AuthKitUIService AuthenticationServicesAgent'
             )
             self.assertEqual(inj_lines.count(expected_store_line), 1)
@@ -406,11 +440,41 @@ int main(void){
 
             lp_after = plistlib.loads(result.inode(result.lookup('/xpc/launchd.plist')[0]).contents())
             ld_after = lp_after['LaunchDaemons']
-            self.assertNotIn('/System/Library/LaunchDaemons/com.apple.mobile.lockdown.plist', ld_after)
+            for pruned_ld in (
+                '/System/Library/LaunchDaemons/com.apple.mobile.lockdown.plist',
+                '/System/Library/LaunchDaemons/com.apple.powerlogHelperd.plist',
+                '/System/Library/LaunchDaemons/com.apple.PerfPowerServicesExtended.plist',
+                '/System/Library/LaunchDaemons/com.apple.PerfPowerServices.plist',
+            ):
+                self.assertNotIn(pruned_ld, ld_after)
+            self.assertIsNone(result.lookup('/LaunchDaemons/com.apple.powerlogHelperd.plist'))
+            self.assertIsNone(result.lookup('/LaunchDaemons/com.apple.PerfPowerServicesExtended.plist'))
+            self.assertIsNotNone(result.lookup('/LaunchDaemons/com.apple.apsd.plist'))
             self.assertIn('/System/Library/LaunchDaemons/com.annibale.input26.plist', ld_after)
             self.assertEqual(ld_after[ANISETTED_LAUNCH_DAEMON_KEY], ANISETTED_LAUNCH_DAEMON)
             self.assertEqual(ld_after[ANISETTED_LAUNCH_DAEMON_KEY]['JetsamProperties']['JetsamPriority'], 100)
             self.assertIs(ld_after[ANISETTED_LAUNCH_DAEMON_KEY]['EnablePressuredExit'], False)
+            for jkey in (
+                '/System/Library/LaunchDaemons/com.apple.apsd.plist',
+                '/System/Library/LaunchDaemons/com.apple.SecureBackupDaemon.plist',
+                '/System/Library/LaunchDaemons/com.apple.ckdiscretionaryd.plist',
+            ):
+                self.assertEqual(ld_after[jkey]['JetsamProperties']['ActiveSoftMemoryLimit'], 48)
+                self.assertEqual(ld_after[jkey]['JetsamProperties']['InactiveHardMemoryLimit'], 32)
+
+            # Verify ramdisk headroom reclaim prunes unused test binaries/libs while strictly keeping required ones.
+            for pruned_path in (
+                '/bin/camera_test', '/bin/net_test', '/bin/metal_test', '/bin/store_test',
+                '/bin/battery_test', '/bin/mg_test',
+                '/lib/libannibale-fairplay.dylib', '/lib/libannibale-tweaks.dylib',
+            ):
+                self.assertIsNone(result.lookup(pruned_path), f'expected pruned: {pruned_path}')
+            for kept_path in (
+                '/bin/hello_dyn', '/bin/bluetool', '/bin/bbfw_extract', '/bin/trollstorehelper',
+                '/bin/child', '/share/pattern.bin', '/bin/record_test', '/bin/video_encode_test',
+                '/bin/video_decode_test', '/bin/video_player_test', '/bin/sound_test', '/bin/haptic_test',
+            ):
+                self.assertIsNotNone(result.lookup(kept_path), f'must strictly keep: {kept_path}')
 
     def test_anisette_patch_placement_and_cleanliness(self):
         userland_dir = TOOLS / 'userland'
@@ -730,6 +794,24 @@ int main() {
             '"itunes.apple.com"',
             'ws_parse_appstore_search_path',
             '"/search/hints"',
+            '"transcripts"',
+            'WSStocksBridgeURLProtocol',
+            '"stocks-data-service.apple.com"',
+            '"query1.finance.yahoo.com"',
+            '"query2.finance.yahoo.com"',
+            '"https://books.apple.com"',
+            '"deviceFamilies"',
+            '"minimumOSVersion"',
+            '"BatteryUsageQueryModule"',
+            '"PLBatteryUIBackendModel"',
+            '"PLBatteryUIXPCVersionKey"',
+            '"com.apple.powerlogHelperd.XPCService.xpc"',
+            '"copyAndDecorateRequest:"',
+            '"decorateTask:"',
+            '"CKPersona"',
+            'SecItemCopyMatching',
+            '"APSIdentityUtilities"',
+            '"APSKeychainClientIdentityProvider"',
         ):
             self.assertIn(required_tok, store_src, f'missing expected Stream F / W25A symbol: {required_tok}')
         self.assertNotIn('{ "NSURLRequest",', store_src)

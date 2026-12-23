@@ -95,17 +95,38 @@ IOMobileFramebuffer::resetRecHeader(uint64_t durationNs, uint64_t startDelayNs, 
 void
 IOMobileFramebuffer::recordScanout(uint8_t * to, uint32_t width, uint32_t height)
 {
-	const uint8_t * scanout = flip.ready ? flip.va[flip.shown] : (const uint8_t *) vinfo.v_baseaddr;
+	const uint8_t * scanout = flip_shown_va();
+	bool scaled = flip.ready && dpuScale.active && dpuScale.src_w != 0 && dpuScale.src_h != 0 && dpuScale.stride != 0;
+	uint32_t srcW = scaled ? dpuScale.src_w : fPanelWidth;
+	uint32_t srcH = scaled ? dpuScale.src_h : fPanelHeight;
+	uint32_t srcStride = scaled ? dpuScale.stride : fRowBytes;
+	uint32_t copyPixels = srcW < fPanelWidth ? srcW : fPanelWidth;
 
+	if (scanout == NULL || srcW == 0 || srcH == 0 || copyPixels == 0 ||
+	    fPanelWidth == 0 || fPanelHeight == 0 || srcStride < copyPixels * 4u) {
+		return;
+	}
 	for (uint32_t y = 0; y < height; y++) {
-		const uint32_t * from = (const uint32_t *) (scanout + (size_t) (y * REC_STEP + 1) * fRowBytes);
+		uint32_t sy = scaled
+		    ? (uint32_t) (((uint64_t) (y * REC_STEP + 1) * srcH) / fPanelHeight)
+		    : (y * REC_STEP + 1);
+		if (sy >= srcH) {
+			sy = srcH - 1u;
+		}
+		const uint32_t * from = (const uint32_t *) (scanout + (size_t) sy * srcStride);
 
 		if (fRecRow != NULL) {
-			memcpy(fRecRow, from, (size_t) fPanelWidth * 4);
+			memcpy(fRecRow, from, (size_t) copyPixels * 4);
 			from = fRecRow;
 		}
 		for (uint32_t x = 0; x < width; x++) {
-			uint32_t pixel = from[x * REC_STEP + 1];
+			uint32_t sx = scaled
+			    ? (uint32_t) (((uint64_t) (x * REC_STEP + 1) * srcW) / fPanelWidth)
+			    : (x * REC_STEP + 1);
+			if (sx >= copyPixels) {
+				sx = copyPixels - 1u;
+			}
+			uint32_t pixel = from[sx];
 
 			*to++ = (uint8_t) (pixel >> 16);
 			*to++ = (uint8_t) (pixel >> 8);

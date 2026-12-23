@@ -23,18 +23,35 @@ INPUT26_MEDIA_TARGET = "lib/libannibale-media.dylib"
 INPUT26_AUDIO_TARGET = "lib/AnnibaleAudio.driver/AnnibaleAudio"
 INPUT26_OPTIONAL_DYLIBS = (
     ("lib/libannibale-audiomxd26.dylib", "/annibale/lib/libannibale-audiomxd26.dylib audiomxd"),
-    ("lib/libannibale-compass26.dylib", "/annibale/lib/libannibale-compass26.dylib locationd Compass Maps Weather Measure"),
-    ("lib/libannibale-store26.dylib", "/annibale/lib/libannibale-store26.dylib appstored AppStore Music Podcasts Stocks itunesstored amsengagementd amsaccountsd accountsd akd Preferences appleaccountd jetpackassetd storekitd itunescloudd absd cdpd ind familycircled cloudd com.apple.sbd ProtectedCloudKeySyncing AccountAuthenticationDialog AuthKitUIService AuthenticationServicesAgent"),
+    ("lib/libannibale-compass26.dylib", "/annibale/lib/libannibale-compass26.dylib locationd geod Compass Maps Weather Measure"),
+    ("lib/libannibale-store26.dylib", "/annibale/lib/libannibale-store26.dylib appstored AppStore Games Music Podcasts Books AppleTV Stocks StocksWidget itunesstored amsengagementd amsaccountsd accountsd akd Preferences appleaccountd jetpackassetd storekitd itunescloudd absd cdpd ind familycircled cloudd apsd com.apple.sbd ProtectedCloudKeySyncing dataaccessd calaccessd cloudphotod photolibraryd bookdatastored findmydeviced AccountAuthenticationDialog AuthKitUIService AuthenticationServicesAgent"),
     ("lib/libannibale-waffle-bb26.dylib", "/annibale/lib/libannibale-waffle-bb26.dylib CommCenter"),
     ("lib/libannibale-oslog.dylib", "/annibale/lib/libannibale-oslog.dylib CommCenter"),
 )
+STATUSBAR_EXTRA_PROCS = ("Games", "AppleTV")
 INPUT26_OPTIONAL_BINS = (
     "waffle_probe",
     "waffle_anisetted",
 )
 PRUNE_LAUNCH_DAEMONS = (
     "/System/Library/LaunchDaemons/com.apple.mobile.lockdown.plist",
+    "/System/Library/LaunchDaemons/com.apple.powerlogHelperd.plist",
+    "/System/Library/LaunchDaemons/com.apple.PerfPowerServicesExtended.plist",
 )
+JETSAM_DAEMON_LIMITS = {
+    "/System/Library/LaunchDaemons/com.apple.apsd.plist": {
+        "ActiveSoftMemoryLimit": 48,
+        "InactiveHardMemoryLimit": 32,
+    },
+    "/System/Library/LaunchDaemons/com.apple.SecureBackupDaemon.plist": {
+        "ActiveSoftMemoryLimit": 48,
+        "InactiveHardMemoryLimit": 32,
+    },
+    "/System/Library/LaunchDaemons/com.apple.ckdiscretionaryd.plist": {
+        "ActiveSoftMemoryLimit": 48,
+        "InactiveHardMemoryLimit": 32,
+    },
+}
 ANISETTED_LAUNCH_DAEMON_KEY = "/System/Library/LaunchDaemons/com.annibale.waffle-anisetted.plist"
 ANISETTED_LAUNCH_DAEMON = {
     "Label": "com.annibale.waffle-anisetted",
@@ -199,7 +216,22 @@ def install_input26(root, artifacts, scratch):
         if lib_dir is not None:
             for r in retired:
                 lib_dir.children.pop(r, None)
+        sb_prefix = "/annibale/lib/libannibale-statusbar.dylib "
+        sb_lines = inject_text.splitlines()
+        sb_updated = []
+        for ln in sb_lines:
+            if ln.startswith(sb_prefix):
+                tokens = ln.split()
+                missing = [p for p in STATUSBAR_EXTRA_PROCS if p not in tokens[1:]]
+                if missing:
+                    ln = ln + " " + " ".join(missing)
+                    inject_changed = True
+            sb_updated.append(ln)
+        if inject_changed:
+            inject_text = '\n'.join(sb_updated) + ('\n' if sb_updated else '')
     if inject_changed and inject_node is not None:
+        if len(inject_text.encode('utf-8')) >= 4095:
+            raise ValueError(f"inject.conf exceeds kernel 4096-byte buffer ({len(inject_text.encode('utf-8'))} B)")
         staged_inj = scratch / 'inject.conf'
         staged_inj.write_text(inject_text, encoding='utf-8', newline='\n')
         inject_node.source = staged_inj
@@ -220,8 +252,13 @@ def install_input26(root, artifacts, scratch):
             bin_dir.children[bname] = mkapfs.Node(bname, stat.S_IFREG | 0o755, source=staged)
             installed_bins.add(bname)
 
-    # Prune K90-denied lockdownd (keep airplayd intact so VirtualAudio Speaker/Actuator routing stays healthy)
-    # and register waffle_anisetted LaunchDaemon when the binary is staged.
+    # Prune lockdownd + dangling powerlogHelperd/PerfPowerServicesExtended (NEVER add PerfPowerServices),
+    # set Jetsam limits on sync/push daemons, and register waffle_anisetted LaunchDaemon when staged.
+    ld_dir = root.children.get('LaunchDaemons')
+    if ld_dir is not None and stat.S_ISDIR(ld_dir.mode):
+        for k in PRUNE_LAUNCH_DAEMONS:
+            ld_dir.children.pop(Path(k).name, None)
+
     xpc_dir = root.children.get('xpc')
     lp_node = xpc_dir.children.get('launchd.plist') if xpc_dir else None
     if lp_node is not None:
@@ -232,6 +269,17 @@ def install_input26(root, artifacts, scratch):
             for k in PRUNE_LAUNCH_DAEMONS:
                 if ld.pop(k, None) is not None:
                     lp_changed = True
+            for daemon_key, limits in JETSAM_DAEMON_LIMITS.items():
+                entry = ld.get(daemon_key)
+                if isinstance(entry, dict):
+                    jp = entry.get('JetsamProperties')
+                    if not isinstance(jp, dict):
+                        jp = {}
+                        entry['JetsamProperties'] = jp
+                    for lk, lv in limits.items():
+                        if jp.get(lk) != lv:
+                            jp[lk] = lv
+                            lp_changed = True
             if 'waffle_anisetted' in installed_bins:
                 if ld.get(ANISETTED_LAUNCH_DAEMON_KEY) != ANISETTED_LAUNCH_DAEMON:
                     ld[ANISETTED_LAUNCH_DAEMON_KEY] = dict(ANISETTED_LAUNCH_DAEMON)
@@ -292,10 +340,11 @@ def rebuild(base, firmware, output, *, apfs_tools=None, input26_artifacts=None):
         if input26_artifacts is not None:
             install_input26(root, input26_artifacts, Path(tmp))
         # When waffle_anisetted (~720 KB) is staged, prune unused K90 standalone micro-tests and
-        # legacy store dylib so kernel + ramdisk keeps comfortable headroom under RESIDENT_SAFE_MAX (0x4fc0000).
+        # unreferenced legacy dylibs so kernel + ramdisk keeps comfortable headroom under RESIDENT_SAFE_MAX (0x4fc0000).
         # NEVER prune /bin/hello_dyn (init vm_shared_region pre-init), /bin/bluetool (com.apple.BlueTool),
         # /bin/bbfw_extract (init baseband_images), /bin/trollstorehelper (com.annibale.trollstore + rc.jobs),
-        # /bin/child or /share/pattern.bin (init_selftest=1).
+        # /bin/child, /share/pattern.bin (init_selftest=1), or media/audio/haptic tests (record_test,
+        # video_encode_test, video_decode_test, video_player_test, sound_test, haptic_test).
         bin_dir = root.children.get('bin')
         if bin_dir is not None and stat.S_ISDIR(bin_dir.mode) and 'waffle_anisetted' in bin_dir.children:
             for unused_bin in (
@@ -304,11 +353,19 @@ def rebuild(base, firmware, output, *, apfs_tools=None, input26_artifacts=None):
                 'metal_caps', 'framewatch', 'attn_test', 'surf_test', 'cow_test',
                 'font_test', 'cg_test', 'shm_test', 'snap_test', 'metal_props', 'cpu_test',
                 'metal_drv_test', 'video_combined_test', 'wifipw_test', 'svcprobe',
+                'camera_test', 'net_test', 'metal_test', 'a80211_test', 'store_test',
+                'battery_test', 'camera_avtest', 'svc_test', 'keychain_test',
+                'torch_test', 'dpw_test', 'mg_test',
             ):
                 bin_dir.children.pop(unused_bin, None)
             lib_dir = root.children.get('lib')
             if lib_dir is not None and stat.S_ISDIR(lib_dir.mode):
-                lib_dir.children.pop('libannibale-store.dylib', None)
+                for unused_lib in (
+                    'libannibale-store.dylib',
+                    'libannibale-fairplay.dylib',
+                    'libannibale-tweaks.dylib',
+                ):
+                    lib_dir.children.pop(unused_lib, None)
         # Drop foreign K90 board and GPU tuning blobs when Waffle replacements exist.
         if all(n in fw for n in ('bdwlan.b0c', 'gen70900_sqe.fw', 'gen70900_aqe.fw', 'gmu_gen70900.bin')):
             for old in ('bdwlan.e0c', 'gen80000_aqe.fw', 'gen80000_sqe.fw', 'gen80000_gmu.bin'):
