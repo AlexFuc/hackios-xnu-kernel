@@ -533,6 +533,18 @@ static int mbuf_copyback(mbuf_t m, size_t off, size_t len, const void *src, int 
     return 0;
 }
 
+static bool fail_next_copydata;
+static int mbuf_copydata(mbuf_t m, size_t off, size_t len, void *dst)
+{
+    if (fail_next_copydata) {
+        fail_next_copydata = false;
+        return EIO;
+    }
+    assert(off + len <= m->len);
+    memcpy(dst, m->data + off, len);
+    return 0;
+}
+
 static void mbuf_freem(mbuf_t m)
 {
     assert(m != NULL && live_mbufs > 0);
@@ -601,7 +613,13 @@ static uint64_t kvtophys(vm_offset_t va) { return (uint64_t)va; }
 static int kmem_alloc_contig(void *m, vm_offset_t *v, vm_size_t s, vm_offset_t mask, int a, int b, int c, int d) { (void)m;(void)v;(void)s;(void)mask;(void)a;(void)b;(void)c;(void)d; return ENOMEM; }
 static void kmem_free(void *m, vm_offset_t v, vm_size_t s) { (void)m;(void)v;(void)s; }
 static bool PE_parse_boot_argn(const char *n, void *v, int l) { (void)n;(void)v;(void)l; return false; }
-static void annibale_ipa_set_tx_handler(int (*fn)(const uint8_t *, size_t), uint8_t mux) { (void)fn; (void)mux; }
+typedef int (*ipa_tx_mbuf_fn_t)(mbuf_t packet, size_t ip_len, uint8_t mux_id,
+    uint8_t dad_out[16], bool *dad_valid_out);
+static ipa_tx_mbuf_fn_t registered_tx_mbuf_fn;
+static void annibale_ipa_set_tx_handler(int (*fn)(const uint8_t *, size_t), uint8_t mux)
+{ (void)fn; (void)mux; registered_tx_mbuf_fn = NULL; }
+static inline void annibale_ipa_set_tx_mbuf_handler(ipa_tx_mbuf_fn_t fn)
+{ registered_tx_mbuf_fn = fn; }
 extern void annibale_qrtr_fresh(void);
 void annibale_qrtr_fresh(void) {}
 extern int annibale_qrtr_publish(struct annibale_qrtr_port *p, uint32_t s, uint32_t v, uint32_t i);
@@ -674,9 +692,17 @@ void ipa_gsi_host_wr(uint32_t off, uint32_t v)
 #include "annibale_ipa_bringup.inc"
 #include "annibale_ipa_data.inc"
 
+static bool fake_irq_active;
+static unsigned fake_irq_starts, fake_irq_stops, fake_inline_reclaims;
 static int waffle_ipa_power_acquire(void) { return 0; }
 static void waffle_ipa_power_release(void) {}
 static void waffle_ipa_init(void) {}
+static void waffle_ipa_irq_start(void) { fake_irq_starts++; }
+static void waffle_ipa_irq_stop(void) { fake_irq_stops++; fake_irq_active = false; }
+static bool waffle_ipa_irq_active(void) { return fake_irq_active; }
+static void waffle_ipa_note_inline_reclaim(void) { fake_inline_reclaims++; }
+static void waffle_ipa_irq_mod_cfg(uint16_t *modt_out, uint8_t *modc_out)
+{ if (modt_out) *modt_out = 0u; if (modc_out) *modc_out = 1u; }
 
 #define TEST_EVT_PA   0x10000000ULL
 #define TEST_RX_PA    0x20000000ULL
@@ -837,9 +863,85 @@ int main(void)
         ipa_data_gsi_teardown(false);
         lck_mtx_unlock(&ipa_bringup_lock);
         assert(live_mbufs == 0 && ipa_state.rx_drops == 2 && ipa_rx_batch_empty(&ipa_rx_pending));
+        assert(fake_irq_stops >= 1);
     }
 
-    printf("PASS: -DKERNEL annibale_ipa_data.inc compile, FIFO RX pending splice/flush, re-entrant TX reclaim, and teardown discard\n");
+    /* 4. Zero-bounce RX: complete frame bypasses ipa_wan_rx_frame entirely. */
+    setup_ready_rings();
+    {
+        memset(ipa_wan_rx_frame, 0xee, sizeof(ipa_wan_rx_frame));
+        size_t rlen = 0;
+        write_rx_status_qmap_ip(rx_pool_mem + 0u * IPA_RX_BUF_STRIDE, &rlen, 42u);
+        push_evt(TEST_RX_PA + 0u * IPA_RX_ELEM, (uint16_t)rlen, IPA_GSI_EVT_EOT, IPA_GSI_WAN_RX_CH);
+        fake_irq_active = false;
+        annibale_ipa_modem_step();
+        assert(delivered_n == 1 && delivered_seq[0] == 42u && live_mbufs == 0);
+        for (size_t i = 0; i < 64u; i++) {
+            assert(ipa_wan_rx_frame[i] == 0xee);
+        }
+    }
+
+    /* 5. Direct-into-DMA mbuf TX fast path: QMAP + pad + DAD + inline reclaim + abort on copy error. */
+    setup_ready_rings();
+    {
+        mbuf_t m = NULL;
+        unsigned chunks = 1;
+        assert(mbuf_allocpacket(MBUF_DONTWAIT, 65u, &chunks, &m) == 0);
+        memset(m->data, 0, 65u);
+        m->data[0] = 0x60u; /* IPv6 */
+        m->data[6] = 58u;   /* ICMPv6 */
+        m->data[40] = 135u; /* NS */
+        m->data[48] = 0x20u; m->data[49] = 0x01u; m->data[63] = 0x99u; /* global target */
+        uint8_t dad[16] = { 0 };
+        bool dad_ok = false;
+        assert(ipa_gsi_tx_submit_mbuf(m, 65u, 3u, dad, &dad_ok) == 0);
+        assert(dad_ok && dad[0] == 0x20u && dad[1] == 0x01u && dad[15] == 0x99u);
+        /* Verify QMAP header + 3 pad bytes directly in tx_pool_mem[0]. */
+        assert(tx_pool_mem[0] == 3u && tx_pool_mem[1] == 3u &&
+            tx_pool_mem[2] == 0u && tx_pool_mem[3] == 68u);
+        assert(tx_pool_mem[4 + 65] == 0u && tx_pool_mem[4 + 66] == 0u && tx_pool_mem[4 + 67] == 0u);
+        /* Copy error aborts buffer cleanly without incrementing inflight. */
+        fail_next_copydata = true;
+        assert(ipa_gsi_tx_submit_mbuf(m, 65u, 3u, dad, &dad_ok) == EIO);
+        assert(ipa_tx_ring.inflight == 1u);
+        /* Fill slot 1, then hit EBUSY and trigger inline reclaim -> bumps fake_inline_reclaims. */
+        assert(ipa_gsi_tx_submit_mbuf(m, 65u, 3u, dad, &dad_ok) == 0);
+        assert(ipa_tx_ring.inflight == 2u);
+        fake_inline_reclaims = 0;
+        push_evt(TEST_TX_PA + 0u * IPA_TX_ELEM, 72u, IPA_GSI_EVT_EOT, IPA_GSI_WAN_TX_CH);
+        assert(ipa_gsi_tx_submit_mbuf(m, 65u, 3u, dad, &dad_ok) == 0);
+        assert(fake_inline_reclaims == 1u && ipa_tx_ring.inflight == 2u);
+        mbuf_freem(m);
+        assert(live_mbufs == 0);
+        (void)registered_tx_mbuf_fn;
+    }
+
+    /* 6. annibale_ipa_busy() & annibale_ipa_modem_step() honor waffle_ipa_irq_active() (K90 untouched). */
+    setup_ready_rings();
+    {
+        size_t rlen = 0;
+        write_rx_status_qmap_ip(rx_pool_mem + 0u * IPA_RX_BUF_STRIDE, &rlen, 77u);
+        push_evt(TEST_RX_PA + 0u * IPA_RX_ELEM, (uint16_t)rlen, IPA_GSI_EVT_EOT, IPA_GSI_WAN_RX_CH);
+        fake_waffle = true;
+        fake_irq_active = true;
+        assert(!annibale_ipa_busy());
+        annibale_ipa_modem_step();
+        assert(delivered_n == 0); /* IRQ worker owns draining when IRQ mode is active */
+        /* Fallback to polling (storm_fallback or waffle_ipa_irq=0) immediately resumes draining. */
+        fake_irq_active = false;
+        annibale_ipa_modem_step();
+        assert(delivered_n == 1 && delivered_seq[0] == 77u && live_mbufs == 0);
+        /* On K90 (!waffle), busy() is unaffected even if fake_irq_active were true. */
+        fake_waffle = false;
+        fake_irq_active = true;
+        ipa_tx_ring.inflight = 1u;
+        assert(annibale_ipa_busy());
+        ipa_tx_ring.inflight = 0u;
+        fake_waffle = true;
+        fake_irq_active = false;
+    }
+
+    printf("PASS: -DKERNEL annibale_ipa_data.inc compile, FIFO RX pending splice/flush, re-entrant TX reclaim, direct-mbuf TX, zero-bounce RX, IRQ gating and teardown discard\n");
     return 0;
 }
 '''

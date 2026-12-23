@@ -66,8 +66,8 @@
 #define T74_REG_IRQ_ENABLE      0x48u
 #define T74_PROFILE_SPEAKER     1u      /* the container's second profile */
 #define T74_TDMSPKG_DEFAULT     5u      /* vendor 'speaker' profile: +16 dB (INPLEV=0, requires NXP 0x1700b911 DSP) */
-#define T74_TDMSPKG_DEFAULT_TOP 9u      /* safe no-DSP default for 0x34 top earpiece: 0x9 = +6 dB (INPLEV=1, inside 3.8V VBAT) */
-#define T74_TDMSPKG_DEFAULT_BOT 8u      /* safe no-DSP default for 0x35 bottom speaker: 0x8 = +7 dB (INPLEV=1, inside 3.8V VBAT) */
+#define T74_TDMSPKG_DEFAULT_TOP 13u     /* safe no-DSP default for 0x34 top earpiece: 0xd = +2 dB (INPLEV=1, ColorOS unprotected receiver limit) */
+#define T74_TDMSPKG_DEFAULT_BOT 10u     /* safe no-DSP default for 0x35 bottom speaker: 0xa = +5 dB (INPLEV=1, >2.4 dB margin at 3.7V VBAT) */
 #define T74_TDMSPKG_MIN_GAIN    0xfu    /* maximum attenuation: +6 dB (INPLEV=0) / 0 dB (INPLEV=1) */
 
 /* tfa9874_specific(), revision 0x0c74 */

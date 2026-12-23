@@ -98,8 +98,11 @@ struct ipa_pdp_ctx {
  * annibale_ipa_set_tx_handler() for single-mux callers. Blocked PDPs are dropped in RX/TX through
  * annibale_bb_pdp_is_blocked(), declared at the inject path below.
  */
+typedef int (*ipa_tx_mbuf_fn_t)(mbuf_t packet, size_t ip_len, uint8_t mux_id,
+    uint8_t dad_out[16], bool *dad_valid_out);
 static struct ipa_pdp_ctx ipa_pdp[IPA_PDP_COUNT];
 static int (*ipa_modem_tx_fn)(const uint8_t *qmap_frame, size_t len);
+static ipa_tx_mbuf_fn_t ipa_modem_tx_mbuf_fn;
 static unsigned ipa_tx_inflight;
 static bool ipa_tx_changing;
 static bool
@@ -555,6 +558,27 @@ annibale_ipa_rx_qmap(const uint8_t *data, size_t len)
 		off += pkt_len;
 	}
 }
+
+static inline bool
+ipa_extract_ipv6_dad(const uint8_t *ip_ptr, size_t ip_len, uint8_t dad_out[16])
+{
+	if (ip_ptr == NULL || ip_len < 64u ||
+	    (ip_ptr[0] >> 4) != 6u || ip_ptr[6] != 58u || ip_ptr[40] != 135u ||
+	    ip_ptr[48] == 0x00u || ip_ptr[48] == 0xffu ||
+	    (ip_ptr[48] == 0xfeu && (ip_ptr[49] & 0xc0u) == 0x80u)) {
+		return false;
+	}
+	uint8_t src_or = 0;
+	for (unsigned i = 8u; i < 24u; i++) {
+		src_or |= ip_ptr[i];
+	}
+	if (src_or != 0u) {
+		return false;
+	}
+	memcpy(dad_out, ip_ptr + 48, 16u);
+	return true;
+}
+
 /* Encapsulate an outgoing raw IPv4/IPv6 packet into QMAP and transmit via MPSS/IPA. */
 static void
 ipa_send_mbuf(ifnet_t ifp, mbuf_t packet)
@@ -563,78 +587,95 @@ ipa_send_mbuf(ifnet_t ifp, mbuf_t packet)
 	uint8_t *buf = NULL;
 	uint8_t *ip_ptr;
 	size_t pad, qmap_total;
-	int (*tx_fn)(const uint8_t *, size_t);
+	int (*tx_fn)(const uint8_t *, size_t) = NULL;
+	ipa_tx_mbuf_fn_t tx_mbuf_fn = NULL;
+	uint8_t mux = 0;
 	bool sent = false;
 	struct ipa_pdp_ctx *ctx = ipa_pdp_from_ifp(ifp);
 	if (ctx == NULL || ip_len < 20u || ip_len > IPA_FRAME_MAX || ipa_pdp_is_blocked(ctx)) {
-		ipa_state.tx_drops++;
+		__atomic_fetch_add(&ipa_state.tx_drops, 1u, __ATOMIC_RELAXED);
 		ifnet_stat_increment_out(ifp, 0, 0, 1);
 		mbuf_freem(packet);
 		return;
 	}
 	bpf_tap_out(ifp, DLT_RAW, packet, NULL, 0);
-	buf = kalloc_data(QMAP_HDR_LEN + ip_len + 4, Z_WAITOK);
-	if (buf == NULL) {
-		ipa_state.tx_drops++;
-		mbuf_freem(packet);
-		return;
-	}
-	ip_ptr = buf + QMAP_HDR_LEN;
-	if (mbuf_copydata(packet, 0, ip_len, ip_ptr) != 0) {
-		kfree_data(buf, QMAP_HDR_LEN + ip_len + 4);
-		ipa_state.tx_drops++;
-		mbuf_freem(packet);
-		return;
-	}
-	mbuf_freem(packet);
-	pad = (4 - (ip_len & 3)) & 3;
-	if (pad > 0) {
-		bzero(ip_ptr + ip_len, pad);
-	}
-	qmap_total = QMAP_HDR_LEN + ip_len + pad;
-	{
-		uint8_t *qmap_pkt = buf;
-		uint16_t plen = (uint16_t)(ip_len + pad);
-		uint8_t mux = 0;
-		qmap_pkt[0] = (uint8_t)(pad & 0x3f);
-		qmap_pkt[2] = (uint8_t)(plen >> 8);
-		qmap_pkt[3] = (uint8_t)(plen & 0xff);
-		lck_mtx_lock(&ipa_lock);
-		mux = ctx->mux_id;
-		qmap_pkt[1] = mux;
-		tx_fn = ipa_pdp_ready(ctx) && (ctx != &ipa_pdp[0] || ipa_link_up) ? ipa_modem_tx_fn : NULL;
-		if (tx_fn != NULL) {
+
+	lck_mtx_lock(&ipa_lock);
+	mux = ctx->mux_id;
+	if (ipa_pdp_ready(ctx) && (ctx != &ipa_pdp[0] || ipa_link_up)) {
+		tx_mbuf_fn = ipa_modem_tx_mbuf_fn;
+		if (tx_mbuf_fn != NULL) {
 			ipa_tx_inflight++;
+		} else {
+			tx_fn = ipa_modem_tx_fn;
+			if (tx_fn != NULL) {
+				ipa_tx_inflight++;
+			}
+		}
+	}
+	lck_mtx_unlock(&ipa_lock);
+
+	if (tx_mbuf_fn != NULL) {
+		uint8_t dad_target[16] = { 0 };
+		bool dad_valid = false;
+		sent = tx_mbuf_fn(packet, ip_len, mux, dad_target, &dad_valid) == 0;
+		mbuf_freem(packet);
+		lck_mtx_lock(&ipa_lock);
+		if (--ipa_tx_inflight == 0 && ipa_tx_changing) {
+			thread_wakeup((event_t)&ipa_tx_inflight);
 		}
 		lck_mtx_unlock(&ipa_lock);
-		if (tx_fn != NULL) {
-			sent = tx_fn(qmap_pkt, qmap_total) == 0;
-			lck_mtx_lock(&ipa_lock);
-			if (--ipa_tx_inflight == 0 && ipa_tx_changing) {
-				thread_wakeup((event_t)&ipa_tx_inflight);
-			}
-			lck_mtx_unlock(&ipa_lock);
-			if (sent && annibale_bb_notify_ipv6_dad != NULL && ip_len >= 64u &&
-			    (ip_ptr[0] >> 4) == 6u && ip_ptr[6] == 58u && ip_ptr[40] == 135u &&
-			    ip_ptr[48] != 0x00u && ip_ptr[48] != 0xffu &&
-			    !(ip_ptr[48] == 0xfeu && (ip_ptr[49] & 0xc0u) == 0x80u)) {
-				uint8_t src_or = 0;
-				for (unsigned i = 8u; i < 24u; i++) {
-					src_or |= ip_ptr[i];
+		if (sent && dad_valid && annibale_bb_notify_ipv6_dad != NULL) {
+			annibale_bb_notify_ipv6_dad(mux, dad_target, 64u);
+		}
+	} else if (tx_fn != NULL) {
+		buf = kalloc_data(QMAP_HDR_LEN + ip_len + 4, Z_WAITOK);
+		if (buf == NULL) {
+			mbuf_freem(packet);
+		} else {
+			ip_ptr = buf + QMAP_HDR_LEN;
+			if (mbuf_copydata(packet, 0, ip_len, ip_ptr) != 0) {
+				kfree_data(buf, QMAP_HDR_LEN + ip_len + 4);
+				buf = NULL;
+				mbuf_freem(packet);
+			} else {
+				mbuf_freem(packet);
+				pad = (4 - (ip_len & 3)) & 3;
+				if (pad > 0) {
+					bzero(ip_ptr + ip_len, pad);
 				}
-				if (src_or == 0) {
-					annibale_bb_notify_ipv6_dad(mux, ip_ptr + 48, 64u);
-				}
+				qmap_total = QMAP_HDR_LEN + ip_len + pad;
+				uint16_t plen = (uint16_t)(ip_len + pad);
+				buf[0] = (uint8_t)(pad & 0x3f);
+				buf[1] = mux;
+				buf[2] = (uint8_t)(plen >> 8);
+				buf[3] = (uint8_t)(plen & 0xff);
+				sent = tx_fn(buf, qmap_total) == 0;
 			}
 		}
+		lck_mtx_lock(&ipa_lock);
+		if (--ipa_tx_inflight == 0 && ipa_tx_changing) {
+			thread_wakeup((event_t)&ipa_tx_inflight);
+		}
+		lck_mtx_unlock(&ipa_lock);
+		if (buf != NULL) {
+			uint8_t dad_target[16] = { 0 };
+			if (sent && annibale_bb_notify_ipv6_dad != NULL &&
+			    ipa_extract_ipv6_dad(buf + QMAP_HDR_LEN, ip_len, dad_target)) {
+				annibale_bb_notify_ipv6_dad(mux, dad_target, 64u);
+			}
+			kfree_data(buf, QMAP_HDR_LEN + ip_len + 4);
+		}
+	} else {
+		mbuf_freem(packet);
 	}
-	kfree_data(buf, QMAP_HDR_LEN + ip_len + 4);
+
 	if (sent) {
-		ipa_state.tx_pkts++;
-		ipa_state.tx_bytes += ip_len;
+		__atomic_fetch_add(&ipa_state.tx_pkts, 1u, __ATOMIC_RELAXED);
+		__atomic_fetch_add(&ipa_state.tx_bytes, ip_len, __ATOMIC_RELAXED);
 		ifnet_stat_increment_out(ifp, 1, (uint32_t)ip_len, 0);
 	} else {
-		ipa_state.tx_drops++;
+		__atomic_fetch_add(&ipa_state.tx_drops, 1u, __ATOMIC_RELAXED);
 		ifnet_stat_increment_out(ifp, 0, 0, 1);
 	}
 }
@@ -758,6 +799,7 @@ annibale_ipa_set_tx_handler(int (*tx_fn)(const uint8_t *qmap_frame, size_t len),
 	}
 	ipa_tx_changing = true;
 	ipa_modem_tx_fn = NULL;
+	ipa_modem_tx_mbuf_fn = NULL;
 	while (ipa_tx_inflight != 0) {
 		lck_mtx_sleep(&ipa_lock, LCK_SLEEP_DEFAULT, (event_t)&ipa_tx_inflight, THREAD_UNINT);
 	}
@@ -771,6 +813,24 @@ annibale_ipa_set_tx_handler(int (*tx_fn)(const uint8_t *qmap_frame, size_t len),
 	for (unsigned i = 0; i < IPA_PDP_COUNT; i++) {
 		ipa_pdp_publish(&ipa_pdp[i]);
 	}
+	lck_mtx_unlock(&ipa_lock);
+}
+
+static inline void
+annibale_ipa_set_tx_mbuf_handler(ipa_tx_mbuf_fn_t mbuf_fn)
+{
+	lck_mtx_lock(&ipa_lock);
+	while (ipa_tx_changing) {
+		lck_mtx_sleep(&ipa_lock, LCK_SLEEP_DEFAULT, (event_t)&ipa_tx_changing, THREAD_UNINT);
+	}
+	ipa_tx_changing = true;
+	ipa_modem_tx_mbuf_fn = NULL;
+	while (ipa_tx_inflight != 0) {
+		lck_mtx_sleep(&ipa_lock, LCK_SLEEP_DEFAULT, (event_t)&ipa_tx_inflight, THREAD_UNINT);
+	}
+	ipa_modem_tx_mbuf_fn = mbuf_fn;
+	ipa_tx_changing = false;
+	thread_wakeup((event_t)&ipa_tx_changing);
 	lck_mtx_unlock(&ipa_lock);
 }
 

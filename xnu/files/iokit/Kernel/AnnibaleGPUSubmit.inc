@@ -217,6 +217,12 @@ AnnibaleGPUUserClient::submit(struct msm_gem_submit * request, struct gpu_io_sta
 				uint32_t df = b->surface->drawn;
 				uint32_t dp = b->surface->drawnPid;
 				if (df != 0 && dp != 0 && dp != (uint32_t)fPid && !annibale_gpu_done(df)) {
+					/* On a single FIFO slot (!adreno8_gpu8_preempt or matching slot), the GPU already
+					 * orders submissions and context_tail flushes caches; xprocSyncMode >= 2 forces wait. */
+					if (xprocSyncMode == 1u &&
+					    (!adreno8_gpu8_preempt || (slot >= 0 && ((df >> 27) & 0x1fu) == (uint32_t)slot))) {
+						continue;
+					}
 					if (maxOtherFence == 0 || (int32_t)(df - maxOtherFence) > 0) {
 						maxOtherFence = df;
 						maxOtherSid = b->surface->sid;

@@ -531,6 +531,46 @@ static void test_ipv6_and_multi_pdp_raw(void)
     assert(ipa_del_proto(ipa_pdp[2].ifp, PF_INET) == 0 && ipa_attach_proto(ipa_pdp[2].ifp, PF_INET6) == 0);
     mbuf_freem(m);
 }
+static unsigned direct_mbuf_tx_calls;
+static uint8_t direct_mbuf_tx_mux;
+static size_t direct_mbuf_tx_len;
+static int capture_mbuf(mbuf_t packet, size_t ip_len, uint8_t mux_id, uint8_t dad_out[16], bool *dad_valid_out)
+{
+    assert(!ipa_lock_held && packet != NULL && ip_len >= 20u);
+    direct_mbuf_tx_calls++;
+    direct_mbuf_tx_mux = mux_id;
+    direct_mbuf_tx_len = ip_len;
+    uint8_t tmp[256];
+    assert(ip_len <= sizeof(tmp) && mbuf_copydata(packet, 0, ip_len, tmp) == 0);
+    *dad_valid_out = ipa_extract_ipv6_dad(tmp, ip_len, dad_out);
+    return 0;
+}
+static void test_direct_mbuf_tx_fastpath(void)
+{
+    annibale_ipa_set_tx_handler(capture, 7);
+    annibale_ipa_set_tx_mbuf_handler(capture_mbuf);
+    unsigned legacy_before = transmitted, dad_before = dad_notifies;
+    direct_mbuf_tx_calls = 0;
+    assert(output_ip() == 0);
+    assert(direct_mbuf_tx_calls == 1 && direct_mbuf_tx_mux == 7 && direct_mbuf_tx_len == sizeof(ip));
+    assert(transmitted == legacy_before); /* legacy tx_fn bypassed */
+
+    /* IPv6 DAD NS over direct mbuf fast path triggers DAD notify. */
+    mbuf_t m = NULL;
+    unsigned chunks = 1;
+    mbuf_allocpacket(0, 64u, &chunks, &m);
+    memset(m->data, 0, 64u);
+    m->data[0] = 0x60u; m->data[6] = 58u; m->data[40] = 135u;
+    m->data[48] = 0x24u; m->data[49] = 0x09u; m->data[63] = 0x77u;
+    ipa_send_mbuf(ipa_ifp, m);
+    assert(direct_mbuf_tx_calls == 2 && dad_notifies == dad_before + 1);
+    assert(dad_last_mux == 7 && dad_last_prefix == 64 && dad_last_ip6[0] == 0x24u && dad_last_ip6[15] == 0x77u);
+
+    /* annibale_ipa_set_tx_handler() clears ipa_modem_tx_mbuf_fn cleanly. */
+    annibale_ipa_set_tx_handler(capture, 7);
+    assert(output_ip() == 0);
+    assert(direct_mbuf_tx_calls == 2 && transmitted == legacy_before + 1);
+}
 static int blocking_capture(const uint8_t *frame, size_t size)
 {
     assert(!ipa_lock_held && frame && size == sizeof(wire));
@@ -740,6 +780,7 @@ int main(void)
     annibale_ipa_set_tx_handler(capture, 1);
     assert(ipa_pdp[0].link_up && ipa_pdp[1].link_up);
     test_ipv6_and_multi_pdp_raw();
+    test_direct_mbuf_tx_fastpath();
     return 0;
 }
 '''

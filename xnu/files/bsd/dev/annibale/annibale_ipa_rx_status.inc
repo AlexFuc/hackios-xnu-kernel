@@ -119,6 +119,15 @@ ipa_wan_rx_feed(struct ipa_wan_rx *rx, const uint8_t *data, size_t len)
 			rx->frame_len = framed;
 		}
 
+		if (rx->frame_used == 0 && len >= rx->frame_len) {
+			size_t flen = rx->frame_len;
+			rx->frame_len = 0;
+			annibale_ipa_rx_qmap(data, flen);
+			data += flen;
+			len -= flen;
+			continue;
+		}
+
 		size_t frame_left = rx->frame_len - rx->frame_used;
 		size_t copy_len = len < frame_left ? len : frame_left;
 		memcpy(rx->frame + rx->frame_used, data, copy_len);

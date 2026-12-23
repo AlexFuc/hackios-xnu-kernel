@@ -126,13 +126,14 @@ static uint32_t hap_period_cal_us;
 #define LRA_PERIOD_US           (hap_period_cal_us != 0 ? hap_period_cal_us : LRA_PERIOD_DT_US)
 #define LRA_F0_MIN_HZ           (HAP_WAFFLE ? 120u : 160u)      /* K90 lra-f0-min 0xa0: the lowest f0 the vendor takes from calibration */
 #define DRIVE_MAX_US            (LRA_PERIOD_US * 3 / 2) /* the vendor's farthest drive off resonance (haptics_measure_realtime_lra_impedance) */
-#define VMAX_MV                 (HAP_WAFFLE ? 2400u : 1300u)    /* its vmax-mv: DIRECT_PLAY's (Android's constant effect) */
-#define WF_VMAX_MV              3600                    /* its wf-vmax-mv 0xe10: every effect_N and primitive_N (both phones) */
+#define VMAX_MV                 (HAP_WAFFLE ? 1800u : 1300u)    /* its vmax-mv: DIRECT_PLAY's (K90 1300 mV; waffle 1800 mV) */
+#define WF_VMAX_MV              (HAP_WAFFLE ? 2400u : 3600u)    /* its wf-vmax-mv: K90 0xe10 (3600 mV); waffle 2400 mV */
 #define CUSTOM_VMAX_MV          (HAP_WAFFLE ? 7900u : 8300u)    /* K90 custom_vmax_mv 0x206c; waffle fifo-vmax-mv 0x1edc */
 #define BRAKE_MODE_BITS         (HAP_WAFFLE ? 0u : (1u << 6))   /* [7:6] of HAP_CFG_BRAKE_MODE: waffle open loop, K90 closed loop */
 #define VMAX_STEP_MV            50
 
 static uint8_t brake_samples[8] = { 0xff, 0x3f, 0x1f, 0x00, 0x00, 0x00, 0x00, 0x00 };
+static const uint8_t waffle_brake_samples[8] = { 0x50, 0x20, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00 };
 
 /* ---- hv_haptic=4: iOS's waveform as one amplitude a motor period (annibale_haptic_stream.inc) --------- */
 

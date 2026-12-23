@@ -89,7 +89,7 @@ extern bool disable_kprintf_output;
 static vm_offset_t arb_core, arb_cnfg, arb_obsrvr;
 static int level;
 static uint32_t amplitude = 0x60;                       /* level 3's DIRECT_PLAY, of 255 at vmax-mv */
-static uint32_t vmax_ios_mv = WF_VMAX_MV;              /* level 4's VMAX: DIRECT_PLAY's 255 */
+static uint32_t vmax_ios_mv;                            /* level 4's VMAX: DIRECT_PLAY's 255 (initialized to WF_VMAX_MV) */
 static bool configured, playing, broken, leaving;
 static bool written;                            /* something was written: the way out disables the module, configured or not */
 
@@ -611,7 +611,8 @@ configure(void)
 	if (!hap_put(HAP_DRIVER, HAP_CFG_BRAKE_MODE, BRAKE_MODE_BITS | 0x01, false)) {  /* the device tree's brake mode, sine-shaped, gain 0 */
 		return false;
 	}
-	memcpy(eight, brake_samples, sizeof(eight));
+	const uint8_t *brk = (BRAKE_MODE_BITS == 0u) ? waffle_brake_samples : brake_samples;
+	memcpy(eight, brk, sizeof(eight));
 	if (spmi_write16(HAP_PATTERN, HAP_PTN_BRAKE_SAMPLES & 0xff, eight, 8) != NULL) {
 		say("haptic: writing the brake pattern gave a problem\n");
 		broken = true;
@@ -622,8 +623,9 @@ configure(void)
 	}
 	configured = true;
 	say("haptic: the driver and boost converter are configured: %u mV (headroom %u mV), %u us period (cal f0 %u.%u Hz), "
-	    "brake ff 3f 1f, sine waveforms, auto resonance off, module enabled\n",
-	    vmax_mv, headroom_mv, period_us, VIB_CAL_F0_DECIDHZ / 10, VIB_CAL_F0_DECIDHZ % 10);
+	    "brake %02x %02x %02x, sine waveforms, auto resonance off, module enabled\n",
+	    vmax_mv, headroom_mv, period_us, VIB_CAL_F0_DECIDHZ / 10, VIB_CAL_F0_DECIDHZ % 10,
+	    eight[0], eight[1], eight[2]);
 	return true;
 }
 
@@ -1091,6 +1093,7 @@ annibale_haptic_init(void)
 		amplitude = 0x60;
 	}
 	/* level 4's full scale, between the device tree's vmax-mv and custom_vmax_mv, in VMAX's steps */
+	vmax_ios_mv = WF_VMAX_MV;
 	PE_parse_boot_argn("haptic_vmax_mv", &vmax_ios_mv, sizeof(vmax_ios_mv));
 	vmax_ios_mv = vmax_ios_mv < VMAX_MV ? VMAX_MV : vmax_ios_mv > CUSTOM_VMAX_MV ? CUSTOM_VMAX_MV : vmax_ios_mv;
 	vmax_ios_mv -= vmax_ios_mv % VMAX_STEP_MV;

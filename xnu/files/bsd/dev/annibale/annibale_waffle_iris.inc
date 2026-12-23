@@ -334,7 +334,11 @@ waffle_iris_try_load_fw_name(const char *name, const char *vfs_primary, const ch
 			uint64_t read_sz = alloc_sz;
 			if (annibale_ufs_fat16_fw_read(name, &read_sz, buf, alloc_sz) &&
 			    read_sz >= 4096u && read_sz <= alloc_sz) {
+				if (g_iris.fw_vfs_buf != NULL && g_iris.fw_vfs_buf_size != 0) {
+					kfree_data(g_iris.fw_vfs_buf, g_iris.fw_vfs_buf_size);
+				}
 				g_iris.fw_vfs_buf = buf;
+				g_iris.fw_vfs_buf_size = (size_t)alloc_sz;
 				*size_out = read_sz;
 				*alloc_out = alloc_sz;
 				*source_out = "ufs-fat16";
@@ -388,6 +392,7 @@ waffle_iris_hw_probe_firmware(void)
 		if (g_iris.fw_vfs_buf != NULL && (const uint8_t *)g_iris.fw_vfs_buf == data && alloc_sz != 0) {
 			kfree_data(g_iris.fw_vfs_buf, (size_t)alloc_sz);
 			g_iris.fw_vfs_buf = NULL;
+			g_iris.fw_vfs_buf_size = 0;
 		}
 	}
 
@@ -1023,7 +1028,7 @@ waffle_iris_probe_stage1(void)
 		waffle_iris_clocks_teardown_basic();
 	}
 
-	bool fw_ok = waffle_iris_hw_probe_firmware();
+	bool fw_ok = iris_probe_firmware_locked();
 	iris_say("waffle stage-1 probe complete: clocks_mmio=%s hw_version=%#x fw_ready=%s fw_size=%u\n",
 	    clk_ok ? "ok" : "fail", g_iris.hw_version, fw_ok ? "yes" : "no", g_iris.fw_size);
 	g_waffle_iris_probe_done = true;
@@ -1043,7 +1048,7 @@ waffle_iris_worker_thread(void *param __unused, wait_result_t wr __unused)
 		    annibale_image_file("fw", g_waffle_iris_platform.fw_fallback, &probe_sz, &disk) != NULL ||
 		    annibale_ufs_fat16_fw_read(g_waffle_iris_platform.fw_primary, &probe_sz, NULL, 0) ||
 		    annibale_ufs_fat16_fw_read(g_waffle_iris_platform.fw_fallback, &probe_sz, NULL, 0) ||
-		    (WAFFLE_IRIS_VFS_READY() && waffle_iris_hw_probe_firmware())) {
+		    (WAFFLE_IRIS_VFS_READY() && iris_probe_firmware_locked())) {
 			break;
 		}
 		iris_sleep_us(500000u);

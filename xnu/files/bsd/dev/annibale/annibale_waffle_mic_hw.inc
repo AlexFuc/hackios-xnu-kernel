@@ -298,8 +298,8 @@ static lck_spin_t *wmic_ring_lock;
 static uint32_t wmic_mode;              /* waffle_mic=0..4 (0=disabled) */
 static uint32_t wmic_sel;               /* waffle_mic_sel=0..3 (0=AMIC1, 1=AMIC5, 2=AMIC3, 3=AMIC2) */
 static uint32_t wmic_dec_override;      /* waffle_mic_dec=0..7 (0xffffffff=route default) */
-static uint32_t wmic_gain = 12u;        /* waffle_mic_gain=0..20 dB (analog PGA) */
-static int32_t  wmic_dgain_db = 18;     /* waffle_mic_dgain=-24..24 dB (TX_DEC digital; stock OnePlus 12 = +18..+21 dB) */
+static uint32_t wmic_gain = 20u;        /* waffle_mic_gain=0..20 dB (analog PGA, WCD9395 spec max) */
+static int32_t  wmic_dgain_db = 28;     /* waffle_mic_dgain=-24..36 dB (TX_DEC digital; HW max +40 dB = 0x28) */
 static uint32_t wmic_clk_khz = 9600u;   /* waffle_mic_clk=9600|4800 */
 static uint32_t wmic_si_override;       /* waffle_mic_si=0 (auto) or 1..255 */
 static uint32_t wmic_lane_override = 0xffffffffu; /* waffle_mic_lane=0..7 (0xffffffff=route default) */
@@ -1162,6 +1162,23 @@ wmic_adc_disable(void)
 	wmic_codec_up = false;
 }
 
+static void
+wmic_tx_dec_apply_gain(uint8_t dec, bool unmute_now)
+{
+	if (wmic_tx_macro_va == 0) {
+		return;
+	}
+	/* Digital gain (8-bit signed dB, 0x00=0 dB, 0x1c=+28 dB; HW supports up to +40 dB = 0x28) */
+	int32_t dg = wmic_dgain_db;
+	if (dg < -24) dg = -24;
+	if (dg > 36)  dg = 36;
+	wmic_wr32(wmic_tx_macro_va, WTX_VOL_CTL(dec), (uint32_t)(uint8_t)(int8_t)dg);
+	if (unmute_now) {
+		/* Re-assert decimator enable (bit 5) and PGA unmute (bit 4 clear) on pipeline reopen. */
+		wmic_upd32(wmic_tx_macro_va, WTX_PATH_CTL(dec), 0x30u, 0x20u);
+	}
+}
+
 static bool
 wmic_tx_dec_on(void)
 {
@@ -1192,11 +1209,7 @@ wmic_tx_dec_on(void)
 		wmic_upd32(wmic_tx_macro_va, WTX_PATH_SEC2(dec), 0x03u, 0x01u);
 		wmic_sleep_ms(6u);
 	}
-	/* Digital gain (8-bit signed dB, 0x00=0 dB, 0x12=+18 dB matching stock OnePlus 12 TX_DEC2=102; rewrite after enable) */
-	int32_t dg = wmic_dgain_db;
-	if (dg < -24) dg = -24;
-	if (dg > 24)  dg = 24;
-	wmic_wr32(wmic_tx_macro_va, WTX_VOL_CTL(dec), (uint32_t)(uint8_t)(int8_t)dg);
+	wmic_tx_dec_apply_gain(dec, false);
 	/* Analog ADC unmute settle delay (stock lpass_cdc_tx_macro_dlkm.ko uses 100 ms for analog SWR_MIC) */
 	wmic_sleep_ms(100u);
 	/* Unmute PGA */

@@ -188,7 +188,7 @@ iris_mbn_parse(const uint8_t *data, size_t size, struct iris_mbn_image *img)
 static const uint8_t *
 iris_vfs_read_fw(const char *path, uint64_t *size_out)
 {
-	vfs_context_t ctx = vfs_context_current();
+	vfs_context_t ctx = vfs_context_kernel();
 	vnode_t vp = NULLVP;
 	struct vnode_attr va;
 	uint8_t *buf = NULL;
@@ -215,7 +215,20 @@ iris_vfs_read_fw(const char *path, uint64_t *size_out)
 		return NULL;
 	}
 	vnode_close(vp, FREAD, ctx);
+	if (g_iris.fw_vfs_buf != NULL) {
+		if (g_iris.fw_data == (const uint8_t *)g_iris.fw_vfs_buf) {
+			g_iris.fw_data = NULL;
+			g_iris.fw_size = 0;
+			g_iris.fw_present = false;
+		}
+		if (g_iris.fw_vfs_buf_size != 0) {
+			kfree_data(g_iris.fw_vfs_buf, g_iris.fw_vfs_buf_size);
+		}
+		g_iris.fw_vfs_buf = NULL;
+		g_iris.fw_vfs_buf_size = 0;
+	}
 	g_iris.fw_vfs_buf = buf;
+	g_iris.fw_vfs_buf_size = (size_t)va.va_data_size;
 	*size_out = va.va_data_size;
 	return buf;
 }
@@ -244,13 +257,21 @@ iris_hw_probe_firmware(void)
 	}
 	if (data == NULL && annibale_ufs_fat16_fw_read("vpu35_4v.mbn", &sz, NULL, 0) &&
 	    sz >= 4096 && sz <= 8 * 1024 * 1024) {
-		uint8_t *buf = kalloc_data((size_t)sz, Z_WAITOK | Z_ZERO);
+		uint64_t alloc_sz = sz;
+		uint64_t read_sz = alloc_sz;
+		uint8_t *buf = kalloc_data((size_t)alloc_sz, Z_WAITOK | Z_ZERO);
 		if (buf != NULL) {
-			if (annibale_ufs_fat16_fw_read("vpu35_4v.mbn", &sz, buf, sz)) {
+			if (annibale_ufs_fat16_fw_read("vpu35_4v.mbn", &read_sz, buf, alloc_sz) &&
+			    read_sz >= 4096 && read_sz <= alloc_sz) {
+				if (g_iris.fw_vfs_buf != NULL && g_iris.fw_vfs_buf_size != 0) {
+					kfree_data(g_iris.fw_vfs_buf, g_iris.fw_vfs_buf_size);
+				}
 				g_iris.fw_vfs_buf = buf;
+				g_iris.fw_vfs_buf_size = (size_t)alloc_sz;
+				sz = read_sz;
 				data = buf;
 			} else {
-				kfree_data(buf, (size_t)sz);
+				kfree_data(buf, (size_t)alloc_sz);
 			}
 		}
 	}

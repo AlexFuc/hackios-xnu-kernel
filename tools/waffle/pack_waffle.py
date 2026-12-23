@@ -30,7 +30,7 @@ DEFAULT_BT_ADDR = os.environ.get("WAFFLE_BT_ADDR", "")
 COMMON_ARGS = (
     "cpus=8 bootcpu=7 boot_defaults=2 root_apfs=ufs_darwin "
     "launchd_unsecure_cache=1 ufs=2 ufs_native=1 dl_max=1 "
-    "island_w=840 island_h=260 island_top=91"
+    "island_w=920 island_h=310 island_top=67"
 )
 
 WIFI_ARGS_BASE = "pcie=10"
@@ -42,10 +42,12 @@ PROFILE_SPECS: dict[str, str] = {
     ),
     "full": (
         "waffle_mic=4 cam=5 waffle_cam=2 waffle_cam_dev=1 torch=3 waffle_iris=2 "
+        "waffle_iris_lazy=1 waffle_iris_bcm=1 "
         "waffle_periph=1 waffle_modem=2 waffle_ipa=2 waffle_bb=1 modem_nas_usage=2 autounlock=1 loader_return_after=85"
     ),
     "live": (
         "waffle_mic=4 cam=5 waffle_cam=2 waffle_cam_dev=1 torch=3 waffle_iris=2 "
+        "waffle_iris_lazy=1 waffle_iris_bcm=1 "
         "waffle_periph=1 waffle_modem=2 waffle_ipa=2 waffle_bb=1 modem_nas_usage=2 "
         "autounlock=1"
     ),
@@ -74,8 +76,10 @@ def build_cmdline(
     if wifi_idle_poll_ms is not None:
         parts.append(f"wifi_idle_poll_ms={wifi_idle_poll_ms}")
     if perf:
-        parts.append("waffle_iris_lazy=1")
-        parts.append("waffle_iris_bcm=1")
+        if "waffle_iris_lazy=" not in PROFILE_SPECS[profile]:
+            parts.append("waffle_iris_lazy=1")
+        if "waffle_iris_bcm=" not in PROFILE_SPECS[profile]:
+            parts.append("waffle_iris_bcm=1")
     if profile in ("live", "full") and not any(
         arg.startswith("bb_sim_activation=") for arg in " ".join(extra_args or []).split()
     ):

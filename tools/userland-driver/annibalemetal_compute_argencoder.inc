@@ -274,16 +274,19 @@
 	}
 	NSUInteger gn[3] = { groups.width, groups.height, groups.depth };
 	NSUInteger gs[3] = { size.width, size.height, size.depth };
-	NSUInteger cap = rw_gpu_is_gen7 ? 256 : 1024;
+	NSUInteger cap = 1024;
 	NSUInteger maxTpg = [_pipeline maxTotalThreadsPerThreadgroup];
 	if (maxTpg == 0 || maxTpg > cap) {
 		maxTpg = cap;
 	}
 	/* Adreno 750 hardware hard-hangs (EOP timeout) if local_x * local_y * local_z > 1024
 	 * (e.g. NTKFaceSnapshotService Weave face emitting 128x16x1 = 2048). Subdivide the
-	 * largest local dimension and double its group count so total thread coverage stays exact. */
+	 * largest local dimension and double its group count so total thread coverage stays exact,
+	 * avoiding subdivision of shared-memory kernels unless exceeding the 1024 hardware limit. */
+	uint64_t tgThreads = (uint64_t)gs[0] * gs[1] * gs[2];
+	BOOL hasSharedMem = [_pipeline staticThreadgroupMemoryLength] > 0;
 	if (gs[0] > 0 && gs[1] > 0 && gs[2] > 0 &&
-	    (uint64_t)gs[0] * gs[1] * gs[2] > (uint64_t)maxTpg) {
+	    tgThreads > (uint64_t)maxTpg && (!hasSharedMem || tgThreads > 1024)) {
 		NSUInteger ogn[3] = { gn[0], gn[1], gn[2] };
 		NSUInteger ogs[3] = { gs[0], gs[1], gs[2] };
 		while ((uint64_t)gs[0] * gs[1] * gs[2] > (uint64_t)maxTpg) {
@@ -394,13 +397,15 @@
 	NSUInteger g[3] = { size.width, size.height, size.depth };
 
 	if (_ended) return;
-	NSUInteger cap = rw_gpu_is_gen7 ? 256 : 1024;
+	NSUInteger cap = 1024;
 	NSUInteger maxTpg = _pipeline != nil ? [_pipeline maxTotalThreadsPerThreadgroup] : cap;
 	if (maxTpg == 0 || maxTpg > cap) {
 		maxTpg = cap;
 	}
+	uint64_t dtThreads = (uint64_t)g[0] * g[1] * g[2];
+	BOOL dtSharedMem = _pipeline != nil && [_pipeline staticThreadgroupMemoryLength] > 0;
 	if (g[0] > 0 && g[1] > 0 && g[2] > 0 &&
-	    (uint64_t)g[0] * g[1] * g[2] > (uint64_t)maxTpg) {
+	    dtThreads > (uint64_t)maxTpg && (!dtSharedMem || dtThreads > 1024)) {
 		NSUInteger og[3] = { g[0], g[1], g[2] };
 		while ((uint64_t)g[0] * g[1] * g[2] > (uint64_t)maxTpg) {
 			unsigned d = 0;

@@ -1,6 +1,161 @@
+diff --git a/userland/src/services/camera_device.c b/userland/src/services/camera_device.c
+index 5de77a8..0d4f5ec 100755
+--- a/userland/src/services/camera_device.c
++++ b/userland/src/services/camera_device.c
+@@ -450,7 +450,7 @@ struct af_search {
+ 	bool            peak_prediction;
+ };
+ 
+-#define STILL_POOL_SLOTS 3
++#define STILL_POOL_SLOTS 2
+ struct still_slot {
+ 	uint8_t *buf;
+ 	uint32_t cap;
+diff --git a/userland/src/services/camera_device_stream.inc b/userland/src/services/camera_device_stream.inc
+index 3cfa143..dd83738 100755
+--- a/userland/src/services/camera_device_stream.inc
++++ b/userland/src/services/camera_device_stream.inc
+@@ -955,7 +955,7 @@ stream_create(CFAllocatorRef allocator, const struct camera *camera, CFStringRef
+ 	s->exposure_bias = s->said_bias = 256;
+ 	/* (CMCapture's for the wide camera, until it sends them) */
+ 	s->af_search = (struct af_search){ 13, { 13, 31, 48, 66, 86, 107, 128, 149, 171, 192, 213, 234, 255 }, true, 2, 56 / 256.0f,
+-		true, true };
++		false, true };
+ 	s->af_window[0] = s->af_window[1] = 0.3f;
+ 	s->af_window[2] = s->af_window[3] = 0.7f;
+ 	s->camera = camera;
+diff --git a/userland/src/services/camera_device_worker.inc b/userland/src/services/camera_device_worker.inc
+index 9bdddd9..a1bcf3b 100755
+--- a/userland/src/services/camera_device_worker.inc
++++ b/userland/src/services/camera_device_worker.inc
+@@ -63,7 +63,7 @@ colour_temperature(const struct isp *isp)
+  */
+ enum { AF_WATCH, AF_STEADY, AF_SEARCH, AF_SETTLE };
+ #define AF_NEAR         16              /* (off the stop at 0) */
+-#define AF_FAR          700             /* (matches the module file's calibrated actuator region bound) */
++#define AF_FAR          880             /* (within OnePlus 12 LYT-808 AK7316 calibrated bound 945) */
+ 
+ #define AF_LONG_MOVE    100             /* lens positions: a move this long takes a frame more to settle */
+ 
+@@ -87,6 +87,9 @@ struct af {
+ 	bool            pdaf_mode;      /* current AF_SEARCH is driven by PDAF direct jump */
+ 	unsigned        pdaf_iter;
+ 	unsigned        pdaf_defocus;
++	float           prev_level;     /* previous frame's AF window brightness for AE-ramp gating */
++	unsigned        ae_hold;        /* bounded wait frames for AE stability on explicit af_now */
++	bool            fine_mode;      /* 3-point fine refinement around coarse peak before AF_SETTLE */
+ };
+ 
+ static void
+@@ -122,6 +125,7 @@ af_search(int device, struct af *af)
+ 		af->pos[i] = AF_NEAR + p->position[backwards ? p->count - 1 - i : i] * (AF_FAR - AF_NEAR) / 255;
+ 	}
+ 	af->state = AF_SEARCH;
++	af->fine_mode = false;
+ 	af->next = af->best = af->below = 0;
+ 	af->steps = 0;
+ 	af->began = mach_absolute_time();
+@@ -184,6 +188,10 @@ af_frame(int device, struct af *af, const struct annibale_camera_frame *f, const
+ 	level = af->sum_level / af->measured;
+ 	af->sum_sharpness = af->sum_level = 0;
+ 	af->measured = 0;
++	bool ae_ramping = af->prev_level > 1.0f &&
++	    fabsf(level - af->prev_level) > 0.25f * af->prev_level;
++	bool ae_unstable = level < 12.0f || level > 820.0f || ae_ramping;
++	af->prev_level = level;
+ 	struct pdaf_result pd;
+ 	bool pd_ok = af->pdaf.valid && pd_raw != NULL &&
+ 	    pdaf_measure(&af->pdaf, f, pd_raw, window, af->at, &pd);
+@@ -215,6 +223,16 @@ af_frame(int device, struct af *af, const struct annibale_camera_frame *f, const
+ 		af->last_level = level;
+ 		return;
+ 	case AF_STEADY:
++		if (ae_unstable) {
++			af->steady = 0;
++			af->last_sharpness = sharpness;
++			af->last_level = level;
++			if (!af->now || ++af->ae_hold < 8) {
++				return;
++			}
++		} else {
++			af->ae_hold = 0;
++		}
+ 		if (fabsf(sharpness - af->last_sharpness) < 0.15f * af->last_sharpness && fabsf(level - af->last_level) < 0.1f * af->last_level) {
+ 			af->steady++;
+ 		} else {
+@@ -226,6 +244,7 @@ af_frame(int device, struct af *af, const struct annibale_camera_frame *f, const
+ 			return;
+ 		}
+ 		af->now = false;
++		af->ae_hold = 0;
+ 		if (pd_ok) {
+ 			af->pdaf_mode = true;
+ 			af->pdaf_iter = 0;
+@@ -268,20 +287,47 @@ af_frame(int device, struct af *af, const struct annibale_camera_frame *f, const
+ 		}
+ 		const struct af_search *p = &af->search;
+ 
++		if (af->fine_mode) {
++			say("focus: fine %u: sharpness %.4f level %.1f frame %llu", af->at, sharpness, level, f->sequence);
++			af->sharp[af->next] = sharpness;
++			if (af->next == 0 || sharpness > af->sharp[af->best]) {
++				af->best = af->next;
++			}
++			if (af->next + 1 < 3u) {
++				af_go(device, af, af->pos[++af->next]);
++				return;
++			}
++			af->fine_mode = false;
++			af->state = AF_SETTLE;
++			af_go(device, af, af_peak(af));
++			return;
++		}
++
+ 		say("focus: searched %u: sharpness %.4f level %.1f frame %llu", af->at, sharpness, level, f->sequence);
+ 		af->sharp[af->next] = sharpness;
+-		if (sharpness > af->sharp[af->best]) {
++		if (af->next == 0 || sharpness > af->sharp[af->best]) {
+ 			af->best = af->next;
+ 			af->below = 0;
+-		} else if (sharpness < af->sharp[af->best] * (1 - p->early_out_drop) && (af->best > 0 || p->early_out_at_start)) {
++		} else if (!ae_unstable && af->best > 0 && af->sharp[af->best] > 0.02f &&
++		    sharpness < af->sharp[af->best] * (1 - p->early_out_drop)) {
+ 			af->below++;
+ 		}
+ 		if (af->next + 1 < p->count && !(p->early_out && af->below >= p->early_out_count)) {
+ 			af_go(device, af, af->pos[++af->next]);
+ 			return;
+ 		}
+-		af->state = AF_SETTLE;
+-		af_go(device, af, af_peak(af));
++		uint32_t peak = af_peak(af);
++		uint32_t center = peak < AF_NEAR + 24u ? AF_NEAR + 24u :
++		    (peak > AF_FAR - 24u ? AF_FAR - 24u : peak);
++		bool rev = af->at > center;
++		af->fine_mode = true;
++		af->pos[0] = rev ? center + 24u : center - 24u;
++		af->pos[1] = center;
++		af->pos[2] = rev ? center - 24u : center + 24u;
++		af->next = 0;
++		af->best = 0;
++		af->below = 0;
++		af_go(device, af, af->pos[0]);
+ 		return;
+ 	}
+ 	case AF_SETTLE: {
+@@ -292,6 +338,7 @@ af_frame(int device, struct af *af, const struct annibale_camera_frame *f, const
+ 		}
+ 		af->state = AF_WATCH;
+ 		af->pdaf_mode = false;
++		af->fine_mode = false;
+ 		af->pdaf_defocus = 0;
+ 		af->sharpness = sharpness;
+ 		af->level = level;
+diff --git a/userland/src/services/camera_isp.c b/userland/src/services/camera_isp.c
+index e72bf2f..3e0b8c2 100755
 --- a/userland/src/services/camera_isp.c
 +++ b/userland/src/services/camera_isp.c
-@@ -243,8 +243,8 @@
+@@ -243,8 +243,8 @@ isp_measure(const struct isp *isp, const struct annibale_camera_frame *f, const
   * up for it). 18 %: a grey card's, which ISO 12232's standard output sensitivity puts at 118 of 255 in
   * sRGB, as the gamma here does. The log average: the scene in stops as exposure counts them, so that a
   * lamp or a window in it does not darken the rest as it would a mean's. The exposure, longest first:
@@ -11,7 +166,7 @@
   */
  bool
  isp_ae(struct isp *isp, const struct annibale_camera_frame *f, const struct isp_stats *s, struct annibale_camera_command *c)
-@@ -256,7 +256,14 @@
+@@ -256,7 +256,14 @@ isp_ae(struct isp *isp, const struct annibale_camera_frame *f, const struct isp_
  	double now = (double)f->exposure_lines * f->gain / f->gain_unity * isp->digital, ratio, want;
  	double white = WHITE - f->black, target = 0.18 * white * isp->bias, mean = s->key * isp->digital > 0.5 ? s->key * isp->digital : 0.5;
  	double bright = s->bright * isp->digital;
@@ -27,7 +182,20 @@
  	uint32_t lines, gain, frame_lines = 0;
  	double digital = 1, drc;
  
-@@ -290,19 +297,17 @@
+@@ -281,28 +288,28 @@ isp_ae(struct isp *isp, const struct annibale_camera_frame *f, const struct isp_
+ 	if (bright * ratio > 0.9 * white && bright > 0) {
+ 		ratio = 0.9 * white / bright > target / mean * 0.5 ? 0.9 * white / bright : target / mean * 0.5;
+ 	}
+-	ratio = ratio < 0.25 ? 0.25 : ratio > 4 ? 4 : ratio;
++	bool clipped = bright >= 0.95 * white;
++	double min_ratio = clipped ? 0.125 : 0.25;
++	ratio = ratio < min_ratio ? min_ratio : ratio > 4 ? 4 : ratio;
+ 	if (ratio > 0.94 && ratio < 1.06) {
+ 		return false;
+ 	}
+-	double damp = (ratio < 0.5 || ratio > 2.0) ? 0.85 : 0.7;
++	double damp = clipped && ratio < 1.0 ? 0.92 : (ratio < 0.5 || ratio > 2.0) ? 0.85 : 0.7;
+ 	want = now * pow(ratio, damp);
  	if (want <= fast) {
  		lines = want < 4 ? 4 : (uint32_t)want;
  		gain = f->gain_unity;
@@ -52,19 +220,123 @@
  		}
  		gain = (uint32_t)(g * f->gain_unity);
  	}
-@@ -352,7 +357,10 @@
- 	uint32_t i;
- 	float u;
- 
--	if (t == NULL || t->refs < 2 || isp->wb[0] <= 0 || isp->wb[2] <= 0) {
-+	if (t == NULL || isp->wb[0] <= 0 || isp->wb[2] <= 0) {
- 		return 0;
- 	}
-+	if (t->refs < 2) {
-+		return 5000;
+@@ -647,20 +654,106 @@ render_line(const struct isp *isp, const struct annibale_camera_frame *f, const
+ 	uint32_t cy = y0 + (uint32_t)((uint64_t)row * ch / height);
+ 	const uint8_t *top = raw + (size_t)cy * 2 * f->stride;
+ 	uint64_t step = ((uint64_t)cw << 16) / width, at = (uint64_t)x0 << 16;
+-	float v_pos = cells_h > 1 ? (float)cy / (cells_h - 1) : 0, gains[3] = { 1, 1, 1 };
++	float lsc_row[3][LSC_W];
++	const bool lsc_on = isp->lsc.on;
++	const float gx_scale = cells_w > 1 ? (float)(LSC_W - 1) / (float)(cells_w - 1) : 0.0f;
++	const int g0 = r ^ 1, g1 = b ^ 1;
++	uint8_t *dst = rgb + (isp->turned ? 3 * (width - 1) : 0);
++	const int dstep = isp->turned ? -3 : 3;
++
++	if (lsc_on) {
++		float gy = cells_h > 1 ? (float)cy / (float)(cells_h - 1) * (LSC_H - 1) : 0.0f;
++		int gy_i = (int)gy;
++		if (gy_i < 0) {
++			gy_i = 0;
++		} else if (gy_i > LSC_H - 2) {
++			gy_i = LSC_H - 2;
++		}
++		float fy = gy - (float)gy_i;
++		for (int c = 0; c < 3; c++) {
++			for (int lx = 0; lx < LSC_W; lx++) {
++				lsc_row[c][lx] = isp->lsc.gain[c][gy_i][lx] +
++				    (isp->lsc.gain[c][gy_i + 1][lx] - isp->lsc.gain[c][gy_i][lx]) * fy;
++			}
++		}
 +	}
- 	on_reference_line(t, 1 / isp->wb[0], 1 / isp->wb[2], &i, &u);
-@@ -825,6 +833,24 @@
++
++	const float32x4_t half = vdupq_n_f32(0.5f);
++	const int32x4_t zero = vdupq_n_s32(0);
++	const int32x4_t max_i = vdupq_n_s32(4095);
++	uint32_t x = 0;
++	for (; x + 4 <= width; x += 4) {
++		float rr[4], gg[4], bb[4];
++		for (int k = 0; k < 4; k++, at += step) {
++			uint32_t cx = (uint32_t)(at >> 16);
++			int v[4];
+ 
+-	for (uint32_t x = 0; x < width; x++, at += step) {
++			cell(top, f->stride, cx, f->black, v);
++			float rv = (float)v[r];
++			float gv = (float)(v[g0] + v[g1]) * 0.5f;
++			float bv = (float)v[b];
++			if (lsc_on) {
++				float gx = (float)cx * gx_scale;
++				int lx = (int)gx;
++				if (lx < 0) {
++					lx = 0;
++				} else if (lx > LSC_W - 2) {
++					lx = LSC_W - 2;
++				}
++				float fx = gx - (float)lx;
++				rv *= lsc_row[0][lx] + (lsc_row[0][lx + 1] - lsc_row[0][lx]) * fx;
++				gv *= lsc_row[1][lx] + (lsc_row[1][lx + 1] - lsc_row[1][lx]) * fx;
++				bv *= lsc_row[2][lx] + (lsc_row[2][lx + 1] - lsc_row[2][lx]) * fx;
++			}
++			rr[k] = rv;
++			gg[k] = gv;
++			bb[k] = bv;
++		}
++		float32x4_t vr = vld1q_f32(rr);
++		float32x4_t vg = vld1q_f32(gg);
++		float32x4_t vb = vld1q_f32(bb);
++		float32x4_t o0, o1, o2;
++		if (p.identity) {
++			o0 = vmulq_n_f32(vr, p.m[0][0]);
++			o1 = vmulq_n_f32(vg, p.m[1][1]);
++			o2 = vmulq_n_f32(vb, p.m[2][2]);
++		} else {
++			o0 = vfmaq_n_f32(vfmaq_n_f32(vmulq_n_f32(vr, p.m[0][0]), vg, p.m[0][1]), vb, p.m[0][2]);
++			o1 = vfmaq_n_f32(vfmaq_n_f32(vmulq_n_f32(vr, p.m[1][0]), vg, p.m[1][1]), vb, p.m[1][2]);
++			o2 = vfmaq_n_f32(vfmaq_n_f32(vmulq_n_f32(vr, p.m[2][0]), vg, p.m[2][1]), vb, p.m[2][2]);
++		}
++		int32_t idx0[4], idx1[4], idx2[4];
++		vst1q_s32(idx0, vminq_s32(vmaxq_s32(vcvtq_s32_f32(vaddq_f32(o0, half)), zero), max_i));
++		vst1q_s32(idx1, vminq_s32(vmaxq_s32(vcvtq_s32_f32(vaddq_f32(o1, half)), zero), max_i));
++		vst1q_s32(idx2, vminq_s32(vmaxq_s32(vcvtq_s32_f32(vaddq_f32(o2, half)), zero), max_i));
++		for (int k = 0; k < 4; k++, dst += dstep) {
++			dst[0] = isp->gamma[idx0[k]];
++			dst[1] = isp->gamma[idx1[k]];
++			dst[2] = isp->gamma[idx2[k]];
++		}
++	}
++	for (; x < width; x++, at += step, dst += dstep) {
+ 		uint32_t cx = (uint32_t)(at >> 16);
+-		int v[4], g = 0;
++		int v[4];
+ 
+ 		cell(top, f->stride, cx, f->black, v);
+-		for (int j = 0; j < 4; j++) {
+-			g += j != r && j != b ? v[j] : 0;
+-		}
+-		if (isp->lsc.on) {
+-			lsc_at(isp, cells_w > 1 ? (float)cx / (cells_w - 1) : 0, v_pos, gains);
++		float rv = (float)v[r];
++		float gv = (float)(v[g0] + v[g1]) * 0.5f;
++		float bv = (float)v[b];
++		if (lsc_on) {
++			float gx = (float)cx * gx_scale;
++			int lx = (int)gx;
++			if (lx < 0) {
++				lx = 0;
++			} else if (lx > LSC_W - 2) {
++				lx = LSC_W - 2;
++			}
++			float fx = gx - (float)lx;
++			rv *= lsc_row[0][lx] + (lsc_row[0][lx + 1] - lsc_row[0][lx]) * fx;
++			gv *= lsc_row[1][lx] + (lsc_row[1][lx + 1] - lsc_row[1][lx]) * fx;
++			bv *= lsc_row[2][lx] + (lsc_row[2][lx + 1] - lsc_row[2][lx]) * fx;
+ 		}
+-		pixel(isp, &p, v[r] * gains[0], g * 0.5f * gains[1], v[b] * gains[2], rgb + 3 * (isp->turned ? width - 1 - x : x));
++		pixel(isp, &p, rv, gv, bv, dst);
+ 	}
+ }
+ 
+@@ -825,6 +918,24 @@ isp_expand_10bit_plane(uint8_t *plane, size_t stride, uint32_t width, uint32_t h
  	}
  }
  
@@ -89,7 +361,7 @@
  void
  isp_render_nv12(const struct isp *isp, const struct annibale_camera_frame *f, const uint8_t *raw, uint8_t *y, size_t y_stride,
      uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row, bool video_range)
-@@ -837,11 +863,13 @@
+@@ -837,11 +948,13 @@ isp_render_nv12(const struct isp *isp, const struct annibale_camera_frame *f, co
  	struct cell_lines lines = thread_cell_lines(isp, f, width, height);
  	for (uint32_t row = first_row & ~1u; row < end_row && row < height; row += 2) {
  		bool second = row + 1 < height;
@@ -103,4 +375,4 @@
 +		smooth_uv_row(uv_row, width);
  	}
  }
-
+ 

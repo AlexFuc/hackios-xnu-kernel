@@ -155,11 +155,57 @@ static void test_tx_complete(void)
     assert(ipa_tx_complete(&tx, TX_PA + 3) == 0);    /* misaligned */
     assert(ipa_tx_complete(&tx, TX_PA + 16) == 1);   /* slot 1 -> buffer 1 */
     assert(tx.inflight == 0);
-    assert(ipa_tx_submit(&tx, frame, 8) == 0);       /* slot 2 now owns buffer 0 */
+    assert(ipa_tx_submit(&tx, frame, 8) == 0);       /* circular cursor assigns buffer 2 to slot 2 */
+    assert(tx.slot_buf[2] == 2 && tx.buf_busy[2] && !tx.buf_busy[0]);
     assert(!ipa_tx_complete(&tx, TX_PA));            /* delayed duplicate from slot 0 */
     assert(!ipa_tx_complete(&tx, TX_PA + 48));       /* unposted slot */
-    assert(tx.inflight == 1 && tx.buf_busy[0]);
+    assert(tx.inflight == 1 && tx.buf_busy[2]);
     assert(ipa_tx_complete(&tx, TX_PA + 32) == 1);
+    /* Wrap the circular cursor all the way back to buffer 0 and verify delayed slot 0 dup is ignored. */
+    for (unsigned k = 3; k < TX_COUNT; k++) {
+        assert(ipa_tx_submit(&tx, frame, 8) == 0);
+        assert(tx.slot_buf[k] == k);
+        assert(ipa_tx_complete(&tx, TX_PA + (uint64_t)k * 16) == 1);
+    }
+    assert(tx.next_buf == 0);
+    assert(ipa_tx_submit(&tx, frame, 8) == 0);       /* slot TX_COUNT now owns buffer 0 */
+    assert(tx.slot_buf[TX_COUNT] == 0 && tx.buf_busy[0]);
+    assert(!ipa_tx_complete(&tx, TX_PA));            /* delayed duplicate from old slot 0 must not free buf 0 */
+    assert(tx.inflight == 1 && tx.buf_busy[0]);
+    assert(ipa_tx_complete(&tx, TX_PA + (uint64_t)TX_COUNT * 16) == 1);
+    assert(tx.inflight == 0 && !tx.buf_busy[0]);
+}
+static void test_reserve_commit_abort(void)
+{
+    reset_rings();
+    unsigned b0 = 99, b1 = 99;
+    uint8_t *d0 = NULL, *d1 = NULL;
+    assert(ipa_tx_reserve_buf(&tx, 0, &b0, &d0) == EMSGSIZE);
+    assert(ipa_tx_reserve_buf(&tx, TX_CAP + 1, &b0, &d0) == EMSGSIZE);
+    assert(ipa_tx_reserve_buf(&tx, 32, &b0, &d0) == 0 && b0 == 0 && d0 == tx_pool);
+    assert(tx.buf_busy[0] && tx.inflight == 0 && tx.next_buf == 1);
+    /* Abort releases the buffer without posting a TRE or ringing the doorbell. */
+    wr_n = 0;
+    ipa_tx_abort_buf(&tx, b0);
+    assert(!tx.buf_busy[0] && tx.inflight == 0 && wr_n == 0);
+    assert(ipa_tx_commit_buf(&tx, b0, 32) == EINVAL);
+    /* Two concurrent reservations committed out-of-order still complete cleanly by TRE slot. */
+    assert(ipa_tx_reserve_buf(&tx, 40, &b0, &d0) == 0 && b0 == 1);
+    assert(ipa_tx_reserve_buf(&tx, 48, &b1, &d1) == 0 && b1 == 2);
+    memset(d0, 0xaa, 40);
+    memset(d1, 0xbb, 48);
+    assert(ipa_tx_commit_buf(&tx, b1, 48) == 0);     /* slot 0 -> buf 2 */
+    assert(ipa_tx_commit_buf(&tx, b0, 40) == 0);     /* slot 1 -> buf 1 */
+    assert(tx.inflight == 2 && tx.slot_buf[0] == 2 && tx.slot_buf[1] == 1);
+    assert(ipa_tx_complete(&tx, TX_PA) == 1 && !tx.buf_busy[2] && tx.buf_busy[1]);
+    assert(ipa_tx_complete(&tx, TX_PA + 16) == 1 && !tx.buf_busy[1] && tx.inflight == 0);
+    /* Stopped ring refuses reserve and commit. */
+    assert(ipa_tx_reserve_buf(&tx, 16, &b0, &d0) == 0);
+    assert(ipa_tx_stop(&tx) == 0);
+    assert(ipa_tx_commit_buf(&tx, b0, 16) == EPIPE);
+    ipa_tx_abort_buf(&tx, b0);
+    assert(!tx.buf_busy[b0]);
+    assert(ipa_tx_reserve_buf(&tx, 16, &b1, &d1) == EPIPE);
 }
 static void test_shared_poll(void)
 {
@@ -204,6 +250,7 @@ int main(void)
     test_tx_submit();
     test_tx_submit_limits();
     test_tx_complete();
+    test_reserve_commit_abort();
     test_shared_poll();
     test_stop_drain();
     printf("PASS: GSI WAN transmit copy/submit, completion recycle, shared-ring dispatch and stop drain\n");

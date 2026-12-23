@@ -113,11 +113,64 @@ static void test_gsi55_ee0_offsets(void)
     assert(GSI_REG_HW_PARAM_2 == 0x25040u && GSI_REG_HW_PARAM_4 == 0x25050u);
     assert(GSI_REG_SW_VERSION == 0x25044u);
     assert(GSI_REG_CNTXT_TYPE_IRQ == 0x25080u);
-    assert(GSI_REG_SRC_GSI_CH_IRQ == 0x25090u && GSI_REG_SRC_GSI_CH_IRQ_CLR == 0x25098u);
-    assert(GSI_REG_SRC_EV_CH_IRQ == 0x2509cu && GSI_REG_SRC_EV_CH_IRQ_CLR == 0x250a4u);
+    assert(GSI_REG_CNTXT_TYPE_IRQ_MSK == 0x25088u);
+    assert(GSI_REG_SRC_GSI_CH_IRQ == 0x25090u && GSI_REG_SRC_GSI_CH_IRQ_MSK == 0x25094u &&
+        GSI_REG_SRC_GSI_CH_IRQ_CLR == 0x25098u);
+    assert(GSI_REG_SRC_EV_CH_IRQ == 0x2509cu && GSI_REG_SRC_EV_CH_IRQ_MSK == 0x250a0u &&
+        GSI_REG_SRC_EV_CH_IRQ_CLR == 0x250a4u);
+    assert(GSI_REG_SRC_IEOB_IRQ == 0x250a8u && GSI_REG_SRC_IEOB_IRQ_MSK == 0x250acu &&
+        GSI_REG_SRC_IEOB_IRQ_CLR == 0x250b0u);
+    assert(GSI_REG_GLOB_IRQ_STTS == 0x25200u && GSI_REG_GLOB_IRQ_EN == 0x25204u &&
+        GSI_REG_GLOB_IRQ_CLR == 0x25208u);
+    assert(GSI_REG_GSI_IRQ_STTS == 0x2520cu && GSI_REG_GSI_IRQ_EN == 0x25210u &&
+        GSI_REG_GSI_IRQ_CLR == 0x25214u);
     assert(GSI_REG_CNTXT_INTSET == 0x25220u);
     assert(GSI_REG_CNTXT_MSI_BASE_LSB == 0x25230u && GSI_REG_CNTXT_MSI_BASE_MSB == 0x25234u);
-    assert(GSI_REG_ERROR_LOG == 0x25240u && GSI_REG_CNTXT_SCRATCH_0 == 0x25400u);
+    assert(GSI_REG_ERROR_LOG == 0x25240u && GSI_REG_ERROR_LOG_CLR == 0x25244u);
+    assert(GSI_REG_CNTXT_SCRATCH_0 == 0x25400u);
+    assert(GSI_TYPE_IRQ_IEOB == (1u << 3));
+}
+
+static void test_irq_helpers_and_mod(void)
+{
+    memset(regs, 0, sizeof(regs));
+    wr_n = 0;
+    /* Moderation helper sets EV_CNTXT_8 = modt | (modc << 16) and ignores out-of-range ring >= 31. */
+    annibale_gsi_evt_ring_set_mod(0u, 0u, 1u);
+    assert(regs[GSI_REG_EV_CNTXT_8(0u) / 4] == 0x00010000u);
+    annibale_gsi_evt_ring_set_mod(2u, 4u, 8u);
+    assert(regs[GSI_REG_EV_CNTXT_8(2u) / 4] == 0x00080004u);
+    unsigned wr_before = wr_n;
+    annibale_gsi_evt_ring_set_mod(31u, 1u, 1u);
+    assert(wr_n == wr_before);
+
+    /* Quiesce silences all EE0 masks and writes W1C clears. */
+    regs[GSI_REG_CNTXT_TYPE_IRQ_MSK / 4] = 0xffu;
+    regs[GSI_REG_SRC_IEOB_IRQ_MSK / 4] = 0xffu;
+    regs[GSI_REG_SRC_GSI_CH_IRQ_MSK / 4] = 0xffu;
+    regs[GSI_REG_SRC_EV_CH_IRQ_MSK / 4] = 0xffu;
+    regs[GSI_REG_GLOB_IRQ_EN / 4] = 0xffu;
+    regs[GSI_REG_GSI_IRQ_EN / 4] = 0xffu;
+    wr_n = 0;
+    annibale_gsi_irq_quiesce_hw();
+    assert(regs[GSI_REG_CNTXT_TYPE_IRQ_MSK / 4] == 0u);
+    assert(regs[GSI_REG_SRC_IEOB_IRQ_MSK / 4] == 0u);
+    assert(regs[GSI_REG_SRC_GSI_CH_IRQ_MSK / 4] == 0u);
+    assert(regs[GSI_REG_SRC_EV_CH_IRQ_MSK / 4] == 0u);
+    assert(regs[GSI_REG_GLOB_IRQ_EN / 4] == 0u);
+    assert(regs[GSI_REG_GSI_IRQ_EN / 4] == 0u);
+    assert(regs[GSI_REG_SRC_IEOB_IRQ_CLR / 4] == 0xffffffffu);
+    assert(regs[GSI_REG_ERROR_LOG_CLR / 4] == 0xffffffffu);
+
+    /* Enable IEOB for event ring 0 only; CH/EV/GLOB/GENERAL stay masked. */
+    wr_n = 0;
+    annibale_gsi_irq_enable_ev(0u);
+    assert(regs[GSI_REG_SRC_IEOB_IRQ_MSK / 4] == 1u);
+    assert(regs[GSI_REG_CNTXT_TYPE_IRQ_MSK / 4] == GSI_TYPE_IRQ_IEOB);
+    assert(regs[GSI_REG_SRC_GSI_CH_IRQ_MSK / 4] == 0u);
+    assert(regs[GSI_REG_SRC_EV_CH_IRQ_MSK / 4] == 0u);
+    assert(regs[GSI_REG_GLOB_IRQ_EN / 4] == 0u);
+    assert(regs[GSI_REG_GSI_IRQ_EN / 4] == 0u);
 }
 
 static void test_evt_ring(void)
@@ -276,6 +329,7 @@ int main(void)
 {
     test_wan_layout();
     test_gsi55_ee0_offsets();
+    test_irq_helpers_and_mod();
     test_evt_ring();
     test_channel();
     test_doorbell_and_timeout();

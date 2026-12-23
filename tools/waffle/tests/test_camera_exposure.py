@@ -66,6 +66,36 @@ int main(void) {
     isp.digital = 1;
     assert(isp_ae(&isp, &f, &s, &c));
     assert(c.a == 2362 && c.b > 256 && c.b < 16 * 256 && c.c == 0 && isp.digital == 1);
+
+    /* Mode 21 LYT-808 (4096x3072@30fps): line_ns=4428, fll_min=7528, fll_max=15056, gain_max=64x. */
+    struct annibale_camera_frame m21 = {
+        .exposure_lines = 7510, .line_ns = 4428, .gain = 256, .gain_unity = 256,
+        .gain_max = 64 * 256, .frame_lines_min = 7528, .frame_lines_max = 15056, .margin = 18, .black = 64
+    };
+    isp.max_frame_lines = 0;
+    isp.digital = 1;
+    struct isp_stats dim = { .key = 25, .bright = 100 };
+    assert(isp_ae(&isp, &m21, &dim, &c));
+    assert(c.a == 7510 && c.b > 256 && c.b <= 4 * 256 && c.c == 0 && isp.digital == 1);
+
+    /* Mode 21 very dark scene extends frame_lines up to 15056 before raising gain above 4x, digital <= 2x. */
+    m21.gain = 64 * 256;
+    m21.exposure_lines = 15038;
+    struct isp_stats vdark = { .key = 2, .bright = 10 };
+    isp.digital = 1;
+    assert(isp_ae(&isp, &m21, &vdark, &c));
+    assert(c.a == 15038 && c.b == 64 * 256 && c.c == 15056);
+    assert(isp.digital > 1.0f && isp.digital <= 2.0f);
+
+    /* Fast overexposure recovery when bright >= 0.95 * white (ratio down to 0.125, damp = 0.92). */
+    m21.exposure_lines = 7510;
+    m21.gain = 256;
+    isp.digital = 2.0f;
+    struct isp_stats clip = { .key = 900, .bright = 955 };
+    assert(isp_ae(&isp, &m21, &clip, &c));
+    /* Without fast clip recovery (ratio>=0.25, damp=0.85), want >= 7510*2*0.25^0.85 = 4620.
+     * With ratio=0.125, damp=0.92, want = 7510*2*0.125^0.92 ~= 2218. */
+    assert(c.a < 2500 && c.b == 256 && c.c == 0 && isp.digital == 1.0f);
     return 0;
 }
 '''

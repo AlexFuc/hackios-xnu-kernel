@@ -8,6 +8,7 @@
 #define printf adreno8_say
 
 static enum { BO_COLD, BO_ENABLED, BO_FAILED } bo_state;
+static uint64_t bo_checked;
 
 /*
  * A zeroed read-only page mapped after every BO, as KGSL maps its guard page: the GPU reads a
@@ -22,6 +23,7 @@ void
 adreno8_bo_stop(void)
 {
 	bo_state = BO_FAILED;
+	bo_checked = 0;
 	adreno8_reset_required = true;
 	adreno8_hwsched_memory_failed();
 }
@@ -40,8 +42,25 @@ bo_fail(const char *what)
  * BO_CHECK_NS of a check that passed, the state alone answers, so a fault is noticed by the
  * next check at most that much later. Completion polling drains the HFI queues on its own.
  */
-#define BO_CHECK_NS 1000000ull              /* 1 ms */
-static uint64_t bo_checked;
+#define BO_CHECK_NS     1000000ull              /* 1 ms */
+#define BO_CHECK_IRQ_NS 4000000ull              /* 4 ms on waffle when HFI IRQ is active */
+
+uint64_t adreno8_bo_last_checked(void);
+uint64_t
+adreno8_bo_last_checked(void)
+{
+	return bo_checked;
+}
+
+static inline uint64_t
+bo_check_window_ns(void)
+{
+#ifdef KERNEL
+	if (adreno8_gen7 && adreno8_hfi_irq_count() != 0)
+		return BO_CHECK_IRQ_NS;
+#endif
+	return BO_CHECK_NS;
+}
 
 bool
 adreno8_bo_ready(void)
@@ -50,7 +69,7 @@ adreno8_bo_ready(void)
 
 	if (bo_state != BO_ENABLED) return false;
 	absolutetime_to_nanoseconds(now - bo_checked, &since);
-	if (bo_checked != 0 && since < BO_CHECK_NS) return true;
+	if (bo_checked != 0 && since < bo_check_window_ns()) return true;
 	if (!adreno8_gpu_commands_ready() || !adreno8_gpu_memory_ready() ||
 	    !adreno8_hwsched_ready() || !adreno8_hfi_poll() || adreno8_gpu_faulted())
 		return bo_fail("health check");

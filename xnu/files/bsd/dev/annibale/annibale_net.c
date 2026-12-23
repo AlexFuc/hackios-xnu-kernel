@@ -588,6 +588,11 @@ net_ioctl(ifnet_t ifp, u_long command, void *data)
 			printf("net: en0 address flags=%#x link=%d rc=%d\n", ifnet_flags(ifp), net_link_up, error);
 		}
 		break;
+	case SIOCDIFADDR:
+		/* On Waffle, allow configd / IPConfiguration to remove or refresh IPv4 addresses cleanly
+		 * during captive portal teardown and promotion without EOPNOTSUPP. */
+		error = annibale_platform_is_waffle() ? 0 : EOPNOTSUPP;
+		break;
 	case SIOCSIFFLAGS:
 		/* running whenever it is up: the link is there or it is not, nothing is switched on */
 		error = ifnet_set_flags(ifp, (ifnet_flags(ifp) & IFF_UP) ? IFF_RUNNING : 0, IFF_RUNNING);
@@ -620,11 +625,18 @@ net_ioctl(ifnet_t ifp, u_long command, void *data)
 		/* what iOS's Wi-Fi side asks of a radio's interface: bsd/dev/annibale_apple80211.c */
 		error = net_link->wireless ? annibale_apple80211_ioctl(command, data, ifp != net_ifp) : EOPNOTSUPP;
 		if (net_link->wireless && error == EOPNOTSUPP && command != 0x802869c8u && command != 0xc02869c9u) {
-			static unsigned refused_said;
-			if (refused_said < 32) {
-				char who[32] = "?";
-				proc_selfname(who, sizeof(who));
-				refused_said++;
+			static unsigned refused_said, portal_refused_said;
+			char who[32] = "?";
+			proc_selfname(who, sizeof(who));
+			bool portal_who = annibale_platform_is_waffle() &&
+			    (strcmp(who, "configd") == 0 || strcmp(who, "captiveagent") == 0 ||
+			     strcmp(who, "WebSheet") == 0 || strcmp(who, "wifid") == 0);
+			if ((portal_who && portal_refused_said < 64) || (!portal_who && refused_said < 32)) {
+				if (portal_who) {
+					portal_refused_said++;
+				} else {
+					refused_said++;
+				}
 				printf("net: %s0 refused %#lx from %s\n", ifnet_name(ifp), command, who);
 			}
 		}

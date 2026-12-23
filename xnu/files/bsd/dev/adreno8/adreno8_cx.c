@@ -146,8 +146,8 @@ static const struct adreno8_gpu_level adreno8_boot_speeds[] = {
  * and 1000 MHz on top; those are gated behind boot-arg adreno8_oc=1.
  */
 static const struct adreno8_gpu_level adreno8_a750_speeds[] = {
-	{ 231000000, 0x34, 1 },
-	{ 310000000, 0x38, 1 },
+	{ 231000000, 0x34, 3 },
+	{ 310000000, 0x38, 3 },
 	{ 366000000, 0x3c, 3 },
 	{ 422000000, 0x40, 5 },
 	{ 500000000, 0x50, 5 },
@@ -166,8 +166,8 @@ static const struct adreno8_gpu_level adreno8_a750_speeds[] = {
  * OnePlus 12 RPMh gfx.lvl table (0 52 56 60 64 80 128 144 192 224 256 320 384 416 432).
  */
 static const struct adreno8_gpu_level adreno8_a750_speeds_oc[] = {
-	{ 231000000, 0x34, 1 },
-	{ 310000000, 0x38, 1 },
+	{ 231000000, 0x34, 3 },
+	{ 310000000, 0x38, 3 },
 	{ 366000000, 0x3c, 3 },
 	{ 422000000, 0x40, 5 },
 	{ 500000000, 0x50, 5 },

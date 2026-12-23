@@ -267,7 +267,16 @@ region_words_suspect(const void *texture, const uint64_t *word, const void *byte
 	int rc = mesa.texture_write(_texture, (unsigned)level, (unsigned)slice, origin, size, bytes,
 				    stride, why, sizeof(why));
 	if (rc != 0) {
-		rw_print("writing texels: %s\n", why);
+		if (strstr(why, "MTLPixelFormatDepth32Float") != NULL) {
+			static uint32_t depth32_logged;
+			uint32_t n = __atomic_fetch_add(&depth32_logged, 1u, __ATOMIC_RELAXED);
+			if (n < 2u) {
+				rw_print("writing texels: %s%s\n", why,
+				         n == 1u ? " (further suppressed)" : "");
+			}
+		} else {
+			rw_print("writing texels: %s\n", why);
+		}
 	}
 	if (__builtin_expect(rw_g32_probe_limit() != 0, 0)) {
 		rw_g32_probe_tex_write(&_shape, size[0], size[1], bytes, stride, rc);

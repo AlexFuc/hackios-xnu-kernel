@@ -138,6 +138,16 @@ rw_descriptor_integer(id object, const char *name, NSUInteger fallback)
 		for (unsigned i = 0; i < sizeof(switches) / sizeof(switches[0]); i++)
 			if (getenv(switches[i]) != NULL)
 				rw_print("%s=%s\n", switches[i], getenv(switches[i]));
+		{
+			static uint32_t cache_probed;
+			if (!__atomic_exchange_n(&cache_probed, 1u, __ATOMIC_RELAXED)) {
+				int air_ok = access("/private/var/db/annibale-aircache", W_OK) == 0;
+				int nir_ok = access("/private/var/db/annibale-nircache", W_OK) == 0;
+				int ir3_ok = access("/private/var/db/annibale-ir3cache", W_OK) == 0;
+				rw_print("shader cache W_OK: air=%d nir=%d ir3=%d (uid=%u)\n",
+				         air_ok, nir_ok, ir3_ok, (unsigned)getuid());
+			}
+		}
 	}
 
 	/* The struct Metal reads out of this device by raw pointer, filled here rather than on

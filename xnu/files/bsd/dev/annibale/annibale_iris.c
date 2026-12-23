@@ -246,6 +246,15 @@ static const struct cdevsw iris_cdevsw = {
 };
 
 bool
+iris_probe_firmware_locked(void)
+{
+	iris_lock_acquire();
+	bool ok = iris_hw_probe_firmware();
+	iris_lock_release();
+	return ok;
+}
+
+bool
 iris_ensure_ready_locked(void)
 {
 	iris_lock_acquire();

@@ -160,14 +160,23 @@ OSDefineMetaClassAndStructors(MiniIOSurface, OSObject);
  */
 #define SURFACE_KEEP_FROM       (4u << 20)      /* bytes: smaller ones are not worth it */
 #define SURFACE_KEPT            4
+#define SURFACE_KEPT_WAFFLE     8
 #define SURFACE_CLEAR_MS        40              /* kept memory is cleared this long after, if the display's driver has not done it */
+
+extern "C" bool annibale_platform_is_waffle(void);
+
+static inline unsigned
+surfaceKeptLimit(void)
+{
+	return annibale_platform_is_waffle() ? SURFACE_KEPT_WAFFLE : SURFACE_KEPT;
+}
 
 static struct {
 	IOBufferMemoryDescriptor *      memory;
 	bool                            clear;          /* cleared since it was last a surface's */
 	bool                            busy;           /* being cleared right now */
 	uint64_t                        since;          /* when it was kept */
-} gSurfaceKept[SURFACE_KEPT];
+} gSurfaceKept[SURFACE_KEPT_WAFFLE];
 static uint32_t         gSurfacesNotKept[2];    /* memory not kept: somebody else had it too; it put out a piece kept longer */
 static IOLock *         gSurfaceKeptLock;
 static thread_call_t    gSurfaceClearing;
@@ -179,11 +188,13 @@ extern "C" void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
 void
 MiniIOSurfaceClearKept(void)
 {
+	const unsigned kept = surfaceKeptLimit();
+
 	if (gSurfaceKeptLock == NULL || !gSurfaceClear) {
 		return;
 	}
 	IOLockLock(gSurfaceKeptLock);
-	for (unsigned i = 0; i < SURFACE_KEPT; i++) {
+	for (unsigned i = 0; i < kept; i++) {
 		IOBufferMemoryDescriptor * memory = gSurfaceKept[i].memory;
 
 		if (memory == NULL || gSurfaceKept[i].clear || gSurfaceKept[i].busy) {
@@ -214,10 +225,12 @@ surfaceMemory(vm_size_t bytes)
 	bool clear = false;
 
 	if (bytes >= SURFACE_KEEP_FROM && gSurfaceKeptLock != NULL) {
+		const unsigned kept = surfaceKeptLimit();
+
 		IOLockLock(gSurfaceKeptLock);
 		for (int pass = 0; pass < 2 && memory == NULL; pass++) {
 			/* one that is clear already, if there is one */
-			for (unsigned i = 0; i < SURFACE_KEPT && memory == NULL; i++) {
+			for (unsigned i = 0; i < kept && memory == NULL; i++) {
 				if (gSurfaceKept[i].memory != NULL && !gSurfaceKept[i].busy && (pass == 1 || gSurfaceKept[i].clear) &&
 				    gSurfaceKept[i].memory->getCapacity() == bytes) {
 					memory = gSurfaceKept[i].memory;
@@ -258,10 +271,11 @@ surfaceMemoryBack(IOBufferMemoryDescriptor * memory)
 		OSIncrementAtomic(&gSurfacesNotKept[0]);
 	}
 	if (memory->getCapacity() >= SURFACE_KEEP_FROM && memory->getRetainCount() == 1 && gSurfaceKeptLock != NULL) {
+		const unsigned kept = surfaceKeptLimit();
 		int oldest = -1;
 
 		IOLockLock(gSurfaceKeptLock);
-		for (unsigned i = 0; i < SURFACE_KEPT && memory != NULL; i++) {
+		for (unsigned i = 0; i < kept && memory != NULL; i++) {
 			if (gSurfaceKept[i].memory == NULL) {
 				gSurfaceKept[i].memory = memory;
 				gSurfaceKept[i].clear = gSurfaceKept[i].busy = false;

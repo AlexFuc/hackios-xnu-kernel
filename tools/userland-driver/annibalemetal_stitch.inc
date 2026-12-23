@@ -284,6 +284,7 @@ rw_stitch_dump_linked(id descriptor)
 
 static NSCache *rw_air_memcache;
 static dispatch_once_t rw_air_cache_once;
+static uint32_t rw_air_cache_stores, rw_air_cache_store_errs;
 
 static void
 rw_air_cache_init(void)
@@ -292,6 +293,7 @@ rw_air_cache_init(void)
 		rw_air_memcache = [[NSCache alloc] init];
 		[rw_air_memcache setCountLimit:256];
 		mkdir(RW_AIR_CACHE_DIR, 0777);
+		chmod(RW_AIR_CACHE_DIR, 0777);
 	});
 }
 
@@ -430,6 +432,24 @@ rw_air_cache_key(id function, NSString *name, NSString *specialized, id constant
 	}
 }
 
+static uint32_t rw_air_cache_mem_hits, rw_air_cache_disk_hits, rw_air_cache_misses;
+
+static void
+rw_air_cache_log_stats(void)
+{
+	uint32_t mem = __atomic_load_n(&rw_air_cache_mem_hits, __ATOMIC_RELAXED);
+	uint32_t disk = __atomic_load_n(&rw_air_cache_disk_hits, __ATOMIC_RELAXED);
+	uint32_t miss = __atomic_load_n(&rw_air_cache_misses, __ATOMIC_RELAXED);
+	uint32_t total = mem + disk + miss;
+
+	if (total == 1u || total == 16u || total == 64u || (total > 0u && (total & 255u) == 0u)) {
+		rw_print("aircache: mem_hit=%u disk_hit=%u miss=%u store=%u err=%u\n",
+		         mem, disk, miss,
+		         __atomic_load_n(&rw_air_cache_stores, __ATOMIC_RELAXED),
+		         __atomic_load_n(&rw_air_cache_store_errs, __ATOMIC_RELAXED));
+	}
+}
+
 static NSData *
 rw_air_cache_lookup(NSString *key)
 {
@@ -437,15 +457,22 @@ rw_air_cache_lookup(NSString *key)
 	if (key == nil)
 		return nil;
 	NSData *data = [rw_air_memcache objectForKey:key];
-	if (data != nil)
+	if (data != nil) {
+		__atomic_fetch_add(&rw_air_cache_mem_hits, 1u, __ATOMIC_RELAXED);
+		rw_air_cache_log_stats();
 		return data;
+	}
 
 	NSString *path = [NSString stringWithFormat:@"%s/%@.air", RW_AIR_CACHE_DIR, key];
 	data = [NSData dataWithContentsOfFile:path options:0 error:nil];
 	if (data != nil && [data length] > 0) {
 		[rw_air_memcache setObject:data forKey:key];
+		__atomic_fetch_add(&rw_air_cache_disk_hits, 1u, __ATOMIC_RELAXED);
+		rw_air_cache_log_stats();
 		return data;
 	}
+	__atomic_fetch_add(&rw_air_cache_misses, 1u, __ATOMIC_RELAXED);
+	rw_air_cache_log_stats();
 	return nil;
 }
 
@@ -463,8 +490,14 @@ rw_air_cache_store(NSString *key, NSData *bitcode)
 	if ([persisted isEqualToData:bitcode])
 		return;
 	mkdir(RW_AIR_CACHE_DIR, 0777);
+	chmod(RW_AIR_CACHE_DIR, 0777);
 	NSError *err = nil;
-	[bitcode writeToFile:path options:NSDataWritingAtomic error:&err];
+	if ([bitcode writeToFile:path options:NSDataWritingAtomic error:&err]) {
+		chmod([path fileSystemRepresentation], 0666);
+		__atomic_fetch_add(&rw_air_cache_stores, 1u, __ATOMIC_RELAXED);
+	} else {
+		__atomic_fetch_add(&rw_air_cache_store_errs, 1u, __ATOMIC_RELAXED);
+	}
 }
 
 static id (*rw_library_function_with_name)(id, SEL, NSString *);

@@ -63,6 +63,11 @@ extern void annibale_modem_smp2p_set_ipa_clk(bool valid, bool enabled);
 static int waffle_ipa_power_acquire(void);
 static void waffle_ipa_power_release(void);
 static void waffle_ipa_init(void);
+static void waffle_ipa_irq_start(void);
+static void waffle_ipa_irq_stop(void);
+static bool waffle_ipa_irq_active(void);
+static void waffle_ipa_note_inline_reclaim(void);
+static void waffle_ipa_irq_mod_cfg(uint16_t *modt_out, uint8_t *modc_out);
 #endif
 
 static LCK_MTX_DECLARE(ipa_bringup_lock, &ipa_lck_grp);
@@ -457,6 +462,9 @@ annibale_ipa_busy(void)
 		return false;
 	}
 #ifdef KERNEL
+	if (annibale_platform_is_waffle() && waffle_ipa_irq_active()) {
+		return false;
+	}
 	if (__atomic_load_n(&ipa_tx_ring.inflight, __ATOMIC_RELAXED) != 0u) {
 		return true;
 	}
@@ -486,6 +494,99 @@ static const struct ipa_evt_dispatch ipa_data_dispatch = {
 	IPA_GSI_WAN_TX_CH, ipa_data_tx_complete, NULL,
 };
 
+#ifdef KERNEL
+static void
+ipa_gsi_tx_reclaim_inline(void)
+{
+	bool polled_rx = false;
+	if (lck_mtx_try_lock(&ipa_evt_lock)) {
+		if (__atomic_load_n(&ipa_data_is_ready, __ATOMIC_ACQUIRE)) {
+			struct ipa_rx_batch rx_batch = { 0 };
+			uint64_t rp_before = ipa_rx_ring.evt_rp;
+			ipa_rx_active_batch = &rx_batch;
+			(void)ipa_gsi_evt_poll(&ipa_rx_ring, ipa_data_rx_feed, &ipa_data_dispatch);
+			ipa_rx_active_batch = NULL;
+			if (ipa_rx_ring.evt_rp != rp_before) {
+				waffle_ipa_note_inline_reclaim();
+			}
+			polled_rx = ipa_rx_pending_enqueue(&rx_batch);
+		}
+		lck_mtx_unlock(&ipa_evt_lock);
+	}
+	if (polled_rx) {
+		ipa_note_activity();
+		ipa_rx_pending_flush(true);
+	}
+}
+
+/* Direct-into-DMA mbuf TX fast path (waffle): single copy from mbuf into GSI TX buffer, zero kalloc. */
+static int
+ipa_gsi_tx_submit_mbuf(mbuf_t packet, size_t ip_len, uint8_t mux_id,
+    uint8_t dad_out[16], bool *dad_valid_out)
+{
+	if (dad_valid_out != NULL) {
+		*dad_valid_out = false;
+	}
+	if (packet == NULL || ip_len < 20u || ip_len > IPA_FRAME_MAX) {
+		return EMSGSIZE;
+	}
+	size_t pad = (4u - (ip_len & 3u)) & 3u;
+	size_t qmap_total = QMAP_HDR_LEN + ip_len + pad;
+	unsigned buf = 0u;
+	uint8_t *dst = NULL;
+
+	lck_mtx_lock(&ipa_lock);
+	int rc = ipa_tx_reserve_buf(&ipa_tx_ring, qmap_total, &buf, &dst);
+	lck_mtx_unlock(&ipa_lock);
+	if (rc == EBUSY && annibale_platform_is_waffle()) {
+		for (unsigned attempt = 0u; attempt < 4u && rc == EBUSY &&
+		    __atomic_load_n(&ipa_data_is_ready, __ATOMIC_ACQUIRE); attempt++) {
+			ipa_gsi_tx_reclaim_inline();
+			lck_mtx_lock(&ipa_lock);
+			rc = ipa_tx_reserve_buf(&ipa_tx_ring, qmap_total, &buf, &dst);
+			lck_mtx_unlock(&ipa_lock);
+			if (rc == EBUSY && attempt + 1u < 4u) {
+				delay_for_interval(200u, NSEC_PER_USEC);
+			}
+		}
+	}
+	if (rc != 0) {
+		return rc;
+	}
+
+	uint16_t plen = (uint16_t)(ip_len + pad);
+	dst[0] = (uint8_t)(pad & 0x3fu);
+	dst[1] = mux_id;
+	dst[2] = (uint8_t)(plen >> 8);
+	dst[3] = (uint8_t)(plen & 0xffu);
+	uint8_t *ip_ptr = dst + QMAP_HDR_LEN;
+	if (mbuf_copydata(packet, 0, ip_len, ip_ptr) != 0) {
+		lck_mtx_lock(&ipa_lock);
+		ipa_tx_abort_buf(&ipa_tx_ring, buf);
+		lck_mtx_unlock(&ipa_lock);
+		return EIO;
+	}
+	if (pad > 0u) {
+		bzero(ip_ptr + ip_len, pad);
+	}
+	if (dad_out != NULL && dad_valid_out != NULL) {
+		*dad_valid_out = ipa_extract_ipv6_dad(ip_ptr, ip_len, dad_out);
+	}
+	ipa_tx_clean((uintptr_t)dst, qmap_total);
+
+	lck_mtx_lock(&ipa_lock);
+	rc = ipa_tx_commit_buf(&ipa_tx_ring, buf, qmap_total);
+	if (rc != 0) {
+		ipa_tx_abort_buf(&ipa_tx_ring, buf);
+	}
+	lck_mtx_unlock(&ipa_lock);
+	if (rc == 0) {
+		ipa_note_activity();
+	}
+	return rc;
+}
+#endif
+
 /* GSI transmit callback: copy the borrowed QMAP frame into transport DMA storage and post it. */
 static int
 ipa_gsi_tx_submit(const uint8_t *frame, size_t len)
@@ -499,21 +600,7 @@ ipa_gsi_tx_submit(const uint8_t *frame, size_t len)
 		/* Reclaim completed TX buffers without blocking or self-deadlocking on ipa_evt_lock. */
 		for (unsigned attempt = 0; attempt < 4u && rc == EBUSY &&
 		    __atomic_load_n(&ipa_data_is_ready, __ATOMIC_ACQUIRE); attempt++) {
-			bool polled_rx = false;
-			if (lck_mtx_try_lock(&ipa_evt_lock)) {
-				if (__atomic_load_n(&ipa_data_is_ready, __ATOMIC_ACQUIRE)) {
-					struct ipa_rx_batch rx_batch = { 0 };
-					ipa_rx_active_batch = &rx_batch;
-					(void)ipa_gsi_evt_poll(&ipa_rx_ring, ipa_data_rx_feed, &ipa_data_dispatch);
-					ipa_rx_active_batch = NULL;
-					polled_rx = ipa_rx_pending_enqueue(&rx_batch);
-				}
-				lck_mtx_unlock(&ipa_evt_lock);
-			}
-			if (polled_rx) {
-				ipa_note_activity();
-				ipa_rx_pending_flush(true);
-			}
+			ipa_gsi_tx_reclaim_inline();
 			lck_mtx_lock(&ipa_lock);
 			rc = ipa_tx_submit(&ipa_tx_ring, frame, len);
 			lck_mtx_unlock(&ipa_lock);
@@ -540,6 +627,11 @@ ipa_data_gsi_teardown(bool free_ring_if_stopped)
 {
 	__atomic_store_n(&ipa_data_is_ready, false, __ATOMIC_RELEASE);
 	annibale_ipa_set_tx_handler(NULL, 0);
+#ifdef KERNEL
+	if (annibale_platform_is_waffle()) {
+		waffle_ipa_irq_stop();
+	}
+#endif
 	lck_mtx_lock(&ipa_evt_lock);
 	unsigned left = ipa_tx_ring.xfer_va != NULL ? ipa_tx_stop(&ipa_tx_ring) : 0u;
 	bool can_drain = ipa_rx_ring.evt_va != NULL && ipa_gsi_vbase != 0;
@@ -859,9 +951,24 @@ ipa_data_close_qmi_ports(void)
 	}
 }
 
+static int
+ipa_data_gsi_imm_setup_step(void)
+{
+	int rc = ipa_data_gsi_imm_setup();
+#ifdef KERNEL
+	if (rc == 0 && annibale_platform_is_waffle()) {
+		uint16_t modt = 0u;
+		uint8_t modc = 1u;
+		waffle_ipa_irq_mod_cfg(&modt, &modc);
+		annibale_gsi_evt_ring_set_mod(IPA_GSI_WAN_EVT_RING, modt, modc);
+	}
+#endif
+	return rc;
+}
+
 static const struct ipa_bringup_ops ipa_data_ops = {
 	ipa_data_power_acquire, ipa_data_smmu_map, ipa_data_pas_load, ipa_data_mmio_verify,
-	ipa_data_gsi_prep, ipa_data_gsi_imm_setup, ipa_data_dpm_open, ipa_data_qmi_handshake,
+	ipa_data_gsi_prep, ipa_data_gsi_imm_setup_step, ipa_data_dpm_open, ipa_data_qmi_handshake,
 	ipa_data_ep_setup,
 };
 
@@ -966,6 +1073,12 @@ annibale_ipa_modem_step(void)
 			return;
 		}
 		(void)ipa_qmi_flush_tx();
+#ifdef KERNEL
+		if (annibale_platform_is_waffle() && waffle_ipa_irq_active()) {
+			lck_mtx_unlock(&ipa_bringup_lock);
+			return;
+		}
+#endif
 		/* Drain GSI event batches (up to 16 on waffle, 4 on K90) under ipa_evt_lock, then deliver serialized. */
 		unsigned max_batches = annibale_platform_is_waffle() ? 16u : 4u;
 		unsigned drained = 0;
@@ -1019,7 +1132,17 @@ annibale_ipa_modem_step(void)
 	    ipa_bringup_state.dpm_opened, ipa_bringup_state.qmi_ready);
 	if (ipa_bringup_state.stage == IPA_BRINGUP_READY) {
 		annibale_ipa_set_tx_handler(ipa_gsi_tx_submit, 0);
+#ifdef KERNEL
+		if (annibale_platform_is_waffle()) {
+			annibale_ipa_set_tx_mbuf_handler(ipa_gsi_tx_submit_mbuf);
+		}
+#endif
 		__atomic_store_n(&ipa_data_is_ready, true, __ATOMIC_RELEASE);
+#ifdef KERNEL
+		if (annibale_platform_is_waffle()) {
+			waffle_ipa_irq_start();
+		}
+#endif
 	} else if (ipa_bringup_state.stage == IPA_BRINGUP_FAILED) {
 		ipa_data_close_qmi_ports();
 		if (__atomic_load_n(&ipa_gsi_dma_active, __ATOMIC_ACQUIRE)) {
@@ -1113,7 +1236,8 @@ annibale_ipa_status_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1
 	    ipa_bringup_state.qmi_ready ? 1 : 0, ipa_sram_cfg.ipa_version,
 	    ipa_sram_cfg.smem_sz, ipa_sram_cfg.smem_restr_bytes,
 	    ipa_gsi_hw_info & 0xffffu, ipa_gsi_hw_info >> 16,
-	    (unsigned long long)ipa_state.tx_pkts, (unsigned long long)ipa_state.tx_drops,
+	    (unsigned long long)__atomic_load_n(&ipa_state.tx_pkts, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&ipa_state.tx_drops, __ATOMIC_RELAXED),
 	    (unsigned long long)__atomic_load_n(&ipa_state.rx_pkts, __ATOMIC_RELAXED),
 	    (unsigned long long)__atomic_load_n(&ipa_state.rx_drops, __ATOMIC_RELAXED),
 	    (unsigned long long)ipa_tx_cmpl_cnt,

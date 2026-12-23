@@ -19,8 +19,11 @@
 #define WCAM_REAR_VCM_MODE_ACTIVE       0x00u
 #define WCAM_REAR_VCM_MODE_STANDBY      0x40u
 #define WCAM_REAR_VCM_DAC_MAX           1023u
-#define WCAM_REAR_VCM_DAC_PARK          512u    /* neutral mid-scale (0x8000) */
-#define WCAM_REAR_VCM_STEP_MAX          96u     /* soft-landing max step per write */
+#define WCAM_REAR_VCM_DAC_PARK          240u    /* normal 1-3m hyperfocal focus (240 << 6 = 0x3c00) */
+#define WCAM_REAR_VCM_STEP_MAX          256u    /* AK7316 closed-loop Hall servo max step */
+
+/* Dongwoon DW9828C 2-axis OIS driver on OnePlus 12 rear-main (7-bit slave 0x0e, ldom7 = 3000 mV) */
+#define WCAM_REAR_OIS_SLAVE7            0x0eu
 
 /* Rear sensor slot indices in wcam_rear_sensors[] */
 #define WCAM_REAR_SLOT_MAIN_LYT808      0u      /* CSIPHY1, CCI0 M1 */
@@ -77,6 +80,25 @@ wcam_rear_vcm_walk(const struct wcam_rear_sensor *s, uint32_t target)
 	return true;
 }
 
+static void
+wcam_rear_ois_probe(const struct wcam_rear_sensor *s)
+{
+	uint8_t regs[6] = { 0 };
+	uint32_t ack = 0u;
+
+	for (uint8_t r = 0u; r < 6u; r++) {
+		if (!wcam_rear_reg_read8(s, wcam_rear_cci, WCAM_REAR_OIS_SLAVE7, r, &regs[r])) {
+			if (r == 0u) {
+				break;
+			}
+		} else {
+			ack++;
+		}
+	}
+	say("rear OIS: DW9828C probe @0x0e ack=%u regs=%02x %02x %02x %02x %02x %02x\n",
+	    ack, regs[0], regs[1], regs[2], regs[3], regs[4], regs[5]);
+}
+
 static bool
 wcam_rear_vcm_power_up(const struct wcam_rear_sensor *s)
 {
@@ -91,8 +113,8 @@ wcam_rear_vcm_power_up(const struct wcam_rear_sensor *s)
 		{ 0x16u,                     0x20u,                       100u },
 		{ 0x09u,                     0x00u,                       100u },
 		{ 0xaeu,                     0x00u,                        50u }, /* lock setting regs */
-		{ WCAM_REAR_VCM_REG_POS_MSB, 0x80u,                        50u }, /* park 512 MSB */
-		{ WCAM_REAR_VCM_REG_POS_LSB, 0x00u,                        50u }, /* park 512 LSB */
+		{ WCAM_REAR_VCM_REG_POS_MSB, 0x3cu,                        50u }, /* park 240 MSB (0x3c00) */
+		{ WCAM_REAR_VCM_REG_POS_LSB, 0x00u,                        50u }, /* park 240 LSB */
 		{ WCAM_REAR_VCM_REG_MODE,    WCAM_REAR_VCM_MODE_ACTIVE,  2800u }, /* closed-loop Active */
 	};
 
@@ -113,6 +135,11 @@ wcam_rear_vcm_power_up(const struct wcam_rear_sensor *s)
 		}
 	}
 	ms(5);
+
+	/* Read-only DW9828C OIS probe on CCI0 M1 (0x0e); strictly decoupled from AK7316 VCM init. */
+	if (wcam_rear_ois_powered) {
+		wcam_rear_ois_probe(s);
+	}
 
 	for (size_t i = 0; i < sizeof(ak7316_init) / sizeof(ak7316_init[0]); i++) {
 		if (!wcam_rear_vcm_write8(s, ak7316_init[i].reg, ak7316_init[i].val)) {

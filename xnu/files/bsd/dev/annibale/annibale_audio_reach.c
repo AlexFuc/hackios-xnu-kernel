@@ -134,6 +134,7 @@ void annibale_audio_reach_init(void);
 #define RING_FRAMES             32768u          /* 32768 frames (~0.68 s) */
 #define RING_MASK               (RING_FRAMES - 1u)
 #define PRIME_FRAMES            2880u           /* 60 ms (IN_FLIGHT periods) in the ring before a stream starts */
+#define WAFFLE_PRIME_FRAMES     1920u           /* 40 ms on waffle: cut software-volume-to-ear latency cleanly */
 #define FADE_IN_FRAMES          96u             /* 2 ms */
 #define RESTART_MS              80u
 #define FADE_OUT_FRAMES         240u            /* 5 ms */
@@ -1130,7 +1131,12 @@ take_period(int16_t *out, uint32_t frames)
 		} else {
 			absolutetime_to_nanoseconds(now - stream.prime_since, &age);
 		}
-		if (available >= PRIME_FRAMES || (available && (stream.joint ||
+#if defined(KERNEL)
+		const uint32_t prime_frames = annibale_platform_is_waffle() ? WAFFLE_PRIME_FRAMES : PRIME_FRAMES;
+#else
+		const uint32_t prime_frames = PRIME_FRAMES;
+#endif
+		if (available >= prime_frames || (available && (stream.joint ||
 		    age >= (uint64_t)PERIOD_FRAMES * NSEC_PER_SEC / RATE))) {
 			stream.playing = true;
 			stream.faded_in = 0;
@@ -1719,9 +1725,12 @@ annibale_audio_reach_init(void)
 	(void)PE_parse_boot_argn("reach_sync", &reach_sync_mode, sizeof(reach_sync_mode));
 #if defined(KERNEL)
 	{
-		uint32_t extra_db = 3u;
+		uint32_t extra_db = annibale_platform_is_waffle() ? 6u : 3u;
+		reach_extra_db = extra_db;
 		if (PE_parse_boot_argn("reach_extra_db", &extra_db, sizeof(extra_db))) {
 			reach_extra_db = extra_db <= 36u ? extra_db : 36u;
+		}
+		if (annibale_platform_is_waffle() || reach_extra_db != 3u) {
 			say("audioreach: reach_extra_db=%u dB extra headroom\n", reach_extra_db);
 		}
 	}

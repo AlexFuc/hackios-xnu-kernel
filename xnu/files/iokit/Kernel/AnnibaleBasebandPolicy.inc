@@ -98,6 +98,7 @@ static uint64_t bb_nas_port_rebind_due[2];
 static uint32_t bb_nas_ind_mask[2][4];
 static bool bb_waffle_dms_online_req;
 static void bb_usage_pre_request_sub1(int slot);
+static void bb_waffle_nas33_rearm_sub1(void);
 
 static void
 bb_nas_port_state_reset(unsigned m)
@@ -139,6 +140,13 @@ static struct {
 	uint64_t generation;
 } bb_nas_cell_trans[BB_CELL_TRANS_MAX];
 static uint32_t bb_nas_cell_trans_order;
+static struct {
+	bool valid;
+	bool lte_ok, nr_ok, nci_valid;
+	uint8_t lte_band;
+	uint16_t nr_band, qmi_err;
+} bb_cell_trans_last[2];
+static uint64_t bb_usage_sub1_rearm_next;
 
 static uint64_t
 bb_rd64(const uint8_t *p)
@@ -253,10 +261,16 @@ bb_earfcn_to_lte_band(uint32_t earfcn)
 }
 
 static uint16_t
-bb_nrarfcn_to_nr_band(uint32_t arfcn)
+bb_nrarfcn_to_nr_band(uint32_t arfcn, uint16_t mcc)
 {
+	if (arfcn >= 123400u && arfcn <= 130400u) {
+		return 71u;
+	}
 	if (arfcn >= 151600u && arfcn <= 160600u) {
 		return 28u;
+	}
+	if (arfcn >= 158200u && arfcn <= 164200u) {
+		return 20u;
 	}
 	if (arfcn >= 173800u && arfcn <= 178800u) {
 		return 5u;
@@ -267,11 +281,33 @@ bb_nrarfcn_to_nr_band(uint32_t arfcn)
 	if (arfcn >= 361000u && arfcn <= 376000u) {
 		return 3u;
 	}
+	if (arfcn >= 386000u && arfcn <= 398000u) {
+		return 2u;
+	}
 	if (arfcn >= 422000u && arfcn <= 434000u) {
-		return 1u;
+		return (mcc == 310u || mcc == 311u || mcc == 302u) ? 66u : 1u;
+	}
+	if (arfcn >= 434001u && arfcn <= 440000u) {
+		return 66u;
+	}
+	if (arfcn >= 460000u && arfcn <= 480000u) {
+		return 40u;
 	}
 	if (arfcn >= 499200u && arfcn <= 537999u) {
+		/* China (MCC 460) and US (MCC 310/311) deploy n41 across 499200..537999 (incl. 504990..527999). */
+		if (mcc == 460u || mcc == 310u || mcc == 311u) {
+			return 41u;
+		}
+		if (arfcn >= 524000u) {
+			return 7u;
+		}
+		if (arfcn >= 514000u) {
+			return 38u;
+		}
 		return 41u;
+	}
+	if (arfcn == 538000u) {
+		return 7u;
 	}
 	if (arfcn >= 620000u && arfcn <= 653333u) {
 		return 78u;
@@ -343,12 +379,12 @@ static void
 bb_waffle_nas_translate_0043_to_5556(struct bbq_result *r, uint8_t *frame, uint32_t room)
 {
 	static uint32_t logged;
-	uint8_t out_tlvs[512];
+	uint8_t out_tlvs[640];
 	uint32_t out_len = 0u, rlen = 0u, tlen, n;
 	uint16_t client_txn, qmi_err = 0u, nr_band = 0u;
 	uint8_t lte_band = 0u;
-	uint32_t nb_count = 0u;
-	bool lte_ok = false, nr_ok = false;
+	uint32_t nb_count = 0u, nr_e5_count = 0u;
+	bool lte_ok = false, nr_ok = false, nr_nci_valid = false;
 
 	if (!annibale_platform_is_waffle() || r->service != 0x03u || r->slot < 0 ||
 	    r->slot >= (int)BBQ_MAX_CLIENTS || r->len < BBQ_HDR + BBQ_SDU_HDR) {
@@ -374,8 +410,8 @@ bb_waffle_nas_translate_0043_to_5556(struct bbq_result *r, uint8_t *frame, uint3
 		uint16_t raw_err = (uint16_t)bbq_rd16(res + 2u);
 		qmi_err = (raw_err == 0x004au) ? 0u : raw_err;
 	} else {
-		const uint8_t *lte = NULL, *nr_info = NULL;
-		uint32_t ext_earfcn = 0u, nr_arfcn = 0u, off = 0u;
+		const uint8_t *lte = NULL, *nr_info = NULL, *nr_nb = NULL;
+		uint32_t ext_earfcn = 0u, nr_arfcn = 0u, nr_nb_len = 0u, off = 0u;
 		bool has_ext_earfcn = false, has_nr_arfcn = false;
 
 		while (tlen - off >= 3u) {
@@ -398,6 +434,9 @@ bb_waffle_nas_translate_0043_to_5556(struct bbq_result *r, uint8_t *frame, uint3
 				}
 			} else if (tag == 0x2fu && nr_info == NULL && len == 22u) {
 				nr_info = v;
+			} else if (tag == 0x30u && nr_nb == NULL && len >= 1u) {
+				nr_nb = v;
+				nr_nb_len = len;
 			}
 			off += 3u + len;
 		}
@@ -456,13 +495,16 @@ bb_waffle_nas_translate_0043_to_5556(struct bbq_result *r, uint8_t *frame, uint3
 		if (nr_info != NULL) {
 			uint16_t nr_mcc = 0u, nr_mnc = 0u;
 			uint16_t nr_pci = (uint16_t)bbq_rd16(nr_info + 14u);
-			if (bb_decode_plmn_bcd(nr_info, &nr_mcc, &nr_mnc) && nr_pci <= 1007u) {
+			uint64_t nr_nci = bb_rd64(nr_info + 6u);
+			nr_nci_valid = (nr_nci > 0ULL && nr_nci < 0xfffffffffULL);
+			if (bb_decode_plmn_bcd(nr_info, &nr_mcc, &nr_mnc) && nr_pci <= 1007u && nr_nci_valid) {
 				uint32_t nr_tac = (uint32_t)nr_info[3] | ((uint32_t)nr_info[4] << 8) |
 				    ((uint32_t)nr_info[5] << 16);
-				uint64_t nr_nci = bb_rd64(nr_info + 6u);
+				int16_t nr_rsrq = (int16_t)bbq_rd16(nr_info + 16u);
+				int16_t nr_rsrp = (int16_t)bbq_rd16(nr_info + 18u);
 				uint8_t e4[1u + 56u];
 
-				nr_band = has_nr_arfcn ? bb_nrarfcn_to_nr_band(nr_arfcn) : 0u;
+				nr_band = has_nr_arfcn ? bb_nrarfcn_to_nr_band(nr_arfcn, nr_mcc) : 0u;
 				memset(e4, 0, sizeof(e4));
 				e4[0] = 1u;
 				uint8_t *rec = e4 + 1u;
@@ -474,10 +516,62 @@ bb_waffle_nas_translate_0043_to_5556(struct bbq_result *r, uint8_t *frame, uint3
 				bb_wr64(rec + 0x0cu, nr_nci);
 				bbq_wr32(rec + 0x14u, nr_arfcn);
 				bbq_wr16(rec + 0x18u, nr_pci);
+				/* 0x1a/0x1e are latitude/longitude (left 0); RSRP/RSRQ go in TLV 0xe5. */
 				bbq_wr32(rec + 0x30u, 1u);
 				if (out_len + 3u + sizeof(e4) <= sizeof(out_tlvs)) {
 					out_len += bb_tlv(out_tlvs + out_len, 0xe4u, e4, sizeof(e4));
 					nr_ok = true;
+				}
+				/* TLV 0xe5 (NR5G Neighbor/Signal list, 1 + N*26B): serving signal + TLV 0x30 neighbors */
+				uint8_t e5[1u + 8u * 26u];
+				memset(e5, 0, sizeof(e5));
+				uint8_t *srec = e5 + 1u;
+				bbq_wr32(srec + 0x00u, nr_arfcn);
+				bbq_wr16(srec + 0x04u, nr_pci);
+				bbq_wr16(srec + 0x06u, (uint16_t)(int16_t)(nr_rsrp / 10));
+				bbq_wr16(srec + 0x08u, (uint16_t)(int16_t)(nr_rsrq / 10));
+				srec[0x0au] = 0u; /* scs */
+				srec[0x0bu] = 1u; /* is_sa */
+				nr_e5_count = 1u;
+				if (nr_nb != NULL && nr_nb_len >= 1u) {
+					uint32_t nb_n = nr_nb[0];
+					uint32_t stride = 0u;
+					bool has_nb_arfcn = false;
+					if (nb_n > 0u) {
+						if (nr_nb_len == 1u + 8u * nb_n) {
+							stride = 8u;
+						} else if (nr_nb_len == 1u + 6u * nb_n) {
+							stride = 6u;
+						} else if (nr_nb_len == 1u + 12u * nb_n) {
+							stride = 12u;
+							has_nb_arfcn = true;
+						}
+					}
+					for (uint32_t i = 0u; stride != 0u && i < nb_n && nr_e5_count < 8u; i++) {
+						const uint8_t *cell = nr_nb + 1u + stride * i;
+						uint32_t carfcn = has_nb_arfcn ? bbq_rd32(cell) : nr_arfcn;
+						const uint8_t *cf = has_nb_arfcn ? cell + 4u : cell;
+						uint16_t cpci = (uint16_t)bbq_rd16(cf);
+						int16_t crsrq = (int16_t)bbq_rd16(cf + 2u);
+						int16_t crsrp = (int16_t)bbq_rd16(cf + 4u);
+						if (cpci > 1007u || carfcn > 3279165u || (cpci == nr_pci && carfcn == nr_arfcn)) {
+							continue;
+						}
+						uint8_t *nrec = e5 + 1u + nr_e5_count * 26u;
+						bbq_wr32(nrec + 0x00u, carfcn);
+						bbq_wr16(nrec + 0x04u, cpci);
+						bbq_wr16(nrec + 0x06u, (uint16_t)(int16_t)(crsrp / 10));
+						bbq_wr16(nrec + 0x08u, (uint16_t)(int16_t)(crsrq / 10));
+						nrec[0x0au] = 0u;
+						nrec[0x0bu] = 1u;
+						nrec[0x11u] = (carfcn != nr_arfcn) ? 1u : 0u;
+						nr_e5_count++;
+					}
+				}
+				uint32_t e5_len = 1u + nr_e5_count * 26u;
+				e5[0] = (uint8_t)nr_e5_count;
+				if (out_len + 3u + e5_len <= sizeof(out_tlvs)) {
+					out_len += bb_tlv(out_tlvs + out_len, 0xe5u, e5, e5_len);
 				}
 			}
 		}
@@ -488,9 +582,30 @@ bb_waffle_nas_translate_0043_to_5556(struct bbq_result *r, uint8_t *frame, uint3
 		r->len = n;
 		r->message = 0x5556u;
 	}
-	if (logged++ < 16u) {
-		IOLog("annibale-bb: waffle NAS 0x0043->0x5556 cid=%u err=0x%x lte=%u(band=%u,nb=%u) nr=%u(band=%u)\n",
-		    r->cid, qmi_err, lte_ok ? 1u : 0u, lte_band, nb_count, nr_ok ? 1u : 0u, nr_band);
+	int mux_i = (r->slot >= 0 && (size_t)r->slot < sizeof(bb_qmux.client) / sizeof(bb_qmux.client[0])) ?
+	    bbq_client_mux_index(&bb_qmux.client[r->slot]) : -1;
+	uint8_t sub_idx = (mux_i >= 0 && mux_i < 2) ? (uint8_t)mux_i : 0u;
+	bool state_changed = !bb_cell_trans_last[sub_idx].valid ||
+	    bb_cell_trans_last[sub_idx].lte_ok != lte_ok ||
+	    bb_cell_trans_last[sub_idx].nr_ok != nr_ok ||
+	    bb_cell_trans_last[sub_idx].lte_band != lte_band ||
+	    bb_cell_trans_last[sub_idx].nr_band != nr_band ||
+	    bb_cell_trans_last[sub_idx].nci_valid != nr_nci_valid ||
+	    bb_cell_trans_last[sub_idx].qmi_err != qmi_err;
+	if (state_changed) {
+		bb_cell_trans_last[sub_idx].valid = true;
+		bb_cell_trans_last[sub_idx].lte_ok = lte_ok;
+		bb_cell_trans_last[sub_idx].nr_ok = nr_ok;
+		bb_cell_trans_last[sub_idx].lte_band = lte_band;
+		bb_cell_trans_last[sub_idx].nr_band = nr_band;
+		bb_cell_trans_last[sub_idx].nci_valid = nr_nci_valid;
+		bb_cell_trans_last[sub_idx].qmi_err = qmi_err;
+	}
+	if (logged < 16u || (state_changed && logged < 256u)) {
+		logged++;
+		IOLog("annibale-bb: waffle NAS 0x0043->0x5556 sub=%u cid=%u err=0x%x lte=%u(band=%u,nb=%u) nr=%u(band=%u,nci=%u,e5=%u)\n",
+		    sub_idx, r->cid, qmi_err, lte_ok ? 1u : 0u, lte_band, nb_count, nr_ok ? 1u : 0u, nr_band,
+		    nr_nci_valid ? 1u : 0u, nr_e5_count);
 	}
 }
 
@@ -781,6 +896,43 @@ bb_nas_sub_local(uint32_t channel, struct bbq_result &r, const uint8_t *sdu,
 				r.rewritten = 1;
 				if (logged_strip++ < 16u) {
 					IOLog("annibale-bb: NAS preferences of cid %u: stripped %u Apple TLV(s)\n", r.cid, stripped);
+				}
+			}
+			if (annibale_platform_is_waffle()) {
+				unsigned sub = (bb_nas_sub[r.slot].generation == generation &&
+				    bb_nas_sub[r.slot].subscription == 1u) ? 1u : 0u;
+				const uint8_t *cur = r.rewritten ? (bb_out + BBQ_HDR) : sdu;
+				uint32_t tlen = bbq_rd16(cur + 5);
+				if (BBQ_SDU_HDR + tlen <= r.len) {
+					const uint8_t *tlvs = cur + BBQ_SDU_HDR;
+					uint32_t off = 0u;
+					while (tlen - off >= 3u) {
+						uint32_t l = bbq_rd16(tlvs + off + 1u);
+						if (l > tlen - off - 3u) {
+							break;
+						}
+						if (tlvs[off] == 0x33u && l == 1u && tlvs[off + 3u] != 0u) {
+							static uint32_t logged_sa;
+							uint8_t prev = tlvs[off + 3u];
+							if (!r.rewritten) {
+								if (r.len > sizeof(bb_out) - BBQ_HDR) {
+									break;
+								}
+								memcpy(bb_out + BBQ_HDR, sdu, r.len);
+								r.rewritten = 1;
+								tlvs = bb_out + BBQ_HDR + BBQ_SDU_HDR;
+							}
+							(bb_out + BBQ_HDR + BBQ_SDU_HDR)[off + 3u] = 0u;
+							if (logged_sa++ < 16u) {
+								IOLog("annibale-bb: waffle NAS 0x33 cid=%u sub=%u rewrote TLV 0x33 (nr5g_disable_mode %u->0)\n",
+								    r.cid, sub, prev);
+							}
+						}
+						off += 3u + l;
+					}
+				}
+				if (sub == 1u) {
+					bb_waffle_nas33_rearm_sub1();
 				}
 			}
 			return false;
@@ -1214,6 +1366,52 @@ bb_usage_arm_sub1(const char *reason)
 }
 
 static void
+bb_waffle_nas33_rearm_sub1(void)
+{
+	if (!annibale_platform_is_waffle() || bb_usage_arg != 2u) {
+		return;
+	}
+	uint64_t now = mach_absolute_time();
+	if (bb_usage_sub1_rearm_next != 0u && now < bb_usage_sub1_rearm_next) {
+		return;
+	}
+	if (bb_usage_arm_sub1("NAS 0x33 sub 1")) {
+		clock_interval_to_deadline(5u, kSecondScale, &bb_usage_sub1_rearm_next);
+	}
+}
+
+static void
+bb_waffle_send_ims_ind(unsigned sub, uint8_t rat)
+{
+	if (!annibale_platform_is_waffle() || sub >= 2u || bb_serving[sub].ims_ind_sent ||
+	    (rat != 0x08u && rat != 0x0cu)) {
+		return;
+	}
+	uint8_t pref9[9] = { rat, 0x03u, 0, 0, 0, 0, 0, 0, 0 };
+	uint8_t tlv[12];
+	uint8_t ind_frame[64];
+	uint32_t tl = bb_tlv(tlv, 0x01u, pref9, sizeof(pref9));
+	uint32_t sent_cids = 0;
+	for (unsigned i = 0; i < BBQ_MAX_CLIENTS; i++) {
+		const struct bbq_client *c = &bb_qmux.client[i];
+		if (c->state == BBQ_OPEN && c->service == 0x03u &&
+		    bbq_client_mux_index(c) == (int)sub) {
+			uint32_t fn = bbq_service_message(BBQ_INDICATION, 0, 0x0074u, 0x03u, c->cid,
+			    0, tlv, tl, ind_frame, sizeof(ind_frame));
+			if (fn != 0) {
+				bb_push(bb_qmux_channel(c->channel), ind_frame, fn, (int)i);
+				sent_cids++;
+			}
+		}
+	}
+	if (sent_cids > 0) {
+		bb_serving[sub].ims_ind_sent = true;
+		IOLog("annibale-bb: waffle NAS 0x0074 sub=%u synthesized IMS Voice|SMS ind (rat=0x%x, cids=%u)\n",
+		    sub, rat, sent_cids);
+	}
+}
+
+static void
 bb_usage_pre_request_sub1(int slot)
 {
 	if (!annibale_platform_is_waffle() || slot < 0 || bb_usage_arg != 2u ||
@@ -1299,28 +1497,7 @@ bb_nas_serving(unsigned sub, int slot, const uint8_t *sdu, uint32_t n)
 		/* Synthesize a NAS 0x0074 IMS IpPrefInfo indication (Voice|SMS) once per LTE/NR5G registration
 		 * so CommCenter SignalStrengthController / tm.mgr.ssm never stays in kNotRegistered on CS-detached
 		 * 5G SA/LTE subscriptions (e.g. CTCC SIM 2) when MPSS omits 0x0074 or answers 0x0073 with 0x03/0x4a. */
-		uint8_t pref9[9] = { rat, 0x03u, 0, 0, 0, 0, 0, 0, 0 };
-		uint8_t tlv[12];
-		uint8_t ind_frame[64];
-		uint32_t tl = bb_tlv(tlv, 0x01u, pref9, sizeof(pref9));
-		uint32_t sent_cids = 0;
-		for (unsigned i = 0; i < BBQ_MAX_CLIENTS; i++) {
-			const struct bbq_client *c = &bb_qmux.client[i];
-			if (c->state == BBQ_OPEN && c->service == 0x03u &&
-			    bbq_client_mux_index(c) == (int)sub) {
-				uint32_t fn = bbq_service_message(BBQ_INDICATION, 0, 0x0074u, 0x03u, c->cid,
-				    0, tlv, tl, ind_frame, sizeof(ind_frame));
-				if (fn != 0) {
-					bb_push(bb_qmux_channel(c->channel), ind_frame, fn, (int)i);
-					sent_cids++;
-				}
-			}
-		}
-		if (sent_cids > 0) {
-			bb_serving[sub].ims_ind_sent = true;
-			IOLog("annibale-bb: waffle NAS 0x0074 sub=%u synthesized IMS Voice|SMS ind (rat=0x%x, cids=%u)\n",
-			    sub, rat, sent_cids);
-		}
+		bb_waffle_send_ims_ind(sub, rat);
 	}
 	if (bb_usage_arg != 2u || bb_serving[sub].usage_sent) {
 		return;

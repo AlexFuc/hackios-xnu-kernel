@@ -398,20 +398,15 @@
 {
 	[self ensureLimitsMaterialized];
 	NSUInteger m = __atomic_load_n(&_info.max_threads_per_group, __ATOMIC_ACQUIRE);
-	/* Adreno 750 (gen7, chip 0x43xxxxxx) SP register file fits at most 256 concurrent
-	 * fibers (4x wave64) when fullregfootprint approaches 47/48 (e.g. NTKFaceSnapshotService
-	 * Weave face compute kernels). Cap gen7 at 256 while keeping gen8 (1024) untouched. */
-	NSUInteger cap = rw_gpu_is_gen7 ? 256 : 1024;
-	return (m == 0 || m > cap) ? cap : m;
+	/* Both Adreno 750 (gen7) and Adreno 830 (gen8) support up to 1024 threads per threadgroup
+	 * (max_waves=16); per-shader register limits come from Mesa's compiled si.max_threads. */
+	return (m == 0 || m > 1024) ? 1024 : m;
 }
 - (NSUInteger)threadExecutionWidth
 {
 	[self ensureLimitsMaterialized];
 	NSUInteger w = __atomic_load_n(&_info.thread_execution_width, __ATOMIC_ACQUIRE);
-	if (rw_gpu_is_gen7) {
-		return (w == 0 || w > 64) ? 64 : w;
-	}
-	return w;
+	return w == 0 ? 64 : w;
 }
 - (NSUInteger)staticThreadgroupMemoryLength { return _info.static_shared_bytes; }
 - (NSUInteger)imageblockMemoryLengthForDimensions:(MTLSize)dimensions

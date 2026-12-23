@@ -611,6 +611,7 @@ AnnibaleGPUUserClient::dropKept(struct gpu_kept * k, struct gpu_garbage * garbag
 }
 
 #define GPU_KEPT_BYTES          (256ull << 20)
+#define GPU_KEPT_BYTES_WAFFLE   (384ull << 20)
 #define GPU_KEPT_SECONDS        60              /* a buffer not asked for again in so long is let go */
 #define GPU_BUCKET_TO           (256u << 10)    /* smaller sizes are made in power-of-two buckets, this one and up exact */
 
@@ -623,6 +624,19 @@ gpuKeptClass(uint64_t size)
 static const uint32_t gGPUKeptTarget[4] = {
 	GPU_KEPT_SMALL_TARGET, GPU_KEPT_MEDIUM_TARGET, GPU_KEPT_LARGE_TARGET, GPU_KEPT_HUGE_TARGET
 };
+static inline uint64_t
+gpuKeptBytesLimit(void)
+{
+	return annibale_platform_is_waffle() ? GPU_KEPT_BYTES_WAFFLE : GPU_KEPT_BYTES;
+}
+static inline uint32_t
+gpuKeptTarget(uint32_t keptClass)
+{
+	if (keptClass == 3 && annibale_platform_is_waffle()) {
+		return GPU_KEPT_HUGE_TARGET_WAFFLE;
+	}
+	return gGPUKeptTarget[keptClass];
+}
 
 /* With the lock held, the GPU done with the buffer: kept if it is worth it (only memory gemNew() made). */
 bool
@@ -630,8 +644,9 @@ AnnibaleGPUUserClient::keep(IOMemoryDescriptor * memory, uint64_t address, uint6
     struct gpu_garbage * garbage)
 {
 	struct gpu_kept * place = NULL;
+	const uint64_t keptBytesLimit = gpuKeptBytesLimit();
 
-	if (gGPUKeep == 0 || size > GPU_KEPT_BYTES / 4 || OSDynamicCast(IOBufferMemoryDescriptor, memory) == NULL) {
+	if (gGPUKeep == 0 || size > keptBytesLimit / 4 || OSDynamicCast(IOBufferMemoryDescriptor, memory) == NULL) {
 		return false;
 	}
 	for (uint32_t evicts = 0;; evicts++) {
@@ -655,7 +670,7 @@ AnnibaleGPUUserClient::keep(IOMemoryDescriptor * memory, uint64_t address, uint6
 				oldest_by_class[keptClass] = &fKept[i];
 			}
 		}
-		if (place != NULL && fKeptBytes + size <= GPU_KEPT_BYTES) {
+		if (place != NULL && fKeptBytes + size <= keptBytesLimit) {
 			break;
 		}
 		if (garbage != NULL && evicts >= GPU_KEEP_EVICT_MAX) {
@@ -671,7 +686,7 @@ AnnibaleGPUUserClient::keep(IOMemoryDescriptor * memory, uint64_t address, uint6
 		 * entries restricts eviction to classes 0..2 before falling back to global oldest.
 		 */
 		for (uint32_t keptClass = 0; keptClass < 4; keptClass++) {
-			if (count[keptClass] > gGPUKeptTarget[keptClass] && oldest_by_class[keptClass] != NULL &&
+			if (count[keptClass] > gpuKeptTarget(keptClass) && oldest_by_class[keptClass] != NULL &&
 			    (victim == NULL || oldest_by_class[keptClass]->since < victim->since)) {
 				victim = oldest_by_class[keptClass];
 			}

@@ -41,6 +41,11 @@
 #define CONTEXT_INFLIGHT_MAX 8u
 #define CONTEXT_CONSUME_NS 20000000ULL
 #define CONTEXT_CHECK_NS 1000000ull /* 1 ms */
+#define CONTEXT_CHECK_IRQ_NS 4000000ull /* 4 ms on waffle when HFI IRQ is active */
+
+#ifdef KERNEL
+extern uint64_t adreno8_bo_last_checked(void);
+#endif
 
 enum context_state { CONTEXT_COLD, CONTEXT_PREPARED, CONTEXT_REGISTERED, CONTEXT_FAILED };
 
@@ -248,10 +253,13 @@ context_tail_prepare(void)
 	w[n++] = 0x31;                          /* CACHE_CLEAN: UCHE to memory */
 	w[n++] = adreno8_pm4_type7(0x12, 0);    /* CP_WAIT_MEM_WRITES */
 	w[n++] = adreno8_pm4_type7(0x26, 0);    /* CP_WAIT_FOR_IDLE */
-	/* Stage 3: invalidate UCHE (which also covers CCHE on A7xx; avoids A8xx-only CP_CCHE_INVALIDATE), idle, BOTH. */
+	/* Stage 3: invalidate UCHE (which also covers CCHE on A7xx; avoids A8xx-only CP_CCHE_INVALIDATE), idle, BOTH.
+	 * Opt-in gpu_tail=2 drops the 3rd WFI after CACHE_INVALIDATE7 (EOP timestamp write is WFI-ordered by CP). */
 	w[n++] = adreno8_pm4_type7(0x46, 1);
 	w[n++] = 0x33;                          /* CACHE_INVALIDATE7: UCHE */
-	w[n++] = adreno8_pm4_type7(0x26, 0);    /* CP_WAIT_FOR_IDLE */
+	if (on < 2u) {
+		w[n++] = adreno8_pm4_type7(0x26, 0);    /* CP_WAIT_FOR_IDLE */
+	}
 	w[n++] = adreno8_pm4_type7(0x17, 1);
 	w[n++] = 3u;                            /* CP_SET_THREAD_BOTH */
 	context_tail_words = n;
@@ -261,8 +269,8 @@ context_tail_prepare(void)
 		context_tail_words = 0;
 		return false;
 	}
-	printf("adreno8: submission tail at GPU %#x, %u words: CCU+blit clean/WMW/WFI -> CCU inv + UCHE clean/WMW/WFI -> UCHE inv/WFI\n",
-	    context_tail->gpu_address, n);
+	printf("adreno8: submission tail (gpu_tail=%u) at GPU %#x, %u words: CCU+blit clean/WMW/WFI -> CCU inv + UCHE clean/WMW/WFI -> UCHE inv%s\n",
+	    on, context_tail->gpu_address, n, on < 2u ? "/WFI" : "");
 	return true;
 }
 
@@ -413,8 +421,21 @@ adreno8_context_done(uint32_t timestamp)
 	struct adreno8_context_slot *s = &context_slots[slot];
 
 	if (!s->last || context_ts_before(s->last, ts) || s->state == CONTEXT_FAILED) return false;
-	absolutetime_to_nanoseconds(now - s->checked, &since);
-	if (s->checked == 0 || since >= CONTEXT_CHECK_NS) {
+	if (context_slots[ADRENO8_CONTEXT_SLOT_HIGH].state == CONTEXT_FAILED)
+		return context_fail("slot state");
+	uint64_t window = CONTEXT_CHECK_NS;
+	uint64_t last_checked = s->checked;
+#ifdef KERNEL
+	if (adreno8_gen7 && adreno8_hfi_irq_count() != 0)
+		window = CONTEXT_CHECK_IRQ_NS;
+	if (adreno8_gen7) {
+		uint64_t bo_at = adreno8_bo_last_checked();
+		if (bo_at != 0 && bo_at <= now && (last_checked == 0 || bo_at > last_checked))
+			last_checked = bo_at;
+	}
+#endif
+	absolutetime_to_nanoseconds(now - last_checked, &since);
+	if (last_checked == 0 || since >= window) {
 		if (!context_slot_health(slot)) return false;
 		if (!adreno8_hfi_poll()) return context_fail("completion transport");
 		if (!context_queue_indices(s, slot, &read, &write)) return false;

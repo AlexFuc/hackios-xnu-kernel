@@ -72,6 +72,7 @@ uint32_t annibale_gpu_last(void);
 uint32_t annibale_gpu_last_for(int32_t slot);
 uint32_t annibale_gpu_depth_target(int32_t slot, uint32_t depth);
 uint32_t adreno8_context_depth(void);
+extern bool adreno8_gpu8_preempt;
 void annibale_gpu_worked(uint64_t * microseconds, uint32_t * submissions, uint32_t by[7]);
 void annibale_gpu_speed(uint32_t * mhz, uint32_t * changes);
 void annibale_gpu_speed_idle(void);
@@ -846,7 +847,8 @@ struct gpu_queue {
 #define GPU_KEPT_SMALL_TARGET   320             /* soft share when full: sizes under 64 KB are most gemNew requests */
 #define GPU_KEPT_MEDIUM_TARGET  128             /* 64 KB to 1 MB */
 #define GPU_KEPT_LARGE_TARGET   48              /* 1 MB to 8 MB */
-#define GPU_KEPT_HUGE_TARGET    16              /* 8 MB and up: few requests, but costly to make again */
+#define GPU_KEPT_HUGE_TARGET          16              /* 8 MB and up: few requests, but costly to make again */
+#define GPU_KEPT_HUGE_TARGET_WAFFLE   8               /* waffle: cap huge-class soft target so 8+ MB buffers don't evict small/medium */
 #define GPU_KEPT                (GPU_KEPT_SMALL_TARGET + GPU_KEPT_MEDIUM_TARGET + GPU_KEPT_LARGE_TARGET + GPU_KEPT_HUGE_TARGET)
 static TUNABLE(uint32_t, gGPUKeep, "gpu_keep", 1);      /* boot-arg gpu_keep=0 (a test): none kept; gpu_keep=2: kept ones cleared when given again */
 

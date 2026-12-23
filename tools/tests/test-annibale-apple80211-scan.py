@@ -742,9 +742,55 @@ static void test_channel_dedup_and_overflow(void) {
     free(req10);
 }
 
+static void test_colocated_network_scope_id(void) {
+    uint8_t buf[96];
+    struct apple80211req req;
+
+    /* K90: GET 387 (COLOCATED_NETWORK_SCOPE_ID) must return EOPNOTSUPP */
+    fake_waffle = false;
+    memset(buf, 0xaa, sizeof(buf));
+    req = make_req(387, buf, 37);
+    assert(annibale_apple80211_ioctl(SIOCGA80211, &req, false) == EOPNOTSUPP);
+
+    /* Waffle: 37-byte configd query returns 0, req_val==0, version=1 at +0, rest zeroed, tail untouched */
+    fake_waffle = true;
+    memset(buf, 0xaa, sizeof(buf));
+    req = make_req(387, buf, 37);
+    req.req_val = 99;
+    assert(annibale_apple80211_ioctl(SIOCGA80211, &req, false) == 0);
+    assert(req.req_val == 0);
+    uint32_t ver = 0;
+    memcpy(&ver, buf, sizeof(ver));
+    assert(ver == 1u);
+    for (unsigned i = 4; i < 37; i++) {
+        assert(buf[i] == 0);
+    }
+    assert(buf[37] == 0xaa);
+
+    /* Waffle: >64-byte query copies 64 bytes max (version=1 + 60 zero bytes), bytes >=64 untouched */
+    memset(buf, 0xbb, sizeof(buf));
+    req = make_req(387, buf, 96);
+    req.req_val = 7;
+    assert(annibale_apple80211_ioctl(SIOCGA80211, &req, false) == 0);
+    assert(req.req_val == 0);
+    memcpy(&ver, buf, sizeof(ver));
+    assert(ver == 1u);
+    for (unsigned i = 4; i < 64; i++) {
+        assert(buf[i] == 0);
+    }
+    assert(buf[64] == 0xbb);
+
+    /* Waffle: NULL req_data succeeds with req_val==0 */
+    req = make_req(387, NULL, 0);
+    req.req_val = 5;
+    assert(annibale_apple80211_ioctl(SIOCGA80211, &req, false) == 0);
+    assert(req.req_val == 0);
+}
+
 int main(void) {
     assert(strcmp(type_name(86), "SCAN_REQ_MULTIPLE") == 0);
     assert(strcmp(type_name(47), "BACKGROUND_SCAN") == 0);
+    assert(strcmp(type_name(387), "COLOCATED_NETWORK_SCOPE_ID") == 0);
     test_capabilities();
     test_scan_req_multiple();
     test_cached_scan_and_readers_reset();
@@ -752,6 +798,7 @@ int main(void) {
     test_channel_dedup_and_overflow();
     test_background_scan();
     test_caller_tag_preservation();
+    test_colocated_network_scope_id();
     printf("All Annibale Apple80211 waffle/K90 scan IOCTL tests passed.\n");
     return 0;
 }

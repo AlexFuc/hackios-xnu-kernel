@@ -350,6 +350,14 @@ get(struct apple80211req *request)
 	case 70: case 87: case 96: case 423: case 552:
 		/* WOW_ENABLED, BTCOEX_MODE, primary VIRTUAL_IF_ROLE (0), COUNTRY_BAND_SUPPORT, DEVICE_TYPE_IN_DHCP_ALLOW */
 		return answer_value(request, 0u);
+	case 387: {                             /* COLOCATED_NETWORK_SCOPE_ID (waffle: version=1, zeroed scope) */
+		uint32_t scope[16] = { 1u };
+		if (!annibale_platform_is_waffle()) {
+			return EOPNOTSUPP;
+		}
+		request->req_val = 0;
+		return give(request, scope, sizeof(scope));
+	}
 	case 97:                                /* VIRTUAL_IF_PARENT: primary interface name */
 		return give(request, interface_name, sizeof(interface_name));
 	case 115: {                             /* POWER_DEBUG_INFO (2152 B in 23G90) */

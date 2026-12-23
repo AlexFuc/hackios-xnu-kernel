@@ -31,6 +31,9 @@ static uint64_t wmic_slot_dsp_base;
 static uint32_t wmic_slot_map_handle;
 
 /* Acoustic & transport telemetry (all integer, zero FPU) */
+static uint32_t wmic_swgain = 4u;       /* waffle_mic_swgain=1..16 (integer makeup gain; default 4 = +12 dB) */
+static int32_t  wmic_dc_prev_x;
+static int64_t  wmic_dc_prev_y;         /* Q12 fixed-point DC-blocker state (zero FPU, no LSB deadzone) */
 static uint32_t wmic_sent_cnt;
 static uint32_t wmic_done_cnt;
 static uint32_t wmic_err_cnt;
@@ -293,9 +296,13 @@ wmic_start_pipeline(void)
 	if (wmic_graphs_started) {
 		return true;
 	}
+	bool hw_was_up = wmic_hw_up;
 	if (!wmic_hw_up_all()) {
 		wmic_hw_down_all();
 		return false;
+	}
+	if (hw_was_up) {
+		wmic_tx_dec_apply_gain(wmic_dec_idx, true);
 	}
 	if (wmic_graphs_opened != 3u) {
 		if (!wmic_open_graphs()) {
@@ -303,6 +310,15 @@ wmic_start_pipeline(void)
 			wmic_hw_down_all();
 			return false;
 		}
+	}
+	if (wmic_ring_lock != NULL) {
+		lck_spin_lock(wmic_ring_lock);
+		wmic_dc_prev_x = 0;
+		wmic_dc_prev_y = 0;
+		lck_spin_unlock(wmic_ring_lock);
+	} else {
+		wmic_dc_prev_x = 0;
+		wmic_dc_prev_y = 0;
 	}
 	if (!mic_graph_cmd_retry(OP_GRAPH_PREPARE, SG_MIC, "WMIC PREPARE SG_MIC") ||
 	    !mic_graph_cmd_retry(OP_GRAPH_PREPARE, SG_CAPTURE, "WMIC PREPARE SG_CAPTURE") ||
@@ -400,9 +416,25 @@ wmic_harvest_period(uint32_t slot, volatile uint8_t *dma_va, uint32_t valid_byte
 	uint32_t peak = 0u, nz = 0u;
 	int64_t  sum = 0;
 	uint64_t sum_sq = 0;
+	int32_t  gain = (int32_t)wmic_swgain;
+	int32_t  prev_x = wmic_dc_prev_x;
+	int64_t  prev_y = wmic_dc_prev_y;
 
 	for (uint32_t i = 0; i < n; i++) {
-		int16_t s = hw[i];
+		int32_t x = (int32_t)hw[i];
+		/* 1-pole Q12 integer DC-blocker (R = 253/256, fc ~90 Hz @ 48 kHz; zero FPU) + saturating makeup gain */
+		int64_t y_q12 = ((int64_t)(x - prev_x) << 12) + (prev_y * 253) / 256;
+		prev_x = x;
+		prev_y = y_q12;
+
+		int64_t prod = y_q12 * (int64_t)gain;
+		int64_t scaled = (prod + (prod >= 0 ? 2048 : -2048)) / 4096;
+		if (scaled > 32767) {
+			scaled = 32767;
+		} else if (scaled < -32768) {
+			scaled = -32768;
+		}
+		int16_t s = (int16_t)scaled;
 		mono[i] = s;
 		int32_t sv = (int32_t)s;
 		uint32_t mag = (sv < 0) ? (uint32_t)(-sv) : (uint32_t)sv;
@@ -411,6 +443,8 @@ wmic_harvest_period(uint32_t slot, volatile uint8_t *dma_va, uint32_t valid_byte
 		sum += sv;
 		sum_sq += (uint64_t)mag * (uint64_t)mag;
 	}
+	wmic_dc_prev_x = prev_x;
+	wmic_dc_prev_y = prev_y;
 
 	lck_spin_lock(wmic_ring_lock);
 	if (wmic_ring != NULL) {
@@ -1064,6 +1098,12 @@ waffle_mic_init(void)
 	(void)PE_parse_boot_argn("waffle_mic_dec",    &wmic_dec_override, sizeof(wmic_dec_override));
 	(void)PE_parse_boot_argn("waffle_mic_gain",   &wmic_gain,         sizeof(wmic_gain));
 	(void)PE_parse_boot_argn("waffle_mic_dgain",  &wmic_dgain_db,     sizeof(wmic_dgain_db));
+	(void)PE_parse_boot_argn("waffle_mic_swgain", &wmic_swgain,       sizeof(wmic_swgain));
+	if (wmic_swgain == 0u) {
+		wmic_swgain = 1u;
+	} else if (wmic_swgain > 16u) {
+		wmic_swgain = 16u;
+	}
 	(void)PE_parse_boot_argn("waffle_mic_clk",    &wmic_clk_khz,      sizeof(wmic_clk_khz));
 	(void)PE_parse_boot_argn("waffle_mic_si",     &wmic_si_override,  sizeof(wmic_si_override));
 	(void)PE_parse_boot_argn("waffle_mic_lane",   &wmic_lane_override, sizeof(wmic_lane_override));
@@ -1075,9 +1115,9 @@ waffle_mic_init(void)
 	(void)PE_parse_boot_argn("waffle_mic_adc",    &wmic_adc_on,       sizeof(wmic_adc_on));
 	(void)PE_parse_boot_argn("waffle_mic_norpmh", &wmic_norpmh,       sizeof(wmic_norpmh));
 
-	wsay("init waffle_mic=%u route=%s dec=%u gain=%udB dgain=%ddB clk=%ukHz lpaif=%u intf=%u pmode=%u adc=%u\n",
+	wsay("init waffle_mic=%u route=%s dec=%u gain=%udB dgain=%ddB swgain=%ux clk=%ukHz lpaif=%u intf=%u pmode=%u adc=%u\n",
 	    wmic_mode, wmic_cur_route()->name, (unsigned)wmic_cur_dec(),
-	    wmic_gain, wmic_dgain_db, wmic_clk_khz, wmic_lpaif, wmic_intf, wmic_pmode, wmic_adc_on);
+	    wmic_gain, wmic_dgain_db, wmic_swgain, wmic_clk_khz, wmic_lpaif, wmic_intf, wmic_pmode, wmic_adc_on);
 
 	if (wmic_ring_lock == NULL) {
 		wmic_ring_lock = lck_spin_alloc_init(&wmic_lck_grp, LCK_ATTR_NULL);

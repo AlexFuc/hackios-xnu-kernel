@@ -36,6 +36,14 @@
 #define WAFFLE_IPA_PAS_ID               15u
 #define WAFFLE_IPA_IRQ_SPI              0x28eu
 #define WAFFLE_GSI_IRQ_SPI              0x1b0u
+#define WAFFLE_GSI_IRQ_INTID            (32u + WAFFLE_GSI_IRQ_SPI)
+
+#define WAFFLE_IPA_IRQ_DISARMED         0u
+#define WAFFLE_IPA_IRQ_ARMED            1u
+#define WAFFLE_IPA_IRQ_DISARMING        2u
+#define WAFFLE_IPA_IRQ_STORM_LIMIT      32u
+#define WAFFLE_IPA_IRQ_STORM_WINDOW_MS  100u
+#define WAFFLE_IPA_IRQ_WAIT_MS          250u
 
 #define WAFFLE_IPA_SMMU_AP_SID          0x4a0u
 #define WAFFLE_IPA_SMMU_WLAN_SID        0x4a1u
@@ -68,6 +76,8 @@ _Static_assert(WAFFLE_IPA_REG_PHYS == IPA_REG_PHYS && WAFFLE_IPA_GSI_PHYS == IPA
 _Static_assert(WAFFLE_IPA_SMMU_AP_SID == IPA_SMMU_AP_SID &&
     WAFFLE_IPA_SMMU_UC_SID == IPA_SMMU_UC_SID,
     "SM8650 IPA AP/uC SMMU SIDs must match 0x4a0/0x4a2");
+_Static_assert(WAFFLE_GSI_IRQ_INTID == 464u,
+    "SM8650 GSI IRQ INTID must be 464 (SPI 432 + 32)");
 
 enum waffle_ipa_mode {
 	WAFFLE_IPA_MODE_OFF   = 0,      /* default: completely inactive on waffle */
@@ -316,6 +326,449 @@ waffle_ipa_power_acquire_with(const struct waffle_ipa_power_ops *ops, uint32_t c
 
 #ifdef KERNEL
 
+extern kern_return_t gic_v3_spi_attach(uint32_t intid, bool edge,
+    void (*handler)(void *context, uint32_t intid), void *context);
+extern void gic_v3_spi_mask(uint32_t intid);
+extern void gic_v3_spi_unmask(uint32_t intid);
+extern void gic_v3_spi_detach(uint32_t intid);
+extern uint64_t gic_v3_spi_count(uint32_t intid);
+extern bool gic_v3_spi_state(uint32_t intid, unsigned *enabled, unsigned *pending);
+extern int gic_v3_spi_route_report(uint32_t intid, const char *label, char *text, unsigned size);
+extern void thread_set_thread_name(thread_t thread, const char *name);
+
+static struct {
+	bool     cfg_enabled;         /* boot-arg waffle_ipa_irq (default 1 on waffle) */
+	uint16_t modt;                /* boot-arg waffle_ipa_modt (default 0) */
+	uint8_t  modc;                /* boot-arg waffle_ipa_modc (default 1) */
+	bool     enabled;             /* IRQ mode enabled for current active session */
+	bool     hw_enabled;          /* GSI IEOB masks active on clocked hardware */
+	bool     attached;            /* SPI 464 attached in GICv3 */
+	bool     stopping;            /* teardown in progress */
+	bool     storm_fallback;      /* storm guard latched -> fallback to polling */
+	bool     thread_started;      /* "waffle-ipa-irq" spawned once, reused across SSR */
+	uint32_t state;               /* WAFFLE_IPA_IRQ_DISARMED / ARMED / DISARMING */
+	uint32_t fired;               /* ISR latched wakeup */
+	uint32_t in_isr;              /* active ISR invocations */
+	uint32_t unarmed_streak;      /* consecutive unarmed ISRs */
+	uint64_t hard_cnt;            /* total ISR invocations */
+	uint64_t wake_cnt;            /* worker wakeups from IRQ */
+	uint64_t drain_rounds;        /* non-empty drain cycles */
+	uint64_t spurious_cnt;        /* empty IRQ wakeups */
+	uint64_t unarmed_cnt;         /* ISRs observed while DISARMED */
+	uint64_t inline_reclaim_gen;  /* bumped whenever inline TX reclaim advances evt_rp */
+	uint64_t session_gen;         /* incremented on every waffle_ipa_irq_start() */
+	uint64_t storm_win_start;     /* mach_absolute_time() start of 100ms storm window */
+	uint32_t spurious_streak;     /* empty IRQs inside current 100ms window */
+} waffle_ipa_irq = {
+	.cfg_enabled = true,
+	.modt = 0u,
+	.modc = 1u,
+};
+static uint32_t waffle_ipa_irq_event;
+/* Serializes start / stop / storm-fallback attach+detach (strictly outside ipa_evt_lock). */
+static LCK_MTX_DECLARE(waffle_ipa_irq_ctl_lock, &ipa_lck_grp);
+
+static void
+waffle_ipa_note_inline_reclaim(void)
+{
+	__atomic_fetch_add(&waffle_ipa_irq.inline_reclaim_gen, 1u, __ATOMIC_RELEASE);
+}
+
+static void
+waffle_ipa_irq_mod_cfg(uint16_t *modt_out, uint8_t *modc_out)
+{
+	if (modt_out != NULL) {
+		*modt_out = waffle_ipa_irq.modt;
+	}
+	if (modc_out != NULL) {
+		*modc_out = waffle_ipa_irq.modc;
+	}
+}
+
+static bool
+waffle_ipa_irq_active(void)
+{
+	return __atomic_load_n(&waffle_ipa_irq.enabled, __ATOMIC_ACQUIRE) &&
+	       __atomic_load_n(&waffle_ipa_irq.attached, __ATOMIC_ACQUIRE) &&
+	       !__atomic_load_n(&waffle_ipa_irq.stopping, __ATOMIC_ACQUIRE) &&
+	       !__atomic_load_n(&waffle_ipa_irq.storm_fallback, __ATOMIC_ACQUIRE);
+}
+
+/*
+ * Hard-IRQ top-half for GICv3 SPI 432 (INTID 464, level-high).
+ * Lock-free and MMIO-free on IPA/GSI: masks SPI at GICD and wakes "waffle-ipa-irq".
+ */
+static void
+waffle_ipa_gsi_isr(__unused void *ctx, uint32_t intid)
+{
+	__atomic_fetch_add(&waffle_ipa_irq.in_isr, 1u, __ATOMIC_ACQ_REL);
+	uint32_t expected = WAFFLE_IPA_IRQ_ARMED;
+	bool was_armed = __atomic_compare_exchange_n(&waffle_ipa_irq.state, &expected,
+	    WAFFLE_IPA_IRQ_DISARMED, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+	gic_v3_spi_mask(intid);
+	__atomic_fetch_add(&waffle_ipa_irq.hard_cnt, 1u, __ATOMIC_RELAXED);
+	if (was_armed) {
+		__atomic_store_n(&waffle_ipa_irq.unarmed_streak, 0u, __ATOMIC_RELAXED);
+		__atomic_store_n(&waffle_ipa_irq.fired, 1u, __ATOMIC_RELEASE);
+		__atomic_fetch_sub(&waffle_ipa_irq.in_isr, 1u, __ATOMIC_RELEASE);
+		thread_wakeup((event_t)&waffle_ipa_irq_event);
+		return;
+	}
+	__atomic_fetch_sub(&waffle_ipa_irq.in_isr, 1u, __ATOMIC_RELEASE);
+	if (expected == WAFFLE_IPA_IRQ_DISARMING) {
+		__atomic_store_n(&waffle_ipa_irq.unarmed_streak, 0u, __ATOMIC_RELAXED);
+		return;
+	}
+	__atomic_fetch_add(&waffle_ipa_irq.unarmed_cnt, 1u, __ATOMIC_RELAXED);
+	if (__atomic_add_fetch(&waffle_ipa_irq.unarmed_streak, 1u, __ATOMIC_RELAXED) >=
+	    WAFFLE_IPA_IRQ_STORM_LIMIT) {
+		__atomic_store_n(&waffle_ipa_irq.storm_fallback, true, __ATOMIC_RELEASE);
+		thread_wakeup((event_t)&waffle_ipa_irq_event);
+	}
+}
+
+/* Caller holds ipa_evt_lock and has verified ipa_gsi_vbase != 0. */
+static bool
+ipa_rx_ring_has_pending(const struct ipa_rx_ring *r)
+{
+	if (r == NULL || r->evt_va == NULL || r->evt_len == 0u) {
+		return false;
+	}
+	uint64_t boundary = ipa_gsi_rd(GSI_REG_EV_CNTXT_4(r->evt_id)) |
+	    ((uint64_t)ipa_gsi_rd(GSI_REG_EV_CNTXT_5(r->evt_id)) << 32);
+	if (boundary < r->evt_pa || boundary >= r->evt_pa + r->evt_len ||
+	    (boundary & 15u) != 0u) {
+		return false;
+	}
+	return boundary != r->evt_rp;
+}
+
+static bool
+waffle_ipa_irq_arm(void)
+{
+	const uint32_t ev_bit = 1u << IPA_GSI_WAN_EVT_RING;
+
+	lck_mtx_lock(&ipa_evt_lock);
+	if (!__atomic_load_n(&ipa_data_is_ready, __ATOMIC_ACQUIRE) ||
+	    ipa_gsi_vbase == 0 ||
+	    !__atomic_load_n(&waffle_ipa_irq.enabled, __ATOMIC_ACQUIRE) ||
+	    !__atomic_load_n(&waffle_ipa_irq.attached, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&waffle_ipa_irq.stopping, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&waffle_ipa_irq.storm_fallback, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&waffle_ipa_irq.in_isr, __ATOMIC_ACQUIRE) != 0u) {
+		lck_mtx_unlock(&ipa_evt_lock);
+		return false;
+	}
+	if (ipa_rx_ring_has_pending(&ipa_rx_ring)) {
+		lck_mtx_unlock(&ipa_evt_lock);
+		return false;
+	}
+	uint32_t ieob = ipa_gsi_rd(GSI_REG_SRC_IEOB_IRQ);
+	if ((ieob & ev_bit) != 0u) {
+		ipa_gsi_wr(GSI_REG_SRC_IEOB_IRQ_CLR, ieob);
+		(void)ipa_gsi_rd(GSI_REG_SRC_IEOB_IRQ);
+		lck_mtx_unlock(&ipa_evt_lock);
+		return false;
+	}
+	if ((ipa_gsi_rd(GSI_REG_SRC_IEOB_IRQ) & ev_bit) != 0u ||
+	    (ipa_gsi_rd(GSI_REG_CNTXT_TYPE_IRQ) & GSI_TYPE_IRQ_IEOB) != 0u ||
+	    ipa_rx_ring_has_pending(&ipa_rx_ring)) {
+		lck_mtx_unlock(&ipa_evt_lock);
+		return false;
+	}
+	__atomic_store_n(&waffle_ipa_irq.fired, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&waffle_ipa_irq.state, WAFFLE_IPA_IRQ_ARMED, __ATOMIC_RELEASE);
+	__atomic_thread_fence(__ATOMIC_SEQ_CST);
+	gic_v3_spi_unmask(WAFFLE_GSI_IRQ_INTID);
+	lck_mtx_unlock(&ipa_evt_lock);
+	return true;
+}
+
+static bool
+waffle_ipa_irq_disarm(void)
+{
+	uint32_t expected = WAFFLE_IPA_IRQ_ARMED;
+	if (__atomic_compare_exchange_n(&waffle_ipa_irq.state, &expected,
+	    WAFFLE_IPA_IRQ_DISARMING, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+		gic_v3_spi_mask(WAFFLE_GSI_IRQ_INTID);
+		__atomic_store_n(&waffle_ipa_irq.state, WAFFLE_IPA_IRQ_DISARMED, __ATOMIC_RELEASE);
+	} else {
+		gic_v3_spi_mask(WAFFLE_GSI_IRQ_INTID);
+	}
+	for (unsigned w = 0u; w < 20u && __atomic_load_n(&waffle_ipa_irq.in_isr, __ATOMIC_ACQUIRE) != 0u; w++) {
+		delay_for_interval(10u, NSEC_PER_USEC);
+	}
+	return __atomic_exchange_n(&waffle_ipa_irq.fired, 0u, __ATOMIC_ACQ_REL) != 0u;
+}
+
+static void
+waffle_ipa_irq_trigger_storm_fallback(const char *reason, uint64_t expected_gen)
+{
+	lck_mtx_lock(&waffle_ipa_irq_ctl_lock);
+	if (expected_gen != 0u &&
+	    expected_gen != __atomic_load_n(&waffle_ipa_irq.session_gen, __ATOMIC_ACQUIRE)) {
+		lck_mtx_unlock(&waffle_ipa_irq_ctl_lock);
+		return;
+	}
+	__atomic_store_n(&waffle_ipa_irq.storm_fallback, true, __ATOMIC_RELEASE);
+	__atomic_store_n(&waffle_ipa_irq.enabled, false, __ATOMIC_RELEASE);
+	__atomic_store_n(&waffle_ipa_irq.state, WAFFLE_IPA_IRQ_DISARMING, __ATOMIC_RELEASE);
+	if (__atomic_exchange_n(&waffle_ipa_irq.attached, false, __ATOMIC_ACQ_REL)) {
+		gic_v3_spi_detach(WAFFLE_GSI_IRQ_INTID);
+	} else {
+		gic_v3_spi_mask(WAFFLE_GSI_IRQ_INTID);
+	}
+	__atomic_store_n(&waffle_ipa_irq.state, WAFFLE_IPA_IRQ_DISARMED, __ATOMIC_RELEASE);
+	lck_mtx_lock(&ipa_evt_lock);
+	if (ipa_gsi_vbase != 0 && __atomic_load_n(&ipa_power_started, __ATOMIC_ACQUIRE) &&
+	    __atomic_load_n(&waffle_ipa_irq.hw_enabled, __ATOMIC_ACQUIRE)) {
+		annibale_gsi_irq_quiesce_hw();
+		__atomic_store_n(&waffle_ipa_irq.hw_enabled, false, __ATOMIC_RELEASE);
+	}
+	lck_mtx_unlock(&ipa_evt_lock);
+	lck_mtx_unlock(&waffle_ipa_irq_ctl_lock);
+	printf("annibale-ipa: waffle GSI IRQ storm fallback (%s; hard=%llu spurious=%llu unarmed=%llu); reverting to polling\n",
+	    reason,
+	    (unsigned long long)__atomic_load_n(&waffle_ipa_irq.hard_cnt, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&waffle_ipa_irq.spurious_cnt, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&waffle_ipa_irq.unarmed_cnt, __ATOMIC_RELAXED));
+}
+
+static bool
+waffle_ipa_irq_drain_once(bool was_irq, uint64_t reclaim_gen_before)
+{
+	uint64_t sess_gen = __atomic_load_n(&waffle_ipa_irq.session_gen, __ATOMIC_ACQUIRE);
+	if (!__atomic_load_n(&ipa_data_is_ready, __ATOMIC_ACQUIRE)) {
+		return false;
+	}
+	if (__atomic_load_n(&waffle_ipa_irq.storm_fallback, __ATOMIC_ACQUIRE)) {
+		if (__atomic_load_n(&waffle_ipa_irq.attached, __ATOMIC_ACQUIRE) ||
+		    __atomic_load_n(&waffle_ipa_irq.enabled, __ATOMIC_ACQUIRE)) {
+			waffle_ipa_irq_trigger_storm_fallback("unarmed-isr", sess_gen);
+		}
+		return false;
+	}
+
+	bool ring_moved = false;
+	unsigned rx_drained = 0u;
+	lck_mtx_lock(&ipa_evt_lock);
+	if (__atomic_load_n(&ipa_data_is_ready, __ATOMIC_ACQUIRE) &&
+	    ipa_rx_ring.evt_va != NULL && ipa_gsi_vbase != 0) {
+		struct ipa_rx_batch rx_batch = { 0 };
+		ipa_rx_active_batch = &rx_batch;
+		for (unsigned batch = 0u; batch < 16u; batch++) {
+			uint64_t rp_before = ipa_rx_ring.evt_rp;
+			unsigned n = ipa_gsi_evt_poll(&ipa_rx_ring, ipa_data_rx_feed, &ipa_data_dispatch);
+			bool moved = (ipa_rx_ring.evt_rp != rp_before);
+			if (moved) {
+				ring_moved = true;
+			}
+			rx_drained += n;
+			if (!moved && n == 0u) {
+				break;
+			}
+		}
+		ipa_rx_active_batch = NULL;
+		(void)ipa_rx_pending_enqueue(&rx_batch);
+	}
+	lck_mtx_unlock(&ipa_evt_lock);
+
+	if (ring_moved || rx_drained != 0u) {
+		__atomic_fetch_add(&waffle_ipa_irq.drain_rounds, 1u, __ATOMIC_RELAXED);
+		ipa_note_activity();
+		ipa_rx_pending_flush(false);
+	}
+
+	if (was_irq) {
+		__atomic_fetch_add(&waffle_ipa_irq.wake_cnt, 1u, __ATOMIC_RELAXED);
+		uint64_t reclaim_gen_after =
+		    __atomic_load_n(&waffle_ipa_irq.inline_reclaim_gen, __ATOMIC_ACQUIRE);
+		if (ring_moved || rx_drained != 0u || reclaim_gen_after != reclaim_gen_before) {
+			waffle_ipa_irq.spurious_streak = 0u;
+			waffle_ipa_irq.storm_win_start = 0u;
+		} else {
+			__atomic_fetch_add(&waffle_ipa_irq.spurious_cnt, 1u, __ATOMIC_RELAXED);
+			uint64_t now = mach_absolute_time();
+			uint64_t win_abs = 0;
+			nanoseconds_to_absolutetime(
+			    (uint64_t)WAFFLE_IPA_IRQ_STORM_WINDOW_MS * NSEC_PER_MSEC, &win_abs);
+			if (waffle_ipa_irq.spurious_streak == 0u ||
+			    now < waffle_ipa_irq.storm_win_start ||
+			    now - waffle_ipa_irq.storm_win_start >= win_abs) {
+				waffle_ipa_irq.storm_win_start = now;
+				waffle_ipa_irq.spurious_streak = 1u;
+			} else {
+				waffle_ipa_irq.spurious_streak++;
+			}
+			if (waffle_ipa_irq.spurious_streak >= WAFFLE_IPA_IRQ_STORM_LIMIT) {
+				waffle_ipa_irq_trigger_storm_fallback("spurious-ieob", sess_gen);
+			}
+		}
+	}
+	return ring_moved || rx_drained != 0u;
+}
+
+/* Dedicated GSI IRQ worker thread ("waffle-ipa-irq"): never acquires ipa_bringup_lock. */
+static void
+waffle_ipa_irq_thread(__unused void *arg, __unused wait_result_t wres)
+{
+	thread_set_thread_name(current_thread(), "waffle-ipa-irq");
+	unsigned arm_spin = 0u;
+
+	for (;;) {
+		uint64_t loop_gen = __atomic_load_n(&waffle_ipa_irq.session_gen, __ATOMIC_ACQUIRE);
+		if (__atomic_load_n(&waffle_ipa_irq.storm_fallback, __ATOMIC_ACQUIRE)) {
+			if (__atomic_load_n(&waffle_ipa_irq.attached, __ATOMIC_ACQUIRE) ||
+			    __atomic_load_n(&waffle_ipa_irq.enabled, __ATOMIC_ACQUIRE)) {
+				waffle_ipa_irq_trigger_storm_fallback("unarmed-isr", loop_gen);
+			}
+		}
+		if (!__atomic_load_n(&ipa_data_is_ready, __ATOMIC_ACQUIRE) ||
+		    !waffle_ipa_irq_active()) {
+			arm_spin = 0u;
+			assert_wait_timeout((event_t)&waffle_ipa_irq_event, THREAD_UNINT,
+			    WAFFLE_IPA_IRQ_WAIT_MS, NSEC_PER_MSEC);
+			if (__atomic_load_n(&ipa_data_is_ready, __ATOMIC_ACQUIRE) &&
+			    waffle_ipa_irq_active()) {
+				clear_wait(current_thread(), THREAD_AWAKENED);
+			} else {
+				thread_block(THREAD_CONTINUE_NULL);
+			}
+			continue;
+		}
+
+		uint64_t sess_gen = __atomic_load_n(&waffle_ipa_irq.session_gen, __ATOMIC_ACQUIRE);
+		uint64_t reclaim_gen_before =
+		    __atomic_load_n(&waffle_ipa_irq.inline_reclaim_gen, __ATOMIC_ACQUIRE);
+		bool armed = waffle_ipa_irq_arm();
+		bool was_irq = false;
+		if (armed) {
+			arm_spin = 0u;
+			assert_wait_timeout((event_t)&waffle_ipa_irq_event, THREAD_UNINT,
+			    WAFFLE_IPA_IRQ_WAIT_MS, NSEC_PER_MSEC);
+			if (__atomic_load_n(&waffle_ipa_irq.fired, __ATOMIC_ACQUIRE) != 0u ||
+			    __atomic_load_n(&waffle_ipa_irq.stopping, __ATOMIC_ACQUIRE) ||
+			    __atomic_load_n(&waffle_ipa_irq.storm_fallback, __ATOMIC_ACQUIRE) ||
+			    !__atomic_load_n(&ipa_data_is_ready, __ATOMIC_ACQUIRE)) {
+				clear_wait(current_thread(), THREAD_AWAKENED);
+			} else {
+				thread_block(THREAD_CONTINUE_NULL);
+			}
+			was_irq = waffle_ipa_irq_disarm();
+		} else {
+			arm_spin++;
+		}
+
+		bool drained = waffle_ipa_irq_drain_once(was_irq, reclaim_gen_before);
+		bool reclaimed = __atomic_load_n(&waffle_ipa_irq.inline_reclaim_gen, __ATOMIC_ACQUIRE) !=
+		    reclaim_gen_before;
+		if (drained || reclaimed) {
+			arm_spin = 0u;
+		} else if (!armed && arm_spin >= WAFFLE_IPA_IRQ_STORM_LIMIT) {
+			waffle_ipa_irq_trigger_storm_fallback("stuck-ieob", sess_gen);
+			arm_spin = 0u;
+		}
+	}
+}
+
+static void
+waffle_ipa_irq_start(void)
+{
+	if (!waffle_ipa_irq.cfg_enabled) {
+		printf("annibale-ipa: waffle GSI IRQ disabled via boot-arg waffle_ipa_irq=0 (using polling)\n");
+		return;
+	}
+	if (ipa_gsi_vbase == 0 || !__atomic_load_n(&ipa_power_started, __ATOMIC_ACQUIRE)) {
+		return;
+	}
+
+	lck_mtx_lock(&waffle_ipa_irq_ctl_lock);
+	__atomic_fetch_add(&waffle_ipa_irq.session_gen, 1u, __ATOMIC_ACQ_REL);
+	__atomic_store_n(&waffle_ipa_irq.stopping, false, __ATOMIC_RELEASE);
+	__atomic_store_n(&waffle_ipa_irq.storm_fallback, false, __ATOMIC_RELEASE);
+	__atomic_store_n(&waffle_ipa_irq.fired, 0u, __ATOMIC_RELEASE);
+	__atomic_store_n(&waffle_ipa_irq.unarmed_streak, 0u, __ATOMIC_RELEASE);
+	waffle_ipa_irq.spurious_streak = 0u;
+	waffle_ipa_irq.storm_win_start = 0u;
+
+	/* Quiesce GSI IRQ sources before attaching SPI 464 so the level wire starts de-asserted. */
+	lck_mtx_lock(&ipa_evt_lock);
+	annibale_gsi_irq_quiesce_hw();
+	__atomic_store_n(&waffle_ipa_irq.hw_enabled, false, __ATOMIC_RELEASE);
+	lck_mtx_unlock(&ipa_evt_lock);
+
+	if (!__atomic_load_n(&waffle_ipa_irq.attached, __ATOMIC_ACQUIRE)) {
+		__atomic_store_n(&waffle_ipa_irq.state, WAFFLE_IPA_IRQ_DISARMING, __ATOMIC_RELEASE);
+		kern_return_t kr = gic_v3_spi_attach(WAFFLE_GSI_IRQ_INTID, false,
+		    waffle_ipa_gsi_isr, NULL);
+		if (kr != KERN_SUCCESS) {
+			__atomic_store_n(&waffle_ipa_irq.state, WAFFLE_IPA_IRQ_DISARMED, __ATOMIC_RELEASE);
+			lck_mtx_unlock(&waffle_ipa_irq_ctl_lock);
+			printf("annibale-ipa: waffle GSI IRQ attach intid=%u failed kr=%d; falling back to polling\n",
+			    WAFFLE_GSI_IRQ_INTID, (int)kr);
+			return;
+		}
+		gic_v3_spi_mask(WAFFLE_GSI_IRQ_INTID);
+		__atomic_store_n(&waffle_ipa_irq.state, WAFFLE_IPA_IRQ_DISARMED, __ATOMIC_RELEASE);
+		__atomic_store_n(&waffle_ipa_irq.attached, true, __ATOMIC_RELEASE);
+	}
+
+	if (!waffle_ipa_irq.thread_started) {
+		thread_t th = THREAD_NULL;
+		if (kernel_thread_start(waffle_ipa_irq_thread, NULL, &th) != KERN_SUCCESS) {
+			if (__atomic_exchange_n(&waffle_ipa_irq.attached, false, __ATOMIC_ACQ_REL)) {
+				gic_v3_spi_detach(WAFFLE_GSI_IRQ_INTID);
+			}
+			lck_mtx_unlock(&waffle_ipa_irq_ctl_lock);
+			printf("annibale-ipa: waffle GSI IRQ worker thread start failed; falling back to polling\n");
+			return;
+		}
+		thread_deallocate(th);
+		waffle_ipa_irq.thread_started = true;
+	}
+
+	lck_mtx_lock(&ipa_evt_lock);
+	annibale_gsi_evt_ring_set_mod(IPA_GSI_WAN_EVT_RING, waffle_ipa_irq.modt, waffle_ipa_irq.modc);
+	annibale_gsi_irq_enable_ev(IPA_GSI_WAN_EVT_RING);
+	__atomic_store_n(&waffle_ipa_irq.hw_enabled, true, __ATOMIC_RELEASE);
+	lck_mtx_unlock(&ipa_evt_lock);
+
+	__atomic_store_n(&waffle_ipa_irq.enabled, true, __ATOMIC_RELEASE);
+	lck_mtx_unlock(&waffle_ipa_irq_ctl_lock);
+	thread_wakeup((event_t)&waffle_ipa_irq_event);
+	printf("annibale-ipa: waffle GSI IRQ active (intid=%u level-high modt=%u modc=%u)\n",
+	    WAFFLE_GSI_IRQ_INTID, (unsigned)waffle_ipa_irq.modt, (unsigned)waffle_ipa_irq.modc);
+}
+
+static void
+waffle_ipa_irq_stop(void)
+{
+	lck_mtx_lock(&waffle_ipa_irq_ctl_lock);
+	__atomic_fetch_add(&waffle_ipa_irq.session_gen, 1u, __ATOMIC_ACQ_REL);
+	__atomic_store_n(&waffle_ipa_irq.stopping, true, __ATOMIC_RELEASE);
+	__atomic_store_n(&waffle_ipa_irq.enabled, false, __ATOMIC_RELEASE);
+	__atomic_store_n(&waffle_ipa_irq.state, WAFFLE_IPA_IRQ_DISARMING, __ATOMIC_RELEASE);
+
+	lck_mtx_lock(&ipa_evt_lock);
+	if (ipa_gsi_vbase != 0 && __atomic_load_n(&ipa_power_started, __ATOMIC_ACQUIRE) &&
+	    __atomic_load_n(&waffle_ipa_irq.hw_enabled, __ATOMIC_ACQUIRE)) {
+		annibale_gsi_irq_quiesce_hw();
+		__atomic_store_n(&waffle_ipa_irq.hw_enabled, false, __ATOMIC_RELEASE);
+	}
+	if (__atomic_load_n(&waffle_ipa_irq.attached, __ATOMIC_ACQUIRE)) {
+		gic_v3_spi_mask(WAFFLE_GSI_IRQ_INTID);
+	}
+	lck_mtx_unlock(&ipa_evt_lock);
+
+	if (__atomic_exchange_n(&waffle_ipa_irq.attached, false, __ATOMIC_ACQ_REL)) {
+		gic_v3_spi_detach(WAFFLE_GSI_IRQ_INTID);
+	}
+	__atomic_store_n(&waffle_ipa_irq.state, WAFFLE_IPA_IRQ_DISARMED, __ATOMIC_RELEASE);
+	__atomic_store_n(&waffle_ipa_irq.fired, 0u, __ATOMIC_RELEASE);
+	lck_mtx_unlock(&waffle_ipa_irq_ctl_lock);
+	thread_wakeup((event_t)&waffle_ipa_irq_event);
+}
+
 static struct {
 	enum waffle_ipa_mode mode;
 	bool     probe_done;
@@ -503,12 +956,13 @@ static int
 annibale_waffle_ipa_status_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1,
     __unused int arg2, struct sysctl_req *req)
 {
-	char text[256];
+	char text[384];
 
 	lck_mtx_lock(&ipa_bringup_lock);
 	int len = snprintf(text, sizeof(text),
 	    "mode=%u probe=%d/%d mem=%d lowdma=%d(%#llx) ip0=%#x/%u mc0=%u smmu=%d(%u/%u,%u/%u) "
-	    "pas15=%lld/%#llx mdt=%d(%u/%u,%#llx) stage=%d ready=%d safe=%d",
+	    "pas15=%lld/%#llx mdt=%d(%u/%u,%#llx) stage=%d ready=%d safe=%d "
+	    "irq=%d(intid=%u hard=%llu spur=%llu unarm=%llu storm=%d)",
 	    (unsigned)waffle_ipa_state.mode,
 	    waffle_ipa_state.probe_done ? 1 : 0, waffle_ipa_state.probe_ok ? 1 : 0,
 	    waffle_ipa_state.memmap_ok ? 1 : 0, waffle_ipa_state.lowdma_ok ? 1 : 0,
@@ -523,8 +977,52 @@ annibale_waffle_ipa_status_sysctl(__unused struct sysctl_oid *oidp, __unused voi
 	    (unsigned long long)waffle_ipa_state.mdt_span,
 	    (int)ipa_bringup_state.stage,
 	    __atomic_load_n(&ipa_data_is_ready, __ATOMIC_ACQUIRE) ? 1 : 0,
-	    annibale_ipa_return_safe() ? 1 : 0);
+	    annibale_ipa_return_safe() ? 1 : 0,
+	    waffle_ipa_irq_active() ? 1 : 0,
+	    WAFFLE_GSI_IRQ_INTID,
+	    (unsigned long long)__atomic_load_n(&waffle_ipa_irq.hard_cnt, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&waffle_ipa_irq.spurious_cnt, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&waffle_ipa_irq.unarmed_cnt, __ATOMIC_RELAXED),
+	    __atomic_load_n(&waffle_ipa_irq.storm_fallback, __ATOMIC_ACQUIRE) ? 1 : 0);
 	lck_mtx_unlock(&ipa_bringup_lock);
+	if (len < 0) {
+		return EIO;
+	}
+	size_t out_len = (size_t)len + 1u < sizeof(text) ? (size_t)len + 1u : sizeof(text);
+	return SYSCTL_OUT(req, text, out_len);
+}
+
+static int
+annibale_waffle_ipa_irq_stats_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1,
+    __unused int arg2, struct sysctl_req *req)
+{
+	unsigned gic_en = 0, gic_pend = 0;
+	char route[192], text[512];
+	bool has_state = gic_v3_spi_state(WAFFLE_GSI_IRQ_INTID, &gic_en, &gic_pend);
+	if (!has_state || gic_v3_spi_route_report(WAFFLE_GSI_IRQ_INTID, "gsi", route, sizeof(route)) < 0) {
+		snprintf(route, sizeof(route), "route=unavail");
+	}
+	int len = snprintf(text, sizeof(text),
+	    "irq_active=%d cfg=%d attached=%d hw=%d intid=%u mod=%u/%u "
+	    "hard=%llu gic_cnt=%llu wake=%llu drain=%llu spurious=%llu unarmed=%llu "
+	    "inline_reclaim=%llu storm_fallback=%d gic_en=%u gic_pend=%u %s",
+	    waffle_ipa_irq_active() ? 1 : 0,
+	    waffle_ipa_irq.cfg_enabled ? 1 : 0,
+	    __atomic_load_n(&waffle_ipa_irq.attached, __ATOMIC_ACQUIRE) ? 1 : 0,
+	    __atomic_load_n(&waffle_ipa_irq.hw_enabled, __ATOMIC_ACQUIRE) ? 1 : 0,
+	    WAFFLE_GSI_IRQ_INTID,
+	    (unsigned)waffle_ipa_irq.modt, (unsigned)waffle_ipa_irq.modc,
+	    (unsigned long long)__atomic_load_n(&waffle_ipa_irq.hard_cnt, __ATOMIC_RELAXED),
+	    (unsigned long long)gic_v3_spi_count(WAFFLE_GSI_IRQ_INTID),
+	    (unsigned long long)__atomic_load_n(&waffle_ipa_irq.wake_cnt, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&waffle_ipa_irq.drain_rounds, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&waffle_ipa_irq.spurious_cnt, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&waffle_ipa_irq.unarmed_cnt, __ATOMIC_RELAXED),
+	    (unsigned long long)__atomic_load_n(&waffle_ipa_irq.inline_reclaim_gen, __ATOMIC_RELAXED),
+	    __atomic_load_n(&waffle_ipa_irq.storm_fallback, __ATOMIC_ACQUIRE) ? 1 : 0,
+	    has_state ? gic_en : 0u,
+	    has_state ? gic_pend : 0u,
+	    route);
 	if (len < 0) {
 		return EIO;
 	}
@@ -534,6 +1032,8 @@ annibale_waffle_ipa_status_sysctl(__unused struct sysctl_oid *oidp, __unused voi
 
 SYSCTL_PROC(_kern_annibale, OID_AUTO, waffle_ipa_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, annibale_waffle_ipa_status_sysctl, "A", "OnePlus 12 (waffle) SM8650 IPA probe/bring-up status");
+SYSCTL_PROC(_kern_annibale, OID_AUTO, waffle_ipa_irq_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, annibale_waffle_ipa_irq_stats_sysctl, "A", "OnePlus 12 (waffle) SM8650 IPA GSI IRQ telemetry");
 
 static void
 waffle_ipa_power_release(void)
@@ -562,6 +1062,20 @@ bool annibale_ipa_return_quiesce(void);
 bool
 annibale_ipa_return_quiesce(void)
 {
+	if (annibale_platform_is_waffle()) {
+		__atomic_store_n(&waffle_ipa_irq.stopping, true, __ATOMIC_RELEASE);
+		__atomic_store_n(&waffle_ipa_irq.enabled, false, __ATOMIC_RELEASE);
+		__atomic_store_n(&waffle_ipa_irq.state, WAFFLE_IPA_IRQ_DISARMED, __ATOMIC_RELEASE);
+		gic_v3_spi_mask(WAFFLE_GSI_IRQ_INTID);
+		if (ipa_gsi_vbase != 0 &&
+		    __atomic_load_n(&ipa_power_started, __ATOMIC_ACQUIRE) &&
+		    __atomic_load_n(&waffle_ipa_irq.hw_enabled, __ATOMIC_ACQUIRE)) {
+			ipa_gsi_wr(GSI_REG_CNTXT_TYPE_IRQ_MSK, 0u);
+			ipa_gsi_wr(GSI_REG_SRC_IEOB_IRQ_MSK, 0u);
+			ipa_gsi_wr(GSI_REG_SRC_IEOB_IRQ_CLR, 0xffffffffu);
+			__atomic_store_n(&waffle_ipa_irq.hw_enabled, false, __ATOMIC_RELEASE);
+		}
+	}
 	return annibale_ipa_return_safe();
 }
 
@@ -569,12 +1083,21 @@ static void
 waffle_ipa_init(void)
 {
 	uint32_t raw_mode = 0, ipa_hold_arg = 0, ipa_stage_arg = 0, mpss_diag = 0, warm_ret = 0;
+	uint32_t irq_arg = 1u, modt_arg = 0u, modc_arg = 1u;
 	bool has_arg = PE_parse_boot_argn("waffle_ipa", &raw_mode, sizeof(raw_mode));
 	enum waffle_ipa_mode mode = waffle_ipa_parse_mode(has_arg, raw_mode);
 
 	waffle_ipa_state.mode = mode;
 	waffle_ipa_state.warm_return_enabled =
 	    PE_parse_boot_argn("waffle_ipa_warm_return", &warm_ret, sizeof(warm_ret)) && warm_ret == 1u;
+	waffle_ipa_irq.cfg_enabled =
+	    !(PE_parse_boot_argn("waffle_ipa_irq", &irq_arg, sizeof(irq_arg)) && irq_arg == 0u);
+	waffle_ipa_irq.modt =
+	    PE_parse_boot_argn("waffle_ipa_modt", &modt_arg, sizeof(modt_arg)) ?
+	    (uint16_t)(modt_arg > 0xffffu ? 0xffffu : modt_arg) : 0u;
+	waffle_ipa_irq.modc =
+	    PE_parse_boot_argn("waffle_ipa_modc", &modc_arg, sizeof(modc_arg)) ?
+	    (uint8_t)(modc_arg > 0xffu ? 0xffu : modc_arg) : 1u;
 	if (mode == WAFFLE_IPA_MODE_OFF) {
 		printf("annibale-ipa: waffle SM8650 IPA disabled (pass waffle_ipa=1 probe or waffle_ipa=2 full)\n");
 		return;
@@ -609,11 +1132,13 @@ waffle_ipa_init(void)
 	annibale_ipa_ep_register_default();
 	ipa_data_preflight(&p);
 	printf("annibale-ipa: waffle stage-2 armed (sram_end=%#x fnr=52 q6_smem=%#x hold=%u cap=%u "
-	    "ip0=%u smmu=%u ep=%u; driven by waffle_modem=2)\n",
+	    "ip0=%u smmu=%u ep=%u irq=%u mod=%u/%u; driven by waffle_modem=2)\n",
 	    ipa_mem_part_waffle.end_ofst, ipa_mem_part_waffle.q6_smem_size,
 	    ipa_hold_active ? 1u : 0u, ipa_bringup_state.max_stage,
 	    p.ip0_quantize_ok ? 1u : 0u, p.smmu_sid_owned ? 1u : 0u,
-	    ipa_data_ep_validate() == 0 ? 1u : 0u);
+	    ipa_data_ep_validate() == 0 ? 1u : 0u,
+	    waffle_ipa_irq.cfg_enabled ? 1u : 0u,
+	    (unsigned)waffle_ipa_irq.modt, (unsigned)waffle_ipa_irq.modc);
 }
 
 #endif /* KERNEL */

@@ -16,7 +16,7 @@
 #define WAFFLE_BOOT_DEFAULTS \
 	"cpufreq=1 fb_dcs=4 buttons=1 touchscreen=1 trikey=3 qbg=2 grip=1 " \
 	"fb_flip=2 fb_hz=120 fb_ca_hz=120 fb_vrr=2 " \
-	"adreno8=23 adreno8_keep=1 adreno8_secure_preflight=4 adreno8_speed=12 " \
+	"adreno8=23 adreno8_keep=1 adreno8_secure_preflight=4 adreno8_speed=12 adreno8_inflight=8 " \
 	"gpu_recover=1 metal=1 gpu_cached=1 gpu_coherent=1 " \
 	"fbwidth=1200 fbheight=2640 fbpitch=460 fb_threads=4 fb_idle_probe=3 " \
 	"waffle_audio=1 waffle_sensors=1 surf_rowalign=512 waffle_battmgr=1 " \

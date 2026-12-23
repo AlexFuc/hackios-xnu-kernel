@@ -29,10 +29,18 @@ OLD = STAGE / 'images/root-r34.apfs'
 class WaffleTests(unittest.TestCase):
     def test_profiles(self):
         for profile in pack.PROFILE_SPECS:
+            cmd_default = pack.build_cmdline(profile, bt_addr='')
+            pack.validate_cmdline(profile, cmd_default)
+            self.assertIn('island_w=920 island_h=310 island_top=67', cmd_default)
+            self.assertEqual('waffle_iris_lazy=1' in cmd_default, profile in ('live', 'full'))
+            self.assertEqual('waffle_iris_bcm=1' in cmd_default, profile in ('live', 'full'))
+
             cmd = pack.build_cmdline(profile, perf=True, bt_addr='')
             pack.validate_cmdline(profile, cmd)
             self.assertEqual('bb_sim_activation=1' in cmd, profile in ('live', 'full'))
             self.assertNotIn('adreno8_ifpc=1', cmd)
+            self.assertEqual(cmd.split().count('waffle_iris_lazy=1'), 1)
+            self.assertEqual(cmd.split().count('waffle_iris_bcm=1'), 1)
         cmd = pack.build_cmdline('live', extra_args=['bb_sim_activation=0'])
         self.assertNotIn('bb_sim_activation=1', cmd)
         with self.assertRaises(ValueError):
@@ -86,7 +94,13 @@ class WaffleTests(unittest.TestCase):
             node = mkapfs.Node('original', stat.S_IFREG | 0o600, source=original)
             node.uid, node.gid = 501, 20
             tree.children['original'] = node
-            tree.children['fw'] = mkapfs.Node('fw', stat.S_IFDIR | 0o755)
+            fw_node = mkapfs.Node('fw', stat.S_IFDIR | 0o755)
+            # Simulate K90 base-ramdisk camera .isp blobs that must be stripped before overlay.
+            k90_isp = work / 'k90-base.isp'
+            k90_isp.write_bytes(b'k90-foreign-isp')
+            for isp_name in ('camera-ovx8000.isp', 'camera-ov20b40.isp', 'camera-ov20b.isp'):
+                fw_node.children[isp_name] = mkapfs.Node(isp_name, stat.S_IFREG | 0o644, source=k90_isp)
+            tree.children['fw'] = fw_node
             artifacts = work / 'input26'
             artifacts.mkdir()
             targets = INPUT26_TARGETS + (INPUT26_MEDIA_TARGET,)
@@ -116,6 +130,9 @@ class WaffleTests(unittest.TestCase):
                 30000, 3768, 2512, 286520000, 0, 0, 0, 0, 0, b'\x01' * 32))
             for name in ('bdwlan.b0c', 'amss20.bin', 'regdb.bin'):
                 (firmware / name).write_bytes(b'test fixture')
+            # Provide a genuine OnePlus 12 rear .isp in overlay; omit front .isp so K90 front .isp stays stripped.
+            waffle_rear_isp = b'oneplus12-genuine-lyt808-isp'
+            (firmware / 'camera-ovx8000.isp').write_bytes(waffle_rear_isp)
 
             manifest.write_text('../original\n', encoding='utf-8')
             with self.assertRaisesRegex(ValueError, 'invalid sensor manifest path'):
@@ -138,6 +155,12 @@ class WaffleTests(unittest.TestCase):
             front = result.inode(result.lookup('/fw/' + FRONT)[0]).contents()
             self.assertEqual(ABI.unpack_from(front)[7], 0)  # ColorOS RGGB
             self.assertIsNotNone(result.lookup('/fw/sns/odm/test.json'))
+            # K90 base .isp files not in overlay must be stripped; overlay .isp must be preserved!
+            self.assertIsNone(result.lookup('/fw/camera-ov20b40.isp'))
+            self.assertIsNone(result.lookup('/fw/camera-ov20b.isp'))
+            rear_isp_hit = result.lookup('/fw/camera-ovx8000.isp')
+            self.assertIsNotNone(rear_isp_hit)
+            self.assertEqual(result.inode(rear_isp_hit[0]).contents(), waffle_rear_isp)
             for path in targets:
                 built = result.inode(result.lookup('/' + path)[0])
                 self.assertEqual(built.contents(), (artifacts / Path(path).name).read_bytes())
@@ -368,11 +391,15 @@ int main(void){
             self.assertEqual(store_node.contents(), store_payload)
             self.assertEqual(store_node.mode, stat.S_IFREG | 0o755)
 
-            inj_lines = result.inode(result.lookup('/etc/inject.conf')[0]).contents().decode('utf-8').splitlines()
+            inj_raw = result.inode(result.lookup('/etc/inject.conf')[0]).contents()
+            self.assertLess(len(inj_raw), 4095)
+            inj_lines = inj_raw.decode('utf-8').splitlines()
             expected_store_line = (
                 '/annibale/lib/libannibale-store26.dylib '
-                'appstored AppStore Music itunesstored amsengagementd amsaccountsd '
-                'accountsd akd Preferences appleaccountd'
+                'appstored AppStore Music Podcasts Stocks itunesstored amsengagementd amsaccountsd '
+                'accountsd akd Preferences appleaccountd jetpackassetd storekitd itunescloudd absd '
+                'cdpd ind familycircled cloudd com.apple.sbd ProtectedCloudKeySyncing '
+                'AccountAuthenticationDialog AuthKitUIService AuthenticationServicesAgent'
             )
             self.assertEqual(inj_lines.count(expected_store_line), 1)
             self.assertEqual(sum(1 for ln in inj_lines if 'libannibale-store26.dylib' in ln), 1)
@@ -517,6 +544,20 @@ int main() {
     assert(wf_ani_backoff_on_failure(&bo, 3000, 2000, 30000) == 4000);
     wf_ani_backoff_on_success(&bo);
     assert(!wf_ani_backoff_is_open(&bo, 3000));
+
+    /* 5. Mid-session reprovision suppression (<5 min unless ?force=1) */
+    assert(!wf_ani_query_has_force("/reprovision"));
+    assert(!wf_ani_query_has_force("/reprovision?force=0"));
+    assert(!wf_ani_query_has_force("/reprovision?xforce=1"));
+    assert(wf_ani_query_has_force("/reprovision?force=1"));
+    assert(wf_ani_query_has_force("/reprovision?foo=bar&force=1&baz=2"));
+    int64_t age = -1;
+    assert(wf_ani_should_suppress_reprovision(true, false, true, 1000LL, 1000LL, &age) && age == 0LL);
+    assert(wf_ani_should_suppress_reprovision(true, false, true, 1000LL, 300999LL, &age) && age == 299999LL);
+    assert(!wf_ani_should_suppress_reprovision(true, false, true, 1000LL, 301000LL, &age) && age == 300000LL);
+    assert(!wf_ani_should_suppress_reprovision(true, true, true, 1000LL, 2000LL, &age));
+    assert(!wf_ani_should_suppress_reprovision(true, false, false, 1000LL, 2000LL, &age));
+    assert(!wf_ani_should_suppress_reprovision(false, false, true, 1000LL, 2000LL, &age));
     return 0;
 }
 '''
@@ -559,13 +600,23 @@ int main() {
             self.assertNotIn('if (m == sm) continue;', body)
 
         # 3. Reprovision resets stale GET circuit breaker before /reprovision
-        reprov_start = store_src.index('\nws_trigger_anisette_reprovision(void)\n')
+        reprov_start = store_src.index('\nws_trigger_anisette_reprovision(')
         reprov_end = store_src.index('\n}\n', reprov_start)
         reprov_body = store_src[reprov_start:reprov_end]
         self.assertLess(
             reprov_body.index('ws_cb_ok(&g_ani_cb_mu, &g_ani_cb);'),
             reprov_body.index('@"/reprovision"'),
         )
+
+        # 3b. resetDeviceIdentity hooks validate healthy Anisette before reprovisioning
+        for fn_name in ('hook_svc_reset_id', 'hook_apc_reset_id'):
+            rstart = store_src.index(f'\n{fn_name}(')
+            rend = store_src.index('\n}\n', rstart)
+            rbody = store_src[rstart:rend]
+            self.assertLess(
+                rbody.index('ws_fetch_anisette_headers()'),
+                rbody.index('ws_trigger_anisette_reprovision('),
+            )
 
         # 4. Main-thread retry cap + no trailing sleep after final attempt
         for fn_name in ('ws_anisette_loopback_req', 'ws_fetch_anisette_headers_ex'):
@@ -574,6 +625,36 @@ int main() {
             body = store_src[start:end]
             self.assertIn('pthread_main_np()', body)
             self.assertIn('if (attempt + 1 < max_attempts) usleep(150000);', body)
+
+        # 4b. Wave 24 Store/Auth/ForgotPassword/CDPD invariants & deprecation guards
+        self.assertNotIn('HTTPShouldUsePipelining', store_src)
+        self.assertNotIn('/PrivateFrameworks/', store_src)
+        self.assertNotIn('<PrivateFrameworks/', store_src)
+        for required_tok in (
+            '"iforgot.apple.com"',
+            '"appleid.apple.com"',
+            '"account.apple.com"',
+            '"AKAppleIDServerResourceLoadDelegate"',
+            '"signRequestWithCommonHeaders:"',
+            '"AMSMediaTokenService"',
+            '"fetchMediaToken"',
+            '"AMSMediaToken"',
+            '"NSPPrivateAccessTokenFetcher"',
+            '"fetchTokenWithQueue:completionHandler:"',
+            '"AMSMescalFairPlay"',
+            '"initWithMescalType:logKey:error:"',
+            '"verifySignature:forData:error:"',
+            '"verifyPrimeSignature:error:"',
+            '"ISAMSBagShim"',
+            '"ACDDatabaseConnection"',
+            '"CDPDClientHandler"',
+            '"CDPDStateMachine"',
+            '/auth/v1/native/fast',
+        ):
+            self.assertIn(required_tok, store_src, f'missing expected Stream F symbol: {required_tok}')
+        self.assertNotIn('{ "NSURLRequest",', store_src)
+        self.assertIn('{ "NSMutableURLRequest",        "initWithURL:cachePolicy:timeoutInterval:"', store_src)
+        self.assertNotIn('"clearFollowUpWithContext:completion:"', store_src)
 
         # 5. SecureTransport deprecation pragma wraps all SSL* symbols in waffle_anisetted.mm
         ani_lines = (src_dir / 'waffle_anisetted.mm').read_text(encoding='utf-8').splitlines()

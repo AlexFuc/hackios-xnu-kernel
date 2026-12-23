@@ -148,3 +148,21 @@
  	have = got > 0 ? (UInt32)got / 2 : 0;
  
  	if (have > 0 && mic_heard == 0) {
+@@ -249,13 +289,15 @@
+ 		memset(samples + have, 0, (size_t)(frames - have) * 2);
+ 		mic_short += mic_heard > 0;
+ 	}
+ 	for (UInt32 i = frames; i-- > 0;) {
+ 		int16_t sample = samples[i];
++		int16_t secondary = (int16_t)(sample >> 2);
+ 
+-		for (unsigned c = 0; c < CODEC_CHANNELS; c++) {
+-			samples[(size_t)i * CODEC_CHANNELS + c] = sample;
++		samples[(size_t)i * CODEC_CHANNELS] = sample;
++		for (unsigned c = 1; c < CODEC_CHANNELS; c++) {
++			samples[(size_t)i * CODEC_CHANNELS + c] = secondary;
+ 		}
+ 	}
+ 	mic_frames += frames;
+ 	mic_heard += have;
+ }

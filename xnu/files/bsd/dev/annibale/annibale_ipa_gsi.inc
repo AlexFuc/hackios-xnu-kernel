@@ -19,14 +19,27 @@
 #define GSI_REG_SW_VERSION              0x25044u
 #define GSI_REG_HW_PARAM_4              0x25050u
 #define GSI_REG_CNTXT_TYPE_IRQ          0x25080u
+#define GSI_REG_CNTXT_TYPE_IRQ_MSK      0x25088u
 #define GSI_REG_SRC_GSI_CH_IRQ          0x25090u
+#define GSI_REG_SRC_GSI_CH_IRQ_MSK      0x25094u
 #define GSI_REG_SRC_GSI_CH_IRQ_CLR      0x25098u
 #define GSI_REG_SRC_EV_CH_IRQ           0x2509cu
+#define GSI_REG_SRC_EV_CH_IRQ_MSK       0x250a0u
 #define GSI_REG_SRC_EV_CH_IRQ_CLR       0x250a4u
+#define GSI_REG_SRC_IEOB_IRQ            0x250a8u
+#define GSI_REG_SRC_IEOB_IRQ_MSK        0x250acu
+#define GSI_REG_SRC_IEOB_IRQ_CLR        0x250b0u
+#define GSI_REG_GLOB_IRQ_STTS           0x25200u
+#define GSI_REG_GLOB_IRQ_EN             0x25204u
+#define GSI_REG_GLOB_IRQ_CLR            0x25208u
+#define GSI_REG_GSI_IRQ_STTS            0x2520cu
+#define GSI_REG_GSI_IRQ_EN              0x25210u
+#define GSI_REG_GSI_IRQ_CLR             0x25214u
 #define GSI_REG_CNTXT_INTSET            0x25220u
 #define GSI_REG_CNTXT_MSI_BASE_LSB      0x25230u
 #define GSI_REG_CNTXT_MSI_BASE_MSB      0x25234u
 #define GSI_REG_ERROR_LOG               0x25240u
+#define GSI_REG_ERROR_LOG_CLR           0x25244u
 #define GSI_REG_CNTXT_SCRATCH_0         0x25400u
 #define GSI_REG_CH_CNTXT_0(k)           (0x14000u + 0x80u * (k))
 #define GSI_REG_CH_CNTXT_1(k)           (0x14004u + 0x80u * (k))
@@ -50,6 +63,11 @@
 
 #define GSI_STATUS_ENABLED              (1u << 0)
 #define GSI_INTR_IRQ                    (1u << 0)
+#define GSI_TYPE_IRQ_CH_CTRL            (1u << 0)
+#define GSI_TYPE_IRQ_EV_CTRL            (1u << 1)
+#define GSI_TYPE_IRQ_GLOB_EE            (1u << 2)
+#define GSI_TYPE_IRQ_IEOB               (1u << 3)
+#define GSI_TYPE_IRQ_GENERAL            (1u << 6)
 /* CH_CMD / EV_CH_CMD: opcode in bits 31:24, channel id in bits 7:0. */
 #define GSI_CMD_ALLOCATE                0x00u
 #define GSI_CMD_START                   0x01u
@@ -399,6 +417,52 @@ annibale_gsi_evt_ring_teardown(unsigned ring)
 		}
 	}
 	return EBUSY;
+}
+
+/*
+ * Program per-event-ring hardware interrupt moderation (EV_CH_k_CNTXT_8):
+ *   [15:0]  INT_MODT (32 kHz / 31.25 us ticks), [23:16] INT_MODC (event count), [31:24] 0.
+ * Kept separate from annibale_gsi_evt_ring_alloc() so initial allocation leaves CNTXT 8..13 zeroed.
+ */
+static inline void
+annibale_gsi_evt_ring_set_mod(unsigned ring, uint16_t modt, uint8_t modc)
+{
+	if (ring < 31u) {
+		ipa_gsi_wr(GSI_REG_EV_CNTXT_8(ring),
+		    (uint32_t)modt | ((uint32_t)modc << 16));
+	}
+}
+
+/* Mask all EE0 GSI interrupt sources and W1C-clear all pending EE0 IRQ status bits. */
+static inline void
+annibale_gsi_irq_quiesce_hw(void)
+{
+	ipa_gsi_wr(GSI_REG_CNTXT_TYPE_IRQ_MSK, 0u);
+	ipa_gsi_wr(GSI_REG_SRC_IEOB_IRQ_MSK, 0u);
+	ipa_gsi_wr(GSI_REG_SRC_GSI_CH_IRQ_MSK, 0u);
+	ipa_gsi_wr(GSI_REG_SRC_EV_CH_IRQ_MSK, 0u);
+	ipa_gsi_wr(GSI_REG_GLOB_IRQ_EN, 0u);
+	ipa_gsi_wr(GSI_REG_GSI_IRQ_EN, 0u);
+	ipa_gsi_wr(GSI_REG_SRC_IEOB_IRQ_CLR, 0xffffffffu);
+	ipa_gsi_wr(GSI_REG_SRC_GSI_CH_IRQ_CLR, 0xffffffffu);
+	ipa_gsi_wr(GSI_REG_SRC_EV_CH_IRQ_CLR, 0xffffffffu);
+	ipa_gsi_wr(GSI_REG_GLOB_IRQ_CLR, 0xffffffffu);
+	ipa_gsi_wr(GSI_REG_GSI_IRQ_CLR, 0xffffffffu);
+	ipa_gsi_wr(GSI_REG_ERROR_LOG_CLR, 0xffffffffu);
+	(void)ipa_gsi_rd(GSI_REG_SRC_IEOB_IRQ);
+}
+
+/* Silence stale sources, then enable IEOB propagation for one event ring only. */
+static inline void
+annibale_gsi_irq_enable_ev(unsigned ring)
+{
+	if (ring >= 31u) {
+		return;
+	}
+	annibale_gsi_irq_quiesce_hw();
+	ipa_gsi_wr(GSI_REG_SRC_IEOB_IRQ_MSK, 1u << ring);
+	ipa_gsi_wr(GSI_REG_CNTXT_TYPE_IRQ_MSK, GSI_TYPE_IRQ_IEOB);
+	(void)ipa_gsi_rd(GSI_REG_CNTXT_TYPE_IRQ_MSK);
 }
 
 static inline void

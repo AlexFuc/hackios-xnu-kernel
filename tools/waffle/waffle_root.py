@@ -24,7 +24,7 @@ INPUT26_AUDIO_TARGET = "lib/AnnibaleAudio.driver/AnnibaleAudio"
 INPUT26_OPTIONAL_DYLIBS = (
     ("lib/libannibale-audiomxd26.dylib", "/annibale/lib/libannibale-audiomxd26.dylib audiomxd"),
     ("lib/libannibale-compass26.dylib", "/annibale/lib/libannibale-compass26.dylib locationd Compass Maps Weather Measure"),
-    ("lib/libannibale-store26.dylib", "/annibale/lib/libannibale-store26.dylib appstored AppStore Music itunesstored amsengagementd amsaccountsd accountsd akd Preferences appleaccountd"),
+    ("lib/libannibale-store26.dylib", "/annibale/lib/libannibale-store26.dylib appstored AppStore Music Podcasts Stocks itunesstored amsengagementd amsaccountsd accountsd akd Preferences appleaccountd jetpackassetd storekitd itunescloudd absd cdpd ind familycircled cloudd com.apple.sbd ProtectedCloudKeySyncing AccountAuthenticationDialog AuthKitUIService AuthenticationServicesAgent"),
     ("lib/libannibale-oslog.dylib", "/annibale/lib/libannibale-oslog.dylib CommCenter"),
 )
 INPUT26_OPTIONAL_BINS = (
@@ -282,18 +282,18 @@ def rebuild(base, firmware, output, *, apfs_tools=None, input26_artifacts=None):
         if firmware is not None:
             overlay = mkapfs.read_tree(firmware)
             normalize(overlay)
+            # Strip foreign K90 base-ramdisk camera ISP blobs BEFORE applying the Waffle firmware
+            # overlay so genuine OnePlus 12 .isp files provided by the overlay are preserved.
+            fw.pop('camera-ovx8000.isp', None)
+            fw.pop('camera-ov20b40.isp', None)
+            fw.pop('camera-ov20b.isp', None)
             fw.update(overlay.children)
         if input26_artifacts is not None:
             install_input26(root, input26_artifacts, Path(tmp))
-        # Drop foreign K90 board, GPU, and camera ISP tuning blobs when Waffle replacements exist.
+        # Drop foreign K90 board and GPU tuning blobs when Waffle replacements exist.
         if all(n in fw for n in ('bdwlan.b0c', 'gen70900_sqe.fw', 'gen70900_aqe.fw', 'gmu_gen70900.bin')):
             for old in ('bdwlan.e0c', 'gen80000_aqe.fw', 'gen80000_sqe.fw', 'gen80000_gmu.bin'):
                 fw.pop(old, None)
-        if 'lyt808.tab' in fw:
-            fw.pop('camera-ovx8000.isp', None)
-        if 'imx615.tab' in fw:
-            fw.pop('camera-ov20b40.isp', None)
-            fw.pop('camera-ov20b.isp', None)
         for tab, profile, sensor in [('imx615.tab', FRONT, 2), ('lyt808.tab', BACK, 1)]:
             if tab in fw:
                 if not stat.S_ISREG(fw[tab].mode):

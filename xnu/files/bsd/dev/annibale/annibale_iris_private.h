@@ -457,6 +457,7 @@ struct iris_controller {
 	uint32_t                fw_size;
 	const uint8_t          *fw_data;
 	uint8_t                *fw_vfs_buf;
+	size_t                  fw_vfs_buf_size;
 
 	bool                    hw_attempted;
 	bool                    hw_ready;
@@ -503,6 +504,7 @@ bool iris_dma_alloc_map(struct iris_dma_buf *buf, uint32_t iova, uint32_t size, 
 bool iris_dma_free_unmap(struct iris_dma_buf *buf);
 bool iris_hw_probe_firmware(void);
 bool iris_hw_ensure_ready(void);
+bool iris_probe_firmware_locked(void);
 bool iris_ensure_ready_locked(void);
 
 #if !defined(ANNIBALE_IRIS_HOST_TEST) || defined(ANNIBALE_IRIS_WAFFLE_TEST)

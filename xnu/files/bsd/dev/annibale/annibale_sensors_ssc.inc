@@ -98,6 +98,8 @@ enum ssc_sensor_id {
 	SSC_MAG,
 	SSC_PRESSURE,
 	SSC_MAG_CAL,
+	SSC_OIS,
+	SSC_OIS_SYSTEM,
 	SSC_SENSOR_COUNT
 };
 
@@ -117,6 +119,8 @@ static const struct {
 	[SSC_MAG] = { "mag", &ssc_mag.suid },
 	[SSC_PRESSURE] = { "pressure", &ssc_pressure.suid },
 	[SSC_MAG_CAL] = { "mag_cal", &ssc_mag_cal_suid },
+	[SSC_OIS] = { "ois", NULL },
+	[SSC_OIS_SYSTEM] = { "ois_system", NULL },
 };
 
 static bool
@@ -130,6 +134,9 @@ ssc_sensor_enabled(unsigned sensor)
 {
 	if (sensor == SSC_GYRO) {
 		return gyro_diag_enabled == 1;
+	}
+	if (sensor == SSC_OIS || sensor == SSC_OIS_SYSTEM) {
+		return waffle;
 	}
 	if (sensor >= SSC_ALS_REAR) {
 		return waffle && waffle_sensors_ext != 0;
@@ -1180,7 +1187,7 @@ ssc_run_request(unsigned sensor, bool lookup, uint64_t generation)
 
 	const char *name = ssc_sensors[sensor].name;
 	uint16_t txn = 0;
-	bool all_matches = waffle && ssc_is_als_sensor(sensor);
+	bool all_matches = waffle && (ssc_is_als_sensor(sensor) || sensor == SSC_OIS || sensor == SSC_OIS_SYSTEM);
 	int err = lookup ? ssc_send_suid_lookup(node, port, name, all_matches)
 	                 : ssc_send_config(node, port, sensor, &suid, stream_fb, &txn);
 	/* The ADSP transport returned before publishing the datagram. Try on the next worker tick. */

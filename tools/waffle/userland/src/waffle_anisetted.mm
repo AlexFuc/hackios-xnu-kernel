@@ -430,6 +430,43 @@ wf_ani_backoff_on_success(wf_ani_backoff_t *b)
 	b->fail_streak = 0u;
 	b->until_ms = 0LL;
 }
+
+#define WF_ANI_REPROV_MIN_AGE_MS 300000LL
+
+static inline __attribute__((unused)) bool
+wf_ani_query_has_force(const char *path)
+{
+	if (path == NULL) return false;
+	const char *q = strchr(path, '?');
+	if (q == NULL) return false;
+	q++;
+	while (*q != '\0') {
+		const char *amp = strchr(q, '&');
+		size_t plen = amp != NULL ? (size_t)(amp - q) : strlen(q);
+		if (plen == 7u && strncmp(q, "force=1", 7u) == 0) {
+			return true;
+		}
+		if (!amp) break;
+		q = amp + 1;
+	}
+	return false;
+}
+
+static inline __attribute__((unused)) bool
+wf_ani_should_suppress_reprovision(bool force_reset, bool force_override,
+    bool has_profile, int64_t last_prov_ms, int64_t now_ms, int64_t *age_ms_out)
+{
+	if (age_ms_out != NULL) *age_ms_out = 0LL;
+	if (!force_reset || force_override || !has_profile) {
+		return false;
+	}
+	if (last_prov_ms <= 0LL || now_ms < last_prov_ms) {
+		return false;
+	}
+	int64_t age = now_ms - last_prov_ms;
+	if (age_ms_out != NULL) *age_ms_out = age;
+	return age < WF_ANI_REPROV_MIN_AGE_MS;
+}
 /* END WF_ANISETTE_PURE_LOGIC */
 
 static volatile sig_atomic_t g_stop = 0;
@@ -1105,6 +1142,7 @@ struct AnisetteState {
 	uint32_t next_prov_sid = 1u;
 	wf_ani_backoff_t gsa_backoff = { 0u, 0LL };
 	wf_ani_backoff_t store_backoff = { 0u, 0LL };
+	int64_t last_gsa_prov_ms = 0LL;
 
 	std::string meta_path(void) const { return state_dir + "/state.json"; }
 	std::string prof_path(void) const { return state_dir + "/profile.bin"; }
@@ -1190,6 +1228,7 @@ struct AnisetteState {
 				auto p = apple_auth::Profile::import_file(
 				    apple_auth::ByteView(pb.data(), pb.size()), hw, WF_ANI_PROFILE_NAME);
 				profile = std::make_unique<apple_auth::Profile>(std::move(p));
+				last_gsa_prov_ms = wf_ani_monotonic_ms();
 				fprintf(stderr, "[waffle_anisetted] loaded persisted ADI profile (%zu B, rinfo=%s)\n",
 				    pb.size(), routing_info.c_str());
 			} catch (const std::exception &e) {
@@ -1212,14 +1251,23 @@ struct AnisetteState {
 		}
 	}
 
-	bool provision_locked(bool force_reset) {
+	bool provision_locked(bool force_reset, bool force_override = false, const char *req_path = NULL) {
+		int64_t now_ms = wf_ani_monotonic_ms();
 		if (force_reset) {
+			int64_t age_ms = 0LL;
+			if (wf_ani_should_suppress_reprovision(true, force_override, profile != nullptr,
+			        last_gsa_prov_ms, now_ms, &age_ms)) {
+				fprintf(stderr, "[waffle_anisetted] suppressed mid-session reprovision (age=%lld ms, keeping rinfo=%s)\n",
+				    (long long)age_ms, routing_info.c_str());
+				return true;
+			}
+			fprintf(stderr, "[waffle_anisetted] reprovision requested (path=%s, force=%d)\n",
+			    req_path != NULL ? req_path : "/reprovision", force_override ? 1 : 0);
 			profile.reset();
 			unlink(prof_path().c_str());
 			wf_ani_backoff_on_success(&gsa_backoff);
 		}
 		if (profile) return true;
-		int64_t now_ms = wf_ani_monotonic_ms();
 		if (!force_reset && wf_ani_backoff_is_open(&gsa_backoff, now_ms)) {
 			return false;
 		}
@@ -1321,6 +1369,7 @@ struct AnisetteState {
 			(void)save_meta_locked();
 			(void)atomic_write_file(prof_path(), blob.data(), blob.size(), 0600);
 			profile = std::make_unique<apple_auth::Profile>(std::move(p));
+			last_gsa_prov_ms = wf_ani_monotonic_ms();
 			wf_ani_backoff_on_success(&gsa_backoff);
 			fprintf(stderr, "[waffle_anisetted] provisioned OK (blob=%zu B, rinfo=%s)\n",
 			    blob.size(), routing_info.c_str());
@@ -1332,9 +1381,9 @@ struct AnisetteState {
 		}
 	}
 
-	std::string build_headers_json(bool force_reprovision) {
+	std::string build_headers_json(bool force_reprovision, bool force_override = false, const char *req_path = NULL) {
 		pthread_mutex_lock(&mu);
-		bool ok = provision_locked(force_reprovision);
+		bool ok = provision_locked(force_reprovision, force_override, req_path);
 		std::string out;
 		if (ok && profile) {
 			try {
@@ -2114,8 +2163,12 @@ handle_client(int cfd)
 			close(cfd);
 			return;
 		}
-		bool reprov = (strcmp(path, "/reprovision") == 0 || strstr(path, "reprovision=1") != NULL);
+		bool reprov = (path_is_endpoint(path, "/reprovision") || strstr(path, "reprovision=1") != NULL);
+		bool force_override = wf_ani_query_has_force(path);
 		if (path_is_endpoint(path, "/store")) {
+			if (reprov) {
+				fprintf(stderr, "[waffle_anisetted] store reprovision requested (path=%s)\n", path);
+			}
 			std::string body = g_state.build_store_headers_json(reprov);
 			if (!body.empty()) {
 				send_http_json(cfd, 200, "OK", body);
@@ -2125,8 +2178,8 @@ handle_client(int cfd)
 			close(cfd);
 			return;
 		}
-		if (strcmp(path, "/") == 0 || strcmp(path, "/v1/headers") == 0 || reprov) {
-			std::string body = g_state.build_headers_json(reprov);
+		if (path_is_endpoint(path, "/") || path_is_endpoint(path, "/v1/headers") || reprov) {
+			std::string body = g_state.build_headers_json(reprov, force_override, path);
 			if (!body.empty()) {
 				send_http_json(cfd, 200, "OK", body);
 			} else {

@@ -160,14 +160,37 @@ def window(module_data, mode_index):
     """(left, top, width, height) of the sensor mode's picture, each as a fraction of the whole sensor"""
     from camsensor_v5 import Module
 
-    modes = Module(module_data).inspect()['resolutionInfo'][0]['resolutionData']
-    whole, mode = modes[0], modes[mode_index]
-    a, s = whole['streams'][0], mode['streams'][0]
-    if whole['horizontalBinning'] != 1 or whole['verticalBinning'] != 1 or a['xStart'] or a['yStart']:
+    try:
+        modes = Module(module_data).inspect()['resolutionInfo'][0]['resolutionData']
+        whole, mode = modes[0], modes[mode_index]
+        a, s = whole['streams'][0], mode['streams'][0]
+        whole_hb, whole_vb = whole['horizontalBinning'], whole['verticalBinning']
+        whole_x, whole_y, whole_w, whole_h = a['xStart'], a['yStart'], a['width'], a['height']
+        h, v = mode['horizontalBinning'], mode['verticalBinning']
+        sx, sy, sw, sh = s['xStart'], s['yStart'], s['width'], s['height']
+    except ValueError:
+        import os
+
+        waffle_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'waffle')
+        if waffle_dir not in sys.path:
+            sys.path.insert(0, waffle_dir)
+        from imx615_tab import MODE_BYTES, V502, words
+
+        m = V502(module_data)
+        info = m.array(m.driver, 304, 16)
+        raw_modes = m.array(info[0], 8, MODE_BYTES)
+        whole_raw, mode_raw = raw_modes[0], raw_modes[mode_index]
+        ww = words(whole_raw, 0, MODE_BYTES // 4)
+        ws = words(m.array(whole_raw, 32, 76)[0], 0, 19)
+        mw = words(mode_raw, 0, MODE_BYTES // 4)
+        ms = words(m.array(mode_raw, 32, 76)[0], 0, 19)
+        whole_hb, whole_vb = ww[17], ww[18]
+        whole_x, whole_y, whole_w, whole_h = ws[3], ws[4], ws[5], ws[6]
+        h, v = mw[17], mw[18]
+        sx, sy, sw, sh = ms[3], ms[4], ms[5], ms[6]
+    if whole_hb != 1 or whole_vb != 1 or whole_x or whole_y:
         sys.exit('camtuning.py: mode 0 of the module is not the whole sensor')
-    h, v = mode['horizontalBinning'], mode['verticalBinning']
-    part = (s['xStart'] * h / a['width'], s['yStart'] * v / a['height'], s['width'] * h / a['width'],
-            s['height'] * v / a['height'])
+    part = (sx * h / whole_w, sy * v / whole_h, sw * h / whole_w, sh * v / whole_h)
     if part[0] + part[2] > 1 or part[1] + part[3] > 1:
         sys.exit('camtuning.py: the mode\'s picture is not within the sensor')
     return part
@@ -193,7 +216,16 @@ def on_window(grids, part):
 
 
 def clamp_lsc(grids, lsc_max):
-    return [min(x, lsc_max) for x in grids]
+    if lsc_max <= 0:
+        return [min(x, lsc_max) for x in grids]
+    out = list(grids)
+    for idx in range(GRID):
+        peak = max(out[c * GRID + idx] for c in range(4))
+        if peak > lsc_max:
+            scale = lsc_max / peak
+            for c in range(4):
+                out[c * GRID + idx] *= scale
+    return out
 
 
 def main():

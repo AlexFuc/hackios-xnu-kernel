@@ -694,7 +694,7 @@ bool
 adreno8_step_gx_power(void)
 {
 	/* Blocking ACK, the slowest speed, its DDR index; AB=0. adreno8_speed_tick() raises it later. */
-	uint32_t msg[3] = {1, 1, A8G7(2u, 1u)};
+	uint32_t msg[3] = {1, 1, A8G7(2u, 3u)};
 	const uint32_t slowest = A8G7(160000000u, 231000000u);
 	uint32_t power;
 
@@ -708,7 +708,7 @@ adreno8_step_gx_power(void)
 		    adreno8_step, slowest / 1000000);
 		return false;
 	}
-	adreno8_announce(adreno8_gen7 ? "request 231 MHz and bandwidth index 1; retain resources until host cold reset" :
+	adreno8_announce(adreno8_gen7 ? "request 231 MHz and bandwidth index 3; retain resources until host cold reset" :
 	    "request 160 MHz and bandwidth index 2; retain resources until host cold reset");
 	/* A missing ACK cannot prove that the firmware left its power votes unchanged. */
 	adreno8_reset_required = true;
@@ -741,7 +741,7 @@ adreno8_step_gx_power(void)
 #define SPEED_UP_PERMILLE       150
 #define SPEED_TARGET_PERMILLE   300
 #define SPEED_DOWN_PERMILLE     100
-#define SPEED_DOWN_NS           600000000ull
+#define SPEED_DOWN_NS           (adreno8_gen7 ? 1500000000ull : 600000000ull)
 #define SPEED_HOT_TENTHS        900
 #define SPEED_COOL_TENTHS       850
 #define SPEED_CUT_TENTHS        950
@@ -888,24 +888,32 @@ adreno8_speed_tick(void)
 		absolutetime_to_nanoseconds(now - adreno8_speed_light_since, &light);
 		if (light >= SPEED_DOWN_NS) {
 			want = load_want;
-			adreno8_speed_light_since = 0;
 		}
 	} else {
 		adreno8_speed_light_since = 0;
 	}
 	uint32_t batt_limit = adreno8_speed_batt_state == 2 ? 1u :
 	    adreno8_speed_batt_state == 1 ? step_floor : adreno8_speed_asked;
-	want = MIN(MAX(want, floor), MIN(adreno8_speed_limit, batt_limit));
+	uint32_t therm_limit = MIN(adreno8_speed_limit, batt_limit);
+	uint32_t unclamped_want = MAX(want, floor);
+	bool thermal_cut = therm_limit < adreno8_speed_now;
+	want = MIN(unclamped_want, therm_limit);
 	speed_last_permille = (uint32_t)MIN(permille, 100000ULL);
 	speed_last_want = want;
-	speed_last_limit = MIN(adreno8_speed_limit, batt_limit);
+	speed_last_limit = therm_limit;
 	if (want == adreno8_speed_now) {
 		speed_why[2]++;
 		return;
 	}
-	/* HFI changes the GX clock, voltage and DDR bandwidth with no batch in flight. A batch that
-	 * runs longer than the limit keeps the speed as it is; the next tick asks again. */
-	if (!adreno8_context_drained("GPU speed", SPEED_DRAIN_US)) {
+	/* HFI changes the GX clock, voltage and DDR bandwidth with no batch in flight. On waffle,
+	 * non-thermal down-steps require immediate idle (0 us) instead of blocking under gGPULock;
+	 * up-steps, thermal cuts, and K90 keep the bounded SPEED_DRAIN_US wait. */
+	if (adreno8_gen7 && want < adreno8_speed_now && !thermal_cut) {
+		if (!adreno8_context_drained("GPU speed", 0)) {
+			speed_why[3]++;
+			return;
+		}
+	} else if (!adreno8_context_drained("GPU speed", SPEED_DRAIN_US)) {
 		speed_why[3]++;
 		return;
 	}
@@ -920,6 +928,7 @@ adreno8_speed_tick(void)
 		return;
 	}
 	adreno8_speed_now = want;
+	adreno8_speed_light_since = 0;
 	adreno8_speed_changes++;
 }
 
