@@ -43,7 +43,7 @@ ANISETTED_LAUNCH_DAEMON = {
     "EnablePressuredExit": False,
     "ExitTimeOut": 3,
     "ThrottleInterval": 2,
-    "ProcessType": "Adaptive",
+    "ProcessType": "Interactive",
     "UserName": "root",
     "JetsamProperties": {
         "ActiveSoftMemoryLimit": 48,
@@ -290,6 +290,24 @@ def rebuild(base, firmware, output, *, apfs_tools=None, input26_artifacts=None):
             fw.update(overlay.children)
         if input26_artifacts is not None:
             install_input26(root, input26_artifacts, Path(tmp))
+        # When waffle_anisetted (~720 KB) is staged, prune unused K90 standalone micro-tests and
+        # legacy store dylib so kernel + ramdisk keeps comfortable headroom under RESIDENT_SAFE_MAX (0x4fc0000).
+        # NEVER prune /bin/hello_dyn (init vm_shared_region pre-init), /bin/bluetool (com.apple.BlueTool),
+        # /bin/bbfw_extract (init baseband_images), /bin/trollstorehelper (com.annibale.trollstore + rc.jobs),
+        # /bin/child or /share/pattern.bin (init_selftest=1).
+        bin_dir = root.children.get('bin')
+        if bin_dir is not None and stat.S_ISDIR(bin_dir.mode) and 'waffle_anisetted' in bin_dir.children:
+            for unused_bin in (
+                'triangle_app', 'metal_reflection_test', 'metal_dev', 'metal_stubdev',
+                'drawable_test', 'fhw_test', 'ubo_test', 'apfs_mmap_test', 'annsig',
+                'metal_caps', 'framewatch', 'attn_test', 'surf_test', 'cow_test',
+                'font_test', 'cg_test', 'shm_test', 'snap_test', 'metal_props', 'cpu_test',
+                'metal_drv_test', 'video_combined_test', 'wifipw_test', 'svcprobe',
+            ):
+                bin_dir.children.pop(unused_bin, None)
+            lib_dir = root.children.get('lib')
+            if lib_dir is not None and stat.S_ISDIR(lib_dir.mode):
+                lib_dir.children.pop('libannibale-store.dylib', None)
         # Drop foreign K90 board and GPU tuning blobs when Waffle replacements exist.
         if all(n in fw for n in ('bdwlan.b0c', 'gen70900_sqe.fw', 'gen70900_aqe.fw', 'gmu_gen70900.bin')):
             for old in ('bdwlan.e0c', 'gen80000_aqe.fw', 'gen80000_sqe.fw', 'gen80000_gmu.bin'):

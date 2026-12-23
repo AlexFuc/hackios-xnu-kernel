@@ -1572,17 +1572,44 @@ int main() {
             0x02, 4, 0, 1, 0, 0x4a, 0 };
         k90_port->receive(k90_port->context, 0, 41, k90_73r, sizeof(k90_73r));
         assert(drain(got) == 1 && got[0].message == 0x0073u && got[0].err == 0x004au);
-        /* K90 0x004e VoPS=0 untouched and no synthesized 0x0074 */
+        /* K90 0x004e VoPS=0 untouched, missing VoPS untouched, and no synthesized 0x0074 */
         uint8_t k90_4e[BBQ_SDU_HDR + 10] = { BBQ_INDICATION, 0, 0, 0x4e, 0, 10, 0,
-            0x4a, 3, 0, 2, 2, 1,  0x5a, 1, 0, 0 };
+            0x4c, 3, 0, 2, 2, 1,  0x5a, 1, 0, 0 };
         k90_port->receive(k90_port->context, 0, 41, k90_4e, sizeof(k90_4e));
         uint8_t raw[512];
         uint32_t raw_len = 0;
         assert(drain_one_raw(0, raw, sizeof(raw), &raw_len));
+        assert(raw_len == BBQ_HDR + sizeof(k90_4e) && bbq_rd16(raw + 1) == raw_len - 1u && bbq_rd16(raw + 11) == 10u);
         uint32_t vlen = 0;
         const uint8_t *v5a = bbq_tlv(raw + BBQ_HDR + BBQ_SDU_HDR, bbq_rd16(raw + 11), 0x5au, &vlen);
         assert(v5a != NULL && vlen == 1u && v5a[0] == 0u);
         assert(drain(got) == 0);
+        uint8_t k90_4e_novops[BBQ_SDU_HDR + 6] = { BBQ_INDICATION, 0, 0, 0x4e, 0, 6, 0,
+            0x4c, 3, 0, 2, 2, 1 };
+        k90_port->receive(k90_port->context, 0, 41, k90_4e_novops, sizeof(k90_4e_novops));
+        assert(drain_one_raw(0, raw, sizeof(raw), &raw_len));
+        assert(raw_len == BBQ_HDR + sizeof(k90_4e_novops) && bbq_rd16(raw + 1) == raw_len - 1u && bbq_rd16(raw + 11) == 6u);
+        assert(bbq_tlv(raw + BBQ_HDR + BBQ_SDU_HDR, bbq_rd16(raw + 11), 0x5au, &vlen) == NULL);
+        assert(drain(got) == 0);
+        /* K90 0x0074 (both sm=0x00 while registered on NR5G and sm=0x0c mask=0) left completely untouched */
+        uint8_t k90_24[BBQ_SDU_HDR + 9] = { BBQ_INDICATION, 0, 0, 0x24, 0, 9, 0,
+            0x01, 6, 0, 1, 2, 1, 1, 1, 0x0c };
+        k90_port->receive(k90_port->context, 0, 41, k90_24, sizeof(k90_24));
+        assert(drain(got) == 1 && got[0].message == 0x0024u);
+        assert(bb_serving[0].reg == 1u && bb_serving[0].rat == 0x0cu);
+        uint8_t k90_74_nosrv[BBQ_SDU_HDR + 12] = { BBQ_INDICATION, 0, 0, 0x74, 0, 12, 0,
+            0x01, 9, 0, 0x00, 0, 0, 0, 0, 0, 0, 0, 0 };
+        k90_port->receive(k90_port->context, 0, 41, k90_74_nosrv, sizeof(k90_74_nosrv));
+        assert(drain_one_raw(0, raw, sizeof(raw), &raw_len));
+        assert(raw_len == BBQ_HDR + sizeof(k90_74_nosrv));
+        const uint8_t *k90_v01 = bbq_tlv(raw + BBQ_HDR + BBQ_SDU_HDR, bbq_rd16(raw + 11), 0x01u, &vlen);
+        assert(k90_v01 != NULL && vlen == 9u && k90_v01[0] == 0x00u && k90_v01[1] == 0x00u);
+        uint8_t k90_74_nr[BBQ_SDU_HDR + 12] = { BBQ_INDICATION, 0, 0, 0x74, 0, 12, 0,
+            0x01, 9, 0, 0x0c, 0, 0, 0, 0, 0, 0, 0, 0 };
+        k90_port->receive(k90_port->context, 0, 41, k90_74_nr, sizeof(k90_74_nr));
+        assert(drain_one_raw(0, raw, sizeof(raw), &raw_len));
+        k90_v01 = bbq_tlv(raw + BBQ_HDR + BBQ_SDU_HDR, bbq_rd16(raw + 11), 0x01u, &vlen);
+        assert(k90_v01 != NULL && vlen == 9u && k90_v01[0] == 0x0cu && k90_v01[1] == 0x00u);
         assert(status().find("nas2_reg=") == std::string::npos);
         close_client(k90_c);
         annibale_bb_poll();
@@ -1707,13 +1734,15 @@ int main() {
         test_4d_vops(412, 0x14u, 2u, 0x21u, 1u);
         test_4d_vops(413, 0x4au, 1u, 0x58u, 0u);
 
-        /* 4) 0x004e indication on sub 1 patches VoPS 0x5a 0->1 AND triggers synthesized 0x0074 (once) */
+        /* 4) 0x004e indication on sub 1 with TLV 0x4c (srv=2) + TLV 0x5a=0 patches 0x5a 0->1,
+         *    returns full_rat=0x0c, and triggers synthesized 0x0074 (once) */
         assert(!bb_serving[1].ims_ind_sent);
         uint8_t ind4e[BBQ_SDU_HDR + 10] = { BBQ_INDICATION, 0, 0, 0x4e, 0, 10, 0,
-            0x4a, 3, 0, 2, 2, 1,  0x5a, 1, 0, 0 };
+            0x4c, 3, 0, 2, 2, 1,  0x5a, 1, 0, 0 };
         sec_port->receive(sec_port->context, 0, 41, ind4e, sizeof(ind4e));
         assert(drain_one_raw(1, raw, sizeof(raw), &raw_len));
-        assert(raw[6] == BBQ_INDICATION && bbq_rd16(raw + 9) == 0x004eu);
+        assert(raw[0] == BBQ_IF_TYPE && raw_len == BBQ_HDR + sizeof(ind4e) && bbq_rd16(raw + 1) == raw_len - 1u);
+        assert(raw[6] == BBQ_INDICATION && bbq_rd16(raw + 9) == 0x004eu && bbq_rd16(raw + 11) == 10u);
         const uint8_t *v5a_4e = bbq_tlv(raw + BBQ_HDR + BBQ_SDU_HDR, bbq_rd16(raw + 11), 0x5au, &vlen);
         assert(v5a_4e != NULL && vlen == 1u && v5a_4e[0] == 1u);
         assert(drain_one_raw(1, raw, sizeof(raw), &raw_len));
@@ -1725,6 +1754,61 @@ int main() {
         sec_port->receive(sec_port->context, 0, 41, ind4e, sizeof(ind4e));
         assert(drain(got) == 1 && got[0].message == 0x004eu);
 
+        /* 4b) 0x004e with TLV 0x4c (srv=2) and NO TLV 0x5a appends {0x5a, 1, 0, 1} and updates SDU tlen/r->len/QMUX len (+4) */
+        uint8_t ind4e_novops[BBQ_SDU_HDR + 6] = { BBQ_INDICATION, 0, 0, 0x4e, 0, 6, 0,
+            0x4c, 3, 0, 2, 2, 1 };
+        sec_port->receive(sec_port->context, 0, 41, ind4e_novops, sizeof(ind4e_novops));
+        assert(drain_one_raw(1, raw, sizeof(raw), &raw_len));
+        assert(raw[0] == BBQ_IF_TYPE && raw_len == BBQ_HDR + sizeof(ind4e_novops) + 4u);
+        assert(bbq_rd16(raw + 1) == raw_len - 1u);
+        assert(raw[6] == BBQ_INDICATION && bbq_rd16(raw + 9) == 0x004eu && bbq_rd16(raw + 11) == 10u);
+        const uint8_t expect_v5a[4] = { 0x5au, 1u, 0u, 1u };
+        assert(memcmp(raw + raw_len - 4u, expect_v5a, 4u) == 0);
+        const uint8_t *v5a_app = bbq_tlv(raw + BBQ_HDR + BBQ_SDU_HDR, bbq_rd16(raw + 11), 0x5au, &vlen);
+        assert(v5a_app != NULL && vlen == 1u && v5a_app[0] == 1u);
+        assert(drain(got) == 0);
+
+        /* 4c) 0x004e with BOTH LTE (0x14=2) and NR5G (0x4c=2) and NO VoPS TLVs appends both (+8B total) */
+        uint8_t ind4e_both[BBQ_SDU_HDR + 12] = { BBQ_INDICATION, 0, 0, 0x4e, 0, 12, 0,
+            0x14, 3, 0, 2, 2, 1,  0x4c, 3, 0, 2, 2, 1 };
+        sec_port->receive(sec_port->context, 0, 41, ind4e_both, sizeof(ind4e_both));
+        assert(drain_one_raw(1, raw, sizeof(raw), &raw_len));
+        assert(raw[0] == BBQ_IF_TYPE && raw_len == BBQ_HDR + sizeof(ind4e_both) + 8u);
+        assert(bbq_rd16(raw + 1) == raw_len - 1u && bbq_rd16(raw + 11) == 20u);
+        const uint8_t *v21_app = bbq_tlv(raw + BBQ_HDR + BBQ_SDU_HDR, bbq_rd16(raw + 11), 0x21u, &vlen);
+        assert(v21_app != NULL && vlen == 1u && v21_app[0] == 1u);
+        v5a_app = bbq_tlv(raw + BBQ_HDR + BBQ_SDU_HDR, bbq_rd16(raw + 11), 0x5au, &vlen);
+        assert(v5a_app != NULL && vlen == 1u && v5a_app[0] == 1u);
+
+        /* 4d) Direct check of full_rat_out=0x0c and VoPS already=1 logging on 0x004e */
+        {
+            size_t vops_log = logged.size();
+            uint8_t ind4e_ok[BBQ_SDU_HDR + 10] = { BBQ_INDICATION, 0, 0, 0x4e, 0, 10, 0,
+                0x4c, 3, 0, 2, 2, 1,  0x5a, 1, 0, 1 };
+            uint8_t fbuf[64];
+            bbq_frame_header(fbuf, sizeof(ind4e_ok), 0x03u, s1.cid);
+            memcpy(fbuf + BBQ_HDR, ind4e_ok, sizeof(ind4e_ok));
+            struct bbq_result tr = {};
+            tr.len = BBQ_HDR + sizeof(ind4e_ok);
+            uint8_t full_rat = 0u;
+            bb_nas_patch_sys_info_vops(1u, &tr, fbuf, sizeof(fbuf), true, &full_rat);
+            assert(full_rat == 0x0cu && tr.len == BBQ_HDR + sizeof(ind4e_ok));
+            assert(logged.find("NR5G full service VoPS TLV 0x5a already 1", vops_log) != std::string::npos);
+        }
+
+        /* 4e) Real 0x0074 with sm=0x00 while NOT registered (reg==0) stays sm=0x00, but is logged */
+        {
+            assert(bb_serving[1].reg == 0u);
+            size_t log74_0 = logged.size();
+            uint8_t ind74_unreg[BBQ_SDU_HDR + 12] = { BBQ_INDICATION, 0, 0, 0x74, 0, 12, 0,
+                0x01, 9, 0, 0x00, 0, 0, 0, 0, 0, 0, 0, 0 };
+            sec_port->receive(sec_port->context, 0, 41, ind74_unreg, sizeof(ind74_unreg));
+            assert(drain_one_raw(1, raw, sizeof(raw), &raw_len));
+            const uint8_t *v01 = bbq_tlv(raw + BBQ_HDR + BBQ_SDU_HDR, bbq_rd16(raw + 11), 0x01u, &vlen);
+            assert(v01 != NULL && vlen == 9u && v01[0] == 0x00u && v01[1] == 0x00u);
+            assert(logged.find("NAS 0x0074 sub=1 ind tag=0x01 sm=0x00 m64_lo=0x0", log74_0) != std::string::npos);
+        }
+
         /* 5) annibale_bb_sahara_status() exposes SIM 2 live registration fields on Waffle */
         uint8_t ind24_s1[BBQ_SDU_HDR + 9] = { BBQ_INDICATION, 0, 0, 0x24, 0, 9, 0,
             0x01, 6, 0, 1, 2, 1, 1, 1, 0x0c };
@@ -1733,6 +1817,21 @@ int main() {
         annibale_bb_poll();
         std::string st = status();
         assert(st.find(" nas2_reg=1 nas2_cs=2 nas2_ps=1 nas2_radio=12 nas2_bound=1") != std::string::npos);
+
+        /* 5b) Real 0x0074 with sm=0x00 while bb_serving[1].reg==1 && rat==0x0c rewrites sm=0x0c and mask |= 0x03 */
+        {
+            assert(bb_serving[1].reg == 1u && bb_serving[1].rat == 0x0cu);
+            size_t log74_1 = logged.size();
+            uint8_t ind74_nosrv[BBQ_SDU_HDR + 12] = { BBQ_INDICATION, 0, 0, 0x74, 0, 12, 0,
+                0x01, 9, 0, 0x00, 0x04, 0, 0, 0, 0, 0, 0, 0 };
+            sec_port->receive(sec_port->context, 0, 41, ind74_nosrv, sizeof(ind74_nosrv));
+            assert(drain_one_raw(1, raw, sizeof(raw), &raw_len));
+            assert(raw[6] == BBQ_INDICATION && bbq_rd16(raw + 9) == 0x0074u);
+            const uint8_t *v01 = bbq_tlv(raw + BBQ_HDR + BBQ_SDU_HDR, bbq_rd16(raw + 11), 0x01u, &vlen);
+            assert(v01 != NULL && vlen == 9u && v01[0] == 0x0cu && v01[1] == 0x07u);
+            assert(logged.find("NAS 0x0074 sub=1 ind tag=0x01 sm=0x00 m64_lo=0x4", log74_1) != std::string::npos);
+            assert(logged.find("NAS 0x0074 sub=1 IpPrefInfo NO_SRV->0xc patched IMS voice|sms", log74_1) != std::string::npos);
+        }
 
         /* 6) Placeholder nr_nci (0 and 0xfffffffff) rejected: NO 0xe4 and NO 0xe5 emitted */
         auto send_nr_43 = [&](uint16_t txn, uint32_t arfcn, const uint8_t plmn[3], uint64_t nci,

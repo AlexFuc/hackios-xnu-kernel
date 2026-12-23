@@ -1082,14 +1082,14 @@ annibale_ipa_return_quiesce(void)
 static void
 waffle_ipa_init(void)
 {
-	uint32_t raw_mode = 0, ipa_hold_arg = 0, ipa_stage_arg = 0, mpss_diag = 0, warm_ret = 0;
+	uint32_t raw_mode = 0, ipa_hold_arg = 0, ipa_stage_arg = 0, mpss_diag = 0, warm_ret = 1u;
 	uint32_t irq_arg = 1u, modt_arg = 0u, modc_arg = 1u;
 	bool has_arg = PE_parse_boot_argn("waffle_ipa", &raw_mode, sizeof(raw_mode));
 	enum waffle_ipa_mode mode = waffle_ipa_parse_mode(has_arg, raw_mode);
 
 	waffle_ipa_state.mode = mode;
 	waffle_ipa_state.warm_return_enabled =
-	    PE_parse_boot_argn("waffle_ipa_warm_return", &warm_ret, sizeof(warm_ret)) && warm_ret == 1u;
+	    !(PE_parse_boot_argn("waffle_ipa_warm_return", &warm_ret, sizeof(warm_ret)) && warm_ret == 0u);
 	waffle_ipa_irq.cfg_enabled =
 	    !(PE_parse_boot_argn("waffle_ipa_irq", &irq_arg, sizeof(irq_arg)) && irq_arg == 0u);
 	waffle_ipa_irq.modt =

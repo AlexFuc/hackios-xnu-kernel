@@ -13,7 +13,8 @@
  *                AuthenticationServicesAgent
  *   FairPlay guard only: itunescloudd, absd
  *   CDP guard only: cdpd
- *   Keychain akpu->cku only: cloudd, com.apple.sbd, ProtectedCloudKeySyncing
+ *   Keychain akpu->cku + HTTP/3 opt-out: cloudd
+ *   Keychain akpu->cku only: com.apple.sbd, ProtectedCloudKeySyncing
  *
  * Public frameworks only (Foundation, CoreFoundation, Security, libobjc); zero PrivateFrameworks.
  */
@@ -21,8 +22,10 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <Security/Security.h>
 #include <dispatch/dispatch.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <mach/mach.h>
 #include <mach-o/dyld.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
@@ -67,6 +70,7 @@ static const char *g_prog = "store";
 static bool g_is_store_proc = false;
 static bool g_is_appstore = false;
 static bool g_is_media_token_app = false;
+static bool g_is_store_diag_proc = false;
 static bool g_is_accountsd = false;
 static bool g_is_akd = false;
 static bool g_is_preferences = false;
@@ -76,6 +80,8 @@ static bool g_is_aa_daemon = false;
 static bool g_is_ind = false;
 static bool g_is_fp_guard_only = false;
 static bool g_is_cdpd = false;
+static bool g_is_cloudd = false;
+static bool g_fp_ipc_guard = false;
 static bool g_needs_kc_compat = false;
 
 static volatile uint32_t g_late_image_epoch = 0u;
@@ -100,6 +106,8 @@ typedef id (*ws_xpc_init_ep_fn_t)(__attribute__((ns_consumed)) id, SEL, id)
 typedef id (*ws_media_tok_init_fn_t)(__attribute__((ns_consumed)) id, SEL, id, id, double, BOOL)
     __attribute__((ns_returns_retained));
 typedef id (*ws_aa_resp_init_media_fn_t)(__attribute__((ns_consumed)) id, SEL, id, id, id)
+    __attribute__((ns_returns_retained));
+typedef id (*ws_ams_sess_init_fn_t)(__attribute__((ns_consumed)) id, SEL, id, id, id)
     __attribute__((ns_returns_retained));
 
 /* Atomic acquire load for saved original IMPs (paired with release store before swizzle) */
@@ -441,6 +449,15 @@ ws_host_should_disable_http3(const char *host)
 		"itunes.apple.com",
 		"podcasts.apple.com",
 		"stocks-data-service",
+		"stocks-edge",
+		"news-client",
+		"apple-cloudkit",
+		"icloud.com",
+		"icloud-content.com",
+		"init.itunes.apple.com",
+		"bag.itunes.apple.com",
+		"itunes-api.apple.com",
+		"xp.apple.com",
 		"gsa.apple.com",
 		"gsas.apple.com",
 		"idmsa.apple.com",
@@ -1015,7 +1032,78 @@ ws_apply_request_flags(id req, NSURL *url)
 		if ([req respondsToSelector:h3_sel]) {
 			((void (*)(id, SEL, BOOL))objc_msgSend)(req, h3_sel, NO);
 		}
+		SEL quic_sel = sel_registerName("set_allowsQUIC:");
+		if ([req respondsToSelector:quic_sel]) {
+			((void (*)(id, SEL, BOOL))objc_msgSend)(req, quic_sel, NO);
+		}
 	}
+}
+
+static void
+ws_disable_http3_on_config(id cfg)
+{
+	if (cfg == nil) return;
+	SEL h3_sel = sel_registerName("set_allowsHTTP3:");
+	if ([cfg respondsToSelector:h3_sel]) {
+		((void (*)(id, SEL, BOOL))objc_msgSend)(cfg, h3_sel, NO);
+	}
+	SEL quic_sel = sel_registerName("set_allowsQUIC:");
+	if ([cfg respondsToSelector:quic_sel]) {
+		((void (*)(id, SEL, BOOL))objc_msgSend)(cfg, quic_sel, NO);
+	}
+}
+
+static id (*orig_cfg_default)(id, SEL);
+static id
+hook_cfg_default(id self, SEL cmd)
+{
+	__typeof__(orig_cfg_default) orig = WS_LOAD_ORIG(orig_cfg_default);
+	id cfg = orig ? orig(self, cmd) : nil;
+	if (cfg != nil) ws_disable_http3_on_config(cfg);
+	return cfg;
+}
+
+static id (*orig_cfg_ephemeral)(id, SEL);
+static id
+hook_cfg_ephemeral(id self, SEL cmd)
+{
+	__typeof__(orig_cfg_ephemeral) orig = WS_LOAD_ORIG(orig_cfg_ephemeral);
+	id cfg = orig ? orig(self, cmd) : nil;
+	if (cfg != nil) ws_disable_http3_on_config(cfg);
+	return cfg;
+}
+
+static id (*orig_cfg_background)(id, SEL, id);
+static id
+hook_cfg_background(id self, SEL cmd, id identifier)
+{
+	__typeof__(orig_cfg_background) orig = WS_LOAD_ORIG(orig_cfg_background);
+	id cfg = orig ? orig(self, cmd, identifier) : nil;
+	if (cfg != nil) ws_disable_http3_on_config(cfg);
+	return cfg;
+}
+
+static ws_ams_sess_init_fn_t orig_ams_sess_init_cfg = NULL;
+__attribute__((ns_returns_retained))
+static id
+hook_ams_sess_init_cfg(__attribute__((ns_consumed)) id self, SEL cmd,
+    id config, id delegate, id delegateQueue)
+{
+	if (config != nil) {
+		ws_disable_http3_on_config(config);
+	}
+	ws_ams_sess_init_fn_t orig = WS_LOAD_ORIG(orig_ams_sess_init_cfg);
+	return orig ? orig(self, cmd, config, delegate, delegateQueue) : nil;
+}
+
+static id (*orig_c2_sess_cfg_name)(id, SEL, id);
+static id
+hook_c2_sess_cfg_name(id self, SEL cmd, id name)
+{
+	__typeof__(orig_c2_sess_cfg_name) orig = WS_LOAD_ORIG(orig_c2_sess_cfg_name);
+	id cfg = orig ? orig(self, cmd, name) : nil;
+	if (cfg != nil) ws_disable_http3_on_config(cfg);
+	return cfg;
 }
 
 __attribute__((ns_returns_retained))
@@ -1041,29 +1129,58 @@ hook_mreq_set_url(id self, SEL cmd, NSURL *url)
 	ws_apply_request_flags(self, url);
 }
 
-/* ---- Unified FairPlay Negative-Cache & LaunchDaemon Presence Gate ---- */
+/* ---- Unified FairPlay Negative-Cache & Live Mach Bootstrap Presence Gate ---- */
+
+#define WS_BOOTSTRAP_UNKNOWN_SERVICE ((kern_return_t)1102)
+
+typedef void *ws_xpc_obj_t;
+extern mach_port_t bootstrap_port;
+extern kern_return_t ws_real_bootstrap_look_up(mach_port_t bp, const char *service_name, mach_port_t *sp)
+    __asm__("_bootstrap_look_up");
+extern kern_return_t ws_real_bootstrap_look_up2(mach_port_t bp, const char *service_name, mach_port_t *sp,
+    pid_t target_pid, uint64_t flags) __asm__("_bootstrap_look_up2");
+extern ws_xpc_obj_t ws_real_xpc_create_mach_service(const char *name, dispatch_queue_t queue, uint64_t flags)
+    __asm__("_xpc_connection_create_mach_service");
 
 static int g_fp_disk_cache = 0;
+static _Thread_local int t_in_fp_bs_probe = 0;
 
 static bool
 ws_fp_daemon_files_present(void)
 {
 	int cached = __atomic_load_n(&g_fp_disk_cache, __ATOMIC_ACQUIRE);
 	if (cached != 0) return cached > 0;
-	static const char *const k_paths[] = {
-		"/System/Library/LaunchDaemons/com.apple.fairplayd.H2.plist",
-		"/System/Library/LaunchDaemons/com.apple.fairplayd.plist",
-		"/System/Library/LaunchDaemons/com.apple.fairplayd.H2.dev.plist",
-	};
-	bool found = false;
-	for (size_t i = 0u; i < sizeof(k_paths) / sizeof(k_paths[0]); i++) {
-		if (access(k_paths[i], F_OK) == 0) {
-			found = true;
-			break;
+	if (t_in_fp_bs_probe > 0) return false;
+
+	static dispatch_once_t onceToken;
+	dispatch_once(&onceToken, ^{
+		t_in_fp_bs_probe++;
+		bool found = false;
+		mach_port_t bp = bootstrap_port;
+		bool dealloc_bp = false;
+		if (bp == MACH_PORT_NULL) {
+			if (task_get_special_port(mach_task_self(), TASK_BOOTSTRAP_PORT, &bp) == KERN_SUCCESS &&
+			    bp != MACH_PORT_NULL) {
+				dealloc_bp = true;
+			}
 		}
-	}
-	__atomic_store_n(&g_fp_disk_cache, found ? 1 : -1, __ATOMIC_RELEASE);
-	return found;
+		if (bp != MACH_PORT_NULL) {
+			mach_port_t port = MACH_PORT_NULL;
+			kern_return_t kr = ws_real_bootstrap_look_up(bp, "com.apple.fairplayd.versioned", &port);
+			if (kr == KERN_SUCCESS) {
+				found = true;
+				if (port != MACH_PORT_NULL) {
+					(void)mach_port_deallocate(mach_task_self(), port);
+				}
+			}
+		}
+		if (dealloc_bp) {
+			(void)mach_port_deallocate(mach_task_self(), bp);
+		}
+		__atomic_store_n(&g_fp_disk_cache, found ? 1 : -1, __ATOMIC_RELEASE);
+		t_in_fp_bs_probe--;
+	});
+	return __atomic_load_n(&g_fp_disk_cache, __ATOMIC_ACQUIRE) > 0;
 }
 
 static bool
@@ -1421,12 +1538,18 @@ hook_fp_xpc_init_mach(__attribute__((ns_consumed)) id self, SEL cmd, id serviceN
 
 /* ---- NSPPrivateAccessTokenFetcher Fast-Fail (eliminates 30s PAT stall) ---- */
 
+static volatile uint32_t g_pat_log_cnt = 0u;
 static void (*orig_pat_fetch)(id, SEL, dispatch_queue_t, id);
 static void
 hook_pat_fetch(id self, SEL cmd, dispatch_queue_t queue, id handler)
 {
 	(void)self;
 	(void)cmd;
+	if (__atomic_fetch_add(&g_pat_log_cnt, 1u, __ATOMIC_RELAXED) < 2u) {
+		char lbuf[128];
+		snprintf(lbuf, sizeof(lbuf), "waffle_store26(%s): PAT fetch fast-fail\n", g_prog);
+		ws_log(lbuf);
+	}
 	if (handler == nil) return;
 	void (^done)(NSData *, NSError *) = [(void (^)(NSData *, NSError *))handler copy];
 	NSError *err = [NSError errorWithDomain:@"NSPErrorDomain"
@@ -1568,7 +1691,9 @@ ws_make_media_token(void)
 	strlcpy(buf, g_api_token, sizeof(buf));
 	pthread_mutex_unlock(&g_token_mu);
 
-	NSString *tokStr = buf[0] != '\0' ? [NSString stringWithUTF8String:buf] : @"waffle-media-token";
+	if (buf[0] == '\0') return nil;
+	NSString *tokStr = [NSString stringWithUTF8String:buf];
+	if (tokStr == nil || tokStr.length == 0) return nil;
 	NSDate *exp = [NSDate dateWithTimeIntervalSinceNow:36000.0];
 	id allocObj = ((ws_objc_alloc_fn_t)objc_msgSend)((id)tokCls, sel_registerName("alloc"));
 	if (allocObj == nil) return nil;
@@ -1610,6 +1735,9 @@ ws_rewrite_accountsd_auth_request(id req)
 	return mreq;
 }
 
+static volatile uint32_t g_sess_diag_cnt = 0u;
+static volatile uint32_t g_media_tok_diag_cnt = 0u;
+
 static void (*orig_sess_create)(id, SEL, id, unsigned long long, id, id, id);
 static void
 hook_sess_create(id self, SEL cmd, id req, unsigned long long sp, id activity, id h1, id h2)
@@ -1625,12 +1753,44 @@ hook_sess_create(id self, SEL cmd, id req, unsigned long long sp, id activity, i
 	    ? ((NSURL *(*)(id, SEL))objc_msgSend)(req, @selector(URL)) : nil;
 	NSString *us = u.absoluteString;
 	bool want_api_tok = (us != nil && [us containsString:@"apiToken"]);
-	if (want_api_tok && h2 != nil) {
+	bool want_diag = (g_is_store_diag_proc && h2 != nil &&
+	    __atomic_load_n(&g_sess_diag_cnt, __ATOMIC_RELAXED) < 24u);
+	if ((want_api_tok || want_diag) && h2 != nil) {
+		char safePath[96];
+		ws_format_safe_url_path(us != nil ? us.UTF8String : NULL, safePath, sizeof(safePath));
+		NSString *safePathStr = [NSString stringWithUTF8String:safePath];
 		void (^origDone)(id, id) = [(void (^)(id, id))h2 copy];
 		void (^wrapped)(id, id) = ^(id result, id error) {
-			if (result != nil && [result respondsToSelector:sel_registerName("data")]) {
+			if (want_api_tok && result != nil && [result respondsToSelector:sel_registerName("data")]) {
 				NSData *d = ((NSData *(*)(id, SEL))objc_msgSend)(result, sel_registerName("data"));
 				ws_capture_api_token(d);
+			}
+			if (want_diag && __atomic_fetch_add(&g_sess_diag_cnt, 1u, __ATOMIC_RELAXED) < 24u) {
+				long httpSt = 0L;
+				if (result != nil) {
+					SEL stSel = sel_registerName("responseStatusCode");
+					if ([result respondsToSelector:stSel]) {
+						httpSt = (long)((NSInteger (*)(id, SEL))objc_msgSend)(result, stSel);
+					} else if ([result respondsToSelector:@selector(response)]) {
+						id resp = ((id (*)(id, SEL))objc_msgSend)(result, @selector(response));
+						if ([resp isKindOfClass:[NSHTTPURLResponse class]]) {
+							httpSt = (long)[(NSHTTPURLResponse *)resp statusCode];
+						}
+					}
+				}
+				const char *errDom = "none";
+				long errCode = 0L;
+				if ([error isKindOfClass:[NSError class]]) {
+					NSError *ne = (NSError *)error;
+					if (ne.domain.length > 0) errDom = ne.domain.UTF8String;
+					errCode = (long)ne.code;
+				}
+				char lbuf[224];
+				snprintf(lbuf, sizeof(lbuf),
+				    "waffle_store26(%s): ams_req path=%s http=%ld err=%s:%ld\n",
+				    g_prog, safePathStr != nil ? safePathStr.UTF8String : "none",
+				    httpSt, errDom != NULL ? errDom : "none", errCode);
+				ws_log(lbuf);
 			}
 			origDone(result, error);
 		};
@@ -1659,6 +1819,11 @@ hook_fetch_media_token(id self, SEL cmd)
 	void (^finishBlock)(id, id) = ^(id result, id error) {
 		if (((BOOL (*)(id, SEL))objc_msgSend)(ours, sel_registerName("isFinished"))) return;
 		if (result != nil) {
+			if (__atomic_fetch_add(&g_media_tok_diag_cnt, 1u, __ATOMIC_RELAXED) < 8u) {
+				char lbuf[160];
+				snprintf(lbuf, sizeof(lbuf), "waffle_store26(%s): fetchMediaToken native_ok=1\n", g_prog);
+				ws_log(lbuf);
+			}
 			((void (*)(id, SEL, id))objc_msgSend)(ours, sel_registerName("finishWithResult:"), result);
 			return;
 		}
@@ -1692,16 +1857,39 @@ hook_fetch_media_token(id self, SEL cmd)
 			pthread_mutex_unlock(&g_token_mu);
 
 			if (!((BOOL (*)(id, SEL))objc_msgSend)(ours, sel_registerName("isFinished"))) {
+				const char *errDom = "none";
+				long errCode = 0L;
+				if ([error isKindOfClass:[NSError class]]) {
+					NSError *ne = (NSError *)error;
+					if (ne.domain.length > 0) errDom = ne.domain.UTF8String;
+					errCode = (long)ne.code;
+				}
 				id made = ws_make_media_token();
 				if (made != nil) {
+					if (__atomic_fetch_add(&g_media_tok_diag_cnt, 1u, __ATOMIC_RELAXED) < 8u) {
+						char lbuf[192];
+						snprintf(lbuf, sizeof(lbuf),
+						    "waffle_store26(%s): fetchMediaToken native_ok=0 fallback_ok=1 err=%s:%ld\n",
+						    g_prog, errDom != NULL ? errDom : "none", errCode);
+						ws_log(lbuf);
+					}
 					((void (*)(id, SEL, id))objc_msgSend)(ours, sel_registerName("finishWithResult:"), made);
-				} else if ([ours respondsToSelector:sel_registerName("finishWithError:")]) {
-					NSError *ferr = [error isKindOfClass:[NSError class]]
-					    ? (NSError *)error
-					    : [NSError errorWithDomain:@"AMSErrorDomain"
-					                          code:301
-					                      userInfo:@{ NSLocalizedDescriptionKey: @"media token unavailable" }];
-					((void (*)(id, SEL, id))objc_msgSend)(ours, sel_registerName("finishWithError:"), ferr);
+				} else {
+					if (__atomic_fetch_add(&g_media_tok_diag_cnt, 1u, __ATOMIC_RELAXED) < 8u) {
+						char lbuf[192];
+						snprintf(lbuf, sizeof(lbuf),
+						    "waffle_store26(%s): fetchMediaToken native_ok=0 fallback_ok=0 err=%s:%ld\n",
+						    g_prog, errDom != NULL ? errDom : "none", errCode);
+						ws_log(lbuf);
+					}
+					if ([ours respondsToSelector:sel_registerName("finishWithError:")]) {
+						NSError *ferr = [error isKindOfClass:[NSError class]]
+						    ? (NSError *)error
+						    : [NSError errorWithDomain:@"AMSErrorDomain"
+						                          code:301
+						                      userInfo:@{ NSLocalizedDescriptionKey: @"media token unavailable" }];
+						((void (*)(id, SEL, id))objc_msgSend)(ours, sel_registerName("finishWithError:"), ferr);
+					}
 				}
 			}
 		});
@@ -1851,6 +2039,101 @@ ws_hook_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attrs)
 
 WS_DYLD_INTERPOSE(ws_hook_SecItemAdd, SecItemAdd)
 WS_DYLD_INTERPOSE(ws_hook_SecItemUpdate, SecItemUpdate)
+
+/* ---- C-Level FairPlay IPC Interposers (zero launchd lookup storms when fairplayd is absent) ---- */
+
+static _Thread_local int t_in_fp_xpc = 0;
+
+static ws_xpc_obj_t
+ws_make_inert_xpc_conn(dispatch_queue_t queue)
+{
+	typedef ws_xpc_obj_t (*fn_create_t)(const char *, dispatch_queue_t);
+	typedef ws_xpc_obj_t (*fn_ep_create_t)(ws_xpc_obj_t);
+	typedef ws_xpc_obj_t (*fn_from_ep_t)(ws_xpc_obj_t);
+	typedef void (*fn_set_q_t)(ws_xpc_obj_t, dispatch_queue_t);
+	typedef void (*fn_set_eh_t)(ws_xpc_obj_t, void (^)(ws_xpc_obj_t));
+	typedef void (*fn_resume_t)(ws_xpc_obj_t);
+	typedef void (*fn_cancel_t)(ws_xpc_obj_t);
+	typedef void (*fn_release_t)(ws_xpc_obj_t);
+
+	static fn_create_t s_create = NULL;
+	static fn_ep_create_t s_ep_create = NULL;
+	static fn_from_ep_t s_from_ep = NULL;
+	static fn_set_q_t s_set_q = NULL;
+	static fn_set_eh_t s_set_eh = NULL;
+	static fn_resume_t s_resume = NULL;
+	static fn_cancel_t s_cancel = NULL;
+	static fn_release_t s_release = NULL;
+	static dispatch_once_t onceToken;
+	dispatch_once(&onceToken, ^{
+		s_create = (fn_create_t)dlsym(RTLD_DEFAULT, "xpc_connection_create");
+		s_ep_create = (fn_ep_create_t)dlsym(RTLD_DEFAULT, "xpc_endpoint_create");
+		s_from_ep = (fn_from_ep_t)dlsym(RTLD_DEFAULT, "xpc_connection_create_from_endpoint");
+		s_set_q = (fn_set_q_t)dlsym(RTLD_DEFAULT, "xpc_connection_set_target_queue");
+		s_set_eh = (fn_set_eh_t)dlsym(RTLD_DEFAULT, "xpc_connection_set_event_handler");
+		s_resume = (fn_resume_t)dlsym(RTLD_DEFAULT, "xpc_connection_resume");
+		s_cancel = (fn_cancel_t)dlsym(RTLD_DEFAULT, "xpc_connection_cancel");
+		s_release = (fn_release_t)dlsym(RTLD_DEFAULT, "xpc_release");
+	});
+	if (s_create == NULL || s_ep_create == NULL || s_from_ep == NULL ||
+	    s_set_eh == NULL || s_resume == NULL || s_cancel == NULL || s_release == NULL) {
+		return NULL;
+	}
+	ws_xpc_obj_t listener = s_create(NULL, nil);
+	if (listener == NULL) return NULL;
+	s_set_eh(listener, ^(ws_xpc_obj_t __unused evt) {});
+	ws_xpc_obj_t ep = s_ep_create(listener);
+	ws_xpc_obj_t conn = (ep != NULL) ? s_from_ep(ep) : NULL;
+	/* Cancel then resume before release so libxpc _xpc_connection_dispose sees suspend_count == 0. */
+	s_cancel(listener);
+	s_resume(listener);
+	s_release(listener);
+	if (ep != NULL) s_release(ep);
+	if (conn != NULL && queue != nil && s_set_q != NULL) {
+		s_set_q(conn, queue);
+	}
+	return conn;
+}
+
+static kern_return_t
+ws_hook_bootstrap_look_up(mach_port_t bp, const char *service_name, mach_port_t *sp)
+{
+	if (t_in_fp_bs_probe == 0 && g_fp_ipc_guard &&
+	    ws_is_blocked_fairplay_xpc(service_name) && !ws_fp_daemon_files_present()) {
+		if (sp != NULL) *sp = MACH_PORT_NULL;
+		return WS_BOOTSTRAP_UNKNOWN_SERVICE;
+	}
+	return ws_real_bootstrap_look_up(bp, service_name, sp);
+}
+
+static kern_return_t
+ws_hook_bootstrap_look_up2(mach_port_t bp, const char *service_name, mach_port_t *sp,
+    pid_t target_pid, uint64_t flags)
+{
+	if (t_in_fp_bs_probe == 0 && g_fp_ipc_guard &&
+	    ws_is_blocked_fairplay_xpc(service_name) && !ws_fp_daemon_files_present()) {
+		if (sp != NULL) *sp = MACH_PORT_NULL;
+		return WS_BOOTSTRAP_UNKNOWN_SERVICE;
+	}
+	return ws_real_bootstrap_look_up2(bp, service_name, sp, target_pid, flags);
+}
+
+static ws_xpc_obj_t
+ws_hook_xpc_create_mach_service(const char *name, dispatch_queue_t queue, uint64_t flags)
+{
+	if (g_fp_ipc_guard && t_in_fp_xpc == 0 &&
+	    ws_is_blocked_fairplay_xpc(name) && !ws_fp_daemon_files_present()) {
+		t_in_fp_xpc++;
+		ws_xpc_obj_t inert = ws_make_inert_xpc_conn(queue);
+		t_in_fp_xpc--;
+		if (inert != NULL) return inert;
+	}
+	return ws_real_xpc_create_mach_service(name, queue, flags);
+}
+
+WS_DYLD_INTERPOSE(ws_hook_bootstrap_look_up, ws_real_bootstrap_look_up)
+WS_DYLD_INTERPOSE(ws_hook_bootstrap_look_up2, ws_real_bootstrap_look_up2)
+WS_DYLD_INTERPOSE(ws_hook_xpc_create_mach_service, ws_real_xpc_create_mach_service)
 
 /* ============================================================================
  * PART 3: Stage A AuthKit / AppleAccount / AMSAnisette Hooks
@@ -3569,12 +3852,21 @@ ws_ams_anisette_headers_for_type(long type, id account)
 	return nil;
 }
 
+static volatile uint32_t g_ams_ani_fail_log_cnt = 0u;
 static id (*orig_ams_anisette_ihdrs)(id, SEL, id, id, long);
 static id
 hook_ams_anisette_ihdrs(id self, SEL cmd, id req, id account, long type)
 {
 	NSDictionary *hdrs = ws_ams_anisette_headers_for_type(type, account);
 	if (hdrs != nil) return hdrs;
+	if ((type == 1L || type == 2L) && ws_anisette_configured_url() != nil &&
+	    __atomic_fetch_add(&g_ams_ani_fail_log_cnt, 1u, __ATOMIC_RELAXED) < 4u) {
+		char lbuf[160];
+		snprintf(lbuf, sizeof(lbuf),
+		    "waffle_store26(%s): AMSAnisette loopback fetch failed type=%ld cb_open=%d\n",
+		    g_prog, type, ws_cb_is_open(&g_ani_cb_mu, &g_ani_cb) ? 1 : 0);
+		ws_log(lbuf);
+	}
 	__typeof__(orig_ams_anisette_ihdrs) orig = WS_LOAD_ORIG(orig_ams_anisette_ihdrs);
 	return orig ? orig(self, cmd, req, account, type) : nil;
 }
@@ -3965,9 +4257,11 @@ hook_cdpd_allow_enroll(id self, SEL cmd)
 #define WS_SCOPE_AA_DAEMON     (1u << 6)
 #define WS_SCOPE_FP_GUARD      (1u << 7)
 #define WS_SCOPE_CDPD          (1u << 8)
+#define WS_SCOPE_CLOUDD        (1u << 9)
 #define WS_SCOPE_ALL           (WS_SCOPE_STORE | WS_SCOPE_ACCOUNTSD | WS_SCOPE_AKD | \
                                 WS_SCOPE_PREFS | WS_SCOPE_APPLEACCOUNTD | \
                                 WS_SCOPE_AUTH_UI | WS_SCOPE_AA_DAEMON)
+#define WS_SCOPE_HTTP3_CFG     (WS_SCOPE_ALL | WS_SCOPE_CLOUDD)
 #define WS_SCOPE_BAA           WS_SCOPE_ALL
 #define WS_SCOPE_AA            (WS_SCOPE_PREFS | WS_SCOPE_APPLEACCOUNTD | WS_SCOPE_ACCOUNTSD | WS_SCOPE_AA_DAEMON)
 #define WS_SCOPE_AMS_ANI       (WS_SCOPE_STORE | WS_SCOPE_ACCOUNTSD)
@@ -3999,8 +4293,13 @@ static struct ws_hook g_hooks[] = {
 	{ "AMSURLRequestEncoder",       "enableRemoteSecuritySigning",                                 false, WS_SCOPE_STORE | WS_SCOPE_ACCOUNTSD, (IMP)hook_no_remote_signing, (IMP *)&orig_no_remote_signing_inst, false },
 	{ "AMSDefaults",                "reversePushEnabled",                                          true,  WS_SCOPE_STORE, (IMP)hook_reverse_push_enabled,  (IMP *)&orig_reverse_push_enabled,  false },
 	{ "AMSURLProtocolHandler",      "shouldEnableReversePushForTask:",                             false, WS_SCOPE_STORE, (IMP)hook_should_enable_rp,      (IMP *)&orig_should_enable_rp,      false },
-	{ "NSMutableURLRequest",        "initWithURL:cachePolicy:timeoutInterval:",                    false, WS_SCOPE_ALL,   (IMP)hook_mreq_init_url,         (IMP *)&orig_mreq_init_url,         false },
-	{ "NSMutableURLRequest",        "setURL:",                                                     false, WS_SCOPE_ALL,   (IMP)hook_mreq_set_url,          (IMP *)&orig_mreq_set_url,          false },
+	{ "NSMutableURLRequest",        "initWithURL:cachePolicy:timeoutInterval:",                    false, WS_SCOPE_HTTP3_CFG, (IMP)hook_mreq_init_url,   (IMP *)&orig_mreq_init_url,   false },
+	{ "NSMutableURLRequest",        "setURL:",                                                     false, WS_SCOPE_HTTP3_CFG, (IMP)hook_mreq_set_url,    (IMP *)&orig_mreq_set_url,    false },
+	{ "NSURLSessionConfiguration",  "defaultSessionConfiguration",                                 true,  WS_SCOPE_HTTP3_CFG, (IMP)hook_cfg_default,     (IMP *)&orig_cfg_default,     false },
+	{ "NSURLSessionConfiguration",  "ephemeralSessionConfiguration",                               true,  WS_SCOPE_HTTP3_CFG, (IMP)hook_cfg_ephemeral,   (IMP *)&orig_cfg_ephemeral,   false },
+	{ "NSURLSessionConfiguration",  "backgroundSessionConfigurationWithIdentifier:",               true,  WS_SCOPE_HTTP3_CFG, (IMP)hook_cfg_background,  (IMP *)&orig_cfg_background,  false },
+	{ "AMSURLSession",              "initWithConfiguration:delegate:delegateQueue:",               false, WS_SCOPE_STORE | WS_SCOPE_ACCOUNTSD, (IMP)hook_ams_sess_init_cfg, (IMP *)&orig_ams_sess_init_cfg, false },
+	{ "C2RequestOptions",           "sessionConfigurationWithName:",                               false, WS_SCOPE_CLOUDD,    (IMP)hook_c2_sess_cfg_name,(IMP *)&orig_c2_sess_cfg_name,false },
 
 	/* Storefront apiToken capture + accountsd /auth/v1/native->fast + MediaToken + Icon fix + PAT + BagShim + ACD seed */
 	{ "AMSURLSession",              "createDataTaskWithRequest:signpostID:activity:dataTaskCreationCompletionHandler:requestCompletionHandler:", false, WS_SCOPE_STORE | WS_SCOPE_ACCOUNTSD, (IMP)hook_sess_create, (IMP *)&orig_sess_create, false },
@@ -4136,7 +4435,8 @@ ws_current_scope_mask(void)
 	       (g_is_auth_ui ? WS_SCOPE_AUTH_UI : 0u) |
 	       (g_is_aa_daemon ? WS_SCOPE_AA_DAEMON : 0u) |
 	       (g_is_fp_guard_only ? WS_SCOPE_FP_GUARD : 0u) |
-	       (g_is_cdpd ? WS_SCOPE_CDPD : 0u);
+	       (g_is_cdpd ? WS_SCOPE_CDPD : 0u) |
+	       (g_is_cloudd ? WS_SCOPE_CLOUDD : 0u);
 }
 
 static unsigned
@@ -4317,14 +4617,15 @@ waffle_store26_init(void)
 	if (!prog) return;
 	g_prog = prog;
 
-	if (strcmp(prog, "cloudd") == 0 ||
-	    strcmp(prog, "com.apple.sbd") == 0 ||
+	if (strcmp(prog, "com.apple.sbd") == 0 ||
 	    strcmp(prog, "ProtectedCloudKeySyncing") == 0) {
 		g_needs_kc_compat = true;
 		return;
 	}
 
-	if (strcmp(prog, "akd") == 0) {
+	if (strcmp(prog, "cloudd") == 0) {
+		g_is_cloudd = true;
+	} else if (strcmp(prog, "akd") == 0) {
 		g_is_akd = true;
 	} else if (strcmp(prog, "accountsd") == 0) {
 		g_is_accountsd = true;
@@ -4360,12 +4661,17 @@ waffle_store26_init(void)
 		g_is_appstore = (strcmp(prog, "AppStore") == 0);
 		g_is_media_token_app = g_is_appstore ||
 		    strcmp(prog, "Music") == 0 ||
-		    strcmp(prog, "Podcasts") == 0 ||
-		    strcmp(prog, "Stocks") == 0;
+		    strcmp(prog, "Podcasts") == 0;
+		g_is_store_diag_proc = g_is_media_token_app ||
+		    strcmp(prog, "Stocks") == 0 ||
+		    strcmp(prog, "appstored") == 0 ||
+		    strcmp(prog, "amsaccountsd") == 0 ||
+		    strcmp(prog, "amsengagementd") == 0;
 	} else {
 		return;
 	}
 
+	g_fp_ipc_guard = (g_is_store_proc || g_is_accountsd || g_is_fp_guard_only);
 	g_needs_kc_compat = !g_is_fp_guard_only;
 	g_storefront = @WS_DEFAULT_STOREFRONT;
 	g_fp_devtype = @WS_FALLBACK_FP_DEVTYPE;

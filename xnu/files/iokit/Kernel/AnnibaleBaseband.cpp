@@ -768,13 +768,16 @@ bb_qrtr_receive(void *context, uint32_t node, uint32_t port, const void *data, s
  * Waffle SM8650 IMS Voice/SMS restoration on NAS 0x0074 IND (TLV 0x01) and NAS 0x0073 RESP (TLV 0x10):
  *   1. If MPSS reports LTE (0x08) or NR5G (0x0C) with Voice bit (0x01) cleared (including m64 == 0 when
  *      no modem IMS task is active), set Voice|SMS (0x03).
- *   2. If NAS 0x0073 (GetImsPref) returns QMI error 0x0003 (INTERNAL) or 0x004a (INFO_UNAVAILABLE) while
+ *   2. If NAS 0x0074 IND reports NO_SRV (0x00) while the subscription is registered (reg == 1) on
+ *      LTE (0x08) or NR5G (0x0C), rewrite sys_mode to bb_serving[sub].rat and set Voice|SMS (0x03).
+ *   3. If NAS 0x0073 (GetImsPref) returns QMI error 0x0003 (INTERNAL) or 0x004a (INFO_UNAVAILABLE) while
  *      the subscription is registered on LTE/NR5G, rewrite the reply to err=0 with a 9-byte TLV 0x10.
  */
 static void
 bb_nas_patch_ims_voice_pref(unsigned sub, struct bbq_result *r, uint8_t *frame, uint32_t room, bool log_once)
 {
 	static uint32_t logged_patch, logged_synth;
+	static uint32_t logged_74_ind[2];
 
 	if (!annibale_platform_is_waffle() || r->len < BBQ_HDR + BBQ_SDU_HDR) {
 		return;
@@ -839,11 +842,29 @@ bb_nas_patch_ims_voice_pref(unsigned sub, struct bbq_result *r, uint8_t *frame, 
 		if (t == target_tlv && l == 9u) {
 			uint8_t *v = tlvs + pos + 3u;
 			uint8_t sm = v[0];
-			if (sm == 0x08u || sm == 0x0cu) {
-				uint64_t m64 = (uint64_t)bbq_rd32(v + 1u) | ((uint64_t)bbq_rd32(v + 5u) << 32);
+			uint32_t m64_lo = bbq_rd32(v + 1u);
+			uint64_t m64 = (uint64_t)m64_lo | ((uint64_t)bbq_rd32(v + 5u) << 32);
+			if (type == BBQ_INDICATION && msg == 0x0074u && log_once && sub < 2u &&
+			    logged_74_ind[sub] < 8u) {
+				logged_74_ind[sub]++;
+				IOLog("annibale-bb: NAS 0x0074 sub=%u ind tag=0x%02x sm=0x%02x m64_lo=0x%x\n",
+				    sub, t, sm, m64_lo);
+			}
+			if (type == BBQ_INDICATION && msg == 0x0074u && sm == 0x00u && sub < 2u &&
+			    bb_serving[sub].reg == 1u &&
+			    (bb_serving[sub].rat == 0x08u || bb_serving[sub].rat == 0x0cu)) {
+				v[0] = bb_serving[sub].rat;
+				v[1] |= 0x03u;
+				if (log_once && logged_patch < 32u) {
+					logged_patch++;
+					IOLog("annibale-bb: NAS 0x0074 sub=%u IpPrefInfo NO_SRV->0x%x patched IMS voice|sms (m64=0x%llx -> 0x%02x)\n",
+					    sub, v[0], (unsigned long long)m64, v[1]);
+				}
+			} else if (sm == 0x08u || sm == 0x0cu) {
 				if ((m64 & 0x01ULL) == 0ULL) {
 					v[1] |= 0x03u;
-					if (log_once && logged_patch++ < 16u) {
+					if (log_once && logged_patch < 32u) {
+						logged_patch++;
 						IOLog("annibale-bb: NAS 0x%x sub=%u IpPrefInfo sys_mode=0x%x patched IMS voice|sms (m64=0x%llx -> 0x%02x)\n",
 						    msg, sub, sm, (unsigned long long)m64, v[1]);
 					}
@@ -853,21 +874,31 @@ bb_nas_patch_ims_voice_pref(unsigned sub, struct bbq_result *r, uint8_t *frame, 
 		}
 		pos += 3u + (uint32_t)l;
 	}
+	if (type == BBQ_INDICATION && msg == 0x0074u && log_once && sub < 2u && logged_74_ind[sub] < 8u) {
+		uint8_t first_tag = (tlen >= 3u) ? tlvs[0] : 0u;
+		logged_74_ind[sub]++;
+		IOLog("annibale-bb: NAS 0x0074 sub=%u ind unmatched first_tag=0x%02x tlen=%u\n",
+		    sub, first_tag, tlen);
+	}
 }
 
 /*
  * Waffle SM8650 NAS GetSysInfo (0x004d) / SysInfoInd (0x004e) VoPS restoration:
- * In standard QMI NAS 0x004d/0x004e (verified in annibale_modem_nas.inc), TLV 0x14 (3B) carries LTE
- * srv_status at +0 (2=full service) and TLV 0x4a (3B) carries NR5G srv_status at +0 (2=full service).
- * When full service is reported and an existing 1-byte VoPS TLV (0x2a LTE ims_voice_support or 0x55
- * NR5G vops) is 0, patch it in place to 1 so CommCenter never treats a PS-only VoNR/VoLTE subscription
- * as "No Service". Also returns the full-service RAT (0x0c NR5G or 0x08 LTE) for 0x004e->0x0074 synthesis.
+ * Exact QMI NAS 0x004d/0x004e wire tags:
+ *   - TLV 0x14 (3B): LTE srv_status at +0 (2=full service); TLV 0x21 (1B): LTE VoPS
+ *   - TLV 0x4a (0x004d) / 0x4c (0x004e) (3B): NR5G srv_status at +0 (2=full service);
+ *     TLV 0x58 (0x004d) / 0x5a (0x004e) (1B): NR5G VoPS
+ * When full service is reported and the corresponding VoPS TLV is 0, patch it in place to 1;
+ * when absent and buffer room permits, append a 4-byte VoPS TLV (=1) and update SDU and QMUX
+ * lengths so CommCenter never treats a PS-only VoNR/VoLTE subscription as "No Service".
+ * Also returns the full-service RAT (0x0c NR5G or 0x08 LTE) for 0x004e->0x0074 synthesis.
  */
 static void
-bb_nas_patch_sys_info_vops(unsigned sub, const struct bbq_result *r, uint8_t *frame, bool log_once,
+bb_nas_patch_sys_info_vops(unsigned sub, struct bbq_result *r, uint8_t *frame, uint32_t room, bool log_once,
     uint8_t *full_rat_out)
 {
 	static uint32_t logged_vops;
+	static bool seen_4e_lte_ok[2], seen_4e_nr_ok[2];
 
 	if (full_rat_out != NULL) {
 		*full_rat_out = 0u;
@@ -895,6 +926,8 @@ bb_nas_patch_sys_info_vops(unsigned sub, const struct bbq_result *r, uint8_t *fr
 			return;
 		}
 	}
+	uint8_t nr_srv_tag = (msg == 0x004du) ? 0x4au : 0x4cu;
+	uint8_t nr_vops_tag = (msg == 0x004du) ? 0x58u : 0x5au;
 	bool lte_full = false, nr_full = false;
 	uint8_t *vops_lte = NULL, *vops_nr = NULL;
 	uint32_t pos = 0u;
@@ -904,11 +937,10 @@ bb_nas_patch_sys_info_vops(unsigned sub, const struct bbq_result *r, uint8_t *fr
 		if ((uint32_t)l > (uint32_t)tlen - pos - 3u) {
 			return;
 		}
-		uint8_t nr_vops_tag = (msg == 0x004du) ? 0x58u : 0x5au;
 		uint8_t *v = tlvs + pos + 3u;
 		if (t == 0x14u && l == 3u && v[0] == 2u) {
 			lte_full = true;
-		} else if (t == 0x4au && l == 3u && v[0] == 2u) {
+		} else if (t == nr_srv_tag && l == 3u && v[0] == 2u) {
 			nr_full = true;
 		} else if (t == 0x21u && l == 1u) {
 			vops_lte = v;
@@ -920,17 +952,71 @@ bb_nas_patch_sys_info_vops(unsigned sub, const struct bbq_result *r, uint8_t *fr
 	if (pos != tlen) {
 		return;
 	}
-	if (lte_full && vops_lte != NULL && *vops_lte == 0u) {
-		*vops_lte = 1u;
-		if (log_once && logged_vops++ < 16u) {
-			IOLog("annibale-bb: waffle NAS 0x%x sub=%u patched LTE VoPS TLV 0x21 0->1\n", msg, sub);
+	if (lte_full) {
+		if (vops_lte != NULL && *vops_lte == 0u) {
+			*vops_lte = 1u;
+			if (log_once && logged_vops < 32u) {
+				logged_vops++;
+				IOLog("annibale-bb: waffle NAS 0x%x sub=%u patched LTE VoPS TLV 0x21 0->1\n", msg, sub);
+			}
+		} else if (vops_lte == NULL && frame[0] == BBQ_IF_TYPE &&
+		    r->len + 4u <= room && r->len + 4u <= 0xffffu && (uint32_t)tlen + 4u <= 0xffffu) {
+			uint8_t *dst = tlvs + tlen;
+			dst[0] = 0x21u;
+			dst[1] = 1u;
+			dst[2] = 0u;
+			dst[3] = 1u;
+			tlen = (uint16_t)(tlen + 4u);
+			bbq_wr16(sdu + 5, tlen);
+			r->len += 4u;
+			bbq_wr16(frame + 1, (uint16_t)(r->len - 1u));
+			if (log_once && logged_vops < 32u) {
+				logged_vops++;
+				IOLog("annibale-bb: waffle NAS 0x%x sub=%u appended LTE VoPS TLV 0x21=1 (len=%u)\n",
+				    msg, sub, r->len);
+			}
+		} else if (vops_lte != NULL && *vops_lte == 1u && msg == 0x004eu &&
+		    log_once && sub < 2u && !seen_4e_lte_ok[sub]) {
+			seen_4e_lte_ok[sub] = true;
+			if (logged_vops < 32u) {
+				logged_vops++;
+				IOLog("annibale-bb: waffle NAS 0x004e sub=%u LTE full service VoPS TLV 0x21 already 1\n",
+				    sub);
+			}
 		}
 	}
-	if (nr_full && vops_nr != NULL && *vops_nr == 0u) {
-		*vops_nr = 1u;
-		if (log_once && logged_vops++ < 16u) {
-			IOLog("annibale-bb: waffle NAS 0x%x sub=%u patched NR5G VoPS TLV 0x%x 0->1\n",
-			    msg, sub, (msg == 0x004du) ? 0x58u : 0x5au);
+	if (nr_full) {
+		if (vops_nr != NULL && *vops_nr == 0u) {
+			*vops_nr = 1u;
+			if (log_once && logged_vops < 32u) {
+				logged_vops++;
+				IOLog("annibale-bb: waffle NAS 0x%x sub=%u patched NR5G VoPS TLV 0x%x 0->1\n",
+				    msg, sub, nr_vops_tag);
+			}
+		} else if (vops_nr == NULL && frame[0] == BBQ_IF_TYPE &&
+		    r->len + 4u <= room && r->len + 4u <= 0xffffu && (uint32_t)tlen + 4u <= 0xffffu) {
+			uint8_t *dst = tlvs + tlen;
+			dst[0] = nr_vops_tag;
+			dst[1] = 1u;
+			dst[2] = 0u;
+			dst[3] = 1u;
+			tlen = (uint16_t)(tlen + 4u);
+			bbq_wr16(sdu + 5, tlen);
+			r->len += 4u;
+			bbq_wr16(frame + 1, (uint16_t)(r->len - 1u));
+			if (log_once && logged_vops < 32u) {
+				logged_vops++;
+				IOLog("annibale-bb: waffle NAS 0x%x sub=%u appended NR5G VoPS TLV 0x%x=1 (len=%u)\n",
+				    msg, sub, nr_vops_tag, r->len);
+			}
+		} else if (vops_nr != NULL && *vops_nr == 1u && msg == 0x004eu &&
+		    log_once && sub < 2u && !seen_4e_nr_ok[sub]) {
+			seen_4e_nr_ok[sub] = true;
+			if (logged_vops < 32u) {
+				logged_vops++;
+				IOLog("annibale-bb: waffle NAS 0x004e sub=%u NR5G full service VoPS TLV 0x%x already 1\n",
+				    sub, nr_vops_tag);
+			}
 		}
 	}
 	if (full_rat_out != NULL) {
@@ -1003,7 +1089,7 @@ bb_qrtr_mux_receive(void *context, uint32_t node, uint32_t port, const void *dat
 			bb_waffle_nas_translate_0043_to_5556(&r, bb_out, sizeof(bb_out));
 			bb_nas_patch_ims_voice_pref(m < 2u ? m : 0u, &r, bb_out, sizeof(bb_out), copies == 0);
 			uint8_t rat_4e = 0u;
-			bb_nas_patch_sys_info_vops(m < 2u ? m : 0u, &r, bb_out, copies == 0, &rat_4e);
+			bb_nas_patch_sys_info_vops(m < 2u ? m : 0u, &r, bb_out, sizeof(bb_out), copies == 0, &rat_4e);
 			if (copies == 0 && bb_out[BBQ_HDR] == BBQ_INDICATION &&
 			    bbq_rd16(bb_out + BBQ_HDR + 3) == 0x004eu) {
 				sysinfo_full_rat = rat_4e;

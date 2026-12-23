@@ -56,7 +56,7 @@ extern bool adreno8_gpu_gaming_hint(void);
 #define GAMING_FLOOR_GOLD_MHZ   1500
 #define GAMING_FLOOR_PRIME_MHZ  1700
 #define REPORT_MS               30000
-#define PRIME_HOT_TENTHS        880     /* progressive Stage 1: trim big/prime peak at 88 C (20 C below 108 C trip) */
+#define PRIME_HOT_TENTHS        860     /* progressive Stage 1: trim big/prime peak at 86 C (22 C below 108 C trip) */
 #define PRIME_RELEASE_TENTHS    830
 #define PRIME_STEP_TICKS        5       /* 100 ms per gentle step down on X4 */
 #define HOT_TENTHS              900     /* progressive Stage 2: step down all domains at 90 C */
@@ -326,7 +326,7 @@ governor_thread(__unused void *arg, __unused wait_result_t wr)
 			}
 			/*
 			 * Progressive thermal throttling:
-			 *  - Stage 1 (88..89 C): gently trim big/prime domains (1=A720+, 2=X4, 3=A720) together
+			 *  - Stage 1 (86..89 C): gently trim big/prime domains (1=A720+, 2=X4, 3=A720) together
 			 *    every 100 ms. On SM8650, Domain 2 (Cortex-X4) shares the APC1 rail with Domains 1/3,
 			 *    so trimming Domain 2 alone leaves its hardware runs frequency pinned at max(Dom1, Dom3).
 			 *  - Stage 2 (>= 90 C) & Stage 3 (>= 95 C / invalid): standard step_wise / cut on all domains.

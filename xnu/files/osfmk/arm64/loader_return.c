@@ -909,12 +909,12 @@ void loader_prepare_orderly_return(void);
 void
 loader_prepare_orderly_return(void)
 {
-	extern void annibale_ipa_modem_stop(void);
+	extern void annibale_ipa_modem_return_stop(void);
 
 	annibale_var_save_on_return();   /* the data volume kept, while the system is still whole */
 	annibale_wifi_stop();            /* and the Wi-Fi DSP, if it runs, shut down */
 	annibale_modem_stop();
-	annibale_ipa_modem_stop();
+	annibale_ipa_modem_return_stop();
 	annibale_adsp_stop();            /* the OnePlus 12's ADSP, if waffle_adsp=1 started it */
 }
 

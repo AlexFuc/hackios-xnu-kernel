@@ -1007,12 +1007,6 @@ annibale_ipa_modem_stop_locked(void)
 	    __atomic_load_n(&ipa_gsi_dma_active, __ATOMIC_ACQUIRE)) {
 		ipa_data_gsi_teardown(false);
 	}
-#ifdef KERNEL
-	if (annibale_platform_is_waffle() &&
-	    !__atomic_load_n(&ipa_gsi_dma_active, __ATOMIC_ACQUIRE)) {
-		waffle_ipa_power_release();
-	}
-#endif
 	if (ipa_bringup_state.stage == IPA_BRINGUP_IDLE) {
 		return;
 	}
@@ -1038,6 +1032,27 @@ annibale_ipa_modem_stop(void)
 {
 	lck_mtx_lock(&ipa_bringup_lock);
 	annibale_ipa_modem_stop_locked();
+	lck_mtx_unlock(&ipa_bringup_lock);
+}
+
+/*
+ * Orderly loader-return teardown: called ONLY from loader_prepare_orderly_return() after
+ * annibale_modem_stop() has already halted MPSS. Tears down GSI and releases Waffle IPA
+ * power/BCM votes without affecting runtime SSR or DPM/QMI re-bringup paths.
+ */
+void annibale_ipa_modem_return_stop(void);
+
+void
+annibale_ipa_modem_return_stop(void)
+{
+	lck_mtx_lock(&ipa_bringup_lock);
+	annibale_ipa_modem_stop_locked();
+#ifdef KERNEL
+	if (annibale_platform_is_waffle() &&
+	    !__atomic_load_n(&ipa_gsi_dma_active, __ATOMIC_ACQUIRE)) {
+		waffle_ipa_power_release();
+	}
+#endif
 	lck_mtx_unlock(&ipa_bringup_lock);
 }
 

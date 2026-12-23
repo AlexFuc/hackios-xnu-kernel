@@ -607,6 +607,15 @@ wait_for_spf_ready(struct gpr_pkt *p)
 {
 	uint64_t deadline = 0;
 	clock_interval_to_deadline(8000u, NSEC_PER_MSEC, &deadline);
+	if (annibale_platform_is_waffle()) {
+		/* On Waffle SM8650, APM registers its GPR port slightly after GLINK publication;
+		 * settle 200 ms before attempt 0 so try 1 succeeds without a spurious timeout log. */
+		uint64_t settle = 0;
+		clock_interval_to_deadline(200u, NSEC_PER_MSEC, &settle);
+		if (settle > deadline) settle = deadline;
+		assert_wait_deadline((event_t)&gpr_token, THREAD_UNINT, settle);
+		thread_block(THREAD_CONTINUE_NULL);
+	}
 	for (;;) {
 		uint64_t now = 0, remaining_ns = 0;
 		clock_get_uptime(&now);

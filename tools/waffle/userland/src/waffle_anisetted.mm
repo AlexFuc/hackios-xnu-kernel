@@ -41,6 +41,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
@@ -2264,9 +2265,13 @@ main(int argc, char **argv)
 		return run_self_check(port);
 	}
 
+	bool has_prov = false;
+	bool has_store = false;
 	@autoreleasepool {
 		pthread_mutex_lock(&g_state.mu);
 		g_state.load_from_disk_locked();
+		has_prov = (g_state.profile != nullptr);
+		has_store = (g_state.store_profile != nullptr);
 		pthread_mutex_unlock(&g_state.mu);
 	}
 
@@ -2293,6 +2298,16 @@ main(int argc, char **argv)
 		perror("listen");
 		close(lfd);
 		return 3;
+	}
+	{
+		char ready_msg[128];
+		int n = snprintf(ready_msg, sizeof(ready_msg),
+		    "waffle_anisetted: listening 127.0.0.1:%u prov=%d store=%d md_v1=1\n",
+		    (unsigned)port, has_prov ? 1 : 0, has_store ? 1 : 0);
+		if (n > 0) {
+			size_t len = (size_t)n < sizeof(ready_msg) ? (size_t)n : (sizeof(ready_msg) - 1u);
+			(void)sysctlbyname("kern.annibale.say", NULL, NULL, ready_msg, len);
+		}
 	}
 	fprintf(stderr, "[waffle_anisetted] listening on 127.0.0.1:%u state_dir=%s (apple-auth %s)\n",
 	    (unsigned)port, g_state.state_dir.c_str(), apple_auth::version());

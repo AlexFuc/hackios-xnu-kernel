@@ -593,6 +593,11 @@ net_ioctl(ifnet_t ifp, u_long command, void *data)
 		 * during captive portal teardown and promotion without EOPNOTSUPP. */
 		error = annibale_platform_is_waffle() ? 0 : EOPNOTSUPP;
 		break;
+	case SIOCSIFLLADDR:
+		/* On Waffle, XNU's if_setlladdr() has already updated ifp's LLADDR before notifying
+		 * the driver; acknowledge cleanly without touching ath12k's fixed station MAC filter. */
+		error = annibale_platform_is_waffle() ? 0 : EOPNOTSUPP;
+		break;
 	case SIOCSIFFLAGS:
 		/* running whenever it is up: the link is there or it is not, nothing is switched on */
 		error = ifnet_set_flags(ifp, (ifnet_flags(ifp) & IFF_UP) ? IFF_RUNNING : 0, IFF_RUNNING);

@@ -360,14 +360,19 @@ get(struct apple80211req *request)
 	}
 	case 97:                                /* VIRTUAL_IF_PARENT: primary interface name */
 		return give(request, interface_name, sizeof(interface_name));
-	case 115: {                             /* POWER_DEBUG_INFO (2152 B in 23G90) */
-		uint8_t *pinfo = kalloc_data(2152, Z_WAITOK | Z_ZERO);
+	case 115:                               /* POWER_DEBUG_INFO (2152 B in 23G90) */
+	case 574: {                             /* waffle: zeroed version=1 1160 B getter (iOS 26 wifid) */
+		if (request->req_type == 574 && !annibale_platform_is_waffle()) {
+			return EOPNOTSUPP;
+		}
+		size_t sz = request->req_type == 574 ? 1160 : 2152;
+		uint8_t *pinfo = kalloc_data(sz, Z_WAITOK | Z_ZERO);
 		if (pinfo == NULL) {
 			return ENOMEM;
 		}
 		*(uint32_t *)pinfo = 1;
-		error = give(request, pinfo, 2152);
-		kfree_data(pinfo, 2152);
+		error = give(request, pinfo, sz);
+		kfree_data(pinfo, sz);
 		return error;
 	}
 	case 27:

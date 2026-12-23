@@ -31,7 +31,7 @@ static uint64_t wmic_slot_dsp_base;
 static uint32_t wmic_slot_map_handle;
 
 /* Acoustic & transport telemetry (all integer, zero FPU) */
-static uint32_t wmic_swgain = 4u;       /* waffle_mic_swgain=1..16 (integer makeup gain; default 4 = +12 dB) */
+static uint32_t wmic_swgain = 1u;       /* waffle_mic_swgain=1..16 (default 1 = 0 dB; relies on 24-bit HW PGA+TX_DEC gain for zero quantization loss) */
 static int32_t  wmic_dc_prev_x;
 static int64_t  wmic_dc_prev_y;         /* Q12 fixed-point DC-blocker state (zero FPU, no LSB deadzone) */
 static uint32_t wmic_sent_cnt;
@@ -483,7 +483,10 @@ waffle_mic_gpr_event(uint32_t src_port, uint32_t dst_port, uint32_t opcode,
 	if (wmic_mode < 3u || wmic_ring_lock == NULL) {
 		return false;
 	}
-	if (src_port != IID_CAP_SHMEM || dst_port != OUR_MIC_PORT || opcode != OP_READ_BUF_DONE) {
+	if (dst_port != OUR_MIC_PORT) {
+		return false;
+	}
+	if (src_port != IID_CAP_SHMEM || opcode != OP_READ_BUF_DONE) {
 		static uint32_t stray_cnt;
 		if (wmic_inflight_mask != 0u && stray_cnt < 16u) {
 			uint32_t w0 = 0, w1 = 0;
