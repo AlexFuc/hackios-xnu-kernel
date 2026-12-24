@@ -75,6 +75,10 @@ bounded trade for eliminating the per-frame 15 MiB copy. It is not a
 zero-copy DMA-to-encoder claim; the kernel-to-user copy and still-job copy
 remain. Watch allocation fallback and peak resident memory on handset.
 
+**Subsequent PD-split iteration:** camera-wave32-zztune.patch removes the
+extra 15 MiB of per-slot PD capacity described above, leaving a single
+worker-owned scratch. See [the follow-up validation](camera-wave32-pd-split-validation.md).
+
 ## AF validity and attention to actual sensor timing
 
 Wave29 ramtest-verify/log-live.txt (9277, 9889, 12964) recorded three

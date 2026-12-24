@@ -1,0 +1,168 @@
+diff --git a/userland/src/services/camera_device_native.inc b/userland/src/services/camera_device_native.inc
+index 5a35da0..5d9d92a 100644
+--- a/userland/src/services/camera_device_native.inc
++++ b/userland/src/services/camera_device_native.inc
+@@ -1,6 +1,8 @@
+ /* Native profile installation and completed RAW10 frame reads. Included by camera_device.c. */
+ #include <sys/ioctl.h>
+ #include <sys/stat.h>
++#include <sys/uio.h>
++#include <limits.h>
+ 
+ #define CAMERA_FRONT_PROFILE "/annibale/fw/camera-ov20b-front-mode4.tab"
+ #define CAMERA_BACK_PROFILE "/annibale/fw/camera-ovx8000-wide-mode24.tab"
+@@ -128,9 +130,14 @@ camera_native_read_eeprom(int device, uint8_t *out, size_t max_bytes)
+ 
+ /* A failed or HELD capture ends the worker; pixels are read only from a frame the kernel says is whole. */
+ static ssize_t
+-camera_native_frame(int device, const struct annibale_camera_profile *profile, void *buffer, size_t bytes,
+-    struct annibale_camera_capture *capture)
++camera_native_frame(int device, const struct annibale_camera_profile *profile, void *buffer, size_t capacity,
++    void *pd_buffer, size_t pd_capacity, struct annibale_camera_capture *capture)
+ {
++	if (profile == NULL || capture == NULL || buffer == NULL || capacity < sizeof(struct annibale_camera_frame) ||
++	    (pd_capacity != 0 && pd_buffer == NULL) || pd_capacity > INT_MAX) {
++		errno = EINVAL;
++		return -1;
++	}
+ 	memset(capture, 0, sizeof(*capture));
+ 	if (ioctl(device, CAMIOC_CAPTURE, capture) != 0) {
+ 		return -1;
+@@ -142,11 +149,26 @@ camera_native_frame(int device, const struct annibale_camera_profile *profile, v
+ 	size_t main_total = sizeof(struct annibale_camera_frame) + (size_t)capture->bytes;
+ 	if (capture->width != profile->width || capture->height != profile->height ||
+ 	    capture->stride != profile->stride || capture->bytes != (uint64_t)profile->stride * profile->height ||
+-	    bytes < main_total) {
++	    main_total < sizeof(struct annibale_camera_frame) || capacity < main_total ||
++	    main_total > INT_MAX || pd_capacity > (size_t)INT_MAX - main_total) {
+ 		errno = EIO;
+ 		return -1;
+ 	}
+-	ssize_t n = read(device, buffer, bytes);
++	/* One read operation of this completed capture, following the driver's
++	 * header -> main -> optional PD uiomove order. The first iov ends at
++	 * this mode's exact RAW length, not the allocation's maximum length.
++	 * Never retry as read(): a failed/short operation cannot establish that
++	 * no bytes of this frame were consumed. */
++	ssize_t n;
++	if (pd_capacity != 0) {
++		struct iovec segments[2] = {
++			{ .iov_base = buffer, .iov_len = main_total },
++			{ .iov_base = pd_buffer, .iov_len = pd_capacity },
++		};
++		n = readv(device, segments, 2);
++	} else {
++		n = read(device, buffer, main_total);
++	}
+ 	if (n < (ssize_t)main_total) {
+ 		if (n >= 0) errno = EIO;
+ 		return -1;
+@@ -162,8 +184,7 @@ camera_native_frame(int device, const struct annibale_camera_profile *profile, v
+ 	}
+ 	size_t expected = main_total;
+ 	if ((frame->pd_flags & ANNIBALE_CAM_PD_VALID) != 0 && frame->pd_bytes > 0) {
+-		size_t avail = bytes - main_total;
+-		expected += frame->pd_bytes < avail ? frame->pd_bytes : avail;
++		expected += frame->pd_bytes < pd_capacity ? frame->pd_bytes : pd_capacity;
+ 	}
+ 	if ((size_t)n != expected) {
+ 		errno = EIO;
+@@ -171,3 +192,18 @@ camera_native_frame(int device, const struct annibale_camera_profile *profile, v
+ 	}
+ 	return n;
+ }
++
++/* A retained RAW allocation contains no PD payload. Only this synchronous
++ * worker pass may use the separate scratch, and only after a complete PD
++ * payload of the current capture has actually been read. */
++static const uint8_t *
++camera_native_pd_payload(const struct annibale_camera_frame *f, const void *scratch, size_t capacity,
++    size_t main_bytes, ssize_t received)
++{
++	if (scratch == NULL || received < 0 || (size_t)received < main_bytes ||
++	    (f->pd_flags & ANNIBALE_CAM_PD_VALID) == 0 || f->pd_bytes == 0 || f->pd_bytes > capacity ||
++	    f->pd_bytes > (size_t)received - main_bytes || f->pd_width == 0 || f->pd_height == 0 ||
++	    (f->pd_width & 3u) != 0 || f->pd_stride < (uint64_t)f->pd_width * 5u / 4u ||
++	    f->pd_bytes < (uint64_t)f->pd_stride * f->pd_height) return NULL;
++	return scratch;
++}
+diff --git a/userland/src/services/camera_device_worker.inc b/userland/src/services/camera_device_worker.inc
+index da80702..7baab32 100644
+--- a/userland/src/services/camera_device_worker.inc
++++ b/userland/src/services/camera_device_worker.inc
+@@ -650,7 +650,8 @@ desired_lyt808_hw_mode(struct stream *s, const struct annibale_camera_profile *b
+ /*
+  * Transfer the completed native capture allocation into a reusable RAW slot
+  * instead of copying its entire Bayer plane. The replacement buffer belongs
+- * exclusively to the worker and can take the next ioctl/read, including PD.
++ * exclusively to the worker and can take the next ioctl/read. Optional PD
++ * bytes live in one private synchronous worker scratch instead.
+  * A return of -1 leaves the worker's allocation unchanged: preview and the
+  * independent still-copy path remain available when every slot is held or
+  * the spare allocation cannot grow. Once warm, the four slots rotate without
+@@ -761,7 +762,7 @@ worker(void *context)
+ 	struct isp isp;
+ 	struct flash_meter flash = {0};
+ 	struct isp_stats st;
+-	uint8_t *buffer = NULL;
++	uint8_t *buffer = NULL, *pd_buffer = NULL;
+ 	size_t bytes = 0;
+ 	uint32_t tuned_for = ~0u;
+ 	float lux = -1, cct = -1;
+@@ -777,13 +778,24 @@ worker(void *context)
+ 	}
+ 	size_t main_bytes = sizeof(struct annibale_camera_frame) + (size_t)profile.stride * profile.height;
+ 	size_t pd_alloc = (profile.sensor == 1u && profile.mode == 24u) ? PDAF_MAX_BYTES : 0u;
+-	bytes = main_bytes + pd_alloc;
++	/* RAW ring allocations never carry phase-detect scratch. Reserve a
++	 * single worker-owned PD area before the first capture. */
++	bytes = main_bytes;
+ 	buffer = malloc(bytes);
+ 	if (buffer == NULL) {
+ 		close(device);
+ 		s->state = CAM_STREAM_FAULTED;
+ 		return NULL;
+ 	}
++	if (pd_alloc != 0) {
++		pd_buffer = malloc(pd_alloc);
++		if (pd_buffer == NULL) {
++			/* Before consuming a frame we can safely choose main-only I/O;
++			 * contrast AF remains available. Do not retry after a readv. */
++			pd_alloc = 0;
++			say("worker: no room for PD scratch; reading main frames only");
++		}
++	}
+ 	struct annibale_camera_profile base_profile = profile;
+ 	uint32_t active_hw_mode = (base_profile.sensor == 1u && base_profile.width == 4096u &&
+ 	    base_profile.height == 3072u && base_profile.output_pixel_clock == 1373620000u) ? 21u : 0u;
+@@ -868,7 +880,8 @@ worker(void *context)
+ 		pthread_mutex_unlock(&s->lock);
+ 		uint64_t asked = mach_absolute_time();
+ 
+-		if (camera_native_frame(device, &profile, buffer, bytes, &capture) < 0) {
++		ssize_t received = camera_native_frame(device, &profile, buffer, bytes, pd_buffer, pd_alloc, &capture);
++		if (received < 0) {
+ 			if (capture.state == ANNIBALE_CAM_CAPTURE_FAILED && ++consecutive_failures <= 3) {
+ 				say("transient capture error (%u/3): state %u flags %#x error %u (%s)",
+ 				    consecutive_failures, capture.state, capture.flags, capture.error, strerror(errno));
+@@ -915,11 +928,7 @@ worker(void *context)
+ 			pace_from = now;
+ 		}
+ 		const uint8_t *raw = buffer + f->header_bytes;
+-		const uint8_t *pd_raw = ((f->pd_flags & ANNIBALE_CAM_PD_VALID) != 0 &&
+-		    f->pd_bytes > 0 && f->pd_bytes <= pd_alloc &&
+-		    f->pd_stride >= (f->pd_width * 5u) / 4u &&
+-		    f->pd_bytes >= (uint64_t)f->pd_stride * f->pd_height) ?
+-		    (buffer + main_bytes) : NULL;
++		const uint8_t *pd_raw = camera_native_pd_payload(f, pd_buffer, pd_alloc, main_bytes, received);
+ 		if (!eeprom_loaded && profile.sensor == 1u) {
+ 			eeprom_loaded = true;
+ 			pdaf_load_eeprom(device, &af.pdaf);
+@@ -1283,6 +1292,7 @@ worker(void *context)
+ 	if (s->still_deliver_queue != NULL) {
+ 		dispatch_sync(s->still_deliver_queue, ^{});
+ 	}
++	free(pd_buffer);
+ 	free(buffer);
+ 	isp_destroy(&isp);
+ 	if (ae_trace_torch >= 0) {
