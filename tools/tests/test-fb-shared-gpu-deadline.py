@@ -118,3 +118,12 @@ static void waveDeadlineTests(){
 h=h.replace("int main() {",extra+"\nint main() {\n    waveDeadlineTests();")
 with tempfile.TemporaryDirectory(prefix="wave32-fb-shared-deadline-") as d:
     g.execute(h,Path(d),"shared-deadline")
+    old="waitDrawnUntil(s, deadline) : waitDrawn(s)"
+    assert h.count(old)==1
+    g.execute(h.replace(old,"waitDrawnUntil(s, mach_absolute_time() + allowance) : waitDrawn(s)"),
+              Path(d),"restarted-layer-budget",expect_success=False)
+    old1="if (us < longest) longest = (uint32_t)us;"
+    old2="if (us < poll) poll = (uint32_t)us;"
+    assert h.count(old1)==1 and h.count(old2)==1
+    g.execute(h.replace(old1,"").replace(old2,""),Path(d),"unclamped-final-irq-sleep",expect_success=False)
+    print("PASS: restarting a later layer or ignoring the final IRQ sleep bound fails the regression")
