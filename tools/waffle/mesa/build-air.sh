@@ -20,6 +20,7 @@ done
 cp -R upstream/tools/mesa/annibale-drm "$src/src/"
 cp -R upstream/tools/mesa/air "$src/src/compiler/"
 gpatch --fuzz=0 --batch -d "$src" -p1 < tools/waffle/mesa/fast-pow.patch
+gpatch --fuzz=0 --batch -d "$src" -p1 < tools/waffle/mesa/barriers.patch
 grep -F 'sizeof(struct rwa_draw) == 384' "$src/src/compiler/air/air_metal_render_create.inc"
 sdk=$(xcrun --sdk iphoneos --show-sdk-path)
 cat > cross.ini <<EOF
@@ -60,3 +61,14 @@ codesign --verify --strict "$lib"
 otool -L "$lib"
 nm -gU "$lib" | grep ' _rwa_' > exports.txt
 shasum -a 256 "$lib" > "$lib.sha256"
+
+python3 - <<'CHECK'
+import re
+from pathlib import Path
+driver = Path('../tools/userland-driver/annibalemetal_mesa.inc').read_text()
+required = set(re.findall('"([r]wa_[a-z0-9_]+)"', driver))
+exports = {line.split()[-1][1:] for line in Path('exports.txt').read_text().splitlines()}
+if not required or required - exports:
+    raise SystemExit(f'Missing driver entry points: {sorted(required-exports)}')
+print(f'All {len(required)} AIR entry points present')
+CHECK

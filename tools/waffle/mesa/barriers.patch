@@ -1,0 +1,41 @@
+--- a/src/compiler/air/air_metal_bind.inc
++++ b/src/compiler/air/air_metal_bind.inc
+@@ -37,6 +37,38 @@
+       return -1;
+    }
+    return 0;
++}
++
++/* Waffle's Metal encoders record explicit barriers between draws and
++ * dispatches. Keep them in the current batch instead of stalling the CPU. */
++__attribute__((visibility("default")))
++void rwa_memory_barrier(struct rwa_device *device, uint32_t flags);
++__attribute__((visibility("default")))
++void rwa_texture_barrier(struct rwa_device *device);
++
++void
++rwa_memory_barrier(struct rwa_device *device, uint32_t flags)
++{
++   if (!device) return;
++   RWA_LOCKED;
++   rwa_deferred_drain_locked(device);
++   if (!flags)
++      flags = PIPE_BARRIER_FRAMEBUFFER | PIPE_BARRIER_TEXTURE | PIPE_BARRIER_IMAGE |
++              PIPE_BARRIER_SHADER_BUFFER | PIPE_BARRIER_CONSTANT_BUFFER;
++   device->pipe->memory_barrier(device->pipe, flags);
++}
++
++void
++rwa_texture_barrier(struct rwa_device *device)
++{
++   if (!device) return;
++   RWA_LOCKED;
++   rwa_deferred_drain_locked(device);
++   if (device->pipe->texture_barrier)
++      device->pipe->texture_barrier(device->pipe,
++         PIPE_TEXTURE_BARRIER_FRAMEBUFFER | PIPE_TEXTURE_BARRIER_SAMPLER);
++   else
++      device->pipe->memory_barrier(device->pipe, PIPE_BARRIER_FRAMEBUFFER | PIPE_BARRIER_TEXTURE);
+ }
+ 
+ int
