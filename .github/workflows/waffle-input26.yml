@@ -246,40 +246,38 @@ jobs:
           ! otool -L out/SwitchToColorOS | grep -q PrivateFrameworks
           cp "$SRC/SwitchToColorOS-Info.plist" out/SwitchToColorOS-Info.plist
           python3 - <<'PY'
-import math, struct, zlib
-def make_icon(path, size):
-    rows = []
-    cx = cy = (size - 1) * 0.5
-    r_outer = size * 0.34
-    r_inner = size * 0.23
-    for y in range(size):
-        t = y / max(size - 1, 1)
-        row = bytearray([0])
-        for x in range(size):
-            # Emerald-to-teal ColorOS gradient background
-            r = int(18 + 16 * (1 - t))
-            g = int(172 + 34 * (1 - t))
-            b = int(118 + 46 * t)
-            dx, dy = x - cx, y - cy
-            d = math.hypot(dx, dy)
-            # Clean dual-arrow / ring switch glyph in pure white
-            ang = math.atan2(dy, dx)
-            in_ring = (r_inner <= d <= r_outer) and not (-0.35 < ang < 0.35 or ang > 2.79 or ang < -2.79)
-            in_dot = (d <= size * 0.09)
-            if in_ring or in_dot:
-                r, g, b = 255, 255, 255
-            row.extend((r, g, b, 255))
-        rows.append(bytes(row))
-    raw = b"".join(rows)
-    def chunk(tag, data):
-        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff)
-    ihdr = struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0)
-    png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b"")
-    with open(path, "wb") as f:
-        f.write(png)
-make_icon("out/SwitchToColorOS-AppIcon60x60@2x.png", 120)
-make_icon("out/SwitchToColorOS-AppIcon60x60@3x.png", 180)
-PY
+          import math, struct, zlib
+          def make_icon(path, size):
+              rows = []
+              cx = cy = (size - 1) * 0.5
+              r_outer = size * 0.34
+              r_inner = size * 0.23
+              for y in range(size):
+                  t = y / max(size - 1, 1)
+                  row = bytearray([0])
+                  for x in range(size):
+                      r = int(18 + 16 * (1 - t))
+                      g = int(172 + 34 * (1 - t))
+                      b = int(118 + 46 * t)
+                      dx, dy = x - cx, y - cy
+                      d = math.hypot(dx, dy)
+                      ang = math.atan2(dy, dx)
+                      in_ring = (r_inner <= d <= r_outer) and not (-0.35 < ang < 0.35 or ang > 2.79 or ang < -2.79)
+                      in_dot = (d <= size * 0.09)
+                      if in_ring or in_dot:
+                          r, g, b = 255, 255, 255
+                      row.extend((r, g, b, 255))
+                  rows.append(bytes(row))
+              raw = b"".join(rows)
+              def chunk(tag, data):
+                  return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff)
+              ihdr = struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0)
+              png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b"")
+              with open(path, "wb") as f:
+                  f.write(png)
+          make_icon("out/SwitchToColorOS-AppIcon60x60@2x.png", 120)
+          make_icon("out/SwitchToColorOS-AppIcon60x60@3x.png", 180)
+          PY
           shasum -a 256 out/SwitchToColorOS | tee out/SwitchToColorOS.sha256
           shasum -a 256 out/SwitchToColorOS-Info.plist | tee out/SwitchToColorOS-Info.plist.sha256
           shasum -a 256 out/SwitchToColorOS-AppIcon60x60@2x.png | tee out/SwitchToColorOS-AppIcon60x60@2x.png.sha256
