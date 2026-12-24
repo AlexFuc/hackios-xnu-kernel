@@ -724,6 +724,12 @@ syna_thread(__unused void *parameter, __unused wait_result_t result)
 			}
 			last_active = now;
 			waiting = !gpio_get(PIN_INT);
+			/* A second report can arrive during the SPI transfer. Acknowledge
+			 * its latched edge before consuming it, just as for the first
+			 * report. Leave the final edge pending at the drain limit. */
+			if (waiting && i < 15 && (rd(GPIO_INTR_STATUS(PIN_INT)) & 1u)) {
+				wr(GPIO_INTR_STATUS(PIN_INT), 0);
+			}
 		}
 		if (reinit_needed) {
 			reinit_needed = false;

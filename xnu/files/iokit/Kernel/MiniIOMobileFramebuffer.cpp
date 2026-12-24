@@ -900,6 +900,24 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 
 	/* (MiniIOSurfaceDrawn() answers at once when the GPU has stopped: only a working one is waited for) */
 	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+		/* A volume HUD can arrive in the same swap as a recycled video
+		 * surface. Keep the last complete frame instead of presenting just
+		 * the transparent overlay or compositing onto a stale flip slot. */
+		if (annibale_platform_is_waffle() && swapWord(swap, SWAP_SURFACE(layer)) != 0) {
+			MiniIOSurface *surface = surfaces[layer];
+			struct fb_yuv420_plane_view view;
+			if (surface == NULL ||
+			    (fbIsBiplanarYuv8(surface->info.pixelFormat, surface->info.planeCount) &&
+			    !fbValidateYuv420Surface(surface, &view))) {
+				static unsigned incomplete;
+				if (incomplete++ < 8u) {
+					IOLog("MiniIOMobileFramebuffer: incomplete swap %u layer %u, holding frame\n",
+					    swap_id, layer);
+				}
+				unfinished = true;
+				break;
+			}
+		}
 		if (surfaces[layer] != NULL && !waitDrawn(surfaces[layer])) {
 			gpu_up = unfinished ? gpu_up : !MiniIOSurfaceGPUStopped();
 			unfinished = true;

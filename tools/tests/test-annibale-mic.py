@@ -181,7 +181,15 @@ static void annibale_audio_record_fed(const int16_t *samples, uint32_t frames) {
     fed_frames = frames;
 }
 
-struct gpr_pkt { uint8_t buf[1024]; uint32_t len; };
+/* Exercise the generic path. Fail loudly if it dispatches to Waffle. */
+typedef char *caddr_t;
+#define annibale_platform_is_waffle() false
+#define waffle_mic_gpr_event(...) (assert(0), false)
+#define waffle_mic_read(...) (assert(0), 0)
+#define OP_MEM_MAP 0x0100100cu
+#define OP_GRAPH_FLUSH 0x01001005u
+struct gpr_pkt { uint8_t inline_buf[1024], *buf; uint32_t cap, len; bool overflow; };
+static bool reach_recovering;
 static uint8_t dma_buffer[65536];
 static volatile uint8_t *reach_buffer = dma_buffer;
 static uint32_t map_handle = 0x4321u;

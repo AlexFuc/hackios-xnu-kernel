@@ -153,7 +153,7 @@ fbDrawYuv420Rect(uint8_t * dstBase, uint32_t dstW, uint32_t dstH, uint32_t dstRo
 	int64_t dh = (int64_t) py1 - py0;
 
 	for (int32_t y = cy0; y < cy1; y++) {
-		uint32_t syRow = (uint32_t) (sy + (int64_t) (y - py0) * sh / dh);
+		uint32_t syRow = (uint32_t) (sy + ((int64_t) y - py0) * sh / dh);
 		if (syRow >= v->yH) {
 			syRow = v->yH - 1u;
 		}
@@ -166,7 +166,7 @@ fbDrawYuv420Rect(uint8_t * dstBase, uint32_t dstW, uint32_t dstH, uint32_t dstRo
 		uint32_t * to = (uint32_t *) (dstBase + (size_t) y * dstRowBytes);
 
 		for (int32_t x = cx0; x < cx1; x++) {
-			uint32_t sxCol = (uint32_t) (sx + (int64_t) (x - px0) * sw / dw);
+			uint32_t sxCol = (uint32_t) (sx + ((int64_t) x - px0) * sw / dw);
 			if (sxCol >= v->yW) {
 				sxCol = v->yW - 1u;
 			}
@@ -228,7 +228,7 @@ fbCompositeOverRect(uint8_t * dstBase, uint32_t dstW, uint32_t dstH, uint32_t ds
 	int64_t dh = (int64_t) py1 - py0;
 
 	for (int32_t y = cy0; y < cy1; y++) {
-		uint32_t syRow = (uint32_t) (sy + (int64_t) (y - py0) * sh / dh);
+		uint32_t syRow = (uint32_t) (sy + ((int64_t) y - py0) * sh / dh);
 		if (syRow >= srcH) {
 			syRow = srcH - 1u;
 		}
@@ -236,7 +236,7 @@ fbCompositeOverRect(uint8_t * dstBase, uint32_t dstW, uint32_t dstH, uint32_t ds
 		uint32_t * to = (uint32_t *) (dstBase + (size_t) y * dstRowBytes);
 
 		for (int32_t x = cx0; x < cx1; x++) {
-			uint32_t sxCol = (uint32_t) (sx + (int64_t) (x - px0) * sw / dw);
+			uint32_t sxCol = (uint32_t) (sx + ((int64_t) x - px0) * sw / dw);
 			if (sxCol >= srcW) {
 				sxCol = srcW - 1u;
 			}
@@ -334,8 +334,8 @@ IOMobileFramebuffer::drawYuvLayer(MiniIOSurface * s, const int32_t * src, const 
 	}
 	int32_t px0 = (int32_t) ((int64_t) dx * fPanelWidth / fWidth);
 	int32_t py0 = (int32_t) ((int64_t) dy * fPanelHeight / fHeight);
-	int32_t px1 = (int32_t) ((int64_t) (dx + dw) * fPanelWidth / fWidth);
-	int32_t py1 = (int32_t) ((int64_t) (dy + dh) * fPanelHeight / fHeight);
+	int32_t px1 = (int32_t) (((int64_t) dx + dw) * fPanelWidth / fWidth);
+	int32_t py1 = (int32_t) (((int64_t) dy + dh) * fPanelHeight / fHeight);
 
 	flip_dpu_scale_fallback();
 	fRowHashRows = 0;
@@ -375,8 +375,8 @@ IOMobileFramebuffer::compositeLayerOver(MiniIOSurface * s, const int32_t * src, 
 	if (dw <= 0 || dh <= 0) { dx = dy = 0; dw = (int32_t) fWidth; dh = (int32_t) fHeight; }
 	int32_t px0 = (int32_t) ((int64_t) dx * fPanelWidth / fWidth);
 	int32_t py0 = (int32_t) ((int64_t) dy * fPanelHeight / fHeight);
-	int32_t px1 = (int32_t) ((int64_t) (dx + dw) * fPanelWidth / fWidth);
-	int32_t py1 = (int32_t) ((int64_t) (dy + dh) * fPanelHeight / fHeight);
+	int32_t px1 = (int32_t) (((int64_t) dx + dw) * fPanelWidth / fWidth);
+	int32_t py1 = (int32_t) (((int64_t) dy + dh) * fPanelHeight / fHeight);
 
 	flip_dpu_scale_fallback();
 	fRowHashRows = 0;
