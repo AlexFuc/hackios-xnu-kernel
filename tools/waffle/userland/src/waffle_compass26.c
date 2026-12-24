@@ -413,8 +413,12 @@ wc_compute_enu_locked(double E[3], double N[3], double U[3], double *heading_deg
 	N[1] = U[2] * E[0] - U[0] * E[2];
 	N[2] = U[0] * E[1] - U[1] * E[0];
 
-	/* Use the back camera direction when the top points straight up. */
-	double raw_rad = U[1] > 0.98 ? atan2(-E[2], -N[2]) : atan2(E[1], N[1]);
+	/* Use the back camera direction when the top points straight up, with hysteresis. */
+	static bool upright;
+	if (!g_heading_init) upright = U[1] > 0.98;
+	else if (U[1] > 0.98) upright = true;
+	else if (U[1] < 0.94) upright = false;
+	double raw_rad = upright ? atan2(-E[2], -N[2]) : atan2(E[1], N[1]);
 	double s = sin(raw_rad), c = cos(raw_rad);
 	if (!g_heading_init) {
 		g_smooth_sin = s;

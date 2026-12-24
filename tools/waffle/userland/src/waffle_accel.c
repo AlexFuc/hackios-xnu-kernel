@@ -136,7 +136,7 @@ static IOHIDEventRef (*fn_hid_vendor_create)(CFAllocatorRef, uint64_t, uint32_t,
     const uint8_t *, CFIndex, uint32_t);
 
 static pthread_mutex_t property_lock = PTHREAD_MUTEX_INITIALIZER;
-static _Atomic unsigned poll_us[4] = {25000, 25000, 50000, 25000};
+static _Atomic unsigned poll_us[4] = {25000, 25000, 20000, 25000};
 static pthread_mutex_t accel_state_lock = PTHREAD_MUTEX_INITIALIZER;
 static IOHIDServiceClientRef g_accel_service;
 static IOHIDServiceClientRef g_gyro_service;

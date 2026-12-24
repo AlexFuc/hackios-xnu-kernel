@@ -7,7 +7,7 @@ name: waffle-input26
 
 on:
   push:
-    branches: [waffle-gate, codex/waffle-r36-integration]
+    branches: [waffle-gate, codex/waffle-r36-integration, codex/waffle-wave30]
     paths: ['tools/waffle/userland/**', 'tools/waffle/android/**', 'tools/userland-driver/**', '.github/workflows/waffle-input26.yml']
   workflow_dispatch:
 
@@ -292,13 +292,21 @@ jobs:
           SRC="$PWD/tools/waffle/userland/src"
           mkdir -p "$WORK" "$PREFIX" out
 
+          retry_cmd() {
+            for attempt in 1 2 3 4; do
+              "$@" && return 0
+              sleep $((attempt * 5))
+            done
+            return 1
+          }
+
           git init -q "$WORK/mbedtls"
-          git -C "$WORK/mbedtls" fetch -q --depth 1 "$MBEDTLS_REPO" "$MBEDTLS_COMMIT"
+          retry_cmd git -C "$WORK/mbedtls" fetch -q --depth 1 "$MBEDTLS_REPO" "$MBEDTLS_COMMIT"
           git -C "$WORK/mbedtls" checkout -q FETCH_HEAD
-          git -C "$WORK/mbedtls" submodule update --init framework
+          retry_cmd git -C "$WORK/mbedtls" submodule update --init framework
 
           git init -q "$WORK/apple-auth"
-          git -C "$WORK/apple-auth" fetch -q --depth 1 "$APPLE_AUTH_REPO" "$APPLE_AUTH_COMMIT"
+          retry_cmd git -C "$WORK/apple-auth" fetch -q --depth 1 "$APPLE_AUTH_REPO" "$APPLE_AUTH_COMMIT"
           git -C "$WORK/apple-auth" checkout -q FETCH_HEAD
           git -C "$WORK/apple-auth" apply --verbose "$PWD/tools/waffle/userland/patches/apple-auth-store-v1-md.patch"
 
