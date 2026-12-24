@@ -53,35 +53,79 @@ public final class MainActivity extends Activity {
         "if [ -z \"$BOOTCTL\" ]; then\n" +
         "    BOOTCTL=\"$(command -v bootctl 2>/dev/null || true)\"\n" +
         "fi\n" +
-        "if [ -z \"$BOOTCTL\" ]; then\n" +
-        "    echo 'bootctl not found (/system/bin/bootctl, /vendor/bin/bootctl, /vendor/bin/hw/qbootctl)' >&2\n" +
-        "    exit 127\n" +
-        "fi\n" +
-        "CUR_OUT=\"$(\"$BOOTCTL\" get-current-slot 2>&1)\"\n" +
-        "CUR_RC=$?\n" +
-        "if [ \"$CUR_RC\" -ne 0 ]; then\n" +
-        "    echo \"bootctl get-current-slot failed (rc=$CUR_RC): $CUR_OUT\" >&2\n" +
-        "    exit \"$CUR_RC\"\n" +
-        "fi\n" +
-        "BOOTABLE_OUT=\"$(\"$BOOTCTL\" is-slot-bootable 0 2>&1)\"\n" +
-        "BOOTABLE_RC=$?\n" +
-        "if [ \"$BOOTABLE_RC\" -ne 0 ]; then\n" +
-        "    echo \"Slot 0 (Slot A) is not bootable (rc=$BOOTABLE_RC): $BOOTABLE_OUT\" >&2\n" +
-        "    exit 21\n" +
-        "fi\n" +
-        "SET_OUT=\"$(\"$BOOTCTL\" set-active-boot-slot 0 2>&1)\"\n" +
-        "SET_RC=$?\n" +
-        "if [ \"$SET_RC\" -ne 0 ]; then\n" +
-        "    echo \"bootctl set-active-boot-slot 0 failed (rc=$SET_RC): $SET_OUT\" >&2\n" +
-        "    exit \"$SET_RC\"\n" +
-        "fi\n" +
-        "if ACTIVE_OUT=\"$(\"$BOOTCTL\" get-active-boot-slot 2>&1)\"; then\n" +
-        "    case \"$ACTIVE_OUT\" in\n" +
-        "        0|0[[:space:]]*|*' 0'|*'slot 0'*)\n" +
+        "if [ -n \"$BOOTCTL\" ]; then\n" +
+        "    CUR_OUT=\"$(\"$BOOTCTL\" get-current-slot 2>&1)\"\n" +
+        "    CUR_RC=$?\n" +
+        "    if [ \"$CUR_RC\" -ne 0 ]; then\n" +
+        "        echo \"bootctl get-current-slot failed (rc=$CUR_RC): $CUR_OUT\" >&2\n" +
+        "        exit \"$CUR_RC\"\n" +
+        "    fi\n" +
+        "    BOOTABLE_OUT=\"$(\"$BOOTCTL\" is-slot-bootable 0 2>&1)\"\n" +
+        "    BOOTABLE_RC=$?\n" +
+        "    if [ \"$BOOTABLE_RC\" -ne 0 ]; then\n" +
+        "        echo \"Slot 0 (Slot A) is not bootable (rc=$BOOTABLE_RC): $BOOTABLE_OUT\" >&2\n" +
+        "        exit 21\n" +
+        "    fi\n" +
+        "    SET_OUT=\"$(\"$BOOTCTL\" set-active-boot-slot 0 2>&1)\"\n" +
+        "    SET_RC=$?\n" +
+        "    if [ \"$SET_RC\" -ne 0 ]; then\n" +
+        "        echo \"bootctl set-active-boot-slot 0 failed (rc=$SET_RC): $SET_OUT\" >&2\n" +
+        "        exit \"$SET_RC\"\n" +
+        "    fi\n" +
+        "    if ACTIVE_OUT=\"$(\"$BOOTCTL\" get-active-boot-slot 2>&1)\"; then\n" +
+        "        case \"$ACTIVE_OUT\" in\n" +
+        "            0|0[[:space:]]*|*' 0'|*'slot 0'*)\n" +
+        "                ;;\n" +
+        "            *)\n" +
+        "                echo \"Unexpected active slot after switch: $ACTIVE_OUT\" >&2\n" +
+        "                exit 22\n" +
+        "                ;;\n" +
+        "        esac\n" +
+        "    fi\n" +
+        "else\n" +
+        "    # ColorOS (OnePlus 12) exposes AOSP AIDL android.hardware.boot.IBootControl/default (V1 NDK):\n" +
+        "    # tx 1=getActiveBootSlot, 5=getSuffix(slot), 6=isSlotBootable(slot), 9=setActiveBootSlot(slot)\n" +
+        "    SVC=/system/bin/service\n" +
+        "    HAL=android.hardware.boot.IBootControl/default\n" +
+        "    if [ ! -x \"$SVC\" ]; then\n" +
+        "        echo 'Neither bootctl nor /system/bin/service found' >&2\n" +
+        "        exit 127\n" +
+        "    fi\n" +
+        "    SUF_OUT=\"$(\"$SVC\" call \"$HAL\" 5 i32 0 2>&1)\"\n" +
+        "    case \"$SUF_OUT\" in\n" +
+        "        *'0061005f'*)\n" +
         "            ;;\n" +
         "        *)\n" +
-        "            echo \"Unexpected active slot after switch: $ACTIVE_OUT\" >&2\n" +
+        "            echo \"IBootControl getSuffix(0) did not return _a: $SUF_OUT\" >&2\n" +
+        "            exit 20\n" +
+        "            ;;\n" +
+        "    esac\n" +
+        "    BOOTABLE_OUT=\"$(\"$SVC\" call \"$HAL\" 6 i32 0 2>&1)\"\n" +
+        "    case \"$BOOTABLE_OUT\" in\n" +
+        "        *'00000000 00000001'*)\n" +
+        "            ;;\n" +
+        "        *)\n" +
+        "            echo \"Slot 0 (Slot A) is not bootable via IBootControl: $BOOTABLE_OUT\" >&2\n" +
+        "            exit 21\n" +
+        "            ;;\n" +
+        "    esac\n" +
+        "    SET_OUT=\"$(\"$SVC\" call \"$HAL\" 9 i32 0 2>&1)\"\n" +
+        "    SET_RC=$?\n" +
+        "    case \"$SET_OUT\" in\n" +
+        "        *'00000000'*)\n" +
+        "            ;;\n" +
+        "        *)\n" +
+        "            echo \"IBootControl setActiveBootSlot(0) failed (rc=$SET_RC): $SET_OUT\" >&2\n" +
         "            exit 22\n" +
+        "            ;;\n" +
+        "    esac\n" +
+        "    ACTIVE_OUT=\"$(\"$SVC\" call \"$HAL\" 1 2>&1)\"\n" +
+        "    case \"$ACTIVE_OUT\" in\n" +
+        "        *'00000000 00000000'*)\n" +
+        "            ;;\n" +
+        "        *)\n" +
+        "            echo \"IBootControl getActiveBootSlot() did not become 0: $ACTIVE_OUT\" >&2\n" +
+        "            exit 23\n" +
         "            ;;\n" +
         "    esac\n" +
         "fi\n" +
@@ -89,9 +133,9 @@ public final class MainActivity extends Activity {
         "sleep 1\n" +
         "sync\n" +
         "if command -v svc >/dev/null 2>&1; then\n" +
-        "    svc power reboot || reboot\n" +
+        "    svc power reboot || /system/bin/reboot\n" +
         "else\n" +
-        "    reboot\n" +
+        "    /system/bin/reboot\n" +
         "fi\n";
 
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
