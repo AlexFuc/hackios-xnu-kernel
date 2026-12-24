@@ -4,14 +4,38 @@ on:
     branches: [codex/waffle-wave31-video-motion]
     paths: ['tools/waffle/mesa/**', '.github/workflows/waffle-air.yml']
   workflow_dispatch:
+    inputs:
+      macos_runner:
+        description: 'Host runner (both use Xcode 26.6 / iOS SDK 26.5)'
+        type: choice
+        options:
+          - macos-26
+          - macos-26-intel
+        default: macos-26
 permissions:
   contents: read
 jobs:
   air:
-    runs-on: macos-26
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.macos_runner || 'macos-26' }}
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+
+      - name: Verify pinned Xcode and arm64e iOS target
+        run: |
+          set -euo pipefail
+          uname -m
+          xcodebuild -version
+          xcodebuild -version | grep -Fx 'Xcode 26.6'
+          xcodebuild -version | grep -Fx 'Build version 17F113'
+          test "$(xcrun --sdk iphoneos --show-sdk-version)" = 26.5
+          probe="$RUNNER_TEMP/waffle-arm64e-probe.o"
+          printf 'int waffle_target_probe(void) { return 0; }\n' | \
+            xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 -x c -c - -o "$probe"
+          file "$probe"
+          test "$(xcrun lipo -archs "$probe")" = arm64e
       - run: bash tools/waffle/mesa/build-air.sh
       - uses: actions/upload-artifact@v4
         with:
