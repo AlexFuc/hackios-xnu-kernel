@@ -1,0 +1,100 @@
+diff --git a/userland/src/services/camera_isp.c b/userland/src/services/camera_isp.c
+index 79c0d1c..faa8dda 100644
+--- a/userland/src/services/camera_isp.c
++++ b/userland/src/services/camera_isp.c
+@@ -1320,6 +1320,15 @@ isp_hdr_merge_raw10(const struct annibale_camera_frame *f, const uint8_t *base_r
+ 	    ((float)f->gain / (float)f->gain_unity) : 1.0f;
+ 	const float read_var = (2.5f * gain_x) * (2.5f * gain_x);
+ 	const float shot_k = 0.85f * gain_x;
++	/* One exact reciprocal for each RAW10 value under this frame's gain.
++	 * Keep the scalar operations/rounding; no reciprocal approximation. */
++	float inv_variance[1024];
++	for (uint32_t b = 0; b < 1024; ++b) {
++		float sig = (float)(b > (uint16_t)black ? b - (uint16_t)black : 0);
++		float c2 = 9.0f * (read_var + shot_k * sig);
++		if (c2 < 256.0f) c2 = 256.0f;
++		inv_variance[b] = 1.0f / c2;
++	}
+ 
+ 	int r_pos, b_pos;
+ 	cell_places(f->bayer, &r_pos, &b_pos);
+@@ -1424,10 +1433,7 @@ isp_hdr_merge_raw10(const struct annibale_camera_frame *f, const uint8_t *base_r
+ 					for (uint32_t lane = 0; lane < 4u; lane++) {
+ 						uint32_t px = x + lane;
+ 						uint16_t b = raw10_px(base_raw, stride, px, y);
+-						float sig = (float)(b > (uint16_t)black ? b - (uint16_t)black : 0);
+-						float c2 = 9.0f * (read_var + shot_k * sig);
+-						if (c2 < 256.0f) c2 = 256.0f;
+-						float inv_c2 = 1.0f / c2;
++						float inv_c2 = inv_variance[b];
+ 						float num = (float)b, den = 1.0f;
+ 						for (unsigned k = 0; k < n_alt; k++) {
+ 							if (!alt_ok[k]) continue;
+@@ -1536,6 +1542,18 @@ isp_still_ltm_y(const struct isp *isp, const struct annibale_camera_frame *f, ui
+ 
+ 	const float scale_x = (float)(GW - 1) / (float)(width - 1u);
+ 	const float scale_y = (float)(GH - 1) / (float)(height - 1u);
++	/* X interpolation is unchanged over every row of this image. Keep
++	 * allocation failure and atypically wide images on the original scalar path. */
++	struct ltm_x_sample { uint8_t index; float weight; };
++	struct ltm_x_sample *x_sample = width <= 8192u ? malloc((size_t)width * sizeof(*x_sample)) : NULL;
++	if (x_sample != NULL) {
++		for (uint32_t x = 0; x < width; ++x) {
++			float fx = (float)x * scale_x;
++			int gx = (int)fx;
++			if (gx > GW - 2) gx = GW - 2;
++			x_sample[x] = (struct ltm_x_sample){ (uint8_t)gx, fx - (float)gx };
++		}
++	}
+ 	for (uint32_t row = 0; row < height; row++) {
+ 		float fy = (float)row * scale_y;
+ 		int gy = (int)fy;
+@@ -1549,10 +1567,17 @@ isp_still_ltm_y(const struct isp *isp, const struct annibale_camera_frame *f, ui
+ 		}
+ 		uint8_t *dst = y + (size_t)row * y_stride;
+ 		for (uint32_t x = 0; x < width; x++) {
+-			float fx = (float)x * scale_x;
+-			int gx = (int)fx;
+-			if (gx > GW - 2) gx = GW - 2;
+-			float tx = fx - (float)gx;
++			int gx;
++			float tx;
++			if (x_sample != NULL) {
++				gx = x_sample[x].index;
++				tx = x_sample[x].weight;
++			} else {
++				float fx = (float)x * scale_x;
++				gx = (int)fx;
++				if (gx > GW - 2) gx = GW - 2;
++				tx = fx - (float)gx;
++			}
+ 			float b_val = b_row[gx] + (b_row[gx + 1] - b_row[gx]) * tx;
+ 			float yn = ((float)dst[x] - y_lo) * inv_span;
+ 			float bn = (b_val - y_lo) * inv_span;
+@@ -1571,6 +1596,7 @@ isp_still_ltm_y(const struct isp *isp, const struct annibale_camera_frame *f, ui
+ 			dst[x] = (uint8_t)(out_v < y_lo ? y_lo : out_v > y_hi ? y_hi : out_v);
+ 		}
+ 	}
++	free(x_sample);
+ 	free(grid);
+ }
+ 
+@@ -1617,10 +1643,15 @@ isp_still_usm_y(const struct isp *isp, const struct annibale_camera_frame *f, ui
+ 	for (uint32_t row = 1; row + 1 < height; row++) {
+ 		uint8_t *dst = y + (size_t)row * y_stride;
+ 		const uint8_t *next = y + (size_t)(row + 1) * y_stride;
++		/* Exact separable [1 2 1] sum; roll two columns rather than
++		 * reading/reweighting the same three-row columns for every pixel. */
++		int left = prev[0] + 2 * cur[0] + next[0];
++		int center = prev[1] + 2 * cur[1] + next[1];
+ 		for (uint32_t x = 1; x + 1 < width; x++) {
+-			int blur = (prev[x - 1] + 2 * prev[x] + prev[x + 1] +
+-			    2 * cur[x - 1] + 4 * cur[x] + 2 * cur[x + 1] +
+-			    next[x - 1] + 2 * next[x] + next[x + 1] + 8) >> 4;
++			int right = prev[x + 1] + 2 * cur[x + 1] + next[x + 1];
++			int blur = (left + 2 * center + right + 8) >> 4;
++			left = center;
++			center = right;
+ 			int diff = (int)cur[x] - blur;
+ 			int eff;
+ 			if (diff > coring) {

@@ -1,0 +1,472 @@
+diff --git a/userland/src/services/camera_device.c b/userland/src/services/camera_device.c
+index 8f66b79..bc12204 100644
+--- a/userland/src/services/camera_device.c
++++ b/userland/src/services/camera_device.c
+@@ -494,14 +494,15 @@ struct still_slot {
+ 
+ #define ZSL_RING_SLOTS 4
+ struct zsl_frame {
+-	uint8_t *buf;           /* header + RAW10 bytes; lazily allocated, freed on stream_stop() */
++	uint8_t *buf;           /* complete native capture allocation; immutable while readers != 0 */
+ 	uint32_t cap;
+ 	uint32_t bytes;
+ 	float    sharpness;
+ 	uint64_t sequence;
+ 	uint32_t exposure_lines, gain, width, height, stride;
+ 	bool     valid;
+-	bool     pinned;
++	uint32_t readers;
++	uint64_t epoch;
+ };
+ 
+ #define MAX_DETECTED_FACES 8
+diff --git a/userland/src/services/camera_device_stream.inc b/userland/src/services/camera_device_stream.inc
+index 048fde9..bf39ac5 100644
+--- a/userland/src/services/camera_device_stream.inc
++++ b/userland/src/services/camera_device_stream.inc
+@@ -1250,25 +1250,29 @@ struct still_job {
+ 	uint64_t        enqueued;       /* when it went on the queue (mach_absolute_time): the wait before it renders */
+ };
+ 
++/* All slot ownership and validity changes occur under s->lock. The capture
++ * worker holds a reader until it is finished consuming its published frame;
++ * still jobs may independently hold the same immutable storage. */
+ static void
+-still_release_zsl(struct still_job *j)
++zsl_release_locked(struct stream *s, int index)
+ {
+-	if (j->zsl_count <= 0) {
+-		return;
++	if (index < 0 || index >= ZSL_RING_SLOTS) return;
++	struct zsl_frame *z = &s->zsl_ring[index];
++	if (z->readers == 0) return;
++	--z->readers;
++	if (z->readers == 0 && s->state != CAM_STREAM_ACTIVE) {
++		free(z->buf);
++		*z = (struct zsl_frame){ 0 };
+ 	}
++}
++
++static void
++still_release_zsl(struct still_job *j)
++{
++	if (j->zsl_count <= 0) return;
+ 	pthread_mutex_lock(&j->s->lock);
+ 	for (int i = 0; i < j->zsl_count && i < ZSL_RING_SLOTS; i++) {
+-		int idx = j->zsl_slots[i];
+-		if (idx >= 0 && idx < ZSL_RING_SLOTS) {
+-			j->s->zsl_ring[idx].pinned = false;
+-			if (j->s->state != CAM_STREAM_ACTIVE) {
+-				free(j->s->zsl_ring[idx].buf);
+-				j->s->zsl_ring[idx].buf = NULL;
+-				j->s->zsl_ring[idx].cap = 0;
+-				j->s->zsl_ring[idx].bytes = 0;
+-				j->s->zsl_ring[idx].valid = false;
+-			}
+-		}
++		zsl_release_locked(j->s, j->zsl_slots[i]);
+ 		j->zsl_slots[i] = -1;
+ 	}
+ 	j->zsl_count = 0;
+@@ -1419,12 +1423,12 @@ still_run(void *context)
+ static bool
+ zsl_matches(const struct zsl_frame *z, const struct annibale_camera_frame *sh, uint32_t bytes)
+ {
+-	if (!z->valid || z->pinned || z->buf == NULL || z->bytes != bytes || bytes < sizeof(*sh)) return false;
++	if (!z->valid || z->buf == NULL || z->bytes != bytes || bytes < sizeof(*sh)) return false;
+ 	const struct annibale_camera_frame *f = (const void *)z->buf;
+ 	if (f->header_bytes != sh->header_bytes || f->header_bytes < sizeof(*f) || f->header_bytes > bytes ||
+ 	    f->sensor != sh->sensor || f->format != sh->format || f->width != sh->width ||
+ 	    f->height != sh->height || f->stride != sh->stride || f->bayer != sh->bayer ||
+-	    f->black != sh->black || f->line_ns != sh->line_ns || f->gain_unity != sh->gain_unity ||
++	    f->black != sh->black || f->line_ns != sh->line_ns || f->gain_unity != sh->gain_unity || f->focus != sh->focus ||
+ 	    f->sequence > sh->sequence || sh->sequence - f->sequence >= ZSL_RING_SLOTS || f->time > sh->time)
+ 		return false;
+ 	return (uint64_t)f->stride * f->height <= bytes - f->header_bytes &&
+@@ -1501,7 +1505,7 @@ still_prepare(struct stream *s, struct output *out, const struct isp *isp, const
+ 			float best_sharp = -1.0f;
+ 			for (int k = 0; k < ZSL_RING_SLOTS; k++) {
+ 				struct zsl_frame *zf = &s->zsl_ring[k];
+-				if (!zsl_matches(zf, shutter, frame_bytes)) continue;
++				if (zf->epoch != s->capture_epoch || !zsl_matches(zf, shutter, frame_bytes)) continue;
+ 				j->zsl_slots[j->zsl_count] = k;
+ 				if (zf->sharpness > best_sharp) {
+ 					best_sharp = zf->sharpness;
+@@ -1511,7 +1515,7 @@ still_prepare(struct stream *s, struct output *out, const struct isp *isp, const
+ 			}
+ 			if (j->zsl_count >= 2) {
+ 				for (int k = 0; k < j->zsl_count; k++) {
+-					s->zsl_ring[j->zsl_slots[k]].pinned = true;
++					++s->zsl_ring[j->zsl_slots[k]].readers;
+ 				}
+ 			} else {
+ 				j->zsl_count = 0;
+@@ -1638,7 +1642,7 @@ stream_stop_locked(CMBaseObjectRef o)
+ 	s->roi_valid = false;
+ 	for (int i = 0; i < ZSL_RING_SLOTS; i++) {
+ 		s->zsl_ring[i].valid = false;
+-		if (!s->zsl_ring[i].pinned) {
++		if (s->zsl_ring[i].readers == 0) {
+ 			free(s->zsl_ring[i].buf);
+ 			s->zsl_ring[i].buf = NULL;
+ 			s->zsl_ring[i].cap = 0;
+diff --git a/userland/src/services/camera_device_worker.inc b/userland/src/services/camera_device_worker.inc
+index 96418ee..da80702 100644
+--- a/userland/src/services/camera_device_worker.inc
++++ b/userland/src/services/camera_device_worker.inc
+@@ -70,6 +70,10 @@ enum { AF_WATCH, AF_STEADY, AF_SEARCH, AF_SETTLE };
+ struct af {
+ 	int             state;
+ 	uint32_t        at;             /* where the lens was told to go */
++	bool            have_position;  /* DAC 0 is a valid value, not an init sentinel */
++	bool            position_matched; /* a usable capture header agrees with at */
++	bool            move_failed;   /* synchronous command submission failed */
++	uint32_t        sample_exposure, sample_line_ns, sample_gain, sample_unity;
+ 	struct af_search search;        /* the stream's, as it was when this search began */
+ 	uint32_t        pos[AF_POSITIONS];      /* the search's lens positions, in the order taken */
+ 	float           sharp[AF_POSITIONS];
+@@ -133,6 +137,8 @@ af_go(int device, struct af *af, uint32_t target)
+ 	af_bounds(af, &near, &far);
+ 
+ 	af->at = c.a = target < near ? near : target > far ? far : target;
++	af->have_position = true;
++	af->position_matched = false;
+ 	af->steps++;
+ 	af->lag = 0;
+ 	/*
+@@ -144,7 +150,7 @@ af_go(int device, struct af *af, uint32_t target)
+ 	af->skip = (from > af->at ? from - af->at : af->at - from) > AF_LONG_MOVE ? 1 : 0;
+ 	af->sum_sharpness = af->sum_level = 0;
+ 	af->measured = 0;
+-	(void)write(device, &c, sizeof(c));
++	af->move_failed = write(device, &c, sizeof(c)) != (ssize_t)sizeof(c);
+ }
+ 
+ static void
+@@ -185,7 +191,7 @@ af_start_pdaf(int device, struct af *af, const struct pdaf_result *pd, float sha
+ 	af->state = AF_SEARCH;
+ 	af->steps = 0;
+ 	af->best = 0;
+-	af->pos[0] = pd->target_dac;
++	af->pos[0] = af->at;
+ 	af->sharp[0] = sharpness;
+ 	af->began = mach_absolute_time();
+ 	say("focus: pdaf %s at %u -> %u (disp %.2f px, delta %.1f, conf %u, zoom %.2fx)",
+@@ -205,10 +211,11 @@ af_peak(const struct af *af)
+ 	double x0 = af->pos[b - 1], x1 = af->pos[b], x2 = af->pos[b + 1];
+ 	double y0 = af->sharp[b - 1], y1 = af->sharp[b], y2 = af->sharp[b + 1];
+ 	double d = (x0 - x1) * (x0 - x2) * (x1 - x2);
++	if (d == 0 || !isfinite(d)) return af->pos[b];
+ 	double a = (x2 * (y1 - y0) + x1 * (y0 - y2) + x0 * (y2 - y1)) / d;
+ 	double bb = (x2 * x2 * (y0 - y1) + x1 * x1 * (y2 - y0) + x0 * x0 * (y1 - y2)) / d;
+ 
+-	if (a >= 0) {
++	if (!isfinite(a) || !isfinite(bb) || a >= 0) {
+ 		return af->pos[b];
+ 	}
+ 	double peak = -bb / (2 * a), lo = x0 < x2 ? x0 : x2, hi = x0 < x2 ? x2 : x0;
+@@ -216,30 +223,72 @@ af_peak(const struct af *af)
+ 	return (uint32_t)(peak < lo ? lo : peak > hi ? hi : peak + 0.5);
+ }
+ 
+-static void
+-af_frame(int device, struct af *af, const struct annibale_camera_frame *f, const uint8_t *raw,
+-    const uint8_t *pd_raw, const float window[4], bool locked, float zoom)
++/*
++ * The header's focus value is the driver's frame-associated control echo,
++ * not a physical Hall sensor readback. It is sufficient to reject a frame
++ * labelled with a different DAC; it cannot establish optical settling.
++ */
++static bool
++af_accept_frame(struct af *af, const struct annibale_camera_frame *f)
+ {
+-	float level, sharpness;
+-	float z = zoom >= 1.0f ? zoom : 1.0f;
+-	unsigned needed = f->gain >= 16 * f->gain_unity ? 2 : 1;      /* (in the dark, two frames to a measurement) */
+-
+-	if (f->focus == ANNIBALE_CAMERA_NO_FOCUS) {
+-		return;
++	af->position_matched = false;
++	if (f->focus > 1023u || !f->exposure_lines || !f->line_ns || !f->gain || !f->gain_unity) {
++		af->measured = 0;
++		af->sum_sharpness = af->sum_level = 0;
++		return false;
+ 	}
+-	if (af->at == 0) {
+-		af->at = f->focus;              /* (where the kernel put it) */
++	if (!af->have_position) {
++		af->at = f->focus;
++		af->have_position = true;
+ 	}
+-	/* A frame reports the lens position it was taken at: measure the ones taken where it was told. */
+-	if (f->focus != af->at && af->lag < 4) {
+-		af->lag++;
+-		return;
++	if (af->move_failed || f->focus != af->at) {
++		af->measured = 0;
++		af->sum_sharpness = af->sum_level = 0;
++		if (!af->move_failed && ++af->lag <= 4u) return false;
++		/* Never count a mismatched frame under the requested DAC after
++		 * the bounded wait. Drop the failed search and recover from the
++		 * reported position, preserving the existing settle allowance. */
++		say("focus: abandoning move to %u (capture reports %u, write failed=%u)",
++		    af->at, f->focus, (unsigned)af->move_failed);
++		af->at = f->focus;
++		af->move_failed = false;
++		af->lag = 0;
++		af->skip = af->skip > 1u ? af->skip : 1u;
++		af->state = AF_WATCH;
++		af->pdaf_mode = af->fine_mode = af->fast_steady = af->now = false;
++		af->refocus_pending = false;
++		af->sharpness = af->level = af->last_sharpness = af->last_level = af->prev_level = 0;
++		af->steady = af->steady_hold = af->ae_hold = af->pdaf_defocus = 0;
++		af->unlike = 1;
++		return false;
+ 	}
+ 	af->lag = 0;
+ 	if (af->skip > 0) {
+ 		af->skip--;
+-		return;
++		return false;
+ 	}
++	if (af->measured && (af->sample_exposure != f->exposure_lines || af->sample_line_ns != f->line_ns ||
++	    af->sample_gain != f->gain || af->sample_unity != f->gain_unity)) {
++		af->measured = 0;
++		af->sum_sharpness = af->sum_level = 0;
++	}
++	af->sample_exposure = f->exposure_lines;
++	af->sample_line_ns = f->line_ns;
++	af->sample_gain = f->gain;
++	af->sample_unity = f->gain_unity;
++	af->position_matched = true;
++	return true;
++}
++
++static void
++af_frame(int device, struct af *af, const struct annibale_camera_frame *f, const uint8_t *raw,
++    const uint8_t *pd_raw, const float window[4], bool locked, float zoom)
++{
++	float level, sharpness;
++	float z = zoom >= 1.0f ? zoom : 1.0f;
++	unsigned needed = f->gain >= 16 * f->gain_unity ? 2 : 1;      /* (in the dark, two frames to a measurement) */
++
++	if (!af_accept_frame(af, f)) return;
+ 	sharpness = isp_sharpness(f, raw, window[0], window[1], window[2], window[3], &level);
+ 	af->sum_sharpness += sharpness;
+ 	af->sum_level += level;
+@@ -381,7 +430,7 @@ af_frame(int device, struct af *af, const struct annibale_camera_frame *f, const
+ 			say("focus: pdaf iter %u at %u -> %u (disp %.2f px, delta %.1f, conf %u)",
+ 			    af->pdaf_iter, af->at, pd.target_dac, pd.disparity, pd.delta_dac, pd.confidence);
+ 			af->best = 0;
+-			af->pos[0] = pd.target_dac;
++			af->pos[0] = f->focus;
+ 			af->sharp[0] = sharpness;
+ 			if (fabsf(pd.delta_dac) <= PDAF_CONVERGE_DAC || af->pdaf_iter >= PDAF_MAX_ITERS) {
+ 				af->state = AF_SETTLE;
+@@ -403,7 +452,7 @@ af_frame(int device, struct af *af, const struct annibale_camera_frame *f, const
+ 				af->fine_mode = false;
+ 				af->state = AF_SETTLE;
+ 				af->best = 0;
+-				af->pos[0] = af->coarse_peak;
++				af->pos[0] = f->focus;
+ 				af->sharp[0] = sharpness;
+ 				af_go(device, af, af->coarse_peak);
+ 				return;
+@@ -598,57 +647,71 @@ desired_lyt808_hw_mode(struct stream *s, const struct annibale_camera_profile *b
+ 	return is_16_9 ? 3u : 21u;
+ }
+ 
+-static void
+-zsl_record_frame(struct stream *s, const uint8_t *frame_buf, uint32_t main_bytes,
+-    const struct annibale_camera_frame *f, float sharpness)
++/*
++ * Transfer the completed native capture allocation into a reusable RAW slot
++ * instead of copying its entire Bayer plane. The replacement buffer belongs
++ * exclusively to the worker and can take the next ioctl/read, including PD.
++ * A return of -1 leaves the worker's allocation unchanged: preview and the
++ * independent still-copy path remain available when every slot is held or
++ * the spare allocation cannot grow. Once warm, the four slots rotate without
++ * heap work. No kernel/DMA or externally owned CVPixelBuffer is involved.
++ */
++static int
++zsl_record_frame(struct stream *s, uint8_t *frame_buf, uint32_t capacity, uint32_t main_bytes,
++    const struct annibale_camera_frame *f, uint64_t epoch, float sharpness, uint8_t **next_buffer)
+ {
++	*next_buffer = frame_buf;
++	if (capacity < main_bytes || main_bytes < sizeof(*f)) return -1;
+ 	pthread_mutex_lock(&s->lock);
+-	bool want_zsl = !s->video_recording && s->out[STILL_OUTPUT_INDEX].handler != NULL &&
+-	    s->out[STILL_OUTPUT_INDEX].enabled;
++	bool want_zsl = s->state == CAM_STREAM_ACTIVE && s->capture_epoch == epoch &&
++	    !s->video_recording && s->out[STILL_OUTPUT_INDEX].handler != NULL && s->out[STILL_OUTPUT_INDEX].enabled;
+ 	if (!want_zsl) {
+ 		pthread_mutex_unlock(&s->lock);
+-		return;
++		return -1;
+ 	}
+ 	int slot = -1;
+-	for (uint32_t i = 0; i < ZSL_RING_SLOTS; i++) {
+-		uint32_t cand = (s->zsl_head + i) % ZSL_RING_SLOTS;
+-		if (!s->zsl_ring[cand].pinned) {
+-			slot = (int)cand;
++	for (uint32_t i = 0; i < ZSL_RING_SLOTS; ++i) {
++		uint32_t candidate = (s->zsl_head + i) % ZSL_RING_SLOTS;
++		if (s->zsl_ring[candidate].readers == 0) {
++			slot = (int)candidate;
+ 			break;
+ 		}
+ 	}
+ 	if (slot < 0) {
+ 		pthread_mutex_unlock(&s->lock);
+-		return;
++		return -1;
+ 	}
+-	struct zsl_frame *zf = &s->zsl_ring[slot];
+-	if (zf->cap < main_bytes) {
+-		uint8_t *nb = realloc(zf->buf, main_bytes);
+-		if (nb == NULL) {
+-			pthread_mutex_unlock(&s->lock);
+-			return;
++	struct zsl_frame *z = &s->zsl_ring[slot];
++	if (z->cap < capacity) {
++		uint8_t *replacement = realloc(z->buf, capacity);
++		if (replacement == NULL) {
++			/* An existing full-size spare in another free slot is sufficient. */
++			slot = -1;
++			for (uint32_t i = 0; i < ZSL_RING_SLOTS; ++i) {
++				uint32_t candidate = (s->zsl_head + i) % ZSL_RING_SLOTS;
++				if (!s->zsl_ring[candidate].readers && s->zsl_ring[candidate].cap >= capacity) {
++					slot = (int)candidate;
++					break;
++				}
++			}
++			if (slot < 0) {
++				pthread_mutex_unlock(&s->lock);
++				return -1;
++			}
++			z = &s->zsl_ring[slot];
++		} else {
++			z->buf = replacement;
++			z->cap = capacity;
+ 		}
+-		zf->buf = nb;
+-		zf->cap = main_bytes;
+ 	}
+-	zf->pinned = true;
++	*next_buffer = z->buf;
++	*z = (struct zsl_frame){ .buf = frame_buf, .cap = capacity, .bytes = main_bytes,
++	    .sharpness = sharpness, .sequence = f->sequence, .exposure_lines = f->exposure_lines,
++	    .gain = f->gain, .width = f->width, .height = f->height, .stride = f->stride,
++	    .valid = true, .readers = 1, .epoch = epoch };
+ 	s->zsl_head = ((uint32_t)slot + 1u) % ZSL_RING_SLOTS;
+ 	pthread_mutex_unlock(&s->lock);
+-
+-	memcpy(zf->buf, frame_buf, main_bytes);
+-
+-	pthread_mutex_lock(&s->lock);
+-	zf->bytes = main_bytes;
+-	zf->sharpness = sharpness;
+-	zf->sequence = f->sequence;
+-	zf->exposure_lines = f->exposure_lines;
+-	zf->gain = f->gain;
+-	zf->width = f->width;
+-	zf->height = f->height;
+-	zf->stride = f->stride;
+-	zf->valid = true;
+-	zf->pinned = false;
+-	pthread_mutex_unlock(&s->lock);
++	return slot;
+ }
+ 
+ static void
+@@ -656,7 +719,7 @@ zsl_invalidate_all(struct stream *s)
+ {
+ 	pthread_mutex_lock(&s->lock);
+ 	for (int i = 0; i < ZSL_RING_SLOTS; i++) {
+-		/* A pinned reader owns its storage, not eligibility for a future shot. */
++		/* Existing readers own storage, not eligibility for a future shot. */
+ 		s->zsl_ring[i].valid = false;
+ 	}
+ 	pthread_mutex_unlock(&s->lock);
+@@ -787,9 +850,8 @@ worker(void *context)
+ 					uint32_t new_h = (target_hw_mode == 3u || target_hw_mode == 4u || target_hw_mode == 26u) ? 2304u : 3072u;
+ 					uint32_t new_fps = (target_hw_mode == 2u || target_hw_mode == 4u || target_hw_mode == 26u) ? 60000u : 30000u;
+ 					active_hw_mode = target_hw_mode;
+-					if (new_h != profile.height) {
+-						zsl_invalidate_all(s);
+-					}
++					/* Geometry-identical modes can still differ in timing. */
++					zsl_invalidate_all(s);
+ 					profile.height = new_h;
+ 					profile.fps_milli = new_fps;
+ 					main_bytes = sizeof(struct annibale_camera_frame) + (size_t)profile.stride * profile.height;
+@@ -801,6 +863,9 @@ worker(void *context)
+ 				}
+ 			}
+ 		}
++		pthread_mutex_lock(&s->lock);
++		uint64_t frame_epoch = s->capture_epoch;
++		pthread_mutex_unlock(&s->lock);
+ 		uint64_t asked = mach_absolute_time();
+ 
+ 		if (camera_native_frame(device, &profile, buffer, bytes, &capture) < 0) {
+@@ -1017,16 +1082,21 @@ worker(void *context)
+ 		bool zsl_active = !s->video_recording && s->out[STILL_OUTPUT_INDEX].enabled &&
+ 		    s->out[STILL_OUTPUT_INDEX].handler != NULL;
+ 		pthread_mutex_unlock(&s->lock);
+-		if (profile.fps_milli <= 35000u && zsl_active) {
++		uint8_t *next_buffer = buffer;
++		int zsl_worker_slot = -1;
++		if (bytes <= UINT32_MAX && profile.fps_milli <= 35000u && zsl_active) {
+ 			float zsl_sharp = af.last_sharpness > 0.0f ? af.last_sharpness :
+ 			    isp_sharpness(f, raw, 0.3f, 0.3f, 0.7f, 0.7f, NULL);
+-			zsl_record_frame(s, buffer, (uint32_t)main_bytes, f, zsl_sharp);
++			zsl_worker_slot = zsl_record_frame(s, buffer, (uint32_t)bytes, (uint32_t)main_bytes,
++			    f, frame_epoch, zsl_sharp, &next_buffer);
+ 		}
+ 
+-		bool af_searching = af.state == AF_SEARCH || af.state == AF_SETTLE;
+-		int af_status = f->focus == ANNIBALE_CAMERA_NO_FOCUS ? -1 : (af_searching ? 2 : 4);
+-		/* parked and the scene still what it was focused on: the frame is a stable focus result */
+-		bool af_stable = af.state == AF_WATCH && af.unlike == 0;
++		bool af_searching = af.state == AF_SEARCH || af.state == AF_SETTLE ||
++		    (f->focus <= 1023u && !af.position_matched);
++		int af_status = f->focus > 1023u ? -1 : (af_searching ? 2 : 4);
++		/* Stable only for a matched capture position and a real accepted score.
++		 * This is still based on the driver's echo, not motor Hall readback. */
++		bool af_stable = af.position_matched && af.sharpness > 0 && af.state == AF_WATCH && af.unlike == 0;
+ 		if (af.state == AF_WATCH && cmd_echo.id != 0 && focus_cmdid == 0) {
+ 			cmd_echo.search_seen = true;
+ 		}
+@@ -1035,7 +1105,7 @@ worker(void *context)
+ 		bool want_objects = s->face_detect_enabled ||
+ 		    (s->out[DEPTH_OUTPUT_INDEX].enabled && s->out[DEPTH_OUTPUT_INDEX].handler != NULL);
+ 		pthread_mutex_unlock(&s->lock);
+-		CFDictionaryRef metadata = frame_metadata(s, &isp, f, s->port, af_status, af_locked, af_stable, af.at, focus_cmdid, want_objects);
++		CFDictionaryRef metadata = frame_metadata(s, &isp, f, s->port, af_status, af_locked, af_stable, f->focus, focus_cmdid, want_objects);
+ 
+ 		/*
+ 		 * Only once the graph has started the stream. Its PixelBufferHandler blocks hand the buffer
+@@ -1095,7 +1165,7 @@ worker(void *context)
+ 		    (s->out[DEPTH_OUTPUT_INDEX].enabled && s->out[DEPTH_OUTPUT_INDEX].handler != NULL);
+ 		uint64_t render_from = mach_absolute_time();
+ 
+-		for (int i = 0; s->state == CAM_STREAM_ACTIVE && i < OUTPUTS; i++) {
++		for (int i = 0; s->state == CAM_STREAM_ACTIVE && s->capture_epoch == frame_epoch && i < OUTPUTS; i++) {
+ 			struct output *out = &s->out[i];
+ 			bool is_depth = strcmp(out->name, "Depth") == 0;
+ 			bool still = strncmp(out->name, "StillImage", 10) == 0;
+@@ -1194,6 +1264,13 @@ worker(void *context)
+ 			say("frame %llu: %ux%u RAW10, input mean R %.0f G %.0f B %.0f above black; white balance R %.2f B %.2f",
+ 			    f->sequence, f->width, f->height, st.mean[0], st.mean[1], st.mean[2], isp.wb[0], isp.wb[2]);
+ 		}
++		/* No use of f/raw/PD after dropping the worker's published reader. */
++		if (zsl_worker_slot >= 0) {
++			pthread_mutex_lock(&s->lock);
++			zsl_release_locked(s, zsl_worker_slot);
++			pthread_mutex_unlock(&s->lock);
++			buffer = next_buffer;
++		}
+ 	}
+ 	/*
+ 	 * The stills' queue drains before the worker returns: a job's out, handler and stream are this

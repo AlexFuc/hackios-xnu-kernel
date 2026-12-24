@@ -143,6 +143,9 @@ jobs:
           set -x
           python3 ../../tools/waffle/tests/test_camera_exposure.py src/services/camera_isp.c
           python3 ../../tools/waffle/tests/test_camera_capture.py src/services
+          python3 ../../tools/waffle/tests/test_camera_postprocess.py src/services
+          python3 ../../tools/waffle/tests/test_camera_zsl.py src/services
+          python3 ../../tools/waffle/tests/test_camera_focus_frames.py src/services
           xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 \
             -Isrc/boot -Isrc/inject -Isrc/gfx -Isrc/services -Isrc/apps -Isrc/tests \
             -dynamiclib -install_name /annibale/lib/libannibale-media.dylib -O2 \

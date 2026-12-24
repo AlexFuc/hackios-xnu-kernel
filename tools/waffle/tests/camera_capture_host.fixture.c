@@ -61,7 +61,7 @@ static void mach_timebase_info(mach_timebase_info_data_t *t){t->numer=t->denom=1
 #define kCVAttachmentMode_ShouldPropagate 1
 static void say(const char *fmt,...) {(void)fmt;}
 struct output {char *name;void *handler; unsigned delivered;};
-struct zsl_frame {uint8_t *buf;uint32_t bytes;float sharpness;bool valid,pinned;};
+struct zsl_frame {uint8_t *buf;uint32_t bytes;float sharpness;bool valid;uint32_t readers;uint64_t epoch;};
 struct isp {float zoom;int color_space;bool turned;};
 struct stream {int lock,state;uint64_t capture_epoch,stills_given;struct output out[OUTPUTS];struct zsl_frame zsl_ring[4],still_pool[1];void *still_queue,*still_deliver_queue;};
 struct still_job {struct stream *s;struct output *out;int slot_idx,zsl_count,zsl_base_idx,zsl_slots[4];
@@ -158,6 +158,8 @@ static void hdr_test(void){
     base.f.sequence=1;assert(!zsl_matches(&s.zsl_ring[0],&shutter.f,sizeof(shutter)));
     base.f.sequence=4;base.f.width=32;assert(!zsl_matches(&s.zsl_ring[0],&shutter.f,sizeof(shutter)));
     base.f.width=64;base.f.gain=UINT32_MAX;assert(!zsl_matches(&s.zsl_ring[0],&shutter.f,sizeof(shutter)));base.f.gain=256;
+    base.f.focus=40;shutter.f.focus=41;assert(!zsl_matches(&s.zsl_ring[0],&shutter.f,sizeof(shutter)));
+    shutter.f.focus=base.f.focus=alt.f.focus=0;
     struct still_job j={.handler=(void*)on_shot,.s=&s,.out=&s.out[0],.frame_bytes=sizeof(shutter),.zsl_slots={0,1},.zsl_count=2,.zsl_base_idx=0};
     still_dispatch(&s,&j,(const uint8_t*)&shutter);
     assert(delivered==1 && rendered_merge && rendered_source==400 && delivered_pts==500);
