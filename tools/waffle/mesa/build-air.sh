@@ -43,7 +43,6 @@ needs_exe_wrapper = true
 EOF
 meson setup build "$src" --cross-file cross.ini --wrap-mode=nofallback \
     --prefix=/annibale --libdir=lib --buildtype=release -Db_ndebug=true \
-    -Db_lto=true -Db_lto_mode=thin \
     -Dplatforms= -Dgallium-drivers=softpipe,freedreno -Dfreedreno-kmds=msm \
     -Dvulkan-drivers= -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dosmesa=true \
     -Dllvm=disabled -Dshared-glapi=enabled -Dgles1=disabled -Dgles2=enabled -Dopengl=true \
