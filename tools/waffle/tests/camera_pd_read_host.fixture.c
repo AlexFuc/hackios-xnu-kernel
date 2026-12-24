@@ -53,8 +53,12 @@ static void uiomove_sim(struct uio *u,const void *src,size_t bytes)
 #ifndef __unused
 #define __unused __attribute__((unused))
 #endif
-typedef uintptr_t vm_offset_t;
-typedef ssize_t user_ssize_t;
+/* Darwin's public headers can already declare kernel-facing scalar types.
+ * Isolate the extracted driver's aliases from host typedefs: 64-bit XNU
+ * uses int64_t for user_ssize_t even where libc ssize_t is long, and a
+ * pointer-sized unsigned vm_offset_t for the kernel buffer address. */
+#define vm_offset_t uintptr_t
+#define user_ssize_t int64_t
 #ifndef MIN
 #define MIN(a,b) ((a)<(b)?(a):(b))
 #endif
@@ -88,7 +92,7 @@ static uint32_t wcam_dev_out_bayer(void){return mode.bayer;}
 static uint32_t wcam_dev_out_sensor(void){return mode.sensor;}
 static void wcam_dev_effective_tab(struct wcam_tab *t,struct wcam_tab *out){*out=*t;}
 static uint32_t wcam_rear_line_ns(const struct wcam_tab *t){(void)t;return 4428;}
-static ssize_t uio_resid(const struct uio *u){return (ssize_t)u->resid;}
+static user_ssize_t uio_resid(const struct uio *u){return (user_ssize_t)u->resid;}
 static int uiomove(char *src,int bytes,struct uio *u)
 {
     assert(mock_lock==1&&bytes>=0);
@@ -102,6 +106,8 @@ static int uiomove(char *src,int bytes,struct uio *u)
 /* KERNEL */
 #undef dev_t
 #undef caddr_t
+#undef vm_offset_t
+#undef user_ssize_t
 static int capture_mock(int device,unsigned long command,struct annibale_camera_capture *cap)
 {
     assert(device==1&&command==CAMIOC_CAPTURE);
@@ -115,7 +121,7 @@ static int capture_mock(int device,unsigned long command,struct annibale_camera_
     wcam_dev_cap=*cap;
     wcam_dev_dma_verified=!lose_dma_ready;
     wcam_dev_ready=serial&1u; /* checked ready slot; next writer is deliberately different */
-    wcam_buf_vbase=(vm_offset_t)(uintptr_t)dma_raw;wcam_pd_vbase=(vm_offset_t)(uintptr_t)dma_pd;
+    wcam_buf_vbase=(uintptr_t)dma_raw;wcam_pd_vbase=(uintptr_t)dma_pd;
     wcam_pd_ready_flags=pd_flag?ANNIBALE_CAM_PD_VALID:0;
     wcam_pd_bytes=pd_bytes;wcam_pd_width=pd_width;wcam_pd_height=pd_height;wcam_pd_stride=pd_stride;
     wcam_pd_slots=missing_pd_slot?0:2;
