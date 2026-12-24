@@ -846,6 +846,9 @@ ws_match_battery_bundle_name(const char *path, char *name_out, size_t name_cap)
 	if (path == NULL || path[0] == '\0') return false;
 	static const char *const k_tokens[] = {
 		"BatteryUsageUI",
+		"BatterySettingsExtension",
+		"BatteryUIExtension",
+		"BatteryHealth",
 		"BatteryHealthUI",
 		"BatterySettings",
 		"BatteryCenter",
@@ -7875,10 +7878,11 @@ static id
 hook_bh_max_cap_obj(id self, SEL cmd)
 {
 	__typeof__(orig_bh_max_cap_obj) orig = WS_LOAD_ORIG(orig_bh_max_cap_obj);
-	id v = orig != NULL ? orig(self, cmd) : nil;
+	bool offline = g_is_preferences && !ws_powerlog_helper_available();
+	id v = !offline && orig != NULL ? orig(self, cmd) : nil;
 	if (g_is_preferences &&
 	    (v == nil || ![v isKindOfClass:[NSNumber class]] || [(NSNumber *)v integerValue] <= 0 ||
-	     !ws_powerlog_helper_available())) {
+	     offline)) {
 		ws_battery_health_t bh;
 		ws_read_live_battery_health(&bh);
 		ws_log_bh_fallback_once(&bh);
@@ -7892,8 +7896,9 @@ static NSInteger
 hook_bh_max_cap(id self, SEL cmd)
 {
 	__typeof__(orig_bh_max_cap) orig = WS_LOAD_ORIG(orig_bh_max_cap);
-	NSInteger v = orig != NULL ? orig(self, cmd) : 0;
-	if (g_is_preferences && (v <= 0 || !ws_powerlog_helper_available())) {
+	bool offline = g_is_preferences && !ws_powerlog_helper_available();
+	NSInteger v = !offline && orig != NULL ? orig(self, cmd) : 0;
+	if (g_is_preferences && (v <= 0 || offline)) {
 		ws_battery_health_t bh;
 		ws_read_live_battery_health(&bh);
 		ws_log_bh_fallback_once(&bh);
@@ -7907,10 +7912,11 @@ static id
 hook_bh_cycle_count_obj(id self, SEL cmd)
 {
 	__typeof__(orig_bh_cycle_count_obj) orig = WS_LOAD_ORIG(orig_bh_cycle_count_obj);
-	id v = orig != NULL ? orig(self, cmd) : nil;
+	bool offline = g_is_preferences && !ws_powerlog_helper_available();
+	id v = !offline && orig != NULL ? orig(self, cmd) : nil;
 	if (g_is_preferences &&
 	    (v == nil || ![v isKindOfClass:[NSNumber class]] || [(NSNumber *)v integerValue] < 0 ||
-	     !ws_powerlog_helper_available())) {
+	     offline)) {
 		ws_battery_health_t bh;
 		ws_read_live_battery_health(&bh);
 		ws_log_bh_fallback_once(&bh);
@@ -7924,8 +7930,9 @@ static NSInteger
 hook_bh_cycle_count(id self, SEL cmd)
 {
 	__typeof__(orig_bh_cycle_count) orig = WS_LOAD_ORIG(orig_bh_cycle_count);
-	NSInteger v = orig != NULL ? orig(self, cmd) : -1;
-	if (g_is_preferences && (v < 0 || !ws_powerlog_helper_available())) {
+	bool offline = g_is_preferences && !ws_powerlog_helper_available();
+	NSInteger v = !offline && orig != NULL ? orig(self, cmd) : -1;
+	if (g_is_preferences && (v < 0 || offline)) {
 		ws_battery_health_t bh;
 		ws_read_live_battery_health(&bh);
 		ws_log_bh_fallback_once(&bh);
@@ -7961,10 +7968,11 @@ static id
 hook_bh_cycles_obj(id self, SEL cmd)
 {
 	__typeof__(orig_bh_cycles_obj) orig = WS_LOAD_ORIG(orig_bh_cycles_obj);
-	id v = orig != NULL ? orig(self, cmd) : nil;
+	bool offline = g_is_preferences && !ws_powerlog_helper_available();
+	id v = !offline && orig != NULL ? orig(self, cmd) : nil;
 	if (g_is_preferences &&
 	    (v == nil || ![v isKindOfClass:[NSNumber class]] || [(NSNumber *)v integerValue] < 0 ||
-	     !ws_powerlog_helper_available())) {
+	     offline)) {
 		ws_battery_health_t bh;
 		ws_read_live_battery_health(&bh);
 		ws_log_bh_fallback_once(&bh);
@@ -7978,8 +7986,9 @@ static NSInteger
 hook_bh_cycles(id self, SEL cmd)
 {
 	__typeof__(orig_bh_cycles) orig = WS_LOAD_ORIG(orig_bh_cycles);
-	NSInteger v = orig != NULL ? orig(self, cmd) : -1;
-	if (g_is_preferences && (v < 0 || !ws_powerlog_helper_available())) {
+	bool offline = g_is_preferences && !ws_powerlog_helper_available();
+	NSInteger v = !offline && orig != NULL ? orig(self, cmd) : -1;
+	if (g_is_preferences && (v < 0 || offline)) {
 		ws_battery_health_t bh;
 		ws_read_live_battery_health(&bh);
 		ws_log_bh_fallback_once(&bh);
@@ -8004,10 +8013,11 @@ static id
 hook_bhds_max_cap_obj(id self, SEL cmd)
 {
 	__typeof__(orig_bhds_max_cap_obj) orig = WS_LOAD_ORIG(orig_bhds_max_cap_obj);
-	id v = orig != NULL ? orig(self, cmd) : nil;
+	bool offline = g_is_preferences && !ws_powerlog_helper_available();
+	id v = !offline && orig != NULL ? orig(self, cmd) : nil;
 	if (g_is_preferences &&
 	    (v == nil || ![v isKindOfClass:[NSNumber class]] || [(NSNumber *)v integerValue] <= 0 ||
-	     !ws_powerlog_helper_available())) {
+	     offline)) {
 		ws_battery_health_t bh;
 		ws_read_live_battery_health(&bh);
 		ws_log_bh_fallback_once(&bh);
@@ -8021,8 +8031,9 @@ static NSInteger
 hook_bhds_max_cap(id self, SEL cmd)
 {
 	__typeof__(orig_bhds_max_cap) orig = WS_LOAD_ORIG(orig_bhds_max_cap);
-	NSInteger v = orig != NULL ? orig(self, cmd) : 0;
-	if (g_is_preferences && (v <= 0 || !ws_powerlog_helper_available())) {
+	bool offline = g_is_preferences && !ws_powerlog_helper_available();
+	NSInteger v = !offline && orig != NULL ? orig(self, cmd) : 0;
+	if (g_is_preferences && (v <= 0 || offline)) {
 		ws_battery_health_t bh;
 		ws_read_live_battery_health(&bh);
 		ws_log_bh_fallback_once(&bh);
@@ -8036,10 +8047,11 @@ static id
 hook_bhds_cycles_obj(id self, SEL cmd)
 {
 	__typeof__(orig_bhds_cycles_obj) orig = WS_LOAD_ORIG(orig_bhds_cycles_obj);
-	id v = orig != NULL ? orig(self, cmd) : nil;
+	bool offline = g_is_preferences && !ws_powerlog_helper_available();
+	id v = !offline && orig != NULL ? orig(self, cmd) : nil;
 	if (g_is_preferences &&
 	    (v == nil || ![v isKindOfClass:[NSNumber class]] || [(NSNumber *)v integerValue] < 0 ||
-	     !ws_powerlog_helper_available())) {
+	     offline)) {
 		ws_battery_health_t bh;
 		ws_read_live_battery_health(&bh);
 		ws_log_bh_fallback_once(&bh);
@@ -8053,8 +8065,9 @@ static NSInteger
 hook_bhds_cycles(id self, SEL cmd)
 {
 	__typeof__(orig_bhds_cycles) orig = WS_LOAD_ORIG(orig_bhds_cycles);
-	NSInteger v = orig != NULL ? orig(self, cmd) : -1;
-	if (g_is_preferences && (v < 0 || !ws_powerlog_helper_available())) {
+	bool offline = g_is_preferences && !ws_powerlog_helper_available();
+	NSInteger v = !offline && orig != NULL ? orig(self, cmd) : -1;
+	if (g_is_preferences && (v < 0 || offline)) {
 		ws_battery_health_t bh;
 		ws_read_live_battery_health(&bh);
 		ws_log_bh_fallback_once(&bh);
@@ -8624,7 +8637,7 @@ hook_pui_pl_status(id self, SEL cmd)
 
 /* Bounded zero-PII runtime class/method discovery for iOS 26 BatteryHealth bundles */
 #define WS_DYN_BH_CAP 32u
-#define WS_BUI_IMG_CAP 8u
+#define WS_BUI_IMG_CAP 24u
 
 struct ws_dyn_bh_entry {
 	Class cls;
@@ -8806,8 +8819,13 @@ ws_discover_battery_health_classes(void)
 	if (!g_is_preferences) return;
 
 	/* Seed from already-loaded images if dyld add_image ran before Preferences init or late */
+	/* The dyld callback registers later images. Only enumerate the initial
+	 * set once and close the constructor/registration gap on the next pass. */
+	static uint32_t seeded;
 	uint32_t imgCnt = _dyld_image_count();
-	for (uint32_t i = 0u; i < imgCnt; i++) {
+	uint32_t start = __atomic_exchange_n(&seeded, imgCnt, __ATOMIC_RELAXED);
+	if (start > imgCnt) start = 0;
+	for (uint32_t i = start; i < imgCnt; i++) {
 		const char *iname = _dyld_get_image_name(i);
 		if (iname != NULL && ws_match_battery_bundle_name(iname, NULL, 0u)) {
 			ws_register_battery_image(iname);
@@ -8837,7 +8855,7 @@ ws_discover_battery_health_classes(void)
 		size_t logPos = 0u;
 		unsigned matchedCls = 0u;
 		unsigned hookedMethods = 0u;
-		unsigned int limit = clsCnt > 512u ? 512u : clsCnt;
+		unsigned int limit = clsCnt;
 
 		for (unsigned int ci = 0u; ci < limit; ci++) {
 			const char *cname = clsNames[ci];
@@ -8858,7 +8876,7 @@ ws_discover_battery_health_classes(void)
 				if (w > 0 && (size_t)w < sizeof(matchedLog) - logPos) logPos += (size_t)w;
 			}
 			matchedCls++;
-			if (matchedCls > 24u) continue;
+			if (!isHealth && matchedCls > 24u) continue;
 
 			Class cls = objc_getClass(cname);
 			if (cls == Nil) continue;

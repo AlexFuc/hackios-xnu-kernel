@@ -1,0 +1,101 @@
+--- a/userland/src/services/camera_device_stream.inc
++++ b/userland/src/services/camera_device_stream.inc
+@@ -330,7 +330,10 @@
+ 			id ci_img = ((id (*)(id, SEL, CVPixelBufferRef))objc_msgSend)(
+ 			    (id)ci_img_cls, sel_registerName("imageWithCVPixelBuffer:"), j->small_pb);
+ 			if (ci_img != nil) {
+-				int tries[3] = { j->primary_orient, j->primary_orient == 6 ? 1 : 6, j->primary_orient == 8 ? 3 : 8 };
++				/* Try the opposite sensor mounting first, then the perpendicular pair. */
++				int o = j->primary_orient;
++				int tries[4] = { o, o == 6 ? 8 : o == 8 ? 6 : o == 1 ? 3 : 1,
++				    o >= 6 ? 1 : 6, o >= 6 ? 3 : 8 };
+ 				SEL feat_sel = sel_registerName("featuresInImage:options:");
+ 				SEL cnt_sel = sel_registerName("count");
+ 				SEL at_sel = sel_registerName("objectAtIndex:");
+@@ -340,7 +343,7 @@
+ 				SEL has_tid_sel = sel_registerName("hasTrackingID");
+ 				SEL tid_sel = sel_registerName("trackingID");
+ 
+-				for (int t = 0; t < 3 && found_count == 0; t++) {
++				for (int t = 0; t < 4 && found_count == 0; t++) {
+ 					CFMutableDictionaryRef fopts = (CFMutableDictionaryRef)new_dict();
+ 					CFNumberRef onum = number_i32(tries[t]);
+ 					if (onum != NULL) {
+@@ -410,10 +413,12 @@
+ 	s->face_last_ns = now_ns;
+ 	pthread_mutex_unlock(&s->face_lock);
+ 
+-	uint32_t dw = 320u;
+-	uint32_t dh = (uint32_t)(((uint64_t)height * dw) / width) & ~1u;
+-	if (dh < 64u) dh = 64u;
+-	if (dh > 320u) dh = 320u;
++	/* Preserve the face aspect ratio for portrait and landscape outputs. */
++	uint32_t longest = width > height ? width : height;
++	uint32_t dw = (uint32_t)((uint64_t)width * 320u / longest) & ~1u;
++	uint32_t dh = (uint32_t)((uint64_t)height * 320u / longest) & ~1u;
++	if (dw < 2u) dw = 2u;
++	if (dh < 2u) dh = 2u;
+ 
+ 	CVPixelBufferRef small_pb = NULL;
+ 	if (CVPixelBufferCreate(NULL, dw, dh, kCVPixelFormatType_32BGRA, NULL, &small_pb) != kCVReturnSuccess || small_pb == NULL) {
+@@ -1334,8 +1339,9 @@
+ 		}
+ 		if (bf != NULL && n_alt > 0 && j->frame_bytes >= bf->header_bytes + (size_t)bf->stride * bf->height) {
+ 			uint64_t mb = mach_absolute_time();
+-			memcpy(pool_buf, bf, bf->header_bytes);
++			/* Preserve the shutter frame and its PTS if the merge declines. */
+ 			if (isp_hdr_merge_raw10(bf, base_buf + bf->header_bytes, alt_raws, n_alt, pool_buf + bf->header_bytes)) {
++				memcpy(pool_buf, bf, bf->header_bytes);
+ 				hdr_merged = true;
+ 				f = (const void *)pool_buf;
+ 				raw = pool_buf + f->header_bytes;
+@@ -1549,6 +1555,9 @@
+ {
+ 	struct stream *s = stream_of(o);
+ 
++	/* Format negotiation can repeat stop hundreds of times without a start.
++	 * Do not discard pending configuration for the next capture. */
++	if (!s->worker_started && s->state == CAM_STREAM_STOPPED) return 0;
+ 	pthread_mutex_lock(&s->lock);
+ 	__atomic_store_n(&s->state, CAM_STREAM_STOPPED, __ATOMIC_RELEASE);
+ 	for (int i = 0; i < OUTPUTS; i++) {
+--- a/userland/src/services/camera_device_worker.inc
++++ b/userland/src/services/camera_device_worker.inc
+@@ -1014,7 +1014,11 @@
+ 		mark[3] = mach_absolute_time();
+ 		worker_stamp(timing, FOCUS_DONE, mark[3]);
+ 		s->frames++;
+-		if (profile.fps_milli <= 35000u) {
++		pthread_mutex_lock(&s->lock);
++		bool zsl_active = !s->video_recording && s->out[STILL_OUTPUT_INDEX].enabled &&
++		    s->out[STILL_OUTPUT_INDEX].handler != NULL;
++		pthread_mutex_unlock(&s->lock);
++		if (profile.fps_milli <= 35000u && zsl_active) {
+ 			float zsl_sharp = af.last_sharpness > 0.0f ? af.last_sharpness :
+ 			    isp_sharpness(f, raw, 0.3f, 0.3f, 0.7f, 0.7f, NULL);
+ 			zsl_record_frame(s, buffer, (uint32_t)main_bytes, f, zsl_sharp);
+--- a/userland/src/services/camera_device.c
++++ b/userland/src/services/camera_device.c
+@@ -970,9 +970,10 @@
+ 			return ERR_PARAM;
+ 		}
+ 		pthread_mutex_lock(&s->lock);
++		bool changed = s->format_index != (int)i;
+ 		s->format_index = (int)i;
+ 		pthread_mutex_unlock(&s->lock);
+-		say("stream: format %lld", (long long)i);
++		if (changed) say("stream: sensor %u format %lld", s->profile.sensor, (long long)i);
+ 		return 0;
+ 	}
+ 	if (key_is(key, "ZoomFactor")) {
+@@ -1031,8 +1032,10 @@
+ 			rec = CFNumberGetValue(value, kCFNumberSInt64Type, &n) && n != 0;
+ 		}
+ 		pthread_mutex_lock(&s->lock);
++		bool changed = s->video_recording != rec;
+ 		s->video_recording = rec;
+ 		pthread_mutex_unlock(&s->lock);
++		if (changed) say("stream: sensor %u recording %d", s->profile.sensor, rec);
+ 		return 0;
+ 	}
+ 	if (key_is(key, "LockAENow") || key_is(key, "UnlockAENow") || key_is(key, "LockAE")) {

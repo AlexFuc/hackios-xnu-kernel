@@ -132,8 +132,7 @@ rw_stall_watch(void *ignored)
 			}
 		}
 
-		/* The heartbeat, printed whether or not anything moved: a line of zeros is the
-		 * reading that says the frame flow stopped. The counts are exchanged for zero
+		/* Keep idle heartbeats in verbose mode only to avoid flooding the kernel log. The counts are exchanged for zero
 		 * rather than read and cleared, so a call landing between the two is counted in
 		 * the next second and not lost. */
 		{
@@ -142,11 +141,12 @@ rw_stall_watch(void *ignored)
 			if (hb_due_us == 0)
 				hb_due_us = now + RW_HEARTBEAT_US;
 			if (now >= hb_due_us) {
-				rw_print("tl: cnt %u 0 %u %u 0 %llu\n",
-				    __atomic_exchange_n(&hb_commit, 0, __ATOMIC_RELAXED),
-				    __atomic_exchange_n(&hb_wait, 0, __ATOMIC_RELAXED),
-				    __atomic_exchange_n(&hb_texwrite, 0, __ATOMIC_RELAXED),
-				    (unsigned long long)now);
+				unsigned commits = __atomic_exchange_n(&hb_commit, 0, __ATOMIC_RELAXED);
+				unsigned waits = __atomic_exchange_n(&hb_wait, 0, __ATOMIC_RELAXED);
+				unsigned writes = __atomic_exchange_n(&hb_texwrite, 0, __ATOMIC_RELAXED);
+				if (rw_log_verbose || commits || waits || writes)
+					rw_print("tl: cnt %u 0 %u %u 0 %llu\n", commits, waits, writes,
+					    (unsigned long long)now);
 				rw_timing_dump(now);
 				while (hb_due_us <= now)
 					hb_due_us += RW_HEARTBEAT_US;

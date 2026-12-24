@@ -923,6 +923,8 @@ int main(void) {
     assert(strcmp(bname, "BatteryHealthUI") == 0);
     assert(ws_match_battery_bundle_name("/System/Library/Settings/BatterySettings.bundle/BatterySettings", bname, sizeof(bname)));
     assert(ws_match_battery_bundle_name("/System/Library/Frameworks/SettingsUI.framework/SettingsUI", bname, sizeof(bname)));
+    assert(ws_match_battery_bundle_name("/Settings/BatterySettingsExtension.appex/BatterySettingsExtension", bname, sizeof(bname)));
+    assert(ws_match_battery_bundle_name("/Settings/BatteryUIExtension.appex/BatteryUIExtension", bname, sizeof(bname)));
     assert(!ws_match_battery_bundle_name("/System/Library/Frameworks/Foundation.framework/Foundation", bname, sizeof(bname)));
 
     assert(ws_compute_battery_health_pct(96, 5100, 5100, 5400) == 96);
