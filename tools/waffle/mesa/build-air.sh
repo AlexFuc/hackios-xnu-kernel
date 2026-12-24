@@ -7,11 +7,11 @@ source venv/bin/activate
 pip install mako pyyaml packaging meson==1.12.1
 export PATH="$(brew --prefix bison)/bin:$PATH"
 git init -q upstream
-git -C upstream fetch --depth 1 https://github.com/iola1999/hackios-xnu-userland.git 1ce2cd4784ef128bda0524b71a463f0cedf6fefa
+git -C upstream fetch --depth 1 https://github.com/iola1999/hackios-xnu-userland.git 3b33f37545ece83102a58a774d26643a8dde10ba
 git -C upstream checkout -q FETCH_HEAD
-src=mesa-26.2.8
+src=mesa-26.2.5
 curl -fSL --retry 3 "https://archive.mesa3d.org/$src.tar.xz" -o "$src.tar.xz"
-echo "58878dbad3a4bf7ec29639f5db8e2905631a52169729282a2f2614adf3cecbcf  $src.tar.xz" | shasum -a 256 -c -
+echo "794b3d1729075dae7ebd47c7283b7ca0cdb5dec668f7f11cc0a5d82f6138a0a5  $src.tar.xz" | shasum -a 256 -c -
 tar xf "$src.tar.xz"
 for p in upstream/tools/mesa/*.patch upstream/tools/mesa/rebase-26/*.patch; do
     case "$p" in */0038-a830-*) continue ;; esac
@@ -21,7 +21,7 @@ cp -R upstream/tools/mesa/annibale-drm "$src/src/"
 cp -R upstream/tools/mesa/air "$src/src/compiler/"
 gpatch --fuzz=0 --batch -d "$src" -p1 < tools/waffle/mesa/fast-pow.patch
 gpatch --fuzz=0 --batch -d "$src" -p1 < tools/waffle/mesa/barriers.patch
-grep -F 'sizeof(struct rwa_draw) == 384' "$src/src/compiler/air/air_metal_render_create.inc"
+grep -F 'sizeof(struct rwa_draw) == 344' "$src/src/compiler/air/air_metal_render_create.inc"
 sdk=$(xcrun --sdk iphoneos --show-sdk-path)
 cat > cross.ini <<EOF
 [binaries]

@@ -1,7 +1,7 @@
 name: waffle-air
 on:
   push:
-    branches: [codex/waffle-wave30]
+    branches: [codex/waffle-wave31-video-motion]
     paths: ['tools/waffle/mesa/**', '.github/workflows/waffle-air.yml']
   workflow_dispatch:
 permissions:
