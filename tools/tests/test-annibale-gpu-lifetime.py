@@ -195,7 +195,8 @@ struct MiniIOSurface {
     uint8_t *kbase;
     uint8_t *kpixels = nullptr;
     unsigned held = 1;
-    uint32_t drawn = 0;
+    uint32_t drawn = 0, sid = 0, drawnPid = 0;
+    uint64_t drawnAt = 0;
     uint32_t cpuSyncedFence = 0;
     void *client = nullptr;
     struct { uint64_t allocSize; uint32_t offset, bytesPerRow, width, height, pixelFormat, planeCount; } info{};
@@ -219,8 +220,10 @@ struct IOUserClient {
     void terminate() { inactive = true; }
     void free() {}
 };
-static bool a830;
+static bool a830, waffle, adreno8_gpu8_preempt;
 static bool annibale_platform_is_annibale() { return a830; }
+static bool annibale_platform_is_waffle() { return waffle; }
+static bool PE_parse_boot_argn(const char *,void *,size_t) { return false; }
 static bool ready, mapped_ok, unmap_ok, fence_done, recover_ok;
 static unsigned map_calls, unmap_calls, freed_addresses, done_calls, submit_calls, map_fail_at;
 static uint32_t submit_answer;
@@ -307,7 +310,8 @@ static void annibale_gpu_to_memory(void *start, uint64_t size) {
     }
 }
 static void annibale_gpu_report(const char *) {}
-static bool annibale_gpu_recover() { return recover_ok; }
+static bool annibale_gpu_can_recover() { return recover_ok; }
+static bool annibale_gpu_recover() { if(recover_ok) ready=true; return recover_ok; }
 static void annibale_gpu_worked(uint64_t *time, uint32_t *count, uint32_t by[7]) {
     *time = *count = 0; memset(by, 0, 7 * sizeof(*by));
 }
@@ -323,7 +327,7 @@ static void reset() {
     assert(gGPULock->depth == 0);
     for (auto *m : IOMemoryDescriptor::allocated) delete m;
     IOMemoryDescriptor::allocated.clear();
-    a830 = false; ready = mapped_ok = unmap_ok = fence_done = true;
+    a830 = waffle = adreno8_gpu8_preempt = false; ready = mapped_ok = unmap_ok = fence_done = true;
     recover_ok = false;
     map_calls = unmap_calls = freed_addresses = done_calls = submit_calls = map_fail_at = 0;
     releases_in_lock = drops_in_lock = 0;
@@ -617,6 +621,7 @@ static void keep_evict_bounded() {
     assert(c.keep(big, 0x90000000ull, GPU_KEPT_BYTES / 4, 0, &garbage));
     assert(garbage.memory_count == 8 && releases_in_lock == 0);
     gpuGarbageFlush(&garbage);
+    c.clientClose(); c.free();
     /* Fill pool with many tiny entries plus large entries so > GPU_KEEP_EVICT_MAX evictions would be required. */
     reset(); c = client(); gGPUKeep = 1;
     for (unsigned i = 0; i < 200; ++i) {
@@ -1050,7 +1055,9 @@ def unit(source, memory):
             + "\nstruct AnnibaleGPUUserClient : IOUserClient {\n" + fields
             + "\nIOReturn clientClose(); void free();\n"
             + "IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory);\n};\n"
-            + function(source, "gpuProgressSample") + function(source, "gpuWait") + function(source, "MiniIOSurfaceDrawn")
+             + function(source, "gpuEnsureReady") + function(source, "gpuProgressSample") + function(source, "gpuWaitBudget") + function(source, "gpuWait")
+              + function(source, "gpuWaitUntil") + function(source, "miniIOSurfaceDrawn") + function(source, "MiniIOSurfaceDrawn")
+              + function(source, "MiniIOSurfaceDrawnUntil")
             + function(source, "MiniIOSurfaceGPUStopped")
             + memory + function(source, "AnnibaleGPUUserClient::submitQueueSlot")
             + function(source, "AnnibaleGPUUserClient::submit")

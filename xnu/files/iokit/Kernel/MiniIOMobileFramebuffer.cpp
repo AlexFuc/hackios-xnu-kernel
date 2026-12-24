@@ -440,6 +440,8 @@ public:
 	void present(const uint8_t * swap);
 	void show(const uint8_t * swap, MiniIOSurface ** surfaces);
 	bool waitDrawn(MiniIOSurface * surface);
+	bool waitDrawnUntil(MiniIOSurface * surface, uint64_t deadline);
+	bool waitSwapDrawn(const uint8_t *swap, MiniIOSurface **surfaces, uint64_t began, bool *gpuUp);
 	void noteLatch(uint64_t frame_when);
 	void flipWatchdog(void);
 	static void screenOff(thread_call_param_t self, thread_call_param_t unused);
@@ -893,6 +895,51 @@ IOMobileFramebuffer::swapCanDpuScale(const uint8_t * swap, MiniIOSurface ** surf
 	    dpuScale.allow_upscale, &plan);
 }
 
+/*
+ * Every queued surface is already held by the presenter. Qualify all Waffle
+ * layers before sleeping; if one misses its fence the entire frame is dropped
+ * by show(), not copied partially. Keep the original K90 policy.
+ */
+bool
+IOMobileFramebuffer::waitSwapDrawn(const uint8_t *swap, MiniIOSurface **surfaces, uint64_t began, bool *gpuUp)
+{
+	const bool waffle = annibale_platform_is_waffle();
+	uint64_t allowance;
+	nanoseconds_to_absolutetime(SWAP_GPU_MS * NSEC_PER_MSEC, &allowance);
+	const uint64_t deadline = began + allowance;
+	const uint32_t swap_id = swapWord(swap, SWAP_ID);
+	*gpuUp = true;
+	if (waffle) {
+		for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+			if (!swapWord(swap, SWAP_SURFACE(layer))) continue;
+			MiniIOSurface *surface = surfaces[layer];
+			struct fb_yuv420_plane_view view;
+			if (!surface || (fbIsBiplanarYuv8(surface->info.pixelFormat, surface->info.planeCount) &&
+			    !fbValidateYuv420Surface(surface, &view))) {
+				static unsigned incomplete;
+				if (incomplete++ < 8u) {
+					IOLog("MiniIOMobileFramebuffer: incomplete swap %u layer %u, holding frame\n", swap_id, layer);
+				}
+				return false;
+			}
+		}
+	}
+	bool ready = true;
+	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+		MiniIOSurface *s = surfaces[layer];
+		if (s && !(waffle ? waitDrawnUntil(s, deadline) : waitDrawn(s))) {
+			if (ready) *gpuUp = !MiniIOSurfaceGPUStopped();
+			ready = false;
+			if (*gpuUp) {
+				IOLog("MiniIOMobileFramebuffer: swap %u: the GPU is not done with surface %u (swap budget %u ms); keeping last complete frame\n",
+				    swap_id, swapWord(swap, SWAP_SURFACE(layer)), SWAP_GPU_MS);
+			}
+			if (waffle) break;  /* no other layer can make this swap presentable */
+		}
+	}
+	return ready;
+}
+
 /* A swap's surfaces onto the panel, once the GPU is done with them. */
 void
 IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
@@ -904,37 +951,9 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	bool report, cleared_black = false, drew_panel, source_tl = gTouchLat && fSourceTl;
 	uint32_t swap_id = swapWord(swap, SWAP_ID);
 
-	bool unfinished = false, gpu_up = true;
+	bool gpu_up = true;
+	bool unfinished = !waitSwapDrawn(swap, surfaces, began, &gpu_up);
 
-	/* (MiniIOSurfaceDrawn() answers at once when the GPU has stopped: only a working one is waited for) */
-	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
-		/* A volume HUD can arrive in the same swap as a recycled video
-		 * surface. Keep the last complete frame instead of presenting just
-		 * the transparent overlay or compositing onto a stale flip slot. */
-		if (annibale_platform_is_waffle() && swapWord(swap, SWAP_SURFACE(layer)) != 0) {
-			MiniIOSurface *surface = surfaces[layer];
-			struct fb_yuv420_plane_view view;
-			if (surface == NULL ||
-			    (fbIsBiplanarYuv8(surface->info.pixelFormat, surface->info.planeCount) &&
-			    !fbValidateYuv420Surface(surface, &view))) {
-				static unsigned incomplete;
-				if (incomplete++ < 8u) {
-					IOLog("MiniIOMobileFramebuffer: incomplete swap %u layer %u, holding frame\n",
-					    swap_id, layer);
-				}
-				unfinished = true;
-				break;
-			}
-		}
-		if (surfaces[layer] != NULL && !waitDrawn(surfaces[layer])) {
-			gpu_up = unfinished ? gpu_up : !MiniIOSurfaceGPUStopped();
-			unfinished = true;
-			if (gpu_up) {
-				IOLog("MiniIOMobileFramebuffer: swap %u: the GPU is not done with surface %u after %u ms; keeping last complete frame\n",
-				    swapWord(swap, SWAP_ID), swapWord(swap, SWAP_SURFACE(layer)), SWAP_GPU_MS);
-			}
-		}
-	}
 	/*
 	 * Once the kernel has closed GPU submissions (MiniIOSurfaceGPUStopped()), no surface still waiting
 	 * for the GPU will ever be finished. The window server goes on swapping between two such surfaces,

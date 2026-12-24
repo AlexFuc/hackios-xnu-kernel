@@ -93,6 +93,23 @@ IOMobileFramebuffer::waitDrawn(MiniIOSurface * surface)
 }
 
 /*
+ * Waffle present waits against one deadline for all layers. Watch an in-flight
+ * panel latch while waiting, but never renew the fence allowance afterwards.
+ */
+bool
+IOMobileFramebuffer::waitDrawnUntil(MiniIOSurface * surface, uint64_t deadline)
+{
+	while (flip.pending && mach_absolute_time() < deadline) {
+		uint64_t look = flip_look_again();
+		if (MiniIOSurfaceDrawnUntil(surface, look < deadline ? look : deadline)) return true;
+		if (MiniIOSurfaceGPUStopped()) return false;
+		flipWatchdog();
+		if (look >= deadline) return false; /* final slice spent; no renewed poll */
+	}
+	return MiniIOSurfaceDrawnUntil(surface, deadline);
+}
+
+/*
  * SWAP is on the panel (SHOWN: it is what the panel has now, and every swap before it is past) or
  * never will be. Whoever waits for one looks again.
  */

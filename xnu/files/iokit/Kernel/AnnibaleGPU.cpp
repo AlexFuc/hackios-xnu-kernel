@@ -374,8 +374,8 @@ gpuEnsureReady(const char * why)
 
 #include "AnnibaleGPUWait.inc"
 
-bool
-MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds)
+static bool
+miniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds, uint64_t deadline, bool bounded)
 {
 	if (gGPULock == NULL) {
 		return true;
@@ -395,7 +395,7 @@ MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds)
 		absolutetime_to_nanoseconds(mach_absolute_time() - began, &elapsed);
 		elapsed /= NSEC_PER_MSEC;
 		if (!annibale_gpu_ready() ||
-		    !gpuWait(fence, elapsed < milliseconds ? milliseconds - elapsed : 0)) {
+		    !(bounded ? gpuWaitUntil(fence, deadline) : gpuWait(fence, elapsed < milliseconds ? milliseconds - elapsed : 0))) {
 			break;
 		}
 		if (surface->drawn != fence) {
@@ -420,6 +420,18 @@ MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds)
 	}
 	IOLockUnlock(gGPULock);
 	return done;
+}
+
+bool
+MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds)
+{
+	return miniIOSurfaceDrawn(surface, milliseconds, 0, false);
+}
+
+bool
+MiniIOSurfaceDrawnUntil(MiniIOSurface * surface, uint64_t deadline)
+{
+	return miniIOSurfaceDrawn(surface, 0, deadline, true);
 }
 
 /* The processor governor's tick (annibale_cpufreq.c): lower an idle GPU's speed vote, never waiting for the lock. */

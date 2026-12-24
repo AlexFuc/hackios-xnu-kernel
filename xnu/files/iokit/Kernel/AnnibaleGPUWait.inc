@@ -23,7 +23,7 @@ gpuProgressSample(uint32_t fence, uint64_t began, uint64_t now, uint32_t *stalle
 
 /* Wait for the 3D core to be done with submission `fence`; with the lock held, which is let go of while waiting. */
 static bool
-gpuWait(uint32_t fence, uint64_t milliseconds)
+gpuWaitBudget(uint32_t fence, uint64_t began, uint64_t patience, bool sampleStalls, bool boundPause)
 {
 	static struct {
 		uint32_t stalledAt;
@@ -32,11 +32,10 @@ gpuWait(uint32_t fence, uint64_t milliseconds)
 	} gGPUStall[16];
 	uint32_t stallSlot = (fence >> 27) & 0xfu;
 	auto *st = &gGPUStall[stallSlot];
-	uint64_t began = mach_absolute_time(), now, patience, step, nextSample, stalled;
+	uint64_t now, step, nextSample, stalled;
 	bool wasReady = !gGPUReported && annibale_gpu_ready();
 	bool wasSlotHealthy = wasReady && annibale_gpu_context_healthy((int32_t)stallSlot);
 
-	nanoseconds_to_absolutetime(milliseconds * NSEC_PER_MSEC, &patience);
 	nanoseconds_to_absolutetime(5000ULL * NSEC_PER_MSEC, &step);
 	nextSample = began + step;
 	for (bool waited = false;; waited = true) {
@@ -57,13 +56,24 @@ gpuWait(uint32_t fence, uint64_t milliseconds)
 		    (stallSlot >= 1 && !annibale_gpu_context_healthy((int32_t)stallSlot))) {
 			break;                  /* (a GPU or isolated slot that has stopped answering is not waited for again) */
 		}
-		if (milliseconds >= 1000 && now >= nextSample) {
+		if (sampleStalls && now >= nextSample) {
 			gpuProgressSample(fence, began, now, &st->stalledAt, &st->stalledSince, &st->cpSig,
 			    &st->stalledArmed, &st->cpValid);
 			nextSample = now + step;
 		}
+		uint32_t poll = GPU_ASK_AGAIN_US, longest = GPU_ASK_LONGEST_US;
+		if (boundPause) {
+			/* Cap even the final IRQ sleep to the shared absolute deadline,
+			 * not another whole poll interval or rounded-up millisecond. */
+			uint64_t ns;
+			absolutetime_to_nanoseconds(patience - (now - began), &ns);
+			uint64_t us = ns / NSEC_PER_USEC;
+			if (!us) break;       /* no representable sleep remains */
+			if (us < longest) longest = (uint32_t)us;
+			if (us < poll) poll = (uint32_t)us;
+		}
 		IOLockUnlock(gGPULock);
-		annibale_gpu_pause(seen, GPU_ASK_AGAIN_US, GPU_ASK_LONGEST_US);
+		annibale_gpu_pause(seen, poll, longest);
 		IOLockLock(gGPULock);
 	}
 	/*
@@ -77,7 +87,7 @@ gpuWait(uint32_t fence, uint64_t milliseconds)
 		annibale_gpu_report("faulted");
 		gGPUReported = !annibale_gpu_recover();
 		*st = {};
-	} else if (milliseconds >= 1000 && !gGPUReported && annibale_gpu_ready() &&
+	} else if (sampleStalls && !gGPUReported && annibale_gpu_ready() &&
 	    (stallSlot == 0 || annibale_gpu_context_healthy((int32_t)stallSlot))) {
 		now = mach_absolute_time();
 		gpuProgressSample(fence, began, now, &st->stalledAt, &st->stalledSince, &st->cpSig,
@@ -90,4 +100,22 @@ gpuWait(uint32_t fence, uint64_t milliseconds)
 		}
 	}
 	return false;
+}
+
+/* Keep the existing relative watchdog/reclaim policy for other GPU clients. */
+static bool
+gpuWait(uint32_t fence, uint64_t milliseconds)
+{
+	uint64_t began = mach_absolute_time(), patience;
+	nanoseconds_to_absolutetime(milliseconds * NSEC_PER_MSEC, &patience);
+	return gpuWaitBudget(fence, began, patience, milliseconds >= 1000, false);
+}
+
+/* Display waits share a deadline. When it has elapsed this is only a fence
+ * recheck; never start a new sleep. Fault handling is unchanged. */
+static bool
+gpuWaitUntil(uint32_t fence, uint64_t deadline)
+{
+	uint64_t now = mach_absolute_time();
+	return gpuWaitBudget(fence, now, deadline > now ? deadline - now : 0, false, true);
 }
