@@ -146,6 +146,13 @@ class WaffleTests(unittest.TestCase):
                 rebuild(base, firmware, output, apfs_tools=apfs_tools, input26_artifacts=artifacts)
             self.assertFalse(output.exists())
             digest.write_bytes(good_digest)
+            metal = artifacts / 'AnnibaleMetal'
+            original_metal = metal.read_bytes()
+            metal.write_bytes(original_metal + b'waffle-rwa-draw-384-v1')
+            with self.assertRaisesRegex(ValueError, 'incompatible Metal/AIR'):
+                rebuild(base, firmware, output, apfs_tools=apfs_tools, input26_artifacts=artifacts)
+            self.assertFalse(output.exists())
+            metal.write_bytes(original_metal)
             rebuild(base, firmware, output, apfs_tools=apfs_tools, input26_artifacts=artifacts)
             result = volume(output, apfs_tools=apfs_tools)
             original_after = result.inode(result.lookup('/original')[0])
@@ -502,6 +509,44 @@ int main(void){
         for forbidden in ('redwood', 'nx789j', 'hakios_sapd', 'fpdec'):
             self.assertNotIn(forbidden, anisetted_src.lower())
             self.assertNotIn(forbidden, store_src.lower())
+
+    @unittest.skipUnless(shutil.which('cc'), 'host C compiler required')
+    def test_compass_filter(self):
+        src = (TOOLS / 'userland/src/waffle_compass26.c').read_text(encoding='utf-8')
+        func = src[src.index('static bool\nwc_compute_enu_locked'):src.index('static void\nwc_rot3x3_to_quat')]
+        code = '''
+#include <stdbool.h>
+#include <assert.h>
+#include <math.h>
+static bool g_has_accel = true, g_has_mag = true, g_heading_init, g_heading_pending;
+static double g_ax, g_ay, g_az = 9.81, g_mx, g_my = 40, g_mz, g_smooth_sin, g_smooth_cos;
+''' + func + '''
+static double read_heading(bool fresh) {
+    double e[3], n[3], u[3], h, mag, incl;
+    g_heading_pending = fresh;
+    assert(wc_compute_enu_locked(e,n,u,&h,&mag,&incl));
+    return h;
+}
+int main(void) {
+    assert(read_heading(true) == 0);
+    g_mx = -40;
+    g_my = 0;
+    double first = read_heading(true);
+    assert(first > 45 && first < 90);
+    for (int i = 0; i < 100; ++i) assert(read_heading(false) == first);
+    for (int i = 0; i < 6; ++i) read_heading(true);
+    assert(fabs(read_heading(false) - 90) < 1);
+    g_heading_init = false;
+    g_mx = 0.1; g_my = 40;
+    assert(read_heading(true) > 359);
+    g_mx = -0.1;
+    assert(read_heading(true) < 1);
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / 'heading'
+            subprocess.run(['cc', '-x', 'c', '-', '-o', str(exe), '-lm'], input=code, text=True, check=True)
+            subprocess.run([str(exe)], check=True)
 
     @unittest.skipUnless(shutil.which('g++') or shutil.which('clang++'), 'host C++20 compiler required')
     def test_anisetted_pure_logic(self):

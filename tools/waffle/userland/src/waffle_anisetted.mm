@@ -1172,6 +1172,49 @@ st_write(SSLConnectionRef conn, const void *data, size_t *len)
 	return noErr;
 }
 
+/* Keep only verified endpoints, never account or request data. Each
+ * connection still negotiates TLS and evaluates trust for the original name. */
+struct WfEdge {
+	char host[128];
+	struct in_addr addr;
+	int64_t until;
+};
+static WfEdge g_edges[8];
+static pthread_mutex_t g_edge_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static bool
+wf_edge_lookup(const char *host, struct in_addr *addr)
+{
+	bool found = false;
+	int64_t now = wf_ani_monotonic_ms();
+	pthread_mutex_lock(&g_edge_mu);
+	for (const auto &e : g_edges) {
+		if (e.until > now && strcmp(e.host, host) == 0) {
+			*addr = e.addr;
+			found = true;
+			break;
+		}
+	}
+	pthread_mutex_unlock(&g_edge_mu);
+	return found && !is_bad_ip(*addr);
+}
+
+static void
+wf_edge_remember(const char *host, struct in_addr addr)
+{
+	if (strlen(host) >= sizeof(g_edges[0].host)) return;
+	pthread_mutex_lock(&g_edge_mu);
+	WfEdge *slot = &g_edges[0];
+	for (auto &e : g_edges) {
+		if (strcmp(e.host, host) == 0) { slot = &e; break; }
+		if (e.until < slot->until) slot = &e;
+	}
+	strlcpy(slot->host, host, sizeof(slot->host));
+	slot->addr = addr;
+	slot->until = wf_ani_monotonic_ms() + 60000LL;
+	pthread_mutex_unlock(&g_edge_mu);
+}
+
 static NSData *
 https_apple_ipv4_ex(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSData *body,
     long *statusOut, NSDictionary *__autoreleasing *respHdrsOut)
@@ -1186,33 +1229,44 @@ https_apple_ipv4_ex(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSDa
 		fprintf(stderr, "[waffle_anisetted] REFUSE non-apple host: %s\n", host.UTF8String);
 		return nil;
 	}
-	NSString *path = u.path.length ? u.path : @"/";
-	if (u.query.length) path = [path stringByAppendingFormat:@"?%@", u.query];
+	NSURLComponents *components = [NSURLComponents componentsWithURL:u resolvingAgainstBaseURL:NO];
+	if (!components) return nil;
+	NSString *path = components.percentEncodedPath.length ? components.percentEncodedPath : @"/";
+	if (components.percentEncodedQuery != nil)
+		path = [path stringByAppendingFormat:@"?%@", components.percentEncodedQuery];
 
 	std::vector<struct in_addr> ips;
-	auto servers = discover_ipv4_dns_servers();
-	for (const auto &srv : servers) {
-		if (g_stop) return nil;
-		udp_dns_a_all(srv.c_str(), host.UTF8String, ips);
-		size_t good = 0u;
-		for (const auto &ip : ips) {
-			if (!is_bad_ip(ip)) good++;
-		}
-		if (good >= 2u) break;
-	}
-	if (g_stop) return nil;
-	if (ips.empty()) {
-		struct addrinfo hints, *res = NULL;
-		memset(&hints, 0, sizeof(hints));
-		hints.ai_family = AF_INET;
-		hints.ai_socktype = SOCK_STREAM;
-		if (getaddrinfo(host.UTF8String, "443", &hints, &res) == 0 && res) {
-			for (struct addrinfo *p = res; p; p = p->ai_next) {
-				push_unique_ip(ips, ((struct sockaddr_in *)p->ai_addr)->sin_addr);
+	struct in_addr cached = {};
+	bool have_cached = wf_edge_lookup(host.UTF8String, &cached);
+	if (have_cached) ips.push_back(cached);
+	/* A failed cache hit falls through to fresh DNS before any HTTP bytes
+	 * are written. No replay of a partially sent POST. */
+	auto resolve = [&]() -> bool {
+		auto servers = discover_ipv4_dns_servers();
+		for (const auto &srv : servers) {
+			if (g_stop) return false;
+			udp_dns_a_all(srv.c_str(), host.UTF8String, ips);
+			size_t good = 0u;
+			for (const auto &ip : ips) {
+				if (!is_bad_ip(ip)) good++;
 			}
-			freeaddrinfo(res);
+			if (good >= 2u) break;
 		}
-	}
+		if (g_stop) return false;
+		if (ips.empty()) {
+			struct addrinfo hints, *res = NULL;
+			memset(&hints, 0, sizeof(hints));
+			hints.ai_family = AF_INET;
+			hints.ai_socktype = SOCK_STREAM;
+			if (getaddrinfo(host.UTF8String, "443", &hints, &res) == 0 && res) {
+				for (struct addrinfo *p = res; p; p = p->ai_next) {
+					push_unique_ip(ips, ((struct sockaddr_in *)p->ai_addr)->sin_addr);
+				}
+				freeaddrinfo(res);
+			}
+		}
+		return !g_stop;
+	};
 
 	int fd = -1;
 	SSLContextRef ssl = NULL;
@@ -1220,7 +1274,11 @@ https_apple_ipv4_ex(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSDa
 	int tls_attempts = 0;
 	/* Pass 1: try non-blacklisted IPs first (1.8s fast failover + TLS handshake failover);
 	 * Pass 2: fallback to blacklisted IPs if all failed. */
-	for (int pass = 0; pass < 2 && ssl == NULL && !g_stop; pass++) {
+	for (int pass = have_cached ? -1 : 0; pass < 2 && ssl == NULL && !g_stop; pass++) {
+		if (pass == 0) {
+			ips.clear();
+			if (!resolve()) return nil;
+		}
 		for (const auto &ip : ips) {
 			if (g_stop || tls_attempts >= 4) break;
 			bool bad = is_bad_ip(ip);
@@ -1228,7 +1286,7 @@ https_apple_ipv4_ex(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSDa
 			inet_ntop(AF_INET, &ip, ipbuf, sizeof(ipbuf));
 			int cand_fd = connect_nonblock_ms(ip, 443, 1800);
 			if (cand_fd < 0) {
-				if (pass == 0) mark_bad_ip(ip);
+				if (pass <= 0) mark_bad_ip(ip);
 				continue;
 			}
 			tls_attempts++;
@@ -1247,7 +1305,7 @@ https_apple_ipv4_ex(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSDa
 				CFRelease(cand_ssl);
 				close(fd);
 				fd = -1;
-				if (pass == 0) mark_bad_ip(ip);
+				if (pass <= 0) mark_bad_ip(ip);
 				continue;
 			}
 			/* Explicit Apple Root CA / system trust verification via SecTrustEvaluateWithError */
@@ -1267,9 +1325,10 @@ https_apple_ipv4_ex(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSDa
 				CFRelease(cand_ssl);
 				close(fd);
 				fd = -1;
-				if (pass == 0) mark_bad_ip(ip);
+				if (pass <= 0) mark_bad_ip(ip);
 				continue;
 			}
+			if (pass >= 0) wf_edge_remember(host.UTF8String, ip);
 			ssl = cand_ssl;
 			break;
 		}
