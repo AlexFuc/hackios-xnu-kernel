@@ -1290,13 +1290,21 @@ apfs_extentref_open(struct apfs_vol *vol, struct apfs_btree *tree)
 /*
  * Where a seek is going: (obj_id, type), and for a directory record also the word that
  * holds its name's hash and length (with_nlh) -- the records of one directory sort by
- * that word, then by name.
+ * that word, then by name. File extents of an ordinary volume sort by logical
+ * offset within their stream (with_off).
+ *
+ * Offset-seek approach based on iola1999/hackios-xnu-kernel, APSL 2.0,
+ * commit 7e4c7dcd2d71598a89c6ee611230a9d38d53bc82 (2026-12-24);
+ * adapted to this tree's existing cursor and validation. No device-specific
+ * changes are included.
  */
 struct seek_target {
 	uint64_t obj_id;
 	uint8_t  type;
 	bool     with_nlh;
 	uint32_t nlh;
+	bool     with_off;
+	uint64_t off;
 };
 
 /* Below 0: the key sorts before the target; 0 or more: at it or after. */
@@ -1313,6 +1321,9 @@ seek_cmp(const uint8_t *k, uint16_t kl, const struct seek_target *t)
 		return type < t->type ? -1 : 1;
 	}
 	if (t->with_nlh && kl >= 12 && le32(k + 8) < t->nlh) {
+		return -1;
+	}
+	if (t->with_off && kl >= 16 && le64(k + 8) < t->off) {
 		return -1;
 	}
 	return 0;
@@ -1357,7 +1368,9 @@ seek_to(struct apfs_btree *tree, const struct seek_target *t, struct apfs_cursor
 				if (error) {
 					return error;
 				}
-				if (kl < 8) {
+				if (kl < 8 ||
+				    (t->with_off && jkey_id(k) == t->obj_id &&
+				    jkey_type(k) == t->type && kl < 16)) {
 					return EIO;
 				}
 				if (seek_cmp(k, kl, t) < 0) {
@@ -1369,6 +1382,35 @@ seek_to(struct apfs_btree *tree, const struct seek_target *t, struct apfs_cursor
 			i = lo;
 		}
 		if (n.leaf) {
+			if (t->with_off) {
+				/*
+				 * Lower-bound descent goes left on equality to preserve an
+				 * extent that starts earlier and reaches the requested byte.
+				 * Child keys are subtree minima. The preceding key in this
+				 * leaf is therefore the candidate; the forward cursor handles
+				 * exact boundaries and holes. If none belongs to this stream,
+				 * mark done so ext_begin can use the conservative old seek.
+				 */
+				const uint8_t *k, *v;
+				uint16_t kl, vl;
+
+				if (i == 0) {
+					cur->done = true;
+					return 0;
+				}
+				error = node_entry(tree, &n, i - 1, &k, &kl, &v, &vl);
+				if (error != 0 || kl < 8) {
+					return error != 0 ? error : EIO;
+				}
+				if (jkey_id(k) != t->obj_id || jkey_type(k) != t->type) {
+					cur->done = true;
+					return 0;
+				}
+				if (kl < 16 || le64(k + 8) >= t->off) {
+					return EIO;
+				}
+				i--;
+			}
 			cur->index[cur->depth] = i;
 			return 0;
 		}
@@ -2250,6 +2292,16 @@ ext_begin(struct apfs_vol *vol, uint64_t id, uint64_t off, struct ext_iter *it)
 	it->fext = vol->has_fext;
 	if (it->fext) {
 		return fext_seek(&vol->fext, id, off, &it->cur);
+	}
+	if (off != 0) {
+		struct seek_target t = { .obj_id = id, .type = APFS_TYPE_FILE_EXTENT,
+			.with_off = true, .off = off };
+		int error = seek_to(&vol->tree, &t, &it->cur);
+
+		if (error != 0 || !it->cur.done) {
+			return error;
+		}
+		/* No predecessor for this stream, e.g. a sparse start. */
 	}
 	return apfs_seek(&vol->tree, id, APFS_TYPE_FILE_EXTENT, &it->cur);
 }
