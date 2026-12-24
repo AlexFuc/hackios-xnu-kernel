@@ -34,6 +34,9 @@ jobs:
           python3 tools/tests/test-audio-stream-gaps.py
           python3 tools/tests/test-adsp-fastrpc-probe.py
           python3 tools/tests/test-adsp-ipcrtr-sensors.py
+          python3 tools/tests/test-waffle-epss-events.py
+          python3 tools/tests/test-annibale-perf3.py
+          python3 tools/tests/test-annibale-cpufreq.py
           python3 tools/tests/test-apfs-extent-seek.py
           python3 tools/tests/test-apfs-enospc-rollback.py
           python3 tools/tests/test-fb-shared-gpu-deadline.py
