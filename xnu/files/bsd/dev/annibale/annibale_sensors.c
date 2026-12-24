@@ -228,6 +228,20 @@ rd(vm_offset_t address)
 #include "annibale_sensors_probe.inc"
 #include "annibale_sensors_scan.inc"
 #include "annibale_sensors_ssc.inc"
+
+/* Observe clock quality without reading sample content or hardware identifiers. */
+SYSCTL_QUAD(_kern_annibale, OID_AUTO, motion_clock_anchors, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &ssc_clock_anchors, "SSC motion report-clock anchor changes");
+SYSCTL_QUAD(_kern_annibale, OID_AUTO, motion_clock_late, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &ssc_clock_late, "late or backward SSC motion samples");
+SYSCTL_QUAD(_kern_annibale, OID_AUTO, motion_clock_duplicates, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &ssc_clock_duplicates, "duplicate source timestamps discarded");
+SYSCTL_QUAD(_kern_annibale, OID_AUTO, motion_clock_rejected, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &ssc_clock_rejected, "motion timestamps outside the current report-clock envelope");
+SYSCTL_QUAD(_kern_annibale, OID_AUTO, motion_clock_unmapped, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &ssc_clock_unmapped, "raw-valid motion samples without a safe AP estimate");
+SYSCTL_QUAD(_kern_annibale, OID_AUTO, motion_clock_untimed, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &ssc_clock_untimed, "motion samples without a nonzero source timestamp");
 #include "annibale_waffle_periph.inc"
 
 /* ---- bitbang hardware driver ------------------------------------------------------------------------ */
@@ -689,6 +703,8 @@ sensors_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, _
 		return ssc_motion_snapshot(&ssc_mag, data, cmd == ANNIBALE_SENSORS_GET_MAG_V2);
 	case ANNIBALE_SENSORS_DRAIN_MOTION_V1:
 		return ssc_drain_motion((struct annibale_motion_drain_v1 *)data);
+	case ANNIBALE_SENSORS_DRAIN_MOTION_V2:
+		return ssc_drain_motion_v2((struct annibale_motion_drain_v2 *)data);
 	case ANNIBALE_SENSORS_GET_COLOR_V1: {
 		if (!waffle) return ENOTTY;
 		lck_mtx_lock(&sensors_lck);

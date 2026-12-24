@@ -88,6 +88,23 @@ struct annibale_motion_drain_v1 {
 };
 #define ANNIBALE_SENSORS_DRAIN_MOTION_V1 _IOWR('S', 12, struct annibale_motion_drain_v1)
 
+/* Preserve the sample clock independently of the estimated AP sample time.
+ * generation changes on SSC service replacement. A zero legacy received_at
+ * means an AP sample-time estimate would be absent or non-monotonic. */
+struct annibale_motion_record_v2 {
+	annibale_motion_snapshot_v1 sample;
+	uint64_t ssc_ticks, ap_received_at, generation, flags;
+};
+#define ANNIBALE_MOTION_RAW_VALID       (1ULL << 0)
+#define ANNIBALE_MOTION_AP_MAPPED       (1ULL << 1)
+#define ANNIBALE_MOTION_DISCONTINUITY   (1ULL << 2)
+#define ANNIBALE_MOTION_ANCHOR_CHANGED  (1ULL << 3)
+struct annibale_motion_drain_v2 {
+	uint32_t sensor, since_sequence, count, dropped;
+	struct annibale_motion_record_v2 samples[ANNIBALE_MOTION_DRAIN_MAX];
+};
+#define ANNIBALE_SENSORS_DRAIN_MOTION_V2 _IOWR('S', 14, struct annibale_motion_drain_v2)
+
 /* An absent channel has its flag clear; do not infer chromaticity from lux. */
 struct annibale_color_snapshot_v1 {
 	uint64_t received_at;

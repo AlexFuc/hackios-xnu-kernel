@@ -72,18 +72,34 @@ static uint32_t ssc_resp_logs, ssc_als_logs, ssc_prox_logs, ssc_ind_count, ssc_r
 static uint32_t ssc_cfg_logs, ssc_als_rear_logs, ssc_wise_logs, ssc_mag_cal_logs;
 static bool ssc_front_als_seen, ssc_als_smooth_init, ssc_mag_cal_seen;
 static int32_t ssc_mag_bias_milli[3];
-static int64_t ssc_qtimer_offset;
-static bool ssc_qtimer_offset_init;
+/* A shared anchor of two unsigned counters avoids signed offset overflow.
+ * The 1s envelope is the previous driver's accepted report-age limit,
+ * not a guessed QTimer rollover width. */
+#define SSC_MOTION_AGE_TICKS 19200000ULL
+struct ssc_time_anchor {
+	uint64_t raw, ap;
+	bool valid;
+};
+static struct ssc_time_anchor ssc_qtimer_anchor;
+static uint64_t ssc_clock_anchors, ssc_clock_late, ssc_clock_duplicates,
+    ssc_clock_rejected, ssc_clock_unmapped, ssc_clock_untimed;
+struct ssc_report_time {
+	uint64_t arrival, generation, first_raw, last_raw;
+	struct ssc_time_anchor anchor;
+	bool anchor_changed;
+};
 static uint32_t ssc_als_smooth_lux;
 #define SSC_MOTION_HISTORY 64u
 static struct annibale_color_snapshot_v1 ssc_color;
 static struct ssc_motion_stream {
 	struct ssc_suid suid;
 	annibale_motion_snapshot_v1 sample;
-	annibale_motion_snapshot_v1 history[SSC_MOTION_HISTORY];
+	struct annibale_motion_record_v2 history[SSC_MOTION_HISTORY];
 	uint32_t head, used;
 	uint64_t ssc_ticks;
 	bool has_ssc_ticks;
+	uint64_t last_raw, last_mapped;
+	bool pending_gap;
 } ssc_accel, ssc_gyro, ssc_mag;
 static struct ssc_pressure_stream {
 	struct ssc_suid suid;
@@ -659,69 +675,181 @@ ssc_handle_physical_config(const struct ssc_suid *uid, const uint8_t *buf, size_
 	}
 }
 
+/* Translate by a relative unsigned delta, never by a signed cast of the
+ * entire counter. No implicit 32-bit rollover or clock reset is inferred. */
+static bool
+ssc_time_map(const struct ssc_time_anchor *a, uint64_t raw, uint64_t *mapped)
+{
+	if (!a->valid || !raw) return false;
+	if (raw >= a->raw) {
+		uint64_t delta = raw - a->raw;
+		if (delta > UINT64_MAX - a->ap) return false;
+		*mapped = a->ap + delta;
+	} else {
+		uint64_t delta = a->raw - raw;
+		if (delta >= a->ap) return false;
+		*mapped = a->ap - delta;
+	}
+	return *mapped != 0;
+}
+
+static bool
+ssc_time_near(const struct ssc_time_anchor *a, uint64_t raw, uint64_t arrival)
+{
+	uint64_t t;
+	return ssc_time_map(a, raw, &t) &&
+	    (arrival >= t ? arrival - t : t - arrival) < SSC_MOTION_AGE_TICKS;
+}
+
+static bool
+ssc_motion_xyz(const struct ssc_motion_stream *stream, const uint32_t *f32,
+    uint32_t n, int32_t xyz[3])
+{
+	if (n < 3u) return false;
+	for (uint32_t i = 0; i < 3u; i++) {
+		if (((f32[i] >> 23) & 0xffu) == 0xffu) return false;
+		xyz[i] = ssc_f32_bits_to_milli(f32[i]);
+		if (waffle && stream == &ssc_mag &&
+		    (xyz[i] < -2000000 || xyz[i] > 2000000)) return false;
+	}
+	return true;
+}
+
+/* Preflight one real motion payload; other reports and invalid or already
+ * consumed sample times cannot change the clock. No state changes here. */
+static void
+ssc_collect_motion_time(struct ssc_report_time *report, const struct ssc_suid *uid,
+    const uint32_t *f32, uint32_t n, const uint64_t *ticks)
+{
+	if (ticks == NULL || !*ticks) return;
+	const struct ssc_motion_stream *stream = NULL;
+	lck_mtx_lock(&sensors_lck);
+	if (ssc_srv_up && ssc_service_generation == report->generation) {
+		if (ssc_suid_is(uid, &ssc_accel.suid)) stream = &ssc_accel;
+		else if (ssc_suid_is(uid, &ssc_gyro.suid)) stream = &ssc_gyro;
+		else if (ssc_suid_is(uid, &ssc_mag.suid)) stream = &ssc_mag;
+		if (stream && *ticks <= stream->last_raw) stream = NULL;
+	}
+	lck_mtx_unlock(&sensors_lck);
+	int32_t xyz[3];
+	if (!stream || !ssc_motion_xyz(stream, f32, n, xyz) ||
+	    (report->anchor.valid &&
+	    !ssc_time_near(&report->anchor, *ticks, report->arrival))) return;
+	if (!report->first_raw || *ticks < report->first_raw) report->first_raw = *ticks;
+	if (*ticks > report->last_raw) report->last_raw = *ticks;
+}
+
+/* Calibrate once per complete indication, against the newest eligible
+ * measurement rather than against every event in its backlog. Keep the
+ * least-latency anchor for this service. An ambiguous initial report does
+ * not establish a clock, and implausible subsequent timestamps cannot
+ * revoke a valid one. */
+static bool
+ssc_finish_motion_time(struct ssc_report_time *report)
+{
+	lck_mtx_lock(&sensors_lck);
+	if (!ssc_srv_up || ssc_service_generation != report->generation) {
+		lck_mtx_unlock(&sensors_lck);
+		return false;
+	}
+	bool candidate = report->last_raw && report->arrival &&
+	    report->last_raw - report->first_raw < SSC_MOTION_AGE_TICKS;
+	if (candidate) {
+		uint64_t mapped;
+		if (!ssc_qtimer_anchor.valid ||
+		    (ssc_time_near(&ssc_qtimer_anchor, report->last_raw, report->arrival) &&
+		    ssc_time_map(&ssc_qtimer_anchor, report->last_raw, &mapped) &&
+		    mapped > report->arrival)) {
+			ssc_qtimer_anchor = (struct ssc_time_anchor){
+				.raw = report->last_raw, .ap = report->arrival, .valid = true
+			};
+			report->anchor_changed = true;
+			ssc_clock_anchors++;
+		}
+	}
+	report->anchor = ssc_qtimer_anchor;
+	lck_mtx_unlock(&sensors_lck);
+	return true;
+}
+
 /* QSH sns_std_sensor_event axes are m/s^2 for accel, rad/s for gyro, uT for mag. */
 static void
 ssc_handle_motion_sample(struct ssc_motion_stream *stream, const struct ssc_suid *uid, const uint32_t *f32,
-    uint32_t n, uint64_t status, const uint64_t *ssc_ticks)
+    uint32_t n, uint64_t status, const uint64_t *ssc_ticks, const struct ssc_report_time *report)
 {
-	if (n < 3u) {
-		return;
-	}
-	for (uint32_t i = 0; i < 3u; i++) {
-		if (((f32[i] >> 23) & 0xffu) == 0xffu) return;
-	}
+	int32_t raw_xyz[3];
+	if (!ssc_motion_xyz(stream, f32, n, raw_xyz)) return;
 	lck_mtx_lock(&sensors_lck);
-	if (!ssc_srv_up || !ssc_suid_is(uid, &stream->suid)) {
+	if (!ssc_srv_up || !ssc_suid_is(uid, &stream->suid) ||
+	    (report != NULL && ssc_service_generation != report->generation)) {
 		lck_mtx_unlock(&sensors_lck);
 		return;
 	}
-	int32_t raw_xyz[3];
-	for (uint32_t i = 0; i < 3u; i++) {
-		raw_xyz[i] = ssc_f32_bits_to_milli(f32[i]);
-	}
-	if (waffle && stream == &ssc_mag) {
-		/* Use one bias for the entire rotation. Switching at |B|=85 uT
-		 * introduced a 93 uT discontinuity as the handset turned. */
-		static const int32_t chassis_bias[3] = { 82554, -31430, -30723 };
-		const int32_t *bias = ssc_mag_cal_seen ? ssc_mag_bias_milli : chassis_bias;
-		for (uint32_t i = 0; i < 3u; i++) {
-			if (raw_xyz[i] < -2000000 || raw_xyz[i] > 2000000) {
+	uint64_t now_abs = waffle && report != NULL ? report->arrival : mach_absolute_time();
+	uint64_t ts_abs = now_abs, time_flags = 0, raw = ssc_ticks ? *ssc_ticks : 0;
+	if (waffle) {
+		if (raw) {
+			/* Late or repeated source times are not fresh samples. A
+			 * counter discontinuity without a service change is not
+			 * assumed to be a wrap at any particular bit width. */
+			if (raw == stream->last_raw) {
+				ssc_clock_duplicates++;
 				lck_mtx_unlock(&sensors_lck);
 				return;
 			}
-			raw_xyz[i] -= bias[i];
+			if (raw < stream->last_raw || report == NULL ||
+			    !ssc_time_near(&report->anchor, raw, now_abs)) {
+				if (raw < stream->last_raw) ssc_clock_late++;
+				else ssc_clock_rejected++;
+				stream->pending_gap = true;
+				lck_mtx_unlock(&sensors_lck);
+				return;
+			}
+			time_flags |= ANNIBALE_MOTION_RAW_VALID;
+			if (report->anchor_changed) time_flags |= ANNIBALE_MOTION_ANCHOR_CHANGED;
+			stream->last_raw = raw;
+			if (!ssc_time_map(&report->anchor, raw, &ts_abs) ||
+			    ts_abs > now_abs || ts_abs <= stream->last_mapped) {
+				/* Raw record is still usable for same-clock fusion.
+				 * Never invent a one-tick interval or future time. */
+				ts_abs = 0;
+				ssc_clock_unmapped++;
+			} else {
+				time_flags |= ANNIBALE_MOTION_AP_MAPPED;
+			}
+		} else {
+			/* Without a source time the report-arrival time is the
+			 * only honest, low-confidence timestamp. Multiple
+			 * untimed events in one report cannot be spaced. */
+			ssc_clock_untimed++;
+			stream->pending_gap = true;
+			if (ts_abs <= stream->last_mapped) ts_abs = 0;
 		}
+		if (stream->pending_gap || !stream->used)
+			time_flags |= ANNIBALE_MOTION_DISCONTINUITY;
+		stream->pending_gap = !raw;
+		if (ts_abs) stream->last_mapped = ts_abs;
 	}
-	for (uint32_t i = 0; i < 3u; i++) {
-		stream->sample.sensor_xyz_milli[i] = raw_xyz[i];
+	if (waffle && stream == &ssc_mag) {
+		/* Use one bias for the entire rotation. */
+		static const int32_t chassis_bias[3] = { 82554, -31430, -30723 };
+		const int32_t *bias = ssc_mag_cal_seen ? ssc_mag_bias_milli : chassis_bias;
+		for (uint32_t i = 0; i < 3u; i++) raw_xyz[i] -= bias[i];
 	}
-	uint64_t now_abs = mach_absolute_time();
-	uint64_t ts_abs = now_abs;
-	if (waffle && ssc_ticks != NULL && *ssc_ticks != 0) {
-		/* Align ADSP 19.2 MHz QTimer ticks to AP mach_absolute_time() (19.2 MHz CNTVCT_EL0)
-		 * using a minimum-latency anchor so accel & gyro share hardware sample timestamps. */
-		int64_t diff = (int64_t)now_abs - (int64_t)(*ssc_ticks);
-		if (!ssc_qtimer_offset_init || diff < ssc_qtimer_offset) {
-			ssc_qtimer_offset = diff;
-			ssc_qtimer_offset_init = true;
-		}
-		int64_t mapped = (int64_t)(*ssc_ticks) + ssc_qtimer_offset;
-		if (mapped > 0 && (uint64_t)mapped <= now_abs && (now_abs - (uint64_t)mapped) < 19200000ULL) {
-			ts_abs = (uint64_t)mapped;
-		}
-		if (ts_abs <= stream->sample.received_at) {
-			ts_abs = stream->sample.received_at + 1u;
-		}
-	}
-	stream->ssc_ticks = ssc_ticks ? *ssc_ticks : 0;
-	stream->has_ssc_ticks = ssc_ticks != NULL;
+	memcpy(stream->sample.sensor_xyz_milli, raw_xyz, sizeof(raw_xyz));
+	stream->ssc_ticks = raw;
+	stream->has_ssc_ticks = waffle ? !!(time_flags & ANNIBALE_MOTION_RAW_VALID) : ssc_ticks != NULL;
 	stream->sample.received_at = ts_abs;
 	stream->sample.ssc_status = status;
 	uint32_t count = ++stream->sample.sequence;
 	if (waffle) {
 		/* 0 is the start-at-tip cursor, not an assignable Waffle sequence. */
 		if (!count) count = ++stream->sample.sequence;
-		stream->history[stream->head] = stream->sample;
+		stream->history[stream->head] = (struct annibale_motion_record_v2){
+			.sample = stream->sample, .ssc_ticks = stream->ssc_ticks,
+			.ap_received_at = now_abs, .generation = ssc_service_generation,
+			.flags = time_flags
+		};
 		stream->head = (stream->head + 1u) % SSC_MOTION_HISTORY;
 		if (stream->used < SSC_MOTION_HISTORY) stream->used++;
 	}
@@ -776,9 +904,9 @@ ssc_motion_distance(uint32_t to, uint32_t from)
 }
 
 static int
-ssc_drain_motion(struct annibale_motion_drain_v1 *out)
+ssc_drain_motion_common(uint32_t sensor, uint32_t cursor, uint32_t *count, uint32_t *dropped,
+    annibale_motion_snapshot_v1 *v1, struct annibale_motion_record_v2 *v2)
 {
-	const uint32_t sensor = out->sensor, cursor = out->since_sequence;
 	struct ssc_motion_stream *st;
 	if (!waffle) return ENOTTY;
 	switch (sensor) {
@@ -787,33 +915,52 @@ ssc_drain_motion(struct annibale_motion_drain_v1 *out)
 	case ANNIBALE_MOTION_SENSOR_MAG: st = &ssc_mag; break;
 	default: return EINVAL;
 	}
-	out->count = out->dropped = 0;
+	*count = *dropped = 0;
 	lck_mtx_lock(&sensors_lck);
 	if (!ssc_srv_up || !st->suid.valid || !st->used) {
 		lck_mtx_unlock(&sensors_lck);
 		return EAGAIN;
 	}
+	uint32_t available = 0, pos = 0;
 	if (!cursor) {
-		out->samples[out->count++] = st->sample;
+		available = 1;
+		pos = (st->head + SSC_MOTION_HISTORY - 1u) % SSC_MOTION_HISTORY;
 	} else {
 		uint32_t oldest = (st->head + SSC_MOTION_HISTORY - st->used) % SSC_MOTION_HISTORY;
 		uint32_t dist = ssc_motion_distance(st->sample.sequence, cursor);
 		if (dist <= 0x7fffffffu) {
-			out->dropped = dist > st->used ? dist - st->used : 0;
-			uint32_t available = dist > st->used ? st->used : dist;
-			uint32_t pos = (oldest + st->used - available) % SSC_MOTION_HISTORY;
-			while (available-- && out->count < ANNIBALE_MOTION_DRAIN_MAX) {
-				out->samples[out->count++] = st->history[pos];
-				pos = (pos + 1u) % SSC_MOTION_HISTORY;
-			}
+			*dropped = dist > st->used ? dist - st->used : 0;
+			available = dist > st->used ? st->used : dist;
+			pos = (oldest + st->used - available) % SSC_MOTION_HISTORY;
 		}
+	}
+	while (available-- && *count < ANNIBALE_MOTION_DRAIN_MAX) {
+		if (v2) v2[*count] = st->history[pos];
+		else v1[*count] = st->history[pos].sample;
+		(*count)++;
+		pos = (pos + 1u) % SSC_MOTION_HISTORY;
 	}
 	lck_mtx_unlock(&sensors_lck);
 	return 0;
 }
 
+static int
+ssc_drain_motion(struct annibale_motion_drain_v1 *out)
+{
+	return ssc_drain_motion_common(out->sensor, out->since_sequence,
+	    &out->count, &out->dropped, out->samples, NULL);
+}
+
+static int
+ssc_drain_motion_v2(struct annibale_motion_drain_v2 *out)
+{
+	return ssc_drain_motion_common(out->sensor, out->since_sequence,
+	    &out->count, &out->dropped, NULL, out->samples);
+}
+
 static void
-ssc_handle_std_sensor_event(const struct ssc_suid *uid, const uint8_t *buf, size_t len, const uint64_t *ssc_ticks)
+ssc_handle_std_sensor_event(const struct ssc_suid *uid, const uint8_t *buf, size_t len, const uint64_t *ssc_ticks,
+    struct ssc_report_time *report, bool collect)
 {
 	struct pb_reader r = { buf, len, 0 };
 	uint32_t f32[4] = { 0 };
@@ -846,12 +993,16 @@ ssc_handle_std_sensor_event(const struct ssc_suid *uid, const uint8_t *buf, size
 		}
 	}
 	if (n == 0) return;
+	if (collect) {
+		ssc_collect_motion_time(report, uid, f32, n, ssc_ticks);
+		return;
+	}
 	if (ssc_suid_is(uid, &ssc_accel.suid)) {
-		ssc_handle_motion_sample(&ssc_accel, uid, f32, n, status, ssc_ticks);
+		ssc_handle_motion_sample(&ssc_accel, uid, f32, n, status, ssc_ticks, report);
 	} else if (ssc_suid_is(uid, &ssc_gyro.suid)) {
-		ssc_handle_motion_sample(&ssc_gyro, uid, f32, n, status, ssc_ticks);
+		ssc_handle_motion_sample(&ssc_gyro, uid, f32, n, status, ssc_ticks, report);
 	} else if (ssc_suid_is(uid, &ssc_mag.suid)) {
-		ssc_handle_motion_sample(&ssc_mag, uid, f32, n, status, ssc_ticks);
+		ssc_handle_motion_sample(&ssc_mag, uid, f32, n, status, ssc_ticks, report);
 	} else if (waffle && ssc_suid_is(uid, &ssc_mag_cal_suid) && n == 3u) {
 		bool valid = true;
 		int32_t b[3];
@@ -1027,22 +1178,22 @@ ssc_handle_prox_event(const struct ssc_suid *uid, const uint8_t *buf, size_t len
 	}
 }
 
-static void
-ssc_decode_event_msg(const uint8_t *pb, size_t pb_len)
+static bool
+ssc_decode_event_msg(const uint8_t *pb, size_t pb_len, struct ssc_report_time *report, bool collect)
 {
 	struct pb_reader r = { pb, pb_len, 0 };
 	struct ssc_suid uid = { 0, 0, false };
 
 	while (r.pos < r.len) {
 		uint64_t tag = 0, flen = 0;
-		if (!pb_get_varint(&r, &tag)) break;
+		if (!pb_get_varint(&r, &tag)) return false;
 		uint32_t field = (uint32_t)(tag >> 3), wire = (uint32_t)(tag & 7u);
 		if (field == 1u && wire == 2u) {
-			if (!pb_get_varint(&r, &flen) || flen > r.len - r.pos) break;
-			(void)ssc_decode_suid(r.buf + r.pos, (size_t)flen, &uid);
+			if (!pb_get_varint(&r, &flen) || flen > r.len - r.pos) return false;
+			if (!ssc_decode_suid(r.buf + r.pos, (size_t)flen, &uid)) return false;
 			r.pos += (size_t)flen;
 		} else if (field == 2u && wire == 2u) {
-			if (!pb_get_varint(&r, &flen) || flen > r.len - r.pos) break;
+			if (!pb_get_varint(&r, &flen) || flen > r.len - r.pos) return false;
 			struct pb_reader er = { r.buf + r.pos, (size_t)flen, 0 };
 			uint32_t msg_id = 0;
 			uint64_t ssc_ticks = 0;
@@ -1051,28 +1202,33 @@ ssc_decode_event_msg(const uint8_t *pb, size_t pb_len)
 			size_t epayload_len = 0;
 			while (er.pos < er.len) {
 				uint64_t etag = 0, ev = 0;
-				if (!pb_get_varint(&er, &etag)) break;
+				if (!pb_get_varint(&er, &etag)) return false;
 				uint32_t ef = (uint32_t)(etag >> 3), ew = (uint32_t)(etag & 7u);
 				if (ef == 1u && ew == 5u) {
-					if (!pb_get_fixed32(&er, &msg_id)) break;
+					if (!pb_get_fixed32(&er, &msg_id)) return false;
 				} else if (ef == 1u && ew == 0u) {
-					if (!pb_get_varint(&er, &ev)) break;
+					if (!pb_get_varint(&er, &ev)) return false;
 					msg_id = (uint32_t)ev;
 				} else if (ef == 2u && ew == 1u) {
 					has_ssc_ticks = pb_get_fixed64(&er, &ssc_ticks);
 					if (!has_ssc_ticks) {
-						break;
+						return false;
 					}
 				} else if (ef == 3u && ew == 2u) {
-					if (!pb_get_varint(&er, &ev) || ev > er.len - er.pos) break;
+					if (!pb_get_varint(&er, &ev) || ev > er.len - er.pos) return false;
 					epayload = er.buf + er.pos;
 					epayload_len = (size_t)ev;
 					er.pos += (size_t)ev;
 				} else if (!pb_skip_field(&er, ew)) {
-					break;
+					return false;
 				}
 			}
-			if (epayload != NULL) {
+			if (epayload != NULL && collect) {
+				if (msg_id == SNS_STD_SENSOR_MSGID_EVENT) {
+					ssc_handle_std_sensor_event(&uid, epayload, epayload_len,
+					    has_ssc_ticks ? &ssc_ticks : NULL, report, true);
+				}
+			} else if (epayload != NULL) {
 				if (msg_id == SNS_SUID_MSGID_EVENT && uid.low == SNS_SUID_LOOKUP_LOW &&
 				    uid.high == SNS_SUID_LOOKUP_HIGH) {
 					ssc_handle_suid_event(epayload, epayload_len);
@@ -1081,7 +1237,8 @@ ssc_decode_event_msg(const uint8_t *pb, size_t pb_len)
 				} else if (msg_id == SNS_STD_SENSOR_MSGID_EVENT ||
 				    (waffle && msg_id == SNS_MAG_CAL_MSGID_EVENT &&
 				    ssc_suid_is(&uid, &ssc_mag_cal_suid))) {
-					ssc_handle_std_sensor_event(&uid, epayload, epayload_len, has_ssc_ticks ? &ssc_ticks : NULL);
+					ssc_handle_std_sensor_event(&uid, epayload, epayload_len,
+					    has_ssc_ticks ? &ssc_ticks : NULL, report, false);
 				} else if (msg_id == SNS_PROXIMITY_MSGID_EVENT) {
 					ssc_handle_prox_event(&uid, epayload, epayload_len);
 				} else if (ssc_rx_diag_logs < 16u) {
@@ -1092,9 +1249,10 @@ ssc_decode_event_msg(const uint8_t *pb, size_t pb_len)
 			}
 			r.pos += (size_t)flen;
 		} else if (!pb_skip_field(&r, wire)) {
-			break;
+			return false;
 		}
 	}
+	return true;
 }
 
 static void
@@ -1107,6 +1265,10 @@ ssc_qrtr_rx(void *context __unused, uint32_t node, uint32_t port,
 	}
 	lck_mtx_lock(&sensors_lck);
 	bool current = ssc_srv_up && node == ssc_srv_node && port == ssc_srv_port;
+	struct ssc_report_time report = {
+		.arrival = mach_absolute_time(), .generation = ssc_service_generation,
+		.anchor = ssc_qtimer_anchor
+	};
 	lck_mtx_unlock(&sensors_lck);
 	if (!current) {
 		return;
@@ -1168,20 +1330,27 @@ ssc_qrtr_rx(void *context __unused, uint32_t node, uint32_t port,
 		if (ssc_ind_count <= 8u) {
 			say("sensors-ssc: QMI ind #%u msg=0x%04x len=%u\n", ssc_ind_count, msg_id, body_len);
 		}
-		while (at + 3u <= end) {
-			uint8_t t = p[at];
-			uint16_t l = 0;
-			memcpy(&l, p + at + 1, 2u);
-			at += 3u;
-			if (at + l > end) break;
-			if (t == 0x02u && l >= 2u) {
-				uint16_t pb_len = 0;
-				memcpy(&pb_len, p + at, 2u);
-				if ((size_t)2u + pb_len <= l) {
-					ssc_decode_event_msg(p + at + 2u, pb_len);
+		size_t start = at;
+		/* Waffle: preflight all QMI event TLVs before calibrating. The
+		 * same receive timestamp and anchor are used for all samples.
+		 * K90 legacy timing remains unchanged. */
+		for (unsigned pass = waffle ? 0u : 1u; pass < 2u; pass++) {
+			at = start;
+			while (at + 3u <= end) {
+				uint8_t t = p[at];
+				uint16_t l = 0;
+				memcpy(&l, p + at + 1, 2u);
+				at += 3u;
+				if (at + l > end) return;
+				if (t == 0x02u && l >= 2u) {
+					uint16_t pb_len = 0;
+					memcpy(&pb_len, p + at, 2u);
+					if ((size_t)2u + pb_len > l) return;
+					if (!ssc_decode_event_msg(p + at + 2u, pb_len, &report, pass == 0u)) return;
 				}
+				at += l;
 			}
-			at += l;
+			if (pass == 0u && (at != end || !ssc_finish_motion_time(&report))) return;
 		}
 	} else if (ssc_rx_diag_logs < 16u) {
 		ssc_rx_diag_logs++;
@@ -1218,7 +1387,10 @@ ssc_qrtr_server(void *context __unused, bool arrived, uint32_t service, uint32_t
 	ssc_front_als_seen = false;
 	ssc_als_smooth_init = false;
 	ssc_mag_cal_seen = false;
-	ssc_qtimer_offset_init = false;
+	ssc_qtimer_anchor.valid = false;
+	ssc_accel.last_raw = ssc_gyro.last_raw = ssc_mag.last_raw = 0;
+	ssc_accel.last_mapped = ssc_gyro.last_mapped = ssc_mag.last_mapped = 0;
+	ssc_accel.pending_gap = ssc_gyro.pending_gap = ssc_mag.pending_gap = true;
 	bzero(ssc_mag_bias_milli, sizeof(ssc_mag_bias_milli));
 	ssc_als_stream_fallback = 0;
 	bzero(ssc_cfg_txn, sizeof(ssc_cfg_txn));

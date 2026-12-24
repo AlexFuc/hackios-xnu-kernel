@@ -262,6 +262,162 @@ static size_t build_event_msg(uint8_t *out, size_t cap, uint64_t lo, uint64_t hi
     return mw.pos;
 }
 
+
+/* Source-faithful QMI indication, input to the actual parser. */
+static size_t batch_pb(uint8_t *pkt,size_t cap,const struct ssc_suid *uid,
+    const uint64_t *ts,unsigned n,bool nan,bool missing) {
+    uint8_t id[24];
+    struct pb_writer uw={id,sizeof(id),0,false},ow={pkt,cap,0,false};
+    pb_put_fixed64(&uw,1,uid->low);pb_put_fixed64(&uw,2,uid->high);
+    pb_put_len_delim(&ow,1,id,uw.pos);
+    for(unsigned i=0;i<n;i++){
+        uint8_t ev[64],pl[32];uint32_t v[3]={nan?0x7fc00000u:0x3f800000u,0,0};
+        struct pb_writer pw={pl,sizeof(pl),0,false},ew={ev,sizeof(ev),0,false};
+        pb_put_len_delim(&pw,1,v,sizeof(v));pb_put_tag(&pw,2,0);pb_put_varint(&pw,3);
+        pb_put_fixed32(&ew,1,SNS_STD_SENSOR_MSGID_EVENT);
+        if(!missing) pb_put_fixed64(&ew,2,ts[i]);
+        pb_put_len_delim(&ew,3,pl,pw.pos);pb_put_len_delim(&ow,2,ev,ew.pos);
+        assert(!ew.overflow&&!pw.overflow);
+    }
+    assert(!ow.overflow);return ow.pos;
+}
+static void batch_rx(unsigned sensor,const uint64_t *ts,unsigned n,uint64_t arrival,
+    bool nan,bool missing,bool trunc) {
+    uint8_t pkt[512],q[560];
+    const struct ssc_suid *uid=sensor?&ssc_gyro.suid:&ssc_accel.suid;
+    size_t len=batch_pb(pkt,sizeof(pkt),uid,ts,n,nan,missing);
+    if(trunc) pkt[len++]=0x80u;
+    clock_ticks=arrival;
+    ssc_qrtr_rx(NULL,5,30,q,build_qmi_ind(q,pkt,len));
+}
+static void clock_restart(void) {
+    ssc_qrtr_server(NULL,false,QMI_SVC_SNS_CLIENT,1,0,5,30);
+    waffle=true;gyro_diag_enabled=1;
+    ssc_qrtr_server(NULL,true,QMI_SVC_SNS_CLIENT,1,0,5,30);
+    ssc_accel.suid=(struct ssc_suid){0x71001,0x72001,true};
+    ssc_gyro.suid=(struct ssc_suid){0x71004,0x72004,true};
+    if(!ssc_accel.sample.sequence)ssc_accel.sample.sequence=1;
+    if(!ssc_gyro.sample.sequence)ssc_gyro.sample.sequence=1;
+}
+static struct annibale_motion_drain_v2 clock_drain(unsigned sensor,uint32_t cur,unsigned count,unsigned dropped){
+    struct annibale_motion_drain_v2 d={.sensor=sensor,.since_sequence=cur};
+    mock_euid=501;
+    assert(accel_ioctl(ANNIBALE_SENSORS_DRAIN_MOTION_V2,&d)==0&&d.count==count&&d.dropped==dropped);
+    mock_euid=0;
+    return d;
+}
+static void test_clock_batch(void){
+    _Static_assert(sizeof(struct annibale_motion_record_v2)==64,"S/14 record");
+    _Static_assert(sizeof(struct annibale_motion_drain_v2)==2064,"S/14 wire");
+    _Static_assert(ANNIBALE_SENSORS_DRAIN_MOTION_V2!=ANNIBALE_SENSORS_DRAIN_MOTION_V1,"commands distinct");
+    uint64_t ts[5],epoch;uint32_t cur,acur,gcur;
+    struct annibale_motion_drain_v2 d,a,g;
+    clock_restart();cur=ssc_accel.sample.sequence;epoch=ssc_service_generation;
+    for(unsigned i=0;i<5;i++)ts[i]=100000000ULL+i*96000ULL;
+    uint64_t anchors=ssc_clock_anchors;
+    batch_rx(0,ts,5,100576000ULL,false,false,false);
+    d=clock_drain(0,cur,5,0);
+    assert(ssc_clock_anchors==anchors+1);
+    for(unsigned i=0;i<5;i++){
+        assert(d.samples[i].ssc_ticks==ts[i]&&d.samples[i].ap_received_at==100576000ULL&&d.samples[i].generation==epoch);
+        assert((d.samples[i].flags&3)==3&&d.samples[i].sample.received_at==100192000ULL+i*96000ULL);
+        assert(!!(d.samples[i].flags&ANNIBALE_MOTION_DISCONTINUITY)==(i==0));
+    }
+    struct annibale_motion_drain_v1 old={.sensor=0,.since_sequence=cur};
+    assert(accel_ioctl(ANNIBALE_SENSORS_DRAIN_MOTION_V1,&old)==0&&old.count==5);
+    for(unsigned i=0;i<5;i++)assert(!memcmp(&old.samples[i],&d.samples[i].sample,sizeof(old.samples[i])));
+    cur=d.samples[4].sample.sequence;
+    for(unsigned i=0;i<5;i++)ts[i]=100000000ULL+(i+5)*96000ULL;
+    batch_rx(0,ts,5,101056000ULL,false,false,false);
+    d=clock_drain(0,cur,5,0);
+    assert(d.samples[1].sample.received_at-d.samples[0].sample.received_at==96000&&ssc_clock_anchors==anchors+1);
+    /* Two QMI TLVs, one indication, one arrival anchor. */
+    clock_restart();acur=ssc_accel.sample.sequence;gcur=ssc_gyro.sample.sequence;
+    uint8_t pkt[512],qa[560],qg[560];
+    ts[0]=110000000ULL;ts[1]=110096000ULL;ts[2]=110192000ULL;
+    size_t len=batch_pb(pkt,sizeof(pkt),&ssc_accel.suid,ts,2,false,false);
+    size_t alen=build_qmi_ind(qa,pkt,len);
+    len=batch_pb(pkt,sizeof(pkt),&ssc_gyro.suid,ts,3,false,false);
+    size_t glen=build_qmi_ind(qg,pkt,len);
+    assert(alen+glen-QMI_HDR_LEN<=sizeof(qa));
+    memcpy(qa+alen,qg+QMI_HDR_LEN,glen-QMI_HDR_LEN);
+    uint16_t combined=(uint16_t)(alen+glen-2*QMI_HDR_LEN);memcpy(qa+5,&combined,2);
+    clock_ticks=110384000ULL;anchors=ssc_clock_anchors;
+    ssc_qrtr_rx(NULL,5,30,qa,QMI_HDR_LEN+combined);
+    a=clock_drain(0,acur,2,0);g=clock_drain(1,gcur,3,0);
+    assert(ssc_clock_anchors==anchors+1&&a.samples[0].sample.received_at==g.samples[0].sample.received_at);
+    assert(a.samples[1].sample.received_at==g.samples[1].sample.received_at);
+    /* Cross-stream delay change: preserve source delta even if estimates shift. */
+    clock_restart();acur=ssc_accel.sample.sequence;gcur=ssc_gyro.sample.sequence;
+    ts[0]=120000000ULL;batch_rx(0,ts,1,120384000ULL,false,false,false);
+    a=clock_drain(0,acur,1,0);acur=a.samples[0].sample.sequence;
+    ts[0]=120384000ULL;batch_rx(1,ts,1,120480000ULL,false,false,false);
+    g=clock_drain(1,gcur,1,0);
+    assert(g.samples[0].ssc_ticks-a.samples[0].ssc_ticks==384000&&g.samples[0].sample.received_at-a.samples[0].sample.received_at==96000);
+    assert(g.samples[0].flags&ANNIBALE_MOTION_ANCHOR_CHANGED);
+    ts[0]=120192000ULL;batch_rx(0,ts,1,120480000ULL,false,false,false);
+    d=clock_drain(0,acur,1,0);acur=d.samples[0].sample.sequence;
+    assert(d.samples[0].ssc_ticks==ts[0]&&d.samples[0].flags&ANNIBALE_MOTION_RAW_VALID);
+    assert(!d.samples[0].sample.received_at&&!(d.samples[0].flags&ANNIBALE_MOTION_AP_MAPPED));
+    ts[0]=120480000ULL;batch_rx(0,ts,1,120576000ULL,false,false,false);
+    d=clock_drain(0,acur,1,0);acur=d.samples[0].sample.sequence;
+    assert(d.samples[0].sample.received_at==120576000ULL);
+    uint64_t dup=ssc_clock_duplicates,late=ssc_clock_late,reject=ssc_clock_rejected;
+    batch_rx(0,ts,1,120600000ULL,false,false,false);ts[0]-=96000;
+    batch_rx(0,ts,1,120600000ULL,false,false,false);
+    d=clock_drain(0,acur,0,0);
+    assert(ssc_clock_duplicates==dup+1&&ssc_clock_late==late+1);
+    uint64_t ar=ssc_qtimer_anchor.raw,ap=ssc_qtimer_anchor.ap;
+    ts[0]=UINT64_MAX;
+    batch_rx(0,ts,1,120650000ULL,false,false,false);
+    batch_rx(0,ts,1,120650000ULL,true,false,false);
+    ts[0]=120576000ULL;
+    batch_rx(0,ts,1,120650000ULL,false,false,true);
+    d=clock_drain(0,acur,0,0);
+    assert(ssc_clock_rejected==reject+1&&ssc_qtimer_anchor.raw==ar&&ssc_qtimer_anchor.ap==ap);
+    batch_rx(0,ts,1,120700000ULL,false,false,false);
+    d=clock_drain(0,acur,1,0);acur=d.samples[0].sample.sequence;
+    assert(d.samples[0].flags&ANNIBALE_MOTION_DISCONTINUITY);
+    batch_rx(0,ts,2,120800000ULL,false,true,false);
+    d=clock_drain(0,acur,2,0);acur=d.samples[1].sample.sequence;
+    assert(!d.samples[0].ssc_ticks&&!d.samples[1].ssc_ticks&&!(d.samples[0].flags&ANNIBALE_MOTION_RAW_VALID));
+    assert(d.samples[0].sample.received_at==120800000ULL&&!d.samples[1].sample.received_at);
+    ts[0]=120864000ULL;batch_rx(0,ts,1,120980000ULL,false,false,false);
+    d=clock_drain(0,acur,1,0);assert(d.samples[0].flags&ANNIBALE_MOTION_DISCONTINUITY);
+    /* Synthetic narrow-counter backward jump is NOT a confirmed wrap. */
+    clock_restart();cur=ssc_accel.sample.sequence;epoch=ssc_service_generation;
+    ts[0]=(uint64_t)UINT32_MAX+1-192000;ts[1]=ts[0]+96000;
+    batch_rx(0,ts,2,5000000000ULL,false,false,false);
+    d=clock_drain(0,cur,2,0);cur=d.samples[1].sample.sequence;
+    assert(d.samples[1].sample.received_at-d.samples[0].sample.received_at==96000);
+    ts[0]=96000;ts[1]=192000;batch_rx(0,ts,2,5000288000ULL,false,false,false);
+    d=clock_drain(0,cur,0,0);
+    clock_restart();assert(ssc_service_generation!=epoch&&!ssc_qtimer_anchor.valid);
+    assert(accel_ioctl(ANNIBALE_SENSORS_DRAIN_MOTION_V2,&d)==EAGAIN);
+    batch_rx(0,ts,2,6000000000ULL,false,false,false);
+    d=clock_drain(0,cur,2,0);
+    assert(d.samples[1].sample.received_at-d.samples[0].sample.received_at==96000);
+    assert(d.samples[0].generation!=epoch&&d.samples[0].flags&ANNIBALE_MOTION_DISCONTINUITY);
+    uint64_t mapped;struct ssc_time_anchor anchor={.raw=UINT64_MAX-4,.ap=100,.valid=true};
+    assert(ssc_time_map(&anchor,UINT64_MAX,&mapped)&&mapped==104);
+    assert(!ssc_time_map(&anchor,1,&mapped));
+    anchor=(struct ssc_time_anchor){.raw=10,.ap=UINT64_MAX-1,.valid=true};assert(!ssc_time_map(&anchor,12,&mapped));
+    clock_restart();cur=ssc_accel.sample.sequence;
+    ts[0]=100000000ULL;ts[1]=UINT64_MAX;batch_rx(0,ts,2,6100000000ULL,false,false,false);
+    assert(!ssc_qtimer_anchor.valid&&!ssc_accel.used);
+    /* 72 samples, 64 retained, exactly 8 dropped; both v2 pages preserve raw order. */
+    for(unsigned i=0;i<72;i+=4){
+        for(unsigned j=0;j<4;++j)ts[j]=200000000ULL+(i+j)*96000ULL;
+        batch_rx(0,ts,4,6200000000ULL+i*96000ULL,false,false,false);
+    }
+    d=clock_drain(0,cur,32,8);assert(d.samples[0].ssc_ticks==200000000ULL+8*96000ULL);
+    for(unsigned i=1;i<32;++i)assert(d.samples[i].ssc_ticks-d.samples[i-1].ssc_ticks==96000);
+    d=clock_drain(0,d.samples[31].sample.sequence,32,0);
+    assert(d.samples[31].ssc_ticks==200000000ULL+71*96000ULL);
+    ssc_qrtr_server(NULL,false,QMI_SVC_SNS_CLIENT,1,0,5,30);waffle=false;
+    puts("PASS: report-clock batches, cross-stream, wrap/reset, invalid/overflow, S/12 and S/14");
+}
+
 int main(void) {
     /* 1. ADSP IPCRTR node 5 + bidirectional open + DTB intents */
     assert(QRTR_NODE_ADSP == 5u);
@@ -540,8 +696,8 @@ int main(void) {
         assert(before.sequence == 1 && before.received_at == mach_absolute_time() && before.ssc_status == 3);
         const uint32_t nan_xyz[3] = { 0x7fc00000u, 0u, 0u };
         const uint32_t inf_xyz[3] = { 0u, 0xff800000u, 0u };
-        ssc_handle_motion_sample(&ssc_accel, &ssc_accel.suid, nan_xyz, 3u, 1u, NULL);
-        ssc_handle_motion_sample(&ssc_accel, &ssc_accel.suid, inf_xyz, 3u, 1u, NULL);
+        ssc_handle_motion_sample(&ssc_accel, &ssc_accel.suid, nan_xyz, 3u, 1u, NULL, NULL);
+        ssc_handle_motion_sample(&ssc_accel, &ssc_accel.suid, inf_xyz, 3u, 1u, NULL, NULL);
         assert(ssc_accel.sample.sequence == 1);
         assert(before.sensor_xyz_milli[0] == 0 && before.sensor_xyz_milli[1] == -9806 && before.sensor_xyz_milli[2] == 500);
         assert(ssc_motion_snapshot(&ssc_accel, &after, false) == 0 && memcmp(&before, &after, sizeof(before)) == 0);
@@ -612,11 +768,11 @@ int main(void) {
         assert(g_qrtr_tx_count == tx_before + 4u);
         struct ssc_suid accel = { .low = acc_lo, .high = acc_hi, .valid = true };
         uint32_t xyz[3] = { 0x3f000000u, 0u, 0xc11ce80au };
-        ssc_handle_motion_sample(&ssc_accel, &accel, xyz, 3u, 3u, NULL);
+        ssc_handle_motion_sample(&ssc_accel, &accel, xyz, 3u, 3u, NULL, NULL);
         assert(ssc_motion_snapshot(&ssc_accel, &snap, false) == EAGAIN && ssc_accel.sample.sequence == 1);
         ssc_accel.suid = accel;
         assert(ssc_motion_snapshot(&ssc_accel, &snap, false) == EAGAIN);
-        ssc_handle_motion_sample(&ssc_accel, &accel, xyz, 3u, 3u, NULL);
+        ssc_handle_motion_sample(&ssc_accel, &accel, xyz, 3u, 3u, NULL, NULL);
         assert(ssc_motion_snapshot(&ssc_accel, &snap, false) == 0 && snap.sequence == 2);
         assert(snap.sensor_xyz_milli[0] == 500 && snap.sensor_xyz_milli[2] == -9806);
     }
@@ -840,7 +996,7 @@ int main(void) {
             const uint32_t xyz[3] = { 0, 0, 0x411ce80a };
             for (unsigned i = 0; i < 72u; i++) {
                 clock_ticks++;
-                ssc_handle_motion_sample(&ssc_accel, &ssc_accel.suid, xyz, 3u, 3u, NULL);
+                ssc_handle_motion_sample(&ssc_accel, &ssc_accel.suid, xyz, 3u, 3u, NULL, NULL);
             }
             d.since_sequence = start;
             assert(accel_ioctl(ANNIBALE_SENSORS_DRAIN_MOTION_V1, &d) == 0 && d.dropped == 8u && d.count == 32u);
@@ -851,7 +1007,7 @@ int main(void) {
             assert(accel_ioctl(ANNIBALE_SENSORS_DRAIN_MOTION_V1, &d) == 0 && !d.count);
             d.since_sequence = ssc_accel.sample.sequence = UINT32_MAX-1u;
             ssc_accel.used = 0;
-            for (unsigned i = 0; i < 3; i++) ssc_handle_motion_sample(&ssc_accel, &ssc_accel.suid, xyz, 3, 3, NULL);
+            for (unsigned i = 0; i < 3; i++) ssc_handle_motion_sample(&ssc_accel, &ssc_accel.suid, xyz, 3, 3, NULL, NULL);
             assert(accel_ioctl(ANNIBALE_SENSORS_DRAIN_MOTION_V1, &d) == 0 && !d.dropped && d.count == 3);
             assert(d.samples[0].sequence == UINT32_MAX && d.samples[1].sequence == 1u && d.samples[2].sequence == 2u);
             d.sensor = 3; assert(accel_ioctl(ANNIBALE_SENSORS_DRAIN_MOTION_V1, &d) == EINVAL);
@@ -880,10 +1036,10 @@ int main(void) {
             ssc_mag_cal_suid = (struct ssc_suid){ 53, 54, true };
             assert(ssc_motion_rate(SSC_MAG) == 0x42480000u);
             uint32_t vals[3] = { 0x42a80000u, 0, 0 }; /* 84 uT */
-            ssc_handle_motion_sample(&ssc_mag, &ssc_mag.suid, vals, 3, 3, NULL);
+            ssc_handle_motion_sample(&ssc_mag, &ssc_mag.suid, vals, 3, 3, NULL, NULL);
             int32_t x = ssc_mag.sample.sensor_xyz_milli[0];
             vals[0] = 0x42ac0000u; /* 86 uT */
-            ssc_handle_motion_sample(&ssc_mag, &ssc_mag.suid, vals, 3, 3, NULL);
+            ssc_handle_motion_sample(&ssc_mag, &ssc_mag.suid, vals, 3, 3, NULL, NULL);
             assert(ssc_mag.sample.sensor_xyz_milli[0] - x == 2000);
             struct pb_writer ew = { ep, sizeof(ep), 0, false };
             pb_put_len_delim(&ew, 1u, vals, sizeof(vals));
@@ -956,6 +1112,7 @@ int main(void) {
         waffle = false;
     }
 
+    test_clock_batch();
     printf("PASS: annibale_adsp_ipcrtr + sensors XPU guard + SNS_CLIENT SSC + SPU/V2 (ASan+UBSan)\n");
     return 0;
 }
