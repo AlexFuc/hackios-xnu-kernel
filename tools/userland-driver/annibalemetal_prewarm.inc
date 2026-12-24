@@ -41,6 +41,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <sys/stat.h>
+#include "annibalemetal_harvest_stream.h"
 
 #define RW_HARVEST_DIR "/private/var/db/annibale-pipeharvest"
 #define RW_HARVEST_MAGIC "ANNHARV1"   /* 8 bytes; bump the digit when the record layout changes */
@@ -844,33 +845,26 @@ rw_prewarm_render(struct rw_prewarm_job *job)
 		close(fd);
 		return;
 	}
-	uint8_t *bytes = malloc((size_t)size);
+	struct rw_harvest_header header;
 
-	if (bytes == NULL || pread(fd, bytes, (size_t)size, 0) != size) {
-		free(bytes);
+	if (!S_ISREG(st.st_mode) || !rw_harvest_pread(fd, &header, sizeof(header), 0) ||
+	    memcmp(header.magic, RW_HARVEST_MAGIC, 8) != 0 ||
+	    header.shape_size != sizeof(struct rwa_render_shape)) {
 		close(fd);
 		return;
 	}
-	close(fd);
-	struct rw_harvest_header header;
-
-	memcpy(&header, bytes, sizeof(header));
-	if (memcmp(header.magic, RW_HARVEST_MAGIC, 8) != 0 ||
-	    header.shape_size != sizeof(struct rwa_render_shape)) {
-		free(bytes);
-		return;
-	}
 	unsigned records = 0, replayed = 0, cached = 0, theirs = 0, failed = 0, bad = 0;
-	const uint8_t *at = bytes + sizeof(struct rw_harvest_header), *end = bytes + size;
-
-	while ((size_t)(end - at) >= RW_HARVEST_FIXED + 4) {
+	struct rw_harvest_stream stream = { .fd = fd, .at = sizeof(header), .end = size };
+	uint32_t length;
+	while (records < RW_HARVEST_MAX_RECORDS && (length = rw_harvest_stream_next(&stream,
+	    RW_HARVEST_REC_MAGIC, RW_HARVEST_FIXED + 4, RW_HARVEST_MAX_BLOB)) != 0) {
 		struct rw_harvest_rec rec;
-		size_t length = rw_harvest_parse(at, end, &rec);
+		const uint8_t *at = stream.record;
+		size_t parsed = rw_harvest_parse(at, at + length, &rec);
 
-		if (length == 0) {
+		if (parsed == 0) {
 			break;
 		}
-		at += length;
 		records++;
 		unsigned char key[CC_SHA256_DIGEST_LENGTH];
 
@@ -948,7 +942,8 @@ rw_prewarm_render(struct rw_prewarm_job *job)
 		}
 		rw_harvest_free_rec(&rec);
 	}
-	free(bytes);
+	rw_harvest_stream_clear(&stream);
+	close(fd);
 	if (records != 0) {
 		uint64_t ms = rw_ticks_us(mach_absolute_time() - began) / 1000;
 
@@ -985,34 +980,20 @@ rw_prewarm_compute(struct rw_prewarm_job *job)
 		close(fd);
 		return;
 	}
-	uint8_t *bytes = malloc((size_t)size);
+	struct rw_comp_harvest_header header;
 
-	if (bytes == NULL || pread(fd, bytes, (size_t)size, 0) != size) {
-		free(bytes);
+	if (!S_ISREG(st.st_mode) || !rw_harvest_pread(fd, &header, sizeof(header), 0) ||
+	    memcmp(header.magic, RW_COMP_HARVEST_MAGIC, 8) != 0 ||
+	    header.version != RW_COMP_HARVEST_VERSION) {
 		close(fd);
 		return;
 	}
-	close(fd);
-	struct rw_comp_harvest_header header;
-
-	memcpy(&header, bytes, sizeof(header));
-	if (memcmp(header.magic, RW_COMP_HARVEST_MAGIC, 8) != 0 ||
-	    header.version != RW_COMP_HARVEST_VERSION) {
-		free(bytes);
-		return;
-	}
 	unsigned records = 0, replayed = 0, cached = 0, failed = 0, bad = 0;
-	const uint8_t *at = bytes + sizeof(struct rw_comp_harvest_header), *end = bytes + size;
-
-	while ((size_t)(end - at) >= RW_COMP_HARVEST_FIXED + 4) {
-		if (rw_harvest_u32(at) != RW_COMP_HARVEST_REC_MAGIC) {
-			break;
-		}
-		uint32_t length = rw_harvest_u32(at + 4);
-
-		if (length < RW_COMP_HARVEST_FIXED + 4 || (size_t)length > (size_t)(end - at)) {
-			break;
-		}
+	struct rw_harvest_stream stream = { .fd = fd, .at = sizeof(header), .end = size };
+	uint32_t length;
+	while (records < RW_COMP_HARVEST_MAX && (length = rw_harvest_stream_next(&stream,
+	    RW_COMP_HARVEST_REC_MAGIC, RW_COMP_HARVEST_FIXED + 4, RW_HARVEST_MAX_BLOB)) != 0) {
+		const uint8_t *at = stream.record;
 		if (rw_harvest_fnv1a(at, length - 4) != rw_harvest_u32(at + length - 4)) {
 			break;
 		}
@@ -1028,7 +1009,6 @@ rw_prewarm_compute(struct rw_prewarm_job *job)
 		const uint8_t *name_ptr = at + RW_COMP_HARVEST_FIXED;
 		const uint8_t *air_ptr = name_ptr + name_len;
 
-		at += length;
 		records++;
 
 		char *name = malloc((size_t)name_len + 1u);
@@ -1076,7 +1056,8 @@ rw_prewarm_compute(struct rw_prewarm_job *job)
 			}
 		}
 	}
-	free(bytes);
+	rw_harvest_stream_clear(&stream);
+	close(fd);
 	if (records != 0) {
 		uint64_t ms = rw_ticks_us(mach_absolute_time() - began) / 1000;
 
