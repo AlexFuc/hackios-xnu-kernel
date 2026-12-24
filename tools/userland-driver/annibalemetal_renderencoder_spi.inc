@@ -834,6 +834,7 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
 		[_resolveTo[i] release];
 	}
 	[_depth release];
+	[_stencil release];
 	[_lastDraw release];
 	[super dealloc];
 }

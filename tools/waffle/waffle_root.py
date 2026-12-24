@@ -142,6 +142,15 @@ def install_input26(root, artifacts, scratch):
     audio = artifacts / Path(INPUT26_AUDIO_TARGET).name
     # Earlier workflow artifacts did not include the camera or audio HAL binaries.
     paths = INPUT26_TARGETS
+    # Both Metal entry points and AIR must agree on the draw structure.
+    tag = b'waffle-rwa-draw-384-v1'
+    pair = ('AnnibaleMetal', 'libannibalemetal.dylib')
+    air = artifacts / 'libannibaleair.dylib'
+    tagged = [tag in (artifacts / name).read_bytes() for name in pair]
+    if any(tagged) or air.exists() or (artifacts / (air.name + '.sha256')).exists():
+        if not all(tagged) or not air.is_file() or tag not in air.read_bytes():
+            raise ValueError("incompatible Metal/AIR artifacts, require all three draw-384 binaries")
+        paths += ('lib/libannibaleair.dylib',)
     if media.exists() or media.with_name(media.name + '.sha256').exists():
         paths += (INPUT26_MEDIA_TARGET,)
     if audio.exists() or audio.with_name(audio.name + '.sha256').exists():

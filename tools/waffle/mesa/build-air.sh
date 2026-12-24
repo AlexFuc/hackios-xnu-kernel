@@ -1,0 +1,62 @@
+#!/bin/bash
+set -euo pipefail
+export LC_ALL=C PYTHONHASHSEED=0 HOMEBREW_NO_AUTO_UPDATE=1
+brew install bison gpatch ninja
+python3 -m venv venv
+source venv/bin/activate
+pip install mako pyyaml packaging meson==1.12.1
+export PATH="$(brew --prefix bison)/bin:$PATH"
+git init -q upstream
+git -C upstream fetch --depth 1 https://github.com/iola1999/hackios-xnu-userland.git 1ce2cd4784ef128bda0524b71a463f0cedf6fefa
+git -C upstream checkout -q FETCH_HEAD
+src=mesa-26.2.5
+curl -fSL --retry 3 "https://archive.mesa3d.org/$src.tar.xz" -o "$src.tar.xz"
+echo "794b3d1729075dae7ebd47c7283b7ca0cdb5dec668f7f11cc0a5d82f6138a0a5  $src.tar.xz" | shasum -a 256 -c -
+tar xf "$src.tar.xz"
+for p in upstream/tools/mesa/*.patch upstream/tools/mesa/rebase-26/*.patch; do
+    case "$p" in */0038-a830-*) continue ;; esac
+    gpatch -s --fuzz=0 --batch -d "$src" -p1 < "$p"
+done
+cp -R upstream/tools/mesa/annibale-drm "$src/src/"
+cp -R upstream/tools/mesa/air "$src/src/compiler/"
+gpatch --fuzz=0 --batch -d "$src" -p1 < tools/waffle/mesa/fast-pow.patch
+grep -F 'sizeof(struct rwa_draw) == 384' "$src/src/compiler/air/air_metal_render_create.inc"
+sdk=$(xcrun --sdk iphoneos --show-sdk-path)
+cat > cross.ini <<EOF
+[binaries]
+c = ['$(xcrun -f clang)', '-arch', 'arm64e', '-isysroot', '$sdk', '-miphoneos-version-min=26.0']
+cpp = ['$(xcrun -f clang++)', '-arch', 'arm64e', '-isysroot', '$sdk', '-miphoneos-version-min=26.0', '-fuse-cxa-atexit']
+objc = ['$(xcrun -f clang)', '-arch', 'arm64e', '-isysroot', '$sdk', '-miphoneos-version-min=26.0']
+ar = '$(xcrun -f ar)'
+ranlib = '$(xcrun -f ranlib)'
+strip = '$(xcrun -f strip)'
+pkg-config = '/usr/bin/false'
+[host_machine]
+system = 'darwin'
+subsystem = 'ios'
+cpu_family = 'aarch64'
+cpu = 'arm64e'
+endian = 'little'
+[properties]
+needs_exe_wrapper = true
+EOF
+meson setup build "$src" --cross-file cross.ini --wrap-mode=nofallback \
+    --prefix=/annibale --libdir=lib --buildtype=release -Db_ndebug=true \
+    -Dplatforms= -Dgallium-drivers=softpipe,freedreno -Dfreedreno-kmds=msm \
+    -Dvulkan-drivers= -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dosmesa=true \
+    -Dllvm=disabled -Dshared-glapi=enabled -Dgles1=disabled -Dgles2=enabled -Dopengl=true \
+    -Dzstd=disabled -Dxmlconfig=disabled -Dexpat=disabled -Dshader-cache=enabled \
+    -Dvalgrind=disabled -Dlibunwind=disabled -Dglvnd=disabled -Dvideo-codecs= -Dtools= \
+    -Dgallium-va=disabled -Dlmsensors=disabled -Dbuild-tests=false
+lib=libannibaleair.dylib
+target=src/gallium/drivers/freedreno/$lib
+ninja -C build "$target"
+mkdir -p out
+xcrun strip -x -o "out/$lib" "build/$target"
+cd out
+install_name_tool -id "/annibale/lib/$lib" "$lib"
+codesign --force --sign - "$lib"
+codesign --verify --strict "$lib"
+otool -L "$lib"
+nm -gU "$lib" | grep ' _rwa_' > exports.txt
+shasum -a 256 "$lib" > "$lib.sha256"

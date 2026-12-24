@@ -1,0 +1,20 @@
+name: waffle-air
+on:
+  push:
+    branches: [codex/waffle-wave30]
+    paths: ['tools/waffle/mesa/**', '.github/workflows/waffle-air.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  air:
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash tools/waffle/mesa/build-air.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: waffle-air-${{ github.sha }}
+          path: out/
+          if-no-files-found: error

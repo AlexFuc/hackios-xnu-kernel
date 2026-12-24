@@ -1418,7 +1418,7 @@ wc_cm_frames(id self, SEL cmd)
 }
 
 static BOOL
-wc_cm_active(struct wc_cm_entry *table, id self, SEL cmd, IMP orig)
+wc_cm_active_in_table(struct wc_cm_entry *table, id self, SEL cmd, IMP orig)
 {
 	if (orig && ((BOOL (*)(id, SEL))orig)(self, cmd)) return YES;
 	bool tracked = false;
@@ -1436,19 +1436,19 @@ wc_cm_active(struct wc_cm_entry *table, id self, SEL cmd, IMP orig)
 static IMP g_orig_cm_active;
 static BOOL wc_cm_active(id self, SEL cmd)
 {
-	return wc_cm_active(g_cm_mgrs, self, cmd, g_orig_cm_active);
+	return wc_cm_active_in_table(g_cm_mgrs, self, cmd, g_orig_cm_active);
 }
 
 static IMP g_orig_cm_acc_active;
 static BOOL wc_cm_acc_active(id self, SEL cmd)
 {
-	return wc_cm_active(g_cm_acc_mgrs, self, cmd, g_orig_cm_acc_active);
+	return wc_cm_active_in_table(g_cm_acc_mgrs, self, cmd, g_orig_cm_acc_active);
 }
 
 static IMP g_orig_cm_gyr_active;
 static BOOL wc_cm_gyr_active(id self, SEL cmd)
 {
-	return wc_cm_active(g_cm_gyr_mgrs, self, cmd, g_orig_cm_gyr_active);
+	return wc_cm_active_in_table(g_cm_gyr_mgrs, self, cmd, g_orig_cm_gyr_active);
 }
 
 static void wc_cm_start(id self, SEL cmd) { if (g_orig_cm_start) ((void (*)(id, SEL))g_orig_cm_start)(self, cmd); if (g_dm_abi_ok) wc_cm_table_track(g_cm_mgrs, self, nil, NULL); }

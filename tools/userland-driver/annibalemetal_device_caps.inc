@@ -777,10 +777,8 @@ rw_flatten_argbuf_struct(MTLStructType *st, unsigned baseOffset,
 	return buffer;
 }
 
-/* Keep supportsMemorylessRenderTargets NO while paired with libannibaleair-r27.dylib
- * (which predates Mesa GMEM discard patches 0039/0040): advertising YES causes QuartzCore
- * frosted-glass blur passes (e.g. Weather) to show dark uninitialized tile blocks. */
-- (BOOL)supportsMemorylessRenderTargets { return NO; }
+/* Requires the paired AIR library with freedreno patches 0039/0040. */
+- (BOOL)supportsMemorylessRenderTargets { return YES; }
 
 /* Profile 0's own table says maxVertexAmplificationCount is 1, so anything above one is
  * not supported, and saying otherwise would be a lie Metal would act on. */

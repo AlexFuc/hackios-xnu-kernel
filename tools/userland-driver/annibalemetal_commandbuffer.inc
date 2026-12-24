@@ -713,6 +713,7 @@ rw_pixel_probe(AnnibaleMetalWork *work, unsigned commit, unsigned index)
 		 * (-setViewport: has the whole of it). Without a viewport the contract's
 		 * default [0, 1] applies and the quad sits at 0, the near plane. */
 		.depth = [work->depth mesaTexture],
+		.stencil = [work->stencil mesaTexture],
 		.clear_depth = work->clearsDepth ? &work->clearDepth : NULL,
 		.clear_stencil = work->clearsStencil ? &work->clearStencil : NULL,
 		.depth_stencil = [work->depthStencilState mesaDepthStencil],
@@ -768,9 +769,16 @@ rw_pixel_probe(AnnibaleMetalWork *work, unsigned commit, unsigned index)
 		.viewport_transform_disabled = work->viewportTransformEnabled ? 0u : 1u,
 		.primitive_restart_mode = work->primitiveRestartMode,
 		.resolve_yinvert_mask = work->resolveYInvertMask,
+		.output_yinvert_mask = work->outputYInvertMask,
 		.pass_opengl_mode_enabled = work->passOpenGLModeEnabled ? 1u : 0u,
 		.point_coord_yflip_enabled = work->pointCoordYFlipEnabled ? 1u : 0u,
 		.alpha_test_reference = work->alphaTestReference,
+		.cull_mode = work->cullMode,
+		.front_facing_winding = work->frontFacingWinding,
+		.triangle_fill_mode = work->triangleFillMode,
+		.depth_bias = work->depthBias,
+		.depth_bias_slope_scale = work->depthBiasSlopeScale,
+		.depth_bias_clamp = work->depthBiasClamp,
 	};
 
 	if (work->indexBuffer != nil && draw.index_buffer == NULL) {
