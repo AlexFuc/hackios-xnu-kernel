@@ -832,6 +832,27 @@ int main(void) {
             assert(wsnap.sensor_xyz_milli[0] == 1000 && wsnap.sensor_xyz_milli[2] == 9806);
             mock_euid = 0;
         }
+        /* Waffle mag_cal shares message 1022 with other SUIDs. */
+        {
+            ssc_mag.suid = (struct ssc_suid){ 51, 52, true };
+            ssc_mag_cal_suid = (struct ssc_suid){ 53, 54, true };
+            assert(ssc_motion_rate(SSC_MAG) == 0x42480000u);
+            uint32_t vals[3] = { 0x42a80000u, 0, 0 }; /* 84 uT */
+            ssc_handle_motion_sample(&ssc_mag, &ssc_mag.suid, vals, 3, 3, NULL);
+            int32_t x = ssc_mag.sample.sensor_xyz_milli[0];
+            vals[0] = 0x42ac0000u; /* 86 uT */
+            ssc_handle_motion_sample(&ssc_mag, &ssc_mag.suid, vals, 3, 3, NULL);
+            assert(ssc_mag.sample.sensor_xyz_milli[0] - x == 2000);
+            struct pb_writer ew = { ep, sizeof(ep), 0, false };
+            pb_put_len_delim(&ew, 1u, vals, sizeof(vals));
+            pb_put_tag(&ew, 2u, 0u); pb_put_varint(&ew, 3u);
+            size_t plen = build_event_msg(pb, sizeof(pb), 51, 52, 1022, ep, ew.pos);
+            ssc_qrtr_rx(NULL, 5u, 30u, qmi, build_qmi_ind(qmi, pb, plen));
+            assert(!ssc_mag_cal_seen);
+            plen = build_event_msg(pb, sizeof(pb), 53, 54, 1022, ep, ew.pos);
+            ssc_qrtr_rx(NULL, 5u, 30u, qmi, build_qmi_ind(qmi, pb, plen));
+            assert(ssc_mag_cal_seen && ssc_mag_bias_milli[0] == 86000);
+        }
         /* Waffle proto3 proximity FAR with omitted zero fields must still transition NEAR -> FAR */
         {
             uint8_t sb[24]; struct pb_writer sw = { sb, sizeof(sb), 0, false };

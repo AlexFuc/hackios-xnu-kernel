@@ -298,8 +298,8 @@ static lck_spin_t *wmic_ring_lock;
 static uint32_t wmic_mode;              /* waffle_mic=0..4 (0=disabled) */
 static uint32_t wmic_sel;               /* waffle_mic_sel=0..3 (0=AMIC1, 1=AMIC5, 2=AMIC3, 3=AMIC2) */
 static uint32_t wmic_dec_override;      /* waffle_mic_dec=0..7 (0xffffffff=route default) */
-static uint32_t wmic_gain = 20u;        /* waffle_mic_gain=0..20 dB (analog PGA, WCD9395 spec max) */
-static int32_t  wmic_dgain_db = 24;     /* waffle_mic_dgain=-24..36 dB (TX_DEC digital; default +24 dB + 20 dB PGA = +44 dB) */
+static uint32_t wmic_gain = 12u;        /* waffle_mic_gain=0..20 dB (analog PGA, WCD9395 spec max) */
+static int32_t  wmic_dgain_db = 10;     /* waffle_mic_dgain=-24..36 dB (TX_DEC digital; default +10 dB + 12 dB PGA = +22 dB after beamformer fix) */
 static uint32_t wmic_clk_khz = 9600u;   /* waffle_mic_clk=9600|4800 */
 static uint32_t wmic_si_override;       /* waffle_mic_si=0 (auto) or 1..255 */
 static uint32_t wmic_lane_override = 0xffffffffu; /* waffle_mic_lane=0..7 (0xffffffff=route default) */
