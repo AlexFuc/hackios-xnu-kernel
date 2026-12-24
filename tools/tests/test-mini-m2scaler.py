@@ -27,6 +27,7 @@ typedef uint32_t mach_port_name_t;
 typedef uint64_t mach_vm_address_t;
 typedef uint64_t io_user_reference_t;
 typedef io_user_reference_t OSAsyncReference64[8];
+typedef uintptr_t user_addr_t;
 typedef struct task * task_t;
 
 #define MACH_PORT_NULL 0u

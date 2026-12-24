@@ -34,6 +34,11 @@ FB_HARNESS = r"""
 #include <vector>
 #include "MiniFramebufferScale.h"
 #include "MiniFramebufferIsland.h"
+#ifndef __unused
+#define __unused __attribute__((unused))
+#endif
+static bool annibale_platform_is_waffle() { return getenv("TEST_WAFFLE") != nullptr; }
+static const uint32_t gIslandW = 920, gIslandH = 310, gIslandTop = 67;
 
 #define FOURCC(a, b, c, d) (((uint32_t)(uint8_t)(a) << 24) | ((uint32_t)(uint8_t)(b) << 16) | \
     ((uint32_t)(uint8_t)(c) << 8) | (uint32_t)(uint8_t)(d))
@@ -137,8 +142,8 @@ public:
     uint64_t *fRowHash = NULL;
     uint32_t *fRowChanged = NULL;
     uint32_t fRowHashSize = 0, fRowHashRows = 0;
-    uint32_t fRowSeq = 0, fAllChangedSeq = 0, fBufferSeq[2] = { 0, 0 };
-    int32_t fRowHashGeometry[10] = { 0 };
+    uint32_t fRowSeq = 0, fAllChangedSeq = 0, fBufferSeq[3] = { 0, 0, 0 };
+    int32_t fRowHashGeometry[11] = { 0 };
     uint64_t fBandAt = 0;
     uint32_t fWholeFrames = 0, fUnhashed = 0, fStatUnhashed = 0, fStatUnchanged = 0, fLastChangedRows = 0;
     uint64_t fStatBandRows = 0;
@@ -327,6 +332,16 @@ int main(void) {
     fill_band(&surf, 10, 18, 0xff1199eeu);
     step(fullSrc, fullDst, 16, "frame5-after-unchanged");
 
+    /* The compositor may invalidate a slot without changing source pixels.
+     * A complete draw is still owed to the slot with the old generation. */
+    step(fullSrc, fullDst, 50, "sync-both-slots");
+    memset(flip_target(fb.fBase), 0x5a, (size_t)ph * fb.fRowBytes);
+    fb.fAllChangedSeq = ++fb.fRowSeq;
+    flip.stale0 = 1; flip.stale1 = 6;
+    fill_band(&surf, 2, 4, 0xff00ff00u);
+    step(fullSrc, fullDst, 50, "externally-invalidated-slot");
+    step(fullSrc, fullDst, 50, "externally-invalidated-peer");
+
     /* 3. Whole-screen burst entering ROWS_UNHASHED (App Switcher -> app), then partial band on exit */
     for (int i = 0; i < 6; i++) {
         fill_band(&surf, 0, sh, 0xff300000u + (uint32_t)i * 0x050505u);
@@ -414,8 +429,8 @@ int main(void) {
         assert(shouldParallelDraw(&bigJob));
     }
 
-    /* 7. Post-animation settle: ROWS_UNHASHED is bounded to 4, so static frames after a whole-screen
-     * burst re-hash within 4 frames and detect unchanged pixels. */
+    /* Both policies must re-hash after the configured full-copy window. */
+    const unsigned settle = annibale_platform_is_waffle() ? ROWS_UNHASHED_WAFFLE : ROWS_UNHASHED;
     fb.fThreads = 1;
     fb.fHelpersStarted = 0;
     fb.fWholeFrames = 0; fb.fUnhashed = 0; fb.fStatUnhashed = 0; fb.fStatUnchanged = 0;
@@ -423,10 +438,10 @@ int main(void) {
         fill_band(&surf, 0, sh, 0xff600000u + (uint32_t)i * 0x070707u);
         step(fullSrc, fullDst, 8, "settle-burst");
     }
-    for (int i = 0; i < 6; i++) {
+    for (unsigned i = 0; i < settle + 2; i++) {
         step(fullSrc, fullDst, 8, "settle-static");
     }
-    assert(fb.fStatUnhashed <= ROWS_UNHASHED);
+    assert(fb.fStatUnhashed <= settle);
     assert(fb.fStatUnchanged >= 1);
 
     /* 8. Parallel fb_threads copy in drawDpuScaled via real helperMain worker threads. */
@@ -491,7 +506,14 @@ int main(void) {
             unsigned flipped = gMockDpuFrames;
             fb.fBase = secondSlot;
             fb.drawLayer(&dpuSurf, dsrc, ddst);
-            assert(gMockDpuFrames == flipped);
+            /* The second slot still lacks row 202. Only after catching it
+             * up are both slots identical and another draw redundant. */
+            assert(gMockDpuFrames == flipped + 1);
+            assert(memcmp(secondSlot, dsurf, (size_t)dh * dstride) == 0);
+            flip_present();
+            fb.fBase = dbuf;
+            fb.drawLayer(&dpuSurf, dsrc, ddst);
+            assert(gMockDpuFrames == flipped + 1);
             free(secondSlot);
             fb.fBase = dbuf;
 
@@ -543,12 +565,15 @@ int main(void) {
         assert(fb.fBufferSeq[target] == (redraw ? fb.fRowSeq : previous));
     };
     format_step(&surf, true);
+    format_step(&surf, true);  /* update the other slot */
     format_step(&surf, false);
     format_step(&l10r, true);
+    format_step(&l10r, true);  /* update the other slot */
     format_step(&l10r, false);
     fill_band(&l10r, 30, 34, 0x9a5533ccu);
     format_step(&l10r, true);
     format_step(&surf, true);
+    format_step(&surf, true);  /* update the other slot */
     format_step(&surf, false);
     fill_band(&surf, 60, 65, 0xffab1234u);
     format_step(&surf, true);
@@ -845,8 +870,14 @@ def run_fb_case(rows_text: str, dpu_copy_text: str) -> subprocess.CompletedProce
              f"-I{td}", str(src), "-o", str(exe)],
             check=True,
         )
-        return subprocess.run([str(exe)], capture_output=True, text=True,
-                              env={**os.environ, "ASAN_OPTIONS": "detect_leaks=0"})
+        env = {**os.environ, "ASAN_OPTIONS": "detect_leaks=0"}
+        env.pop("TEST_WAFFLE", None)
+        for waffle in (True, False):
+            opts = {**env, "TEST_WAFFLE": "1"} if waffle else env
+            result = subprocess.run([str(exe)], capture_output=True, text=True, env=opts)
+            if result.returncode != 0:
+                return result
+        return result
 
 
 def run_pipe_case(pipecache_text: str) -> subprocess.CompletedProcess:
@@ -881,26 +912,30 @@ def main() -> None:
 
     # Mutation 2: drop fAllChangedSeq > job->bufferSeq check in dirtyBand.
     mut2_rows = rows_text.replace(
-        "job->allDirty = !known || fAllChangedSeq > job->bufferSeq;",
-        "job->allDirty = !known;",
+        "bool allDirty = !known || fAllChangedSeq > job->bufferSeq;",
+        "bool allDirty = !known;",
     )
     assert mut2_rows != rows_text, "mutation 2 target missing"
     assert run_fb_case(mut2_rows, dpu_copy_text).returncode != 0, "mutation 2 unexpectedly passed"
 
-    pipecache_text = PIPECACHE_INC.read_text()
-    pres = run_pipe_case(pipecache_text)
-    if pres.returncode != 0:
-        sys.stderr.write(pres.stderr)
-        sys.exit(1)
-    print(pres.stdout.strip())
+    if sys.platform == "darwin":
+        pipecache_text = PIPECACHE_INC.read_text()
+        pres = run_pipe_case(pipecache_text)
+        if pres.returncode != 0:
+            sys.stderr.write(pres.stderr)
+            sys.exit(1)
+        print(pres.stdout.strip())
 
-    # Mutation 3: omit node->args from rw_pipe_key and verify collision is caught.
-    mut3_pipe = pipecache_text.replace(
-        "if (node->num_args != 0 && node->args != NULL)",
-        "if (0)",
-    )
-    assert mut3_pipe != pipecache_text, "mutation 3 target missing"
-    assert run_pipe_case(mut3_pipe).returncode != 0, "mutation 3 unexpectedly passed"
+        # Mutation 3: omit node->args from rw_pipe_key and verify collision is caught.
+        mut3_pipe = pipecache_text.replace(
+            "if (node->num_args != 0 && node->args != NULL)",
+            "if (0)",
+        )
+        assert mut3_pipe != pipecache_text, "mutation 3 target missing"
+        assert run_pipe_case(mut3_pipe).returncode != 0, "mutation 3 unexpectedly passed"
+
+    else:
+        print("SKIP: Objective-C pipeline cache requires macOS Foundation")
 
     priv_text = ADRENO8_PRIV_H.read_text()
     smmu_text = ADRENO8_SMMU_C.read_text()
@@ -915,7 +950,7 @@ def main() -> None:
     mut4_priv = priv_text.replace("tables[8224]", "tables[1024]")
     assert mut4_priv != priv_text, "mutation 4 target missing"
     assert run_iova_case(mut4_priv, smmu_text, bo_text).returncode != 0, "mutation 4 unexpectedly passed"
-    print("PASS: all mutations caught")
+    print("PASS: all executed mutations caught")
 
 
 if __name__ == "__main__":
