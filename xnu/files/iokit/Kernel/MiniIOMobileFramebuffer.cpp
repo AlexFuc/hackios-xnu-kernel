@@ -298,6 +298,11 @@ public:
 	uint32_t        fSwapID;
 	uint32_t        fSwapsShown;
 	uint32_t        fLayersShown;           /* which layers the last swap had a surface in */
+	/* Presenter-owned scratch, no IOSurface retained after its fence. */
+	uint32_t *      fVideoBand;
+	uint32_t *      fVideoCols;
+	uint32_t        fVideoTop, fVideoRows, fVideoLogs;
+	uint64_t        fVideoAtUs;
 	bool            fGraphics;              /* the text console has been told to stop */
 	/*
 	 * A frame goes to the panel when the GPU is done with it: a thread of ours waits for that

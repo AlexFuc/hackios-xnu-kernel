@@ -180,6 +180,30 @@ static void test_multilayer_safari_composite(void) {
     /* 4. Opaque white play icon over video center must stay white */
     check_rgb(out[12 * pW + 16], 255, 255, 255, 255, 0, "safari-play-icon");
 
+    uint32_t *band = (uint32_t *)calloc(pW * 16, sizeof(uint32_t));
+    uint32_t *cols = (uint32_t *)calloc(pW, sizeof(uint32_t));
+    uint8_t *got = (uint8_t *)calloc(pH, pBPR);
+    assert(fbDrawYuv420Rect((uint8_t *)band, pW, 16, pW*4, &v, 0, 0, yW, yH, 4, 0, 28, 16, cols));
+    fbComposeVideoBand(got, pW, pH, pBPR, (const uint8_t *)ui, pW, pH, pBPR,
+                       false, band, 4, 16, cols);
+    assert(!memcmp(got, panel, pH * pBPR));
+    assert(fbReuseVideoBand(2, 0, 100, 50100));
+    assert(!fbReuseVideoBand(2, 4, 100, 50100));
+    assert(!fbReuseVideoBand(2, 0, 100, 100101));
+    assert(!fbReuseVideoBand(1, 0, 100, 150));
+    assert(!fbReuseVideoBand(2, 0, 0, 150));
+    assert(!fbReuseVideoBand(2, 0, 150, 100));
+    for (unsigned ten = 0; ten < 2; ++ten) {
+        const uint32_t fmt = ten ? FOURCC('l','1','0','r') : FOURCC('B','G','R','A');
+        uint32_t small[15];
+        for (unsigned i=0; i<15; ++i) small[i]=i*0x12345678u;
+        memset(panel,0,pH*pBPR);
+        memcpy(panel + 4*pBPR,band,pW*16*4);
+        assert(fbCompositeOverRect(panel,pW,pH,pBPR,(uint8_t *)small,5,3,20,fmt,0,0,5,3,0,0,pW,pH));
+        fbComposeVideoBand(got,pW,pH,pBPR,(uint8_t *)small,5,3,20,ten,band,4,16,cols);
+        assert(!memcmp(got,panel,pH*pBPR));
+    }
+    free(band); free(cols); free(got);
     free(ui);
     free(panel);
     free(yBuf);
