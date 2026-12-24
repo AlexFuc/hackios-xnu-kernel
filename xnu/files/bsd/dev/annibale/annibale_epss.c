@@ -49,34 +49,32 @@ extern bool adreno8_gpu_gaming_hint(void);
 #define GAMING_DOWN_MS          400
 #define BOOST_MS                600
 #define BOOST_MHZ               2800
-#define DAILY_BUSY_LITTLE       550     /* A520 responsive to UI/background bursts */
-#define DAILY_BUSY_BIG          550     /* A720/X4 ramp smoothly on foreground/app-switch */
+#define DAILY_BUSY_LITTLE       600     /* A520 responsive to UI/background bursts */
+#define DAILY_BUSY_BIG          600     /* A720/X4 ramp smoothly on foreground/app-switch */
 #define GAMING_BUSY_TARGET      550     /* faster ramp-up for frame-pacing stability */
-#define GAMING_ENTER_TICKS      40      /* 0.6 s sustained GPU or CPU load -> Gaming */
+#define GAMING_ENTER_TICKS      60      /* 0.9 s sustained GPU or CPU load -> Gaming */
 #define GAMING_EXIT_TICKS       200     /* 3.0 s low load -> back to Daily */
 #define GAMING_FLOOR_LITTLE_MHZ 900
 #define GAMING_FLOOR_GOLD_MHZ   1500
 #define GAMING_FLOOR_PRIME_MHZ  1700
 #define BATT_WARM_LITTLE_MHZ    1900
-#define BATT_WARM_BIG_MHZ       2600
-#define BATT_WARM_PRIME_MHZ     2600
+#define BATT_WARM_BIG_MHZ       2400
+#define BATT_WARM_PRIME_MHZ     2400
 #define REPORT_MS               30000
-/* Aligned closer to stock ColorOS OnePlus 12 (PJD110 dual-VC, stock passive 108 C / reset 115 C,
- * hardware LMh active) while keeping comfortable silicon and battery safety margins. */
-#define PRIME_HOT_TENTHS        860     /* progressive Stage 1: gentle big/prime trim at 86 C (release < 80 C) */
-#define PRIME_RELEASE_TENTHS    800
+#define PRIME_HOT_TENTHS        800     /* progressive Stage 1: gentle big/prime trim at 80 C (release < 75 C) */
+#define PRIME_RELEASE_TENTHS    750
 #define PRIME_STEP_TICKS        5       /* 75 ms per gentle step down on big/prime */
-#define HOT_TENTHS              920     /* progressive Stage 2: trim all domains below gaming_floor & exit Gaming at 92 C */
-#define RELEASE_TENTHS          860
-#define CUT_TENTHS              980     /* progressive Stage 3: critical cut at 98 C (10 C below stock passive) */
+#define HOT_TENTHS              860     /* progressive Stage 2: trim all domains below gaming_floor & exit Gaming at 86 C */
+#define RELEASE_TENTHS          800
+#define CUT_TENTHS              950     /* progressive Stage 3: critical cut at 95 C */
 #define RISE_TICKS              10
 #define TSENS_STALE_MS          200
-#define BATT_WARM_C             46      /* 46..48 C (release < 44 C): gentle ~2.6 GHz trim */
-#define BATT_WARM_REL_C         44
-#define BATT_HOT_C              49      /* >= 49 C (release < 47 C): cap at gaming_floor & exit Gaming */
-#define BATT_HOT_REL_C          47
-#define BATT_CRIT_C             52      /* >= 52 C (release < 50 C): critical cap at minimum clock */
-#define BATT_CRIT_REL_C         50
+#define BATT_WARM_C             44      /* 44..46 C (release < 42 C): gentle ~2.4 GHz trim (allows 40-42 C USB charging) */
+#define BATT_WARM_REL_C         42
+#define BATT_HOT_C              47      /* >= 47 C (release < 45 C): cap at gaming_floor & exit Gaming */
+#define BATT_HOT_REL_C          45
+#define BATT_CRIT_C             50      /* >= 50 C (release < 48 C): critical cap at minimum clock */
+#define BATT_CRIT_REL_C         48
 #define BATT_TEMP_MIN_VALID_C   (-100)  /* sentinel -273 C before QBG/ADSP reports first valid reading */
 #define BATT_TEMP_MAX_VALID_C   120
 

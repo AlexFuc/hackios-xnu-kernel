@@ -175,13 +175,6 @@ region_words_suspect(const void *texture, const uint64_t *word, const void *byte
 }
 
 - (struct rwa_texture *)mesaTexture { return _texture; }
-/* A rotated display attachment renders in logical transposed space (_texture) and stores
- * back to the physical IOSurface (_rotationStorage); Apple GPUs sample and read the
- * physical storage directly when the texture is bound as a shader input or blit copy. */
-- (struct rwa_texture *)mesaShaderTexture
-{
-	return _rotationStorage != NULL ? _rotationStorage : _texture;
-}
 
 - (id)device                       { return _owner; }
 - (NSUInteger)width                { return _shape.width; }
@@ -715,23 +708,17 @@ rw_surface_through_copy(AnnibaleMetalDevice *device, MTLTextureDescriptor *d, vo
 	key = [NSString stringWithFormat:@"%p %lu %lu %lux%lu %u,%u,%u,%u", surface, (unsigned long)plane,
 	       (unsigned long)[d pixelFormat], (unsigned long)[d width], (unsigned long)[d height],
 	       sw.red, sw.green, sw.blue, sw.alpha];
-	static unsigned sweep_counter;
 	pthread_mutex_lock(&shared_lock);
 	if (shared == nil)
 		shared = [[NSMutableDictionary alloc] init];
+	for (NSString *gone in [shared allKeys])
+		if ([[shared objectForKey:gone] retainCount] == 1)
+			[shared removeObjectForKey:gone];
 	before = [shared objectForKey:key];
 	if (before != nil && ([before usage] & usage) == usage) {
 		[before retain];
 		pthread_mutex_unlock(&shared_lock);
 		return before;
-	}
-	/* Sweep dead entries only on cache miss and when the table has grown,
-	 * avoiding an O(N) allKeys allocation on every hot cache hit. */
-	if ([shared count] >= 32 && (++sweep_counter & 31u) == 0u) {
-		for (NSString *gone in [shared allKeys])
-			if ([[shared objectForKey:gone] retainCount] == 1)
-				[shared removeObjectForKey:gone];
-		before = [shared objectForKey:key];
 	}
 	d = [[d copy] autorelease];
 	[d setUsage:usage | (before != nil ? [before usage] :
@@ -795,19 +782,18 @@ rw_surface_through_copy(AnnibaleMetalDevice *device, MTLTextureDescriptor *d, vo
 }
 
 /*
- * The row alignment CoreAnimation expects of a read-only IOSurface texture. Answering 64 here
- * made CADisplayLink/backboardd reject every surface whose rows are only 16- or 32-byte aligned
- * before -newTextureWithDescriptor:iosurface:plane: is called, so rw_surface_through_copy could
- * not step in: the *#06# IMEI page's 308x70 barcode IOSurface has 1248 bytes a row (39*32) and
- * was logged as "doesn't have the proper data alignment! Expected 64 ..." and dropped. NX789J's
- * AdrenoMetal frontend answers 16 for the same reason (its SF Symbols had 160/288-byte rows),
- * and its runtime still samples unaligned pitches through a copy. Do the same: 16 lets any
- * IOSurface the driver can describe reach the copy path, which is what the A830's 64-byte
- * linear pitch needs.
+ * The row and base alignment CoreAnimation gives the images it shares with the window server.
+ * QuartzCore starts from 32 bytes (CADeviceInfo init_alignment), raises it to this answer when its
+ * Metal renderer starts, and hands the raised value to every process that connects afterwards
+ * (CARenderServerGetNeededAlignment). _MTLDevice answers 4 for this device's feature profile, so
+ * rows stayed at 32 bytes: SpringBoard's 50x83 BGRA images came as 224 bytes a row, which the
+ * A830 cannot sample in place, and rw_surface_through_copy copied them before every submission.
+ * A process that connected before the renderer started keeps the old value; those surfaces still
+ * go through the copy.
  */
 - (NSUInteger)iosurfaceReadOnlyTextureAlignmentBytes
 {
-	return MAX([super iosurfaceReadOnlyTextureAlignmentBytes], 16);
+	return MAX([super iosurfaceReadOnlyTextureAlignmentBytes], 64);
 }
 
 - (NSUInteger)deviceLinearReadOnlyTextureAlignmentBytes

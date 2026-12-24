@@ -87,14 +87,10 @@ fbBlendPremulSrcOver(uint32_t dst, uint32_t src)
 	uint32_t inv = 255u - sa;
 	uint32_t sb = src & 0xffu, sg = (src >> 8) & 0xffu, sr = (src >> 16) & 0xffu;
 	uint32_t db = dst & 0xffu, dg = (dst >> 8) & 0xffu, dr = (dst >> 16) & 0xffu, da = dst >> 24;
-	uint32_t tb = db * inv + 128u;
-	uint32_t tg = dg * inv + 128u;
-	uint32_t tr = dr * inv + 128u;
-	uint32_t ta = da * inv + 128u;
-	uint32_t ob = sb + ((tb + (tb >> 8)) >> 8);
-	uint32_t og = sg + ((tg + (tg >> 8)) >> 8);
-	uint32_t or_ = sr + ((tr + (tr >> 8)) >> 8);
-	uint32_t oa = sa + ((ta + (ta >> 8)) >> 8);
+	uint32_t ob = sb + ((db * inv + 127u) / 255u);
+	uint32_t og = sg + ((dg * inv + 127u) / 255u);
+	uint32_t or_ = sr + ((dr * inv + 127u) / 255u);
+	uint32_t oa = sa + ((da * inv + 127u) / 255u);
 	if (ob > 255u) ob = 255u;
 	if (og > 255u) og = 255u;
 	if (or_ > 255u) or_ = 255u;
@@ -114,8 +110,6 @@ struct fb_yuv420_plane_view {
 /*
  * Draw a scaled biplanar 4:2:0 YUV rectangle [sx,sy,sw,sh] into BGRA8888 framebuffer
  * [px0,py0)..[px1,py1) with strict bounds clamping on both planes and destination panel.
- * Uses division-free exact Bresenham stepping, hoisted matrix coefficients, chroma reuse,
- * and 1 KiB stack row chunks to emit sequential burst writes to write-combined VRAM.
  */
 static bool
 fbDrawYuv420Rect(uint8_t * dstBase, uint32_t dstW, uint32_t dstH, uint32_t dstRowBytes,
@@ -157,33 +151,7 @@ fbDrawYuv420Rect(uint8_t * dstBase, uint32_t dstW, uint32_t dstH, uint32_t dstRo
 
 	int64_t dw = (int64_t) px1 - px0;
 	int64_t dh = (int64_t) py1 - py0;
-	int64_t xNumInit = ((int64_t) cx0 - px0) * sw;
-	int64_t xQInit = xNumInit / dw;
-	int64_t xRInit = xNumInit % dw;
-	int64_t xStepQ = (int64_t) sw / dw;
-	int64_t xStepR = (int64_t) sw % dw;
 
-	bool fullRange = v->fullRange;
-	int32_t cRCr, cGCb, cGCr, cBCb;
-	if (fullRange) {
-		if (v->matrix == 1u) {
-			cRCr = 403; cGCb = 48; cGCr = 120; cBCb = 475;
-		} else if (v->matrix == 9u || v->matrix == 10u) {
-			cRCr = 378; cGCb = 42; cGCr = 146; cBCb = 482;
-		} else {
-			cRCr = 359; cGCb = 88; cGCr = 183; cBCb = 454;
-		}
-	} else {
-		if (v->matrix == 1u) {
-			cRCr = 459; cGCb = 55; cGCr = 136; cBCb = 541;
-		} else if (v->matrix == 9u || v->matrix == 10u) {
-			cRCr = 430; cGCb = 48; cGCr = 166; cBCb = 548;
-		} else {
-			cRCr = 409; cGCb = 100; cGCr = 208; cBCb = 516;
-		}
-	}
-
-	uint32_t rowChunk[256];
 	for (int32_t y = cy0; y < cy1; y++) {
 		uint32_t syRow = (uint32_t) (sy + ((int64_t) y - py0) * sh / dh);
 		if (syRow >= v->yH) {
@@ -197,83 +165,27 @@ fbDrawYuv420Rect(uint8_t * dstBase, uint32_t dstW, uint32_t dstH, uint32_t dstRo
 		const uint8_t * uvPtr = v->uvBase + (size_t) uvRow * v->uvBPR;
 		uint32_t * to = (uint32_t *) (dstBase + (size_t) y * dstRowBytes);
 
-		int64_t xQ = xQInit;
-		int64_t xR = xRInit;
-		uint32_t lastUvCol = 0xffffffffu;
-		int32_t rOff = 0, gOff = 0, bOff = 0;
-
-		for (int32_t xBase = cx0; xBase < cx1; xBase += 256) {
-			int32_t chunkLen = cx1 - xBase;
-			if (chunkLen > 256) {
-				chunkLen = 256;
+		for (int32_t x = cx0; x < cx1; x++) {
+			uint32_t sxCol = (uint32_t) (sx + ((int64_t) x - px0) * sw / dw);
+			if (sxCol >= v->yW) {
+				sxCol = v->yW - 1u;
 			}
-			for (int32_t i = 0; i < chunkLen; i++) {
-				uint32_t sxCol = (uint32_t) (sx + xQ);
-				xQ += xStepQ;
-				xR += xStepR;
-				if (xR >= dw) {
-					xR -= dw;
-					xQ++;
-				}
-				if (sxCol >= v->yW) {
-					sxCol = v->yW - 1u;
-				}
-				uint32_t uvCol = sxCol >> 1;
-				if (uvCol >= v->uvW) {
-					uvCol = v->uvW - 1u;
-				}
-				if (uvCol != lastUvCol) {
-					lastUvCol = uvCol;
-					int32_t cb = (int32_t) uvPtr[uvCol * 2u] - 128;
-					int32_t cr = (int32_t) uvPtr[uvCol * 2u + 1u] - 128;
-					if (fullRange) {
-						rOff = (cRCr * cr + 128) >> 8;
-						gOff = (cGCb * cb + cGCr * cr + 128) >> 8;
-						bOff = (cBCb * cb + 128) >> 8;
-					} else {
-						rOff = cRCr * cr + 128;
-						gOff = -cGCb * cb - cGCr * cr + 128;
-						bOff = cBCb * cb + 128;
-					}
-				}
-				int32_t r, g, b;
-				if (fullRange) {
-					int32_t yv = (int32_t) yPtr[sxCol];
-					r = fbClampU8(yv + rOff);
-					g = fbClampU8(yv - gOff);
-					b = fbClampU8(yv + bOff);
-				} else {
-					int32_t yy = 298 * ((int32_t) yPtr[sxCol] - 16);
-					r = fbClampU8((yy + rOff) >> 8);
-					g = fbClampU8((yy + gOff) >> 8);
-					b = fbClampU8((yy + bOff) >> 8);
-				}
-				rowChunk[i] = (uint32_t) b | ((uint32_t) g << 8) | ((uint32_t) r << 16) | 0xff000000u;
+			uint32_t uvCol = sxCol >> 1;
+			if (uvCol >= v->uvW) {
+				uvCol = v->uvW - 1u;
 			}
-			memcpy(to + xBase, rowChunk, (size_t) chunkLen * sizeof(uint32_t));
+			uint8_t y8 = yPtr[sxCol];
+			uint8_t cb8 = uvPtr[uvCol * 2u];
+			uint8_t cr8 = uvPtr[uvCol * 2u + 1u];
+			to[x] = fbYuvToBgra(y8, cb8, cr8, v->fullRange, v->matrix);
 		}
 	}
 	return true;
 }
 
-static inline uint32_t
-fbL10rToBgraFast(uint32_t sp)
-{
-	uint32_t tb = (sp & 0x3ffu) * 255u + 512u;
-	uint32_t tg = ((sp >> 10) & 0x3ffu) * 255u + 512u;
-	uint32_t tr = ((sp >> 20) & 0x3ffu) * 255u + 512u;
-	uint32_t b = (tb + (tb >> 10)) >> 10;
-	uint32_t g = (tg + (tg >> 10)) >> 10;
-	uint32_t r = (tr + (tr >> 10)) >> 10;
-	uint32_t a = ((sp >> 30) & 0x3u) * 85u;
-	return b | (g << 8) | (r << 16) | (a << 24);
-}
-
 /*
  * Composite a single-plane 32-bit BGRA8888 (or 'l10r') rectangle over an existing BGRA8888
  * framebuffer using premultiplied srcOver.
- * Processes 256-pixel (1 KiB) chunks in cached stack memory when translucent pixels are present
- * so write-combined framebuffer reads burst once instead of stalling per pixel.
  */
 static bool
 fbCompositeOverRect(uint8_t * dstBase, uint32_t dstW, uint32_t dstH, uint32_t dstRowBytes,
@@ -314,14 +226,6 @@ fbCompositeOverRect(uint8_t * dstBase, uint32_t dstW, uint32_t dstH, uint32_t ds
 	bool isL10r = pixelFormat == FOURCC('l', '1', '0', 'r');
 	int64_t dw = (int64_t) px1 - px0;
 	int64_t dh = (int64_t) py1 - py0;
-	int64_t xNumInit = ((int64_t) cx0 - px0) * sw;
-	int64_t xQInit = xNumInit / dw;
-	int64_t xRInit = xNumInit % dw;
-	int64_t xStepQ = (int64_t) sw / dw;
-	int64_t xStepR = (int64_t) sw % dw;
-
-	uint32_t srcChunk[256];
-	uint32_t dstChunk[256];
 
 	for (int32_t y = cy0; y < cy1; y++) {
 		uint32_t syRow = (uint32_t) (sy + ((int64_t) y - py0) * sh / dh);
@@ -331,68 +235,24 @@ fbCompositeOverRect(uint8_t * dstBase, uint32_t dstW, uint32_t dstH, uint32_t ds
 		const uint32_t * from = (const uint32_t *) (srcBase + (size_t) syRow * srcRowBytes);
 		uint32_t * to = (uint32_t *) (dstBase + (size_t) y * dstRowBytes);
 
-		int64_t xQ = xQInit;
-		int64_t xR = xRInit;
-
-		for (int32_t xBase = cx0; xBase < cx1; xBase += 256) {
-			int32_t chunkLen = cx1 - xBase;
-			if (chunkLen > 256) {
-				chunkLen = 256;
+		for (int32_t x = cx0; x < cx1; x++) {
+			uint32_t sxCol = (uint32_t) (sx + ((int64_t) x - px0) * sw / dw);
+			if (sxCol >= srcW) {
+				sxCol = srcW - 1u;
 			}
-			int32_t firstNonZero = -1;
-			int32_t lastNonZero = -1;
-			bool hasTranslucent = false;
-
-			for (int32_t i = 0; i < chunkLen; i++) {
-				uint32_t sxCol = (uint32_t) (sx + xQ);
-				xQ += xStepQ;
-				xR += xStepR;
-				if (xR >= dw) {
-					xR -= dw;
-					xQ++;
-				}
-				if (sxCol >= srcW) {
-					sxCol = srcW - 1u;
-				}
-				uint32_t sp = from[sxCol];
-				if (isL10r) {
-					sp = fbL10rToBgraFast(sp);
-				}
-				srcChunk[i] = sp;
-				if (sp != 0u) {
-					if (firstNonZero < 0) {
-						firstNonZero = i;
-					}
-					lastNonZero = i;
-					if ((sp >> 24) != 255u) {
-						hasTranslucent = true;
-					}
-				}
+			uint32_t sp = from[sxCol];
+			if (isL10r) {
+				uint32_t b = ((sp & 0x3ffu) * 255u + 511u) / 1023u;
+				uint32_t g = (((sp >> 10) & 0x3ffu) * 255u + 511u) / 1023u;
+				uint32_t r = (((sp >> 20) & 0x3ffu) * 255u + 511u) / 1023u;
+				uint32_t a = ((sp >> 30) & 0x3u) * 85u;
+				sp = b | (g << 8) | (r << 16) | (a << 24);
 			}
-
-			if (firstNonZero < 0) {
+			if (sp == 0u) {
 				continue;
 			}
-
-			if (hasTranslucent) {
-				int32_t spanLen = lastNonZero - firstNonZero + 1;
-				memcpy(dstChunk, to + xBase + firstNonZero, (size_t) spanLen * sizeof(uint32_t));
-				for (int32_t i = 0; i < spanLen; i++) {
-					uint32_t sp = srcChunk[firstNonZero + i];
-					if (sp == 0u) {
-						continue;
-					}
-					dstChunk[i] = ((sp >> 24) == 255u) ? sp : fbBlendPremulSrcOver(dstChunk[i], sp);
-				}
-				memcpy(to + xBase + firstNonZero, dstChunk, (size_t) spanLen * sizeof(uint32_t));
-			} else {
-				for (int32_t i = firstNonZero; i <= lastNonZero; i++) {
-					uint32_t sp = srcChunk[i];
-					if (sp != 0u) {
-						to[xBase + i] = sp;
-					}
-				}
-			}
+			uint32_t sa = sp >> 24;
+			to[x] = (sa == 255u) ? sp : fbBlendPremulSrcOver(to[x], sp);
 		}
 	}
 	return true;

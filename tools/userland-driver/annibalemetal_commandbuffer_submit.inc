@@ -683,7 +683,7 @@ rw_yield_adopt(struct rwa_device *device)
 			}
 		}
 		for (unsigned i = 0; i < work->textureCount; i++) {
-			textures[i] = [work->textures[i] mesaShaderTexture];
+			textures[i] = [work->textures[i] mesaTexture];
 			if (textures[i] == NULL && work->textures[i] != nil) {
 				rw_print("texture %u of this dispatch is a %s with no texture in the "
 				         "compiler library, so it cannot be bound\n", i,

@@ -50,15 +50,10 @@ extern int printf(const char *format, ...) __printflike(1, 2);
 
 #define MC_MAX_CPUS 16
 
-#define MC_CPU_BUF_SIZE 256u
-
 struct mc_cpu_prng {
 	struct ccdrbg_info info;
 	struct ccdrbg_nisthmac_custom custom;
 	uint8_t state[512];
-	uint8_t buf[MC_CPU_BUF_SIZE];
-	uint16_t buf_pos;
-	uint16_t buf_rem;
 	bool ready;
 	simple_lock_data_t lock;
 	uint32_t reseed_count;
@@ -103,8 +98,6 @@ mc_prng_init_with_getentropy(struct cckprng_ctx *ctx __unused, unsigned max_ngen
 		if (rc != CCDRBG_STATUS_OK) {
 			panic("minicrypto: ccdrbg_init failed on cpu %u (%d)", cpu, rc);
 		}
-		cp->buf_pos = 0;
-		cp->buf_rem = 0;
 		cp->ready = true;
 		cp->reseed_count = 0;
 	}
@@ -145,9 +138,6 @@ mc_prng_reseed(struct cckprng_ctx *ctx __unused, size_t nbytes, const void *seed
 		boolean_t intr = ml_set_interrupts_enabled(FALSE);
 		simple_lock(&cp->lock, LCK_GRP_NULL);
 		(void)ccdrbg_generate(&cp->info, (struct ccdrbg_state *)cp->state, sizeof(discard), discard, nbytes, seed);
-		cc_clear(sizeof(cp->buf), cp->buf);
-		cp->buf_pos = 0;
-		cp->buf_rem = 0;
 		simple_unlock(&cp->lock);
 		ml_set_interrupts_enabled(intr);
 	}
@@ -191,33 +181,13 @@ mc_prng_generate(struct cckprng_ctx *ctx __unused, unsigned gen_idx, size_t nbyt
 		boolean_t intr = ml_set_interrupts_enabled(FALSE);
 		simple_lock(&cp->lock, LCK_GRP_NULL);
 
-		int rc = CCDRBG_STATUS_OK;
-		if (n <= 64u) {
-			/* Fast path for small read_random() calls (4-64B): serve from per-CPU 256B buffer
-			 * and zero consumed bytes immediately for forward secrecy. */
-			if (cp->buf_rem < n) {
-				uint64_t hw_rnd;
-				if ((++cp->reseed_count & 0x03) == 0 && mc_ce_has_rndr() && mc_ce_rndr(&hw_rnd)) {
-					(void)ccdrbg_generate(&cp->info, (struct ccdrbg_state *)cp->state, 0, NULL, sizeof(hw_rnd), &hw_rnd);
-				}
-				rc = ccdrbg_generate(&cp->info, (struct ccdrbg_state *)cp->state, MC_CPU_BUF_SIZE, cp->buf, 0, NULL);
-				cp->buf_pos = 0;
-				cp->buf_rem = (rc == CCDRBG_STATUS_OK) ? (uint16_t)MC_CPU_BUF_SIZE : 0;
-			}
-			if (rc == CCDRBG_STATUS_OK) {
-				memcpy(p, cp->buf + cp->buf_pos, n);
-				cc_clear(n, cp->buf + cp->buf_pos);
-				cp->buf_pos += (uint16_t)n;
-				cp->buf_rem -= (uint16_t)n;
-			}
-		} else {
-			/* Hardware RNDR replenishment: mix in genuine hardware entropy every 16 large requests */
-			uint64_t hw_rnd;
-			if ((++cp->reseed_count & 0x0f) == 0 && mc_ce_has_rndr() && mc_ce_rndr(&hw_rnd)) {
-				(void)ccdrbg_generate(&cp->info, (struct ccdrbg_state *)cp->state, 0, NULL, sizeof(hw_rnd), &hw_rnd);
-			}
-			rc = ccdrbg_generate(&cp->info, (struct ccdrbg_state *)cp->state, n, p, 0, NULL);
+		/* Hardware RNDR replenishment: mix in genuine hardware entropy every 16 requests */
+		uint64_t hw_rnd;
+		if ((++cp->reseed_count & 0x0f) == 0 && mc_ce_has_rndr() && mc_ce_rndr(&hw_rnd)) {
+			(void)ccdrbg_generate(&cp->info, (struct ccdrbg_state *)cp->state, 0, NULL, sizeof(hw_rnd), &hw_rnd);
 		}
+
+		int rc = ccdrbg_generate(&cp->info, (struct ccdrbg_state *)cp->state, n, p, 0, NULL);
 		simple_unlock(&cp->lock);
 		ml_set_interrupts_enabled(intr);
 #if defined(KERNEL)

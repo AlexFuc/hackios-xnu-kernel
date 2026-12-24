@@ -69,10 +69,8 @@ rw_blit_force_finish(void)
  * Keep execute-time marks (RW_COPY_FILL/RW_COPY_BUFFER, serialized under rw_commit_lock and
  * cleared on mesa.finish()) separate from encode-time non-stream render shader buffer marks
  * (sticky, never cleared by an unrelated command buffer's mesa.finish() to prevent races). */
-#define RW_BUF_EXEC_DIRTY_CAP 512u
-#define RW_BUF_EXEC_DIRTY_MAX 384u
-#define RW_BUF_RENDER_DIRTY_CAP 4096u
-#define RW_BUF_RENDER_DIRTY_MAX 3072u
+#define RW_BUF_EXEC_DIRTY_CAP 256u
+#define RW_BUF_RENDER_DIRTY_CAP 1024u
 static os_unfair_lock rw_buf_dirty_lock = OS_UNFAIR_LOCK_INIT;
 static uintptr_t rw_buf_exec_dirty_set[RW_BUF_EXEC_DIRTY_CAP];
 static unsigned rw_buf_exec_dirty_count;
@@ -81,59 +79,34 @@ static uintptr_t rw_buf_render_dirty_set[RW_BUF_RENDER_DIRTY_CAP];
 static unsigned rw_buf_render_dirty_count;
 static bool rw_buf_render_dirty_overflow;
 
-static inline unsigned
-rw_buf_hash_slot(uintptr_t key, unsigned mask)
-{
-	return (unsigned)((((uint64_t)key >> 4) * 0x9e3779b97f4a7c15ULL) >> 32) & mask;
-}
-
 static void
-rw_buf_set_insert(uintptr_t *set, unsigned *count, bool *overflow, unsigned cap, unsigned max_load, uintptr_t key)
+rw_buf_set_insert(uintptr_t *set, unsigned *count, bool *overflow, unsigned cap, uintptr_t key)
 {
 	if (*overflow) {
 		return;
 	}
-	unsigned mask = cap - 1u;
-	unsigned idx = rw_buf_hash_slot(key, mask);
-	for (unsigned probe = 0; probe < cap; probe++) {
-		uintptr_t cur = set[idx];
-		if (cur == key) {
+	for (unsigned i = 0; i < *count; i++) {
+		if (set[i] == key) {
 			return;
 		}
-		if (cur == 0) {
-			if (*count >= max_load) {
-				*overflow = true;
-				return;
-			}
-			set[idx] = key;
-			(*count)++;
-			return;
-		}
-		idx = (idx + 1u) & mask;
 	}
-	*overflow = true;
+	if (*count < cap) {
+		set[(*count)++] = key;
+	} else {
+		*overflow = true;
+	}
 }
 
 static bool
-rw_buf_set_contains(const uintptr_t *set, unsigned count, bool overflow, unsigned cap, uintptr_t key)
+rw_buf_set_contains(const uintptr_t *set, unsigned count, bool overflow, uintptr_t key)
 {
 	if (overflow) {
 		return true;
 	}
-	if (count == 0) {
-		return false;
-	}
-	unsigned mask = cap - 1u;
-	unsigned idx = rw_buf_hash_slot(key, mask);
-	for (unsigned probe = 0; probe < cap; probe++) {
-		uintptr_t cur = set[idx];
-		if (cur == key) {
+	for (unsigned i = 0; i < count; i++) {
+		if (set[i] == key) {
 			return true;
 		}
-		if (cur == 0) {
-			return false;
-		}
-		idx = (idx + 1u) & mask;
 	}
 	return false;
 }
@@ -148,7 +121,7 @@ rw_buf_mark_gpu_dirty(id buffer)
 	}
 	os_unfair_lock_lock(&rw_buf_dirty_lock);
 	rw_buf_set_insert(rw_buf_exec_dirty_set, &rw_buf_exec_dirty_count,
-	    &rw_buf_exec_dirty_overflow, RW_BUF_EXEC_DIRTY_CAP, RW_BUF_EXEC_DIRTY_MAX, key);
+	    &rw_buf_exec_dirty_overflow, RW_BUF_EXEC_DIRTY_CAP, key);
 	os_unfair_lock_unlock(&rw_buf_dirty_lock);
 }
 
@@ -162,7 +135,7 @@ rw_buf_mark_render_dirty(id buffer)
 	}
 	os_unfair_lock_lock(&rw_buf_dirty_lock);
 	rw_buf_set_insert(rw_buf_render_dirty_set, &rw_buf_render_dirty_count,
-	    &rw_buf_render_dirty_overflow, RW_BUF_RENDER_DIRTY_CAP, RW_BUF_RENDER_DIRTY_MAX, key);
+	    &rw_buf_render_dirty_overflow, RW_BUF_RENDER_DIRTY_CAP, key);
 	os_unfair_lock_unlock(&rw_buf_dirty_lock);
 }
 
@@ -177,9 +150,9 @@ rw_buf_is_gpu_dirty(id buffer)
 	}
 	os_unfair_lock_lock(&rw_buf_dirty_lock);
 	dirty = rw_buf_set_contains(rw_buf_exec_dirty_set, rw_buf_exec_dirty_count,
-	        rw_buf_exec_dirty_overflow, RW_BUF_EXEC_DIRTY_CAP, key) ||
+	        rw_buf_exec_dirty_overflow, key) ||
 	    rw_buf_set_contains(rw_buf_render_dirty_set, rw_buf_render_dirty_count,
-	        rw_buf_render_dirty_overflow, RW_BUF_RENDER_DIRTY_CAP, key);
+	        rw_buf_render_dirty_overflow, key);
 	os_unfair_lock_unlock(&rw_buf_dirty_lock);
 	return dirty;
 }
@@ -188,11 +161,8 @@ static void
 rw_buf_gpu_dirty_clear(void)
 {
 	os_unfair_lock_lock(&rw_buf_dirty_lock);
-	if (rw_buf_exec_dirty_count != 0 || rw_buf_exec_dirty_overflow) {
-		memset(rw_buf_exec_dirty_set, 0, sizeof(rw_buf_exec_dirty_set));
-		rw_buf_exec_dirty_count = 0;
-		rw_buf_exec_dirty_overflow = false;
-	}
+	rw_buf_exec_dirty_count = 0;
+	rw_buf_exec_dirty_overflow = false;
 	os_unfair_lock_unlock(&rw_buf_dirty_lock);
 }
 
@@ -315,21 +285,16 @@ rw_run_copy(AnnibaleMetalWork *work, char *why, size_t why_size)
 			work->copySlices[1], work->copyOrigins[1], work->copySize,
 			bytes ? bytes + work->copyOffsets[0] : NULL, work->copyLength, why, why_size);
 	}
-	if (work->copyKind == RW_COPY_TEXTURE || work->copyKind == RW_BLIT_TEXTURE) {
-		BOOL isResolve = work->copyKind == RW_BLIT_TEXTURE;
-		struct rwa_texture *src = isResolve ? [work->textures[0] mesaTexture]
-						    : [work->textures[0] mesaShaderTexture];
-		struct rwa_texture *dst = isResolve ? [work->textures[1] mesaTexture]
-						    : [work->textures[1] mesaShaderTexture];
+	if (work->copyKind == RW_COPY_TEXTURE) {
 		if (mesa.texture_copy_nowait != NULL && !rw_sync_draws()) {
-			return mesa.texture_copy_nowait(src, work->copyLevels[0],
-				work->copySlices[0], work->copyOrigins[0], dst,
+			return mesa.texture_copy_nowait([work->textures[0] mesaTexture], work->copyLevels[0],
+				work->copySlices[0], work->copyOrigins[0], [work->textures[1] mesaTexture],
 				work->copyLevels[1], work->copySlices[1], work->copyOrigins[1],
 				work->copySize, why, why_size);
 		}
 		if (mesa.texture_copy) {
-			return mesa.texture_copy(src, work->copyLevels[0],
-				work->copySlices[0], work->copyOrigins[0], dst,
+			return mesa.texture_copy([work->textures[0] mesaTexture], work->copyLevels[0],
+				work->copySlices[0], work->copyOrigins[0], [work->textures[1] mesaTexture],
 				work->copyLevels[1], work->copySlices[1], work->copyOrigins[1],
 				work->copySize, why, why_size);
 		}

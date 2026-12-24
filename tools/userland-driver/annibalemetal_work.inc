@@ -12,7 +12,6 @@
 	[(id)pipeline retain];
 	[(id)render retain];
 	[depth retain];
-	[stencil retain];
 	[depthStencilState retain];
 	[indexBuffer retain];
 	[sharedEvent retain];
@@ -46,7 +45,6 @@
 		[(id)pipeline release];
 		[(id)render release];
 		[depth release];
-		[stencil release];
 		[depthStencilState release];
 		[indexBuffer release];
 		[sharedEvent release];

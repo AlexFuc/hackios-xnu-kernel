@@ -49,7 +49,7 @@ export RC_DARWIN_KERNEL_VERSION=${RC_DARWIN_KERNEL_VERSION:-25.6.0}
 # own value. `whoami` also lands in the string; an unattended build has to run as the same user.
 export KERNEL_BUILD_DATE=${KERNEL_BUILD_DATE:-Mon Oct 26 12:50:44 CST 2026}
 export KERNEL_BUILDER=${KERNEL_BUILDER:-builder}
-export KERNEL_BUILD_OBJROOT=${KERNEL_BUILD_OBJROOT:-xnu12377[xnu-12377.121.6-1-gaec10a9-dirty]/BUILD/obj/${KERNEL_CONFIG:-DEVELOPMENT}_ARM64_${MACHINE:-BCM2837}}
+export KERNEL_BUILD_OBJROOT=${KERNEL_BUILD_OBJROOT:-xnu12377[xnu-12377.121.6-1-gaec10a9-dirty]/BUILD/obj/DEVELOPMENT_ARM64_BCM2837}
 
 # Reproducible builds, part two: LC_UUID.
 # ld-27037.1 assigns a random UUID on every link (three links of one input give three UUIDs) and has

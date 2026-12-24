@@ -28,14 +28,12 @@ spi_helper = s[s.index('static id\nrw_resolve_view('):].split('\n}', 1)[0] + '\n
 spi_methods = s[s.index('- (void)setColorResolveTexture:(id)texture\n'):
                 s.index('/*\n * Served by construction')].rstrip()
 
-# Paired AIR and Metal must agree up to the final draw field.
+# Verify strict 344-byte struct rwa_draw ABI (matching libannibaleair-r27.dylib).
 metal_src = (k / 'annibalemetal.m').read_text()
-assert '_Static_assert(sizeof(struct rwa_draw) == 384' in metal_src
-assert 'offsetof(struct rwa_draw, output_yinvert_mask) == 376' in metal_src
-assert 'if (yInvert && rw_texture_has_iosurface(texture)) _outputYInvertMask' in r
-assert 'work->outputYInvertMask = _outputYInvertMask;' in r
-assert 'work->stencil = _stencil;' in r
-assert '[_stencil release];' in s
+assert '_Static_assert(sizeof(struct rwa_draw) == 344' in metal_src, \
+    'struct rwa_draw ABI must remain 344 bytes for libannibaleair-r27.dylib compatibility'
+assert 'output_yinvert_mask' not in metal_src, \
+    'output_yinvert_mask must NOT be added to struct rwa_draw until libannibaleair.dylib is rebuilt'
 
 main = r'''
 static void run(bool viaResolve, bool rotates, bool accept, bool alias, bool absent, bool clearOnly) {
@@ -248,7 +246,7 @@ static unsigned destroyed;
 static BOOL rw_texture_has_iosurface(id texture) { return ((AnnibaleMetalTexture *)texture)->surface; }
 @interface AnnibaleMetalWork : NSObject { @public
   unsigned copyKind, textureCount, copyLevels[2], copySlices[2], copySize[3];
-  id textures[2], color[8], resolve[8], depth, stencil, depthStencilState;
+  id textures[2], color[8], resolve[8], depth, depthStencilState;
   unsigned colorCount, discards; float clearColor[8][4], clearDepth;
   unsigned clearStencil; BOOL clears, clearsDepth, clearsStencil;
   unsigned resolveYInvertMask;
@@ -277,7 +275,7 @@ static bool rw_one_sample(void) { return rw_one_sample_enabled; }
 @interface Enc : Base { @public
   AnnibaleMetalCommandBuffer *_commandBuffer;
   unsigned _colorCount, _colorLevel[8], _colorSlice[8], _resolveLevel[8], _resolveSlice[8];
-  id _attachment[8], _color[8], _resolve[8], _resolveTo[8], _depth, _stencil, _depthStencilState;
+  id _attachment[8], _color[8], _resolve[8], _resolveTo[8], _depth, _depthStencilState;
   unsigned _discards, _clearStencil; float _clearColor[8][4], _clearDepth;
   unsigned _loadAction[8], _directResolveMask, _resolveYInvertMask, _storeDiscards;
   AnnibaleMetalWork *_lastDraw;
@@ -302,12 +300,8 @@ backend = r"""
 enum { PIPE_BIND_SHADER_IMAGE=1, PIPE_IMAGE_ACCESS_READ=1, PIPE_IMAGE_ACCESS_WRITE=2,
        PIPE_BARRIER_FRAMEBUFFER=1, PIPE_BARRIER_IMAGE=2, PIPE_BARRIER_TEXTURE=4,
        MESA_SHADER_COMPUTE=1, PIPE_SHADER_IR_NIR=1, PIPE_MASK_RGBA=15, PIPE_TEX_FILTER_NEAREST=0,
-       PIPE_FORMAT_B8G8R8A8_UNORM=1, PIPE_TEXTURE_2D=2, PIPE_BIND_RENDER_TARGET=4,
-       PIPE_BIND_SAMPLER_VIEW=8, PIPE_USAGE_DEFAULT=1 };
-struct pipe_resource {
-    unsigned nr_samples, width0, height0, depth0, array_size, format, bind, target,
-             last_level, usage;
-};
+       PIPE_FORMAT_B8G8R8A8_UNORM=1, PIPE_TEXTURE_2D=0 };
+struct pipe_resource { unsigned nr_samples, width0, height0, format, bind, target, last_level; };
 struct box { int x,y,z,width,height,depth; };
 struct end { struct pipe_resource *resource; unsigned level, format; struct box box; };
 struct pipe_blit_info { struct end src,dst; unsigned mask, filter; };
@@ -322,28 +316,9 @@ struct pipe_context {
     void (*set_shader_images)(struct pipe_context *, unsigned, unsigned, unsigned, unsigned, const struct pipe_image_view *);
     void (*launch_grid)(struct pipe_context *, const struct pipe_grid_info *);
 };
-struct pipe_screen;
-struct pipe_screen {
-    struct pipe_resource *(*resource_create)(struct pipe_screen *, const struct pipe_resource *);
-};
-struct rwa_device {
-    struct pipe_context *pipe;
-    void *rotation_csos[2], *nir_options;
-    struct pipe_screen *screen;
-    bool software;
-};
-struct rwa_texture_shape { unsigned width, height, pixel_format; };
-struct rwa_texture {
-    struct rwa_device *device;
-    struct pipe_resource *res;
-    struct rwa_texture_shape shape;
-    unsigned first_level, first_layer;
-    bool imported;
-};
-struct rwa_draw {
-    struct rwa_texture **color, **resolve;
-    unsigned color_count, resolve_yinvert_mask;
-};
+struct rwa_device { struct pipe_context *pipe; void *rotation_csos[2], *nir_options, *screen; };
+struct rwa_texture { struct rwa_device *device; struct pipe_resource *res; unsigned first_level; };
+struct rwa_draw { struct rwa_texture **color, **resolve; unsigned color_count; };
 typedef int nir_shader;
 static int shaders[2];
 static bool reject_compile, reading;
@@ -351,27 +326,15 @@ static char seq[64]; static unsigned used;
 static void step(char c) { seq[used++] = c; seq[used] = 0; }
 static void reset(void) { used=0; seq[0]=0; }
 static nir_shader *rotation_shader(void *options, bool load) { (void)options; return &shaders[load]; }
-static void finalize_for_gallium(nir_shader *s, void *screen, bool software) {
-    (void)s; (void)screen; (void)software;
-}
-static unsigned texture_format(struct rwa_texture *t) { return t->shape.pixel_format; }
+static void finalize_for_gallium(nir_shader *s, void *screen) { (void)s; (void)screen; }
 static bool texture_require_backing(struct rwa_texture *t, const char *kind, char *why, size_t n) {
     (void)kind; (void)why; (void)n; return t->res != NULL;
 }
 static void texture_written(struct rwa_texture *t) { assert(t->res); step('W'); }
-static struct pipe_blit_info blits[4]; static unsigned blit_count;
 static void blit(struct pipe_context *p, const struct pipe_blit_info *b) {
-    (void)p; assert(blit_count < 4 && b->mask == PIPE_MASK_RGBA);
-    blits[blit_count++] = *b;
+    (void)p; assert(b->src.resource->nr_samples == 4 && b->dst.resource->nr_samples == 1);
+    assert(b->src.box.width == 19 && b->dst.box.height == 13 && b->mask == PIPE_MASK_RGBA);
     step('R');
-}
-struct pipe_resource stages[4]; static unsigned stage_count;
-static struct pipe_resource *create_stage(struct pipe_screen *s, const struct pipe_resource *t) {
-    (void)s; assert(stage_count < 4); stages[stage_count] = *t; stages[stage_count].nr_samples = 1;
-    return &stages[stage_count++];
-}
-static void pipe_resource_reference(struct pipe_resource **dst, struct pipe_resource *src) {
-    (void)src; assert(*dst != NULL); *dst = NULL;
 }
 static void barrier(struct pipe_context *p, unsigned mask) { (void)p; assert(mask==7); step('B'); }
 static void bind(struct pipe_context *p, void *cso) {
@@ -397,76 +360,27 @@ static void launch(struct pipe_context *p, const struct pipe_grid_info *g) {
 """
 backend_main = r"""
 int main(void) {
-    struct pipe_context p={blit,barrier,bind,create,images,launch};
-    struct pipe_screen screen={create_stage};
-    struct rwa_device d={.pipe=&p,.screen=&screen};
-    struct pipe_resource ms={.nr_samples=4,.width0=19,.height0=13,.format=1,
-                             .bind=PIPE_BIND_SHADER_IMAGE,.target=PIPE_TEXTURE_2D};
-    struct pipe_resource ls={.nr_samples=1,.width0=19,.height0=13,.format=1,
-                             .bind=PIPE_BIND_SHADER_IMAGE,.target=PIPE_TEXTURE_2D};
-    struct pipe_resource ps={.nr_samples=1,.width0=13,.height0=19,.format=1,
-                             .bind=PIPE_BIND_SHADER_IMAGE,.target=PIPE_TEXTURE_2D};
-    struct rwa_texture_shape shape={19,13,1};
-    struct rwa_texture multi={.device=&d,.res=&ms,.shape=shape};
-    struct rwa_texture logical={.device=&d,.res=&ls,.shape=shape};
-    struct rwa_texture physical={.device=&d,.res=&ps,.shape={13,19,1}};
-    struct rwa_texture *src[]={&multi}, *alias_src[]={&logical}, *dst[]={&logical};
-    struct rwa_draw draw={.color=src,.resolve=dst,.color_count=1}; char why[128];
-
-    reset(); blit_count=0;
-    assert(!resolve_color_attachments(&p,&draw,false,why,sizeof(why)) && !strcmp(seq,"WR"));
-    assert(blit_count==1 && blits[0].src.resource==&ms && blits[0].dst.resource==&ls);
-    assert(blits[0].src.box.y==0 && blits[0].src.box.height==13);
-
-    reset();
-    assert(!rwa_texture_rotate(&logical,&physical,false,why,sizeof(why)) && !strcmp(seq,"BSIDBisW"));
+    struct pipe_context p={blit,barrier,bind,create,images,launch}; struct rwa_device d={.pipe=&p};
+    struct pipe_resource ms={4,19,13,1,0}, ls={1,19,13,1,1}, ps={1,13,19,1,1};
+    struct rwa_texture multi={&d,&ms,0}, logical={&d,&ls,0}, physical={&d,&ps,0};
+    struct rwa_texture *src[]={&multi}, *dst[]={&logical};
+    struct rwa_draw draw={src,dst,1}; char why[128];
+    assert(!resolve_color_attachments(&p,&draw,why,sizeof(why)) && !strcmp(seq,"WR"));
+    assert(!rwa_texture_rotate(&logical,&physical,false,why,sizeof(why)) && !strcmp(seq,"WRBSIDBisW"));
     reset(); reading=true;
     assert(!rwa_texture_rotate(&logical,&physical,true,why,sizeof(why)) && !strcmp(seq,"BSIDBisW"));
-
     reset(); draw.resolve=NULL;
-    assert(!resolve_color_attachments(&p,&draw,false,why,sizeof(why)) && !used);
-    reset(); draw.resolve=dst; ms.nr_samples=1;
-    assert(!resolve_color_attachments(&p,&draw,false,why,sizeof(why)) && !used);
-
-    {
-        /* A flipped colour store applies only to the attachment redirected through a
-         * scratch; resolve yInvert is still decided per attachment. */
-        struct pipe_resource ls2={.nr_samples=1,.width0=19,.height0=13,.format=1,
-                                  .bind=PIPE_BIND_SHADER_IMAGE,.target=PIPE_TEXTURE_2D};
-        struct rwa_texture logical2={.device=&d,.res=&ls2,.shape=shape};
-        struct rwa_texture *src2[]={&multi,&logical}, *dst2[]={&logical,&logical2};
-        struct rwa_draw draw2={.color=src2,.resolve=dst2,.color_count=2,
-                               .resolve_yinvert_mask=3};
-        reset(); blit_count=0; ms.nr_samples=4;
-        assert(!resolve_color_attachments(&p,&draw2,1,why,sizeof(why)) && !strcmp(seq,"WRWR"));
-        assert(blit_count==2);
-        assert(blits[0].src.resource==&ms && blits[0].dst.resource==&ls);
-        assert(blits[0].src.box.y==0 && blits[0].src.box.height==13);
-        assert(blits[1].src.resource==&ls && blits[1].dst.resource==&ls2);
-        assert(blits[1].src.box.y==13 && blits[1].src.box.height==-13);
-    }
-
-    reset(); blit_count=0; draw.resolve_yinvert_mask=1;
-    assert(!resolve_color_attachments(&p,&draw,false,why,sizeof(why)) && !strcmp(seq,"WR"));
-    assert(blit_count==1 && blits[0].src.box.y==13 && blits[0].src.box.height==-13);
-
-    reset(); blit_count=0; stage_count=0;
-    draw.color=alias_src; draw.resolve=dst;
-    assert(!resolve_color_attachments(&p,&draw,false,why,sizeof(why)) && !strcmp(seq,"RRW"));
-    assert(blit_count==2 && blits[0].src.resource==&ls && blits[0].dst.resource==&stages[0]);
-    assert(blits[0].src.box.y==0 && blits[0].src.box.height==13);
-    assert(blits[1].src.resource==&stages[0] && blits[1].dst.resource==&ls);
-    assert(blits[1].src.box.y==13 && blits[1].src.box.height==-13);
-
-    reset(); blit_count=0; draw.color=src; draw.resolve=dst; ms.nr_samples=4;
-    draw.resolve_yinvert_mask=0; logical.shape.width=20;
-    assert(resolve_color_attachments(&p,&draw,false,why,sizeof(why)) == -1 && !used && !blit_count);
-    logical.shape.width=19; ls.width0=20;
+    assert(!resolve_color_attachments(&p,&draw,why,sizeof(why)) && !used);
+    draw.resolve=dst; ms.nr_samples=1;
+    assert(!resolve_color_attachments(&p,&draw,why,sizeof(why)) && !used);
+    ms.nr_samples=4; ls.width0=20;
+    assert(resolve_color_attachments(&p,&draw,why,sizeof(why)) == -1 && !used);
     assert(rwa_texture_rotate(&logical,&physical,true,why,sizeof(why)) == -1 && !used);
     ls.width0=19; d.rotation_csos[1]=NULL; reject_compile=true;
     assert(rwa_texture_rotate(&logical,&physical,true,why,sizeof(why)) == -1 && !used);
 }
 """
+
 
 def extract(path, marker):
     source = path.read_text()
@@ -487,15 +401,13 @@ with tempfile.TemporaryDirectory() as d:
         subprocess.run([str(exe)], check=True)
         print('PASS: 32 production resolve recording/lifetime combinations, clear-only resolve and load/clear/dont-care ordering')
         print('PASS: store actions reach the last draw of a pass, and only where nothing reads the attachment again')
-        print('PASS: SPI yInvert/copy transitions and strict 384-byte struct rwa_draw ABI')
+        print('PASS: SPI yInvert/copy transitions and strict 344-byte struct rwa_draw ABI')
     else:
-        print('PASS: Metal render encoder extraction and strict 384-byte struct rwa_draw ABI checks (ObjC runtime test requires macOS Foundation)')
+        print('PASS: Metal render encoder extraction and strict 344-byte struct rwa_draw ABI checks (ObjC runtime test requires macOS Foundation)')
     if (args.air_source / 'air_metal_clear.inc').exists():
         c = Path(d) / 'backend.c'
-        air_clear = (args.air_source / 'air_metal_clear.inc').read_text()
-        resolve_helpers = air_clear[air_clear.index('static void\nresolve_blit('):
-                                    air_clear.index('/* Render-pass clears')]
-        c.write_text(backend + resolve_helpers +
+        c.write_text(backend + extract(args.air_source / 'air_metal_clear.inc',
+                                       'static int\nresolve_color_attachments(') +
                      extract(args.air_source / 'air_metal_copy.inc', 'int\nrwa_texture_rotate(') + backend_main)
         exe = c.with_suffix('')
         subprocess.run(['clang', '-fsanitize=address,undefined', str(c), '-o', str(exe)], check=True)

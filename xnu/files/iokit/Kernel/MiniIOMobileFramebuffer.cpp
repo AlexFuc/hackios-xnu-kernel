@@ -567,12 +567,7 @@ IOMobileFramebuffer::start(IOService * provider)
 	}
 	thread_set_thread_name(thread, "frames to the panel");
 	thread_deallocate(thread);
-	uint32_t threads = gThreads;
-	uint32_t fb_threads_arg = 0;
-	if (annibale_platform_is_waffle() && !PE_parse_boot_argn("fb_threads", &fb_threads_arg, sizeof(fb_threads_arg))) {
-		threads = 4;
-	}
-	fThreads = threads >= 1 && threads <= 8 ? threads : 1;
+	fThreads = gThreads >= 1 && gThreads <= 8 ? gThreads : 1;
 	fHelperLock = IOLockAlloc();
 	for (unsigned i = 0; i + 1 < fThreads; i++) {
 		if (panel_thread_start(&IOMobileFramebuffer::helperMain, this, &thread) != KERN_SUCCESS) {

@@ -103,12 +103,9 @@ static struct {
 static inline uint32_t
 dpu_scale_l10r_to_bgra(uint32_t p)
 {
-	uint32_t tb = (p & 0x3ffu) * 255u + 512u;
-	uint32_t tg = ((p >> 10) & 0x3ffu) * 255u + 512u;
-	uint32_t tr = ((p >> 20) & 0x3ffu) * 255u + 512u;
-	uint32_t b = (tb + (tb >> 10)) >> 10;
-	uint32_t g = (tg + (tg >> 10)) >> 10;
-	uint32_t r = (tr + (tr >> 10)) >> 10;
+	uint32_t b = ((p & 0x3ffu) * 255u + 511u) / 1023u;
+	uint32_t g = (((p >> 10) & 0x3ffu) * 255u + 511u) / 1023u;
+	uint32_t r = (((p >> 20) & 0x3ffu) * 255u + 511u) / 1023u;
 	uint32_t a = ((p >> 30) & 0x3u) * 85u;
 
 	return b | (g << 8) | (r << 16) | (a << 24);
@@ -551,32 +548,15 @@ flip_dpu_scale_restore(bool poweroff)
 	}
 
 	if (src_buf != NULL && tmp_buf != NULL && dst_stride >= panel_w * 4u &&
-	    (uint64_t) panel_h * dst_stride <= flip.bytes && panel_w > 0 && panel_h > 0) {
-		uint32_t xStepQ = dpuScale.src_w / panel_w;
-		uint32_t xStepR = dpuScale.src_w % panel_w;
-		uint32_t outChunk[256];
+	    (uint64_t) panel_h * dst_stride <= flip.bytes) {
 		for (uint32_t y = 0; y < panel_h; y++) {
 			uint32_t sy = (uint32_t) ((uint64_t) y * dpuScale.src_h / panel_h);
 			const uint32_t * srow = (const uint32_t *) (src_buf + (size_t) sy * dpuScale.stride);
 			uint32_t * drow = (uint32_t *) (tmp_buf + (size_t) y * dst_stride);
-			uint32_t xQ = 0, xR = 0;
 
-			for (uint32_t xBase = 0; xBase < panel_w; xBase += 256u) {
-				uint32_t chunkLen = panel_w - xBase;
-				if (chunkLen > 256u) {
-					chunkLen = 256u;
-				}
-				for (uint32_t i = 0; i < chunkLen; i++) {
-					uint32_t px = srow[xQ];
-					outChunk[i] = is_l10r ? dpu_scale_l10r_to_bgra(px) : px;
-					xQ += xStepQ;
-					xR += xStepR;
-					if (xR >= panel_w) {
-						xR -= panel_w;
-						xQ++;
-					}
-				}
-				memcpy(drow + xBase, outChunk, (size_t) chunkLen * sizeof(uint32_t));
+			for (uint32_t x = 0; x < panel_w; x++) {
+				uint32_t sx = (uint32_t) ((uint64_t) x * dpuScale.src_w / panel_w);
+				drow[x] = is_l10r ? dpu_scale_l10r_to_bgra(srow[sx]) : srow[sx];
 			}
 		}
 		if (copy_to_va0) {

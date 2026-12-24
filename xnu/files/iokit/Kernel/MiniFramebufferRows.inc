@@ -33,12 +33,9 @@ sample_at(int64_t i, int64_t in, int64_t out)
 static inline uint32_t
 l10r_to_bgra(uint32_t p)
 {
-	uint32_t tb = (p & 0x3ffu) * 255u + 512u;
-	uint32_t tg = ((p >> 10) & 0x3ffu) * 255u + 512u;
-	uint32_t tr = ((p >> 20) & 0x3ffu) * 255u + 512u;
-	uint32_t b = (tb + (tb >> 10)) >> 10;
-	uint32_t g = (tg + (tg >> 10)) >> 10;
-	uint32_t r = (tr + (tr >> 10)) >> 10;
+	uint32_t b = ((p & 0x3ffu) * 255u + 511u) / 1023u;
+	uint32_t g = (((p >> 10) & 0x3ffu) * 255u + 511u) / 1023u;
+	uint32_t r = (((p >> 20) & 0x3ffu) * 255u + 511u) / 1023u;
 	uint32_t a = ((p >> 30) & 0x3u) * 85u;
 
 	return b | (g << 8) | (r << 16) | (a << 24);
@@ -118,19 +115,8 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 			/* not scaled at all */
 			if (is_l10r) {
 				const uint32_t * srcRow = (const uint32_t *) (pixels + (size_t) (sy + r) * stride) + sx;
-				if (out == to) {
-					uint32_t chunk[256];
-					for (int32_t x = 0; x < sw; x += 256) {
-						int32_t n = sw - x < 256 ? sw - x : 256;
-						for (int32_t j = 0; j < n; j++) {
-							chunk[j] = l10r_to_bgra(srcRow[x + j]);
-						}
-						memcpy(out + px0 + x, chunk, (size_t) n * 4u);
-					}
-				} else {
-					for (int32_t x = 0; x < sw; x++) {
-						out[px0 + x] = l10r_to_bgra(srcRow[x]);
-					}
+				for (int32_t x = 0; x < sw; x++) {
+					out[px0 + x] = l10r_to_bgra(srcRow[x]);
 				}
 			} else {
 				memcpy(out + px0, pixels + (size_t) (sy + r) * stride + (size_t) sx * 4, (size_t) sw * 4);
@@ -193,34 +179,12 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 		if (filter && !is_l10r) {
 			scaleRow(from, out + cx0, fColumn + cx0, fColumnWeight + cx0, (uint32_t) (cx1 - cx0), (uint32_t) sw);
 		} else if (is_l10r) {
-			if (out == to) {
-				uint32_t chunk[256];
-				for (int32_t x = cx0; x < cx1; x += 256) {
-					int32_t n = cx1 - x < 256 ? cx1 - x : 256;
-					for (int32_t j = 0; j < n; j++) {
-						chunk[j] = l10r_to_bgra(from[fColumn[x + j]]);
-					}
-					memcpy(out + x, chunk, (size_t) n * 4u);
-				}
-			} else {
-				for (int32_t x = cx0; x < cx1; x++) {
-					out[x] = l10r_to_bgra(from[fColumn[x]]);
-				}
+			for (int32_t x = cx0; x < cx1; x++) {
+				out[x] = l10r_to_bgra(from[fColumn[x]]);
 			}
 		} else {
-			if (out == to) {
-				uint32_t chunk[256];
-				for (int32_t x = cx0; x < cx1; x += 256) {
-					int32_t n = cx1 - x < 256 ? cx1 - x : 256;
-					for (int32_t j = 0; j < n; j++) {
-						chunk[j] = from[fColumn[x + j]];
-					}
-					memcpy(out + x, chunk, (size_t) n * 4u);
-				}
-			} else {
-				for (int32_t x = cx0; x < cx1; x++) {
-					out[x] = from[fColumn[x]];
-				}
+			for (int32_t x = cx0; x < cx1; x++) {
+				out[x] = from[fColumn[x]];
 			}
 		}
 		/* the frame is this one layer: the row is final, and black in the island (several: islandPanel()) */
@@ -474,22 +438,7 @@ IOMobileFramebuffer::hashRows(RowJob * job, unsigned share, unsigned shares)
 		const uint64_t * w = (const uint64_t *) (job->pixels + (size_t) (job->sy + r) * job->stride + (size_t) job->sx * 4);
 		int32_t i = 0;
 		uint64_t h0;
-#if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
-		/* Hardware ARMv8 CRC32C across 4 independent streams: 1-2 cycles/word, memory-bandwidth bound. */
-		uint32_t c0 = 0x811c9dc5u, c1 = 1u, c2 = 2u, c3 = 3u;
-
-		for (; i + 8 <= words; i += 8) {
-			__asm__ ("crc32cx %w0, %w0, %x1" : "+r" (c0) : "r" (w[i]));
-			__asm__ ("crc32cx %w0, %w0, %x1" : "+r" (c1) : "r" (w[i + 1]));
-			__asm__ ("crc32cx %w0, %w0, %x1" : "+r" (c2) : "r" (w[i + 2]));
-			__asm__ ("crc32cx %w0, %w0, %x1" : "+r" (c3) : "r" (w[i + 3]));
-			__asm__ ("crc32cx %w0, %w0, %x1" : "+r" (c0) : "r" (w[i + 4]));
-			__asm__ ("crc32cx %w0, %w0, %x1" : "+r" (c1) : "r" (w[i + 5]));
-			__asm__ ("crc32cx %w0, %w0, %x1" : "+r" (c2) : "r" (w[i + 6]));
-			__asm__ ("crc32cx %w0, %w0, %x1" : "+r" (c3) : "r" (w[i + 7]));
-		}
-		h0 = (((uint64_t) c0 << 32) | c1) ^ ((((uint64_t) c2 << 32) | c3) * 0x9e3779b97f4a7c15ULL);
-#elif defined(__aarch64__)
+#if defined(__aarch64__)
 		/* NEON has no 64-bit integer vector multiply. Keep the four hash streams in integer registers. */
 		const uint64_t prime = 0x100000001b3ULL;
 		uint64_t lane0 = 0xcbf29ce484222325ULL, lane1 = 1, lane2 = 2, lane3 = 3;

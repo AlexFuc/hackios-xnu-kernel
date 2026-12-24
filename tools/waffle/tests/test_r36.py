@@ -78,6 +78,19 @@ class WaffleTests(unittest.TestCase):
             self.assertEqual(plan_dualboot(args), 2)
             self.assertEqual(plan_dualboot(args + ['--active-slot', 'a']), 2)
 
+    def test_legacy_metal_rejects_newer_base(self):
+        from types import SimpleNamespace
+        from waffle_root import install_input26
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp)
+            for name in ('AnnibaleMetal', 'libannibalemetal.dylib'):
+                (stage / name).write_bytes(b'legacy')
+            base_air = stage / 'installed-air'
+            base_air.write_bytes(b'waffle-rwa-draw-384-v1')
+            lib = SimpleNamespace(children={'libannibaleair.dylib': SimpleNamespace(source=base_air)})
+            with self.assertRaisesRegex(ValueError, 'legacy driver with draw-384 base'):
+                install_input26(SimpleNamespace(children={'lib': lib}), stage, stage)
+
     def test_rebuild_firmware(self):
         apfs_tools = Path(os.environ.get('WAFFLE_TEST_APFS_TOOLS', DEFAULT_APFS))
         if not (apfs_tools / 'mkapfs.py').is_file():

@@ -132,7 +132,8 @@ rw_stall_watch(void *ignored)
 			}
 		}
 
-		/* Keep idle heartbeats in verbose mode only to avoid flooding the kernel log. The counts are exchanged for zero
+		/* The heartbeat, printed whether or not anything moved: a line of zeros is the
+		 * reading that says the frame flow stopped. The counts are exchanged for zero
 		 * rather than read and cleared, so a call landing between the two is counted in
 		 * the next second and not lost. */
 		{
@@ -141,12 +142,11 @@ rw_stall_watch(void *ignored)
 			if (hb_due_us == 0)
 				hb_due_us = now + RW_HEARTBEAT_US;
 			if (now >= hb_due_us) {
-				unsigned commits = __atomic_exchange_n(&hb_commit, 0, __ATOMIC_RELAXED);
-				unsigned waits = __atomic_exchange_n(&hb_wait, 0, __ATOMIC_RELAXED);
-				unsigned writes = __atomic_exchange_n(&hb_texwrite, 0, __ATOMIC_RELAXED);
-				if (rw_log_verbose || commits || waits || writes)
-					rw_print("tl: cnt %u 0 %u %u 0 %llu\n", commits, waits, writes,
-					    (unsigned long long)now);
+				rw_print("tl: cnt %u 0 %u %u 0 %llu\n",
+				    __atomic_exchange_n(&hb_commit, 0, __ATOMIC_RELAXED),
+				    __atomic_exchange_n(&hb_wait, 0, __ATOMIC_RELAXED),
+				    __atomic_exchange_n(&hb_texwrite, 0, __ATOMIC_RELAXED),
+				    (unsigned long long)now);
 				rw_timing_dump(now);
 				while (hb_due_us <= now)
 					hb_due_us += RW_HEARTBEAT_US;
@@ -357,10 +357,7 @@ rw_work_time(int kind, uint64_t began)
 		"ones (committed 3, scheduled 4, completed 6)\n",
 		(unsigned)RW_CB_COMMITTED, (unsigned)RW_CB_SCHEDULED,
 		(unsigned)RW_CB_COMPLETED, (unsigned)RW_CB_ERROR);
-	/* Metal command buffers start in MTLCommandBufferStatusNotEnqueued (0) until
-	 * -enqueue or -commit is called; clients such as Skia/Skiko check status == 0
-	 * before creating a blit encoder on an uncommitted command buffer. */
-	__atomic_store_n(&_status, RW_CB_NOT_ENQUEUED, __ATOMIC_RELEASE);
+	__atomic_store_n(&_status, RW_CB_ENQUEUED, __ATOMIC_RELEASE);   /* nothing is pending yet */
 	_owesSlot = YES;
 	[queue annibaleTookSlot];
 	return self;
@@ -476,13 +473,7 @@ rw_work_time(int kind, uint64_t began)
 	[_work addObject:work];
 }
 
-- (void)enqueue
-{
-	NSUInteger expected = RW_CB_NOT_ENQUEUED;
-
-	__atomic_compare_exchange_n(&_status, &expected, RW_CB_ENQUEUED, false,
-				    __ATOMIC_RELEASE, __ATOMIC_RELAXED);
-}
+- (void)enqueue { }
 
 /* One Mesa context serves every command buffer of the process, and it is not thread safe. Each of
  * the four backboardd crashes on 2026-10-30 (SIGSEGV in fd6_vsc_update_sizes and nearby fd6 code)
@@ -581,7 +572,7 @@ rw_pixel_probe(AnnibaleMetalWork *work, unsigned commit, unsigned index)
 	if (work->depth != nil)   /* slot 8: depth values, rwa_texture_thumbnail */
 		rw_thumb([work->depth mesaTexture], work->depth, commit_count, index, after ? "out" : "pre", 8);
 	for (unsigned i = 0; after && i < work->textureCount; i++)
-		rw_thumb([work->textures[i] mesaShaderTexture], work->textures[i], commit_count, index, "in", i);
+		rw_thumb([work->textures[i] mesaTexture], work->textures[i], commit_count, index, "in", i);
 	for (unsigned i = 0; !after && i < work->vertexBufferCount; i++)
 		rw_thumb_words("vertex", i, work->vertexBuffers[i], work->vertexBufferOffsets[i],
 			       commit_count, index);
@@ -698,7 +689,7 @@ rw_pixel_probe(AnnibaleMetalWork *work, unsigned commit, unsigned index)
 		}
 	}
 	for (unsigned i = 0; i < work->textureCount; i++) {
-		fragment_textures[i] = [work->textures[i] mesaShaderTexture];
+		fragment_textures[i] = [work->textures[i] mesaTexture];
 		if (fragment_textures[i] == NULL && work->textures[i] != nil) {
 			rw_print("texture %u of this draw is a %s with no texture in the compiler "
 			         "library, so it cannot be bound\n", i,
@@ -709,7 +700,7 @@ rw_pixel_probe(AnnibaleMetalWork *work, unsigned commit, unsigned index)
 		fragment_samplers[i] = [work->samplers[i] mesaSampler];
 	}
 	for (unsigned i = 0; i < work->vertexTextureCount; i++)
-		vertex_textures[i] = [work->vertexTextures[i] mesaShaderTexture];
+		vertex_textures[i] = [work->vertexTextures[i] mesaTexture];
 	for (unsigned i = 0; i < work->vertexSamplerCount; i++)
 		vertex_samplers[i] = [work->vertexSamplers[i] mesaSampler];
 	struct rwa_draw draw = {
@@ -722,7 +713,6 @@ rw_pixel_probe(AnnibaleMetalWork *work, unsigned commit, unsigned index)
 		 * (-setViewport: has the whole of it). Without a viewport the contract's
 		 * default [0, 1] applies and the quad sits at 0, the near plane. */
 		.depth = [work->depth mesaTexture],
-		.stencil = [work->stencil mesaTexture],
 		.clear_depth = work->clearsDepth ? &work->clearDepth : NULL,
 		.clear_stencil = work->clearsStencil ? &work->clearStencil : NULL,
 		.depth_stencil = [work->depthStencilState mesaDepthStencil],
@@ -778,16 +768,9 @@ rw_pixel_probe(AnnibaleMetalWork *work, unsigned commit, unsigned index)
 		.viewport_transform_disabled = work->viewportTransformEnabled ? 0u : 1u,
 		.primitive_restart_mode = work->primitiveRestartMode,
 		.resolve_yinvert_mask = work->resolveYInvertMask,
-		.output_yinvert_mask = work->outputYInvertMask,
 		.pass_opengl_mode_enabled = work->passOpenGLModeEnabled ? 1u : 0u,
 		.point_coord_yflip_enabled = work->pointCoordYFlipEnabled ? 1u : 0u,
 		.alpha_test_reference = work->alphaTestReference,
-		.cull_mode = work->cullMode,
-		.front_facing_winding = work->frontFacingWinding,
-		.triangle_fill_mode = work->triangleFillMode,
-		.depth_bias = work->depthBias,
-		.depth_bias_slope_scale = work->depthBiasSlopeScale,
-		.depth_bias_clamp = work->depthBiasClamp,
 	};
 
 	if (work->indexBuffer != nil && draw.index_buffer == NULL) {
@@ -837,9 +820,7 @@ rw_pixel_probe(AnnibaleMetalWork *work, unsigned commit, unsigned index)
 {
 	rw_print("command buffer failed: %s\n", reason);
 	[_error release];
-	/* MTLCommandBufferErrorInternal (1). Code 4 is MTLCommandBufferErrorAccessRevoked,
-	 * which causes AppleMetalGLRenderer to call abort() on the first failed flush. */
-	_error = [[NSError errorWithDomain:@"AnnibaleMetal" code:1
+	_error = [[NSError errorWithDomain:@"AnnibaleMetal" code:4
 				  userInfo:@{ NSLocalizedDescriptionKey:
 					      [NSString stringWithUTF8String:reason] }] retain];
 	_failed = YES;

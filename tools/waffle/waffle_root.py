@@ -147,6 +147,13 @@ def install_input26(root, artifacts, scratch):
     pair = ('AnnibaleMetal', 'libannibalemetal.dylib')
     air = artifacts / 'libannibaleair.dylib'
     tagged = [tag in (artifacts / name).read_bytes() for name in pair]
+    # A legacy Metal-only update inherits AIR from the base APFS. Refuse
+    # the reverse mismatch too, especially when rebuilding a Wave 30 root.
+    if not any(tagged) and not air.exists():
+        lib = root.children.get('lib')
+        inherited = lib.children.get(air.name) if lib is not None else None
+        if inherited is not None and tag in Path(inherited.source).read_bytes():
+            raise ValueError("incompatible Metal/AIR: legacy driver with draw-384 base")
     if any(tagged) or air.exists() or (artifacts / (air.name + '.sha256')).exists():
         if not all(tagged) or not air.is_file() or tag not in air.read_bytes():
             raise ValueError("incompatible Metal/AIR artifacts, require all three draw-384 binaries")
