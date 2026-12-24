@@ -373,9 +373,11 @@ int main(void){
 
             store_payload = b'fake-libannibale-store26-macho'
             compass_payload = b'fake-libannibale-compass26-macho'
+            audiomxd_payload = b'fake-libannibale-audiomxd26-macho'
             ani_payload = b'fake-waffle-anisetted-macho'
             for fname, payload in (('libannibale-store26.dylib', store_payload),
                                    ('libannibale-compass26.dylib', compass_payload),
+                                   ('libannibale-audiomxd26.dylib', audiomxd_payload),
                                    ('waffle_anisetted', ani_payload)):
                 (artifacts / fname).write_bytes(payload)
                 (artifacts / (fname + '.sha256')).write_text(
@@ -424,6 +426,8 @@ int main(void){
                 'locationd geod Compass Maps Weather Measure'
             )
             self.assertEqual(inj_lines.count(expected_compass_line), 1)
+            expected_audiomxd_line = '/annibale/lib/libannibale-audiomxd26.dylib audiomxd VoiceMemos'
+            self.assertEqual(inj_lines.count(expected_audiomxd_line), 1)
             expected_sb_line = '/annibale/lib/libannibale-statusbar.dylib SpringBoard Preferences Games AppleTV'
             self.assertEqual(inj_lines.count(expected_sb_line), 1)
             expected_app_line = (
@@ -1057,6 +1061,128 @@ int main(void) {
             'centerStageEnabled',
         ):
             self.assertIn(tok, ark_txt, f'missing expected token in camera-waffle-arkit-nohdr.patch: {tok}')
+
+    def test_voicememos_and_camera_zoom_af(self):
+        audio_patch_bytes = (TOOLS / 'userland' / 'audio-plugin-waffle.patch').read_bytes()
+        audiomxd_bytes = (TOOLS / 'userland' / 'src' / 'waffle_audiomxd26.c').read_bytes()
+        cam_patch_bytes = (TOOLS / 'userland' / 'camera-exposure-limits.patch').read_bytes()
+        root_py_bytes = (TOOLS / 'waffle_root.py').read_bytes()
+        for name, raw in (
+            ('audio-plugin-waffle.patch', audio_patch_bytes),
+            ('waffle_audiomxd26.c', audiomxd_bytes),
+            ('camera-exposure-limits.patch', cam_patch_bytes),
+            ('waffle_root.py', root_py_bytes),
+        ):
+            self.assertNotIn(b'\r', raw, f'{name} must be pure LF (0 CR bytes)')
+
+        audio_txt = audio_patch_bytes.decode('utf-8')
+        self.assertIn('int16_t fmic = (int16_t)(sample >> 2);', audio_txt)
+        self.assertIn('dst[c] = (c == 2u) ? fmic : sample;', audio_txt)
+
+        amxd_txt = audiomxd_bytes.decode('utf-8')
+        self.assertNotIn('/PrivateFrameworks/', amxd_txt)
+        self.assertNotIn('<PrivateFrameworks/', amxd_txt)
+        for tok in (
+            'strcmp(prog, "audiomxd") == 0',
+            'strcmp(prog, "VoiceMemos") == 0',
+            '"VMAudioService"',
+            '"_userPreferenceIsSpatialCapture"',
+            '"NSUserDefaults"',
+            '"rc_channelConfiguration"',
+            '"rc_useStereoRecording"',
+            'CFSTR("rc_channelConfiguration")',
+            'objc_getClass(',
+            'class_getInstanceMethod(',
+            'method_setImplementation(',
+        ):
+            self.assertIn(tok, amxd_txt, f'missing expected token in waffle_audiomxd26.c: {tok}')
+
+        cam_txt = cam_patch_bytes.decode('utf-8')
+        for tok in (
+            'zoom_seq',
+            'zoom_af_ref',
+            'af_win_seq',
+            'af_window_clamp_zoom(',
+            'af_window_changed(',
+            'refocus_debounce',
+            'refocus_pending',
+            'fast_steady',
+            'steady_hold',
+            'search_exp',
+            'coarse_peak',
+            'cdaf_active',
+            'af_start_pdaf(',
+            'win_cw < 128u',
+            'win_cw < 256u',
+            'isp->zoom > 1.15f',
+            'PDAF_DEFOCUS_TRIGGER_DAC / fminf(z, 2.0f)',
+            'BWAudioSourceNode start: returned OSStatus',
+        ):
+            self.assertIn(tok, cam_txt, f'missing expected zoom AF token in camera-exposure-limits.patch: {tok}')
+
+        # Extract and execute af_window_clamp_zoom() + 4-ch mic channel mapping on host gcc.
+        if shutil.which('gcc'):
+            m_clamp = re.search(
+                r'\+static void\n\+af_window_clamp_zoom\(float win\[4\], float zoom\)\n\+{\n(.*?)\n\+}',
+                cam_txt,
+                re.S,
+            )
+            self.assertIsNotNone(m_clamp, 'af_window_clamp_zoom() not found in camera-exposure-limits.patch')
+            clamp_body = '\n'.join(ln[1:] if ln.startswith('+') else ln for ln in m_clamp.group(1).splitlines())
+            harness = '''
+#include <assert.h>
+#include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stddef.h>
+static void af_window_clamp_zoom(float win[4], float zoom)
+{
+''' + clamp_body + '''
+}
+int main(void) {
+    /* 1x default preserved */
+    float w1[4] = { 0.3f, 0.3f, 0.7f, 0.7f };
+    af_window_clamp_zoom(w1, 1.0f);
+    assert(fabsf(w1[0] - 0.3f) < 1e-5f && fabsf(w1[2] - 0.7f) < 1e-5f);
+
+    /* 10x zoom: crop is [0.45, 0.55], narrow center window expands symmetrically to >= 0.035 inside crop */
+    float w10[4] = { 0.495f, 0.495f, 0.505f, 0.505f };
+    af_window_clamp_zoom(w10, 10.0f);
+    assert(w10[0] >= 0.45f - 1e-5f && w10[2] <= 0.55f + 1e-5f);
+    assert(fabsf((w10[2] - w10[0]) - 0.035f) < 1e-5f);
+    assert(fabsf(0.5f * (w10[0] + w10[2]) - 0.5f) < 1e-5f);
+
+    /* 16x zoom with stale 1x out-of-viewport tap: must stay strictly inside [0.46875, 0.53125] */
+    float w16[4] = { 0.10f, 0.10f, 0.20f, 0.20f };
+    af_window_clamp_zoom(w16, 16.0f);
+    float lo16 = 0.5f - 0.5f / 16.0f, hi16 = 0.5f + 0.5f / 16.0f;
+    assert(w16[0] >= lo16 - 1e-5f && w16[2] <= hi16 + 1e-5f);
+    assert(w16[1] >= lo16 - 1e-5f && w16[3] <= hi16 + 1e-5f);
+    assert((w16[2] - w16[0]) >= 0.035f - 1e-5f);
+
+    /* 4-ch mic channel mapping: ch0=imic(0dB), ch1=smic(0dB), ch2=fmic(-12dB), ch3=lmic(0dB) */
+    int16_t buf[16] = { 4000, -8000, 12000, 100 };
+    const unsigned frames = 4u, CODEC_CHANNELS = 4u;
+    for (unsigned i = frames; i-- > 0;) {
+        int16_t sample = buf[i];
+        int16_t fmic = (int16_t)(sample >> 2);
+        int16_t *dst = buf + (size_t)i * CODEC_CHANNELS;
+        for (unsigned c = 0; c < CODEC_CHANNELS; c++) {
+            dst[c] = (c == 2u) ? fmic : sample;
+        }
+    }
+    assert(buf[0] == 4000 && buf[1] == 4000 && buf[2] == 1000 && buf[3] == 4000);
+    assert(buf[4] == -8000 && buf[5] == -8000 && buf[6] == -2000 && buf[7] == -8000);
+    assert(buf[8] == 12000 && buf[9] == 12000 && buf[10] == 3000 && buf[11] == 12000);
+    assert(buf[12] == 100 && buf[13] == 100 && buf[14] == 25 && buf[15] == 100);
+    return 0;
+}
+'''
+            with tempfile.TemporaryDirectory() as tmp:
+                exe = Path(tmp) / ('test_t4.exe' if os.name == 'nt' else 'test_t4')
+                subprocess.run(['gcc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-x', 'c', '-', '-lm', '-o', str(exe)],
+                               input=harness, text=True, check=True)
+                subprocess.run([str(exe)], check=True)
 
 
 if __name__ == '__main__':

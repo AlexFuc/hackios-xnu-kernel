@@ -19,16 +19,22 @@
  *     only the Actuator haptic motor audible on ringtone previews).
  *
  * Fix (zero os.dmg edits, zero private framework links, zero K90 impact):
- *   - Strictly process-gated to "audiomxd".
- *   - DYLD_INTERPOSE on CFPropertyListCreateWithData & CFPropertyListCreateWithStream.
- *   - When AID8023 graph_configurations.plist is parsed, removes ONLY the invalid
- *     ['pmbi', 'fiid'] DeviceSpecificProperties entry from beamformed_mic_voice_recognition,
- *     leaving every other DSP graph (speaker_general, beam_mic_general, beam_mic_video_recording,
- *     bottom_mic_voice_recognition, etc.) 100% untouched.
+ *   - Strictly process-gated via getprogname():
+ *     * "audiomxd": DYLD_INTERPOSE on CFPropertyListCreateWithData & CFPropertyListCreateWithStream.
+ *       When AID8023 graph_configurations.plist is parsed, removes ONLY the invalid
+ *       ['pmbi', 'fiid'] DeviceSpecificProperties entry from beamformed_mic_voice_recognition,
+ *       leaving every other DSP graph untouched.
+ *     * "VoiceMemos": installs ObjC runtime hooks (objc_getClass / class_getInstanceMethod /
+ *       method_setImplementation) forcing VoiceMemos out of broken 6-ch V57 SpatialCapture
+ *       (AVCaptureSession/BWAudioSourceNode silence timer) onto the 48 kHz mono AVAudioEngine
+ *       path, and defaults rc_channelConfiguration to 0 (Mono) in NSUserDefaults/CFPreferences.
  */
 
 #include <CoreFoundation/CoreFoundation.h>
+#include <mach-o/dyld.h>
+#include <objc/runtime.h>
 #include <os/log.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -48,6 +54,7 @@
 	};
 
 static atomic_bool g_is_audiomxd;
+static atomic_bool g_is_voicememos;
 static atomic_uint g_patched_count;
 
 static void
@@ -224,13 +231,137 @@ wa_CFPropertyListCreateWithStream(CFAllocatorRef allocator, CFReadStreamRef stre
 WAFFLE_DYLD_INTERPOSE(wa_CFPropertyListCreateWithData, CFPropertyListCreateWithData)
 WAFFLE_DYLD_INTERPOSE(wa_CFPropertyListCreateWithStream, CFPropertyListCreateWithStream)
 
+static BOOL
+wa_vm_return_no(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return NO;
+}
+
+static long
+wa_vm_return_zero(id self, SEL _cmd)
+{
+	(void)self;
+	(void)_cmd;
+	return 0L;
+}
+
+struct wa_vm_hook {
+	const char *cls_name;
+	const char *sel_name;
+	bool        is_int;
+	bool        done;
+};
+
+static pthread_mutex_t g_vm_hook_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct wa_vm_hook g_vm_hooks[] = {
+	/* VoiceMemos.app VMAudioService spatial capture preference getters -> NO (48 kHz mono AVAudioEngine) */
+	{ "VMAudioService",        "_userPreferenceIsSpatialCapture", false, false },
+	{ "VMAudioService",        "userPreferenceIsSpatialCapture",  false, false },
+	{ "VMAudioService",        "isSpatialCaptureEnabled",         false, false },
+	{ "VMAudioService",        "supportsSpatialCapture",          false, false },
+	{ "VMAudioService",        "_isSpatialCaptureSupported",      false, false },
+	/* VoiceMemos.framework NSUserDefaults(VoiceMemosSettings) verified in iOS 26 23G90 dyld cache */
+	{ "NSUserDefaults",        "rc_channelConfiguration",         true,  false },
+	{ "NSUserDefaults",        "rc_useStereoRecording",           false, false },
+	/* Optional VoiceMemos audio session / recording controller spatial/stereo getters if present */
+	{ "RCAVAudioSession",      "_userPreferenceIsSpatialCapture", false, false },
+	{ "RCAVAudioSession",      "isSpatialCaptureEnabled",         false, false },
+	{ "RCRecordingController", "_userPreferenceIsSpatialCapture", false, false },
+	{ "RCRecordingController", "isSpatialCaptureEnabled",         false, false },
+	{ "RCRecordingController", "useStereoRecording",              false, false },
+};
+
+static bool
+wa_vm_encoding_matches(const char *enc, bool is_int)
+{
+	if (enc == NULL || enc[0] == '\0') {
+		return false;
+	}
+	if (is_int) {
+		return enc[0] == 'q' || enc[0] == 'Q' || enc[0] == 'i' || enc[0] == 'I';
+	}
+	return enc[0] == 'B' || enc[0] == 'c';
+}
+
+static void
+wa_vm_install_hooks(void)
+{
+	if (!atomic_load_explicit(&g_is_voicememos, memory_order_acquire)) {
+		return;
+	}
+	pthread_mutex_lock(&g_vm_hook_lock);
+	for (size_t i = 0; i < sizeof(g_vm_hooks) / sizeof(g_vm_hooks[0]); i++) {
+		struct wa_vm_hook *h = &g_vm_hooks[i];
+		if (h->done) {
+			continue;
+		}
+		Class cls = objc_getClass(h->cls_name);
+		if (cls == Nil) {
+			continue;
+		}
+		SEL sel = sel_registerName(h->sel_name);
+		Method m = class_getInstanceMethod(cls, sel);
+		if (m == NULL) {
+			continue;
+		}
+		const char *enc = method_getTypeEncoding(m);
+		if (!wa_vm_encoding_matches(enc, h->is_int)) {
+			continue;
+		}
+		IMP repl = h->is_int ? (IMP)wa_vm_return_zero : (IMP)wa_vm_return_no;
+		(void)method_setImplementation(m, repl);
+		h->done = true;
+
+		char buf[192];
+		snprintf(buf, sizeof(buf),
+		    "waffle_audiomxd26: VoiceMemos hooked -[%s %s] (enc=%s) -> %s\n",
+		    h->cls_name, h->sel_name, enc, h->is_int ? "0 (Mono)" : "NO");
+		wa_log(buf);
+	}
+	pthread_mutex_unlock(&g_vm_hook_lock);
+}
+
+static void
+wa_vm_image_added(const struct mach_header *mh, intptr_t vmaddr_slide)
+{
+	(void)mh;
+	(void)vmaddr_slide;
+	wa_vm_install_hooks();
+}
+
+static void
+wa_vm_set_mono_defaults(void)
+{
+	int64_t zero = 0;
+	CFNumberRef zero_num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt64Type, &zero);
+	if (zero_num != NULL) {
+		CFPreferencesSetAppValue(CFSTR("rc_channelConfiguration"), zero_num,
+		    kCFPreferencesCurrentApplication);
+		CFPreferencesSetAppValue(CFSTR("RCChannelConfiguration"), zero_num,
+		    kCFPreferencesCurrentApplication);
+		CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication);
+		CFRelease(zero_num);
+	}
+}
+
 __attribute__((constructor))
 static void
 waffle_audiomxd26_init(void)
 {
 	const char *prog = getprogname();
-	if (prog != NULL && strcmp(prog, "audiomxd") == 0) {
+	if (prog == NULL) {
+		return;
+	}
+	if (strcmp(prog, "audiomxd") == 0) {
 		atomic_store_explicit(&g_is_audiomxd, true, memory_order_release);
 		wa_log("waffle_audiomxd26: armed AID8023 beam_mic_voice_recognition fiid sanitizer\n");
+	} else if (strcmp(prog, "VoiceMemos") == 0) {
+		atomic_store_explicit(&g_is_voicememos, true, memory_order_release);
+		wa_vm_set_mono_defaults();
+		wa_vm_install_hooks();
+		_dyld_register_func_for_add_image(wa_vm_image_added);
+		wa_log("waffle_audiomxd26: armed VoiceMemos mono AVAudioEngine capture guard\n");
 	}
 }

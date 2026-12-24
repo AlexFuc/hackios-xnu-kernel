@@ -46,9 +46,16 @@ typedef struct {
 	double topRight;
 } wi_corner_radii_t;
 
+typedef struct {
+	CGSize size;
+	double scale;
+	double continuousCornerRadius;
+} wi_icon_image_info_t;
+
 typedef wi_corner_radii_t (*wi_corner_radii_fn)(id, SEL, unsigned long);
 
 static pthread_mutex_t wi_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t wi_cal_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* Part B: Dynamic Island metrics state */
 static int wi_island_enabled;
@@ -79,6 +86,23 @@ static wi_corner_radii_fn wi_home_cz_cr0;
 static wi_corner_radii_fn wi_fs_cz_down_cr0;
 static wi_corner_radii_fn wi_dosido_cr0;
 static wi_corner_radii_fn wi_grid_to_active_cr0;
+
+/* Part C: Calendar icon flicker fix state (SBCalendarIconImageProvider / SBHCalendarApplicationIcon) */
+static int wi_cal_enabled;
+static int wi_cal_hooked;
+static NSString *wi_cal_isicon_key;
+static id wi_cal_isicon_val;
+static NSString *wi_cal_img_day_key;
+static NSMutableDictionary *wi_cal_img_cache;
+static _Thread_local int wi_in_cal_layer;
+
+static id (*wi_cal_prepared_isicon0)(id, SEL);
+static void (*wi_cal_reload_icon0)(id, SEL);
+static void (*wi_cal_locale_changed0)(id, SEL);
+static void (*wi_cal_override_date0)(id, SEL, id, id);
+static id (*wi_cal_icon_layer0)(id, SEL, wi_icon_image_info_t, id, unsigned long long);
+static BOOL (*wi_cal_supports_cache0)(id, SEL);
+static BOOL (*wi_cal_is_cached0)(id, SEL, wi_icon_image_info_t, id, unsigned long long);
 
 static void
 wi_say(const char *format, ...)
@@ -550,6 +574,390 @@ wi_hook(void)
 	    getpid(), wi_w, wi_h, wi_top, ok_compact);
 }
 
+/* ---- Part C: Calendar icon flicker fix (SBCalendarIconImageProvider / SBHCalendarApplicationIcon) ---- */
+
+static NSString *
+wi_cal_copy_day_key(id provider)
+{
+	NSString *key = nil;
+
+	@autoreleasepool {
+		NSDate *date = nil;
+		if (provider != nil) {
+			SEL dtSel = sel_registerName("dateTimeController");
+			if ([provider respondsToSelector:dtSel]) {
+				id dtc = ((id (*)(id, SEL))objc_msgSend)(provider, dtSel);
+				SEL ovSel = sel_registerName("overrideDate");
+				if (dtc != nil && [dtc respondsToSelector:ovSel]) {
+					id ov = ((id (*)(id, SEL))objc_msgSend)(dtc, ovSel);
+					if ([ov isKindOfClass:[NSDate class]]) {
+						date = (NSDate *)ov;
+					}
+				}
+			}
+		}
+		if (date == nil) {
+			date = [NSDate date];
+		}
+		NSCalendar *cal = [NSCalendar currentCalendar];
+		NSDateComponents *dc = [cal components:(NSCalendarUnitYear | NSCalendarUnitMonth | NSCalendarUnitDay)
+		                              fromDate:date];
+		NSString *loc = [[NSLocale currentLocale] localeIdentifier];
+		if (loc == nil) {
+			loc = @"";
+		}
+		key = [[NSString alloc] initWithFormat:@"%ld-%ld-%ld|%@",
+		    (long)[dc year], (long)[dc month], (long)[dc day], loc];
+	}
+	return key;
+}
+
+static NSString *
+wi_cal_copy_img_key(NSString *dayKey, wi_icon_image_info_t info, id traitCollection, unsigned long long options)
+{
+	long style = 0;
+	long legibility = 0;
+
+	if (traitCollection != nil) {
+		SEL stSel = sel_registerName("userInterfaceStyle");
+		if ([traitCollection respondsToSelector:stSel]) {
+			style = (long)((NSInteger (*)(id, SEL))objc_msgSend)(traitCollection, stSel);
+		}
+		SEL legSel = sel_registerName("legibilityWeight");
+		if ([traitCollection respondsToSelector:legSel]) {
+			legibility = (long)((NSInteger (*)(id, SEL))objc_msgSend)(traitCollection, legSel);
+		}
+	}
+	return [[NSString alloc] initWithFormat:@"%@|%ld|%ld|%ldx%ld@%ld|r%ld|o%llu",
+	    dayKey != nil ? dayKey : @"",
+	    style, legibility,
+	    lrint(info.size.width * 10.0), lrint(info.size.height * 10.0),
+	    lrint(info.scale * 10.0), lrint(info.continuousCornerRadius * 10.0),
+	    options];
+}
+
+static void
+wi_cal_clear_cache(void)
+{
+	NSString *oldIsKey = nil;
+	id oldIsVal = nil;
+	NSString *oldImgDay = nil;
+	NSMutableDictionary *oldImgDict = nil;
+
+	pthread_mutex_lock(&wi_cal_lock);
+	oldIsKey = wi_cal_isicon_key;
+	wi_cal_isicon_key = nil;
+	oldIsVal = wi_cal_isicon_val;
+	wi_cal_isicon_val = nil;
+	oldImgDay = wi_cal_img_day_key;
+	wi_cal_img_day_key = nil;
+	oldImgDict = wi_cal_img_cache;
+	wi_cal_img_cache = nil;
+	pthread_mutex_unlock(&wi_cal_lock);
+
+	[oldIsKey release];
+	[oldIsVal release];
+	[oldImgDay release];
+	[oldImgDict release];
+}
+
+static bool
+wi_cal_cache_is_warm(id iconSelf)
+{
+	id provider = nil;
+	if (iconSelf != nil) {
+		SEL provSel = sel_registerName("imageProvider");
+		if ([iconSelf respondsToSelector:provSel]) {
+			provider = ((id (*)(id, SEL))objc_msgSend)(iconSelf, provSel);
+		}
+	}
+	NSString *dayKey = wi_cal_copy_day_key(provider);
+	if (dayKey == nil) {
+		return false;
+	}
+	bool warm = false;
+	pthread_mutex_lock(&wi_cal_lock);
+	if (wi_cal_img_day_key != nil && [wi_cal_img_day_key isEqualToString:dayKey] &&
+	    wi_cal_img_cache != nil && [wi_cal_img_cache count] > 0) {
+		warm = true;
+	} else if (wi_cal_isicon_key != nil && [wi_cal_isicon_key isEqualToString:dayKey] &&
+	    wi_cal_isicon_val != nil) {
+		warm = true;
+	}
+	pthread_mutex_unlock(&wi_cal_lock);
+	[dayKey release];
+	return warm;
+}
+
+static id
+wi_cal_make_flat_layer(UIImage *img, wi_icon_image_info_t info)
+{
+	if (img == nil) {
+		return nil;
+	}
+	CGImageRef cgImg = [img CGImage];
+	if (cgImg == NULL) {
+		return nil;
+	}
+	Class caTx = objc_getClass("CATransaction");
+	Class caLayerCls = objc_getClass("CALayer");
+	if (caTx == Nil || caLayerCls == Nil) {
+		return nil;
+	}
+	id allocLayer = ((id (*)(id, SEL))objc_msgSend)((id)caLayerCls, sel_registerName("alloc"));
+	id layer = allocLayer != nil ? ((id (*)(id, SEL))objc_msgSend)(allocLayer, sel_registerName("init")) : nil;
+	if (layer == nil) {
+		return nil;
+	}
+	double scale = info.scale > 0.0 ? info.scale : 3.0;
+	((void (*)(id, SEL))objc_msgSend)((id)caTx, sel_registerName("begin"));
+	((void (*)(id, SEL, BOOL))objc_msgSend)((id)caTx, sel_registerName("setDisableActions:"), YES);
+	((void (*)(id, SEL, CGRect))objc_msgSend)(layer, sel_registerName("setBounds:"),
+	    CGRectMake(0.0, 0.0, info.size.width, info.size.height));
+	((void (*)(id, SEL, double))objc_msgSend)(layer, sel_registerName("setContentsScale:"), scale);
+	((void (*)(id, SEL, id))objc_msgSend)(layer, sel_registerName("setContents:"), (id)cgImg);
+	((void (*)(id, SEL))objc_msgSend)((id)caTx, sel_registerName("commit"));
+	return [layer autorelease];
+}
+
+static id
+wi_cal_prepared_isicon(id self, SEL cmd)
+{
+	NSString *dayKey = wi_cal_copy_day_key(self);
+	if (dayKey != nil) {
+		pthread_mutex_lock(&wi_cal_lock);
+		if (wi_cal_isicon_val != nil && wi_cal_isicon_key != nil &&
+		    [wi_cal_isicon_key isEqualToString:dayKey]) {
+			id hit = [wi_cal_isicon_val retain];
+			pthread_mutex_unlock(&wi_cal_lock);
+			[dayKey release];
+			return [hit autorelease];
+		}
+		pthread_mutex_unlock(&wi_cal_lock);
+	}
+
+	id (*orig)(id, SEL) = __atomic_load_n(&wi_cal_prepared_isicon0, __ATOMIC_ACQUIRE);
+	id res = orig ? orig(self, cmd) : nil;
+	if (res != nil && dayKey != nil) {
+		NSString *oldKey = nil;
+		id oldVal = nil;
+		pthread_mutex_lock(&wi_cal_lock);
+		oldKey = wi_cal_isicon_key;
+		oldVal = wi_cal_isicon_val;
+		wi_cal_isicon_key = [dayKey retain];
+		wi_cal_isicon_val = [res retain];
+		pthread_mutex_unlock(&wi_cal_lock);
+		[oldKey release];
+		[oldVal release];
+	}
+	[dayKey release];
+	return res;
+}
+
+static void
+wi_cal_reload_icon(id self, SEL cmd)
+{
+	wi_cal_clear_cache();
+	void (*orig)(id, SEL) = __atomic_load_n(&wi_cal_reload_icon0, __ATOMIC_ACQUIRE);
+	if (orig != NULL) {
+		orig(self, cmd);
+	}
+}
+
+static void
+wi_cal_locale_changed(id self, SEL cmd)
+{
+	wi_cal_clear_cache();
+	void (*orig)(id, SEL) = __atomic_load_n(&wi_cal_locale_changed0, __ATOMIC_ACQUIRE);
+	if (orig != NULL) {
+		orig(self, cmd);
+	}
+}
+
+static void
+wi_cal_override_date(id self, SEL cmd, id controller, id oldDate)
+{
+	wi_cal_clear_cache();
+	void (*orig)(id, SEL, id, id) = __atomic_load_n(&wi_cal_override_date0, __ATOMIC_ACQUIRE);
+	if (orig != NULL) {
+		orig(self, cmd, controller, oldDate);
+	}
+}
+
+static id
+wi_cal_icon_layer(id self, SEL cmd, wi_icon_image_info_t info, id traitCollection, unsigned long long options)
+{
+	static int said;
+	id (*orig)(id, SEL, wi_icon_image_info_t, id, unsigned long long) =
+	    __atomic_load_n(&wi_cal_icon_layer0, __ATOMIC_ACQUIRE);
+
+	if (wi_in_cal_layer > 0 || !(info.size.width > 0.0) || !(info.size.height > 0.0)) {
+		return orig ? orig(self, cmd, info, traitCollection, options) : nil;
+	}
+
+	NSString *dayKey = wi_cal_copy_day_key(self);
+	NSString *imgKey = wi_cal_copy_img_key(dayKey, info, traitCollection, options);
+	UIImage *hit = nil;
+
+	if (dayKey != nil && imgKey != nil) {
+		pthread_mutex_lock(&wi_cal_lock);
+		if (wi_cal_img_day_key != nil && [wi_cal_img_day_key isEqualToString:dayKey] &&
+		    wi_cal_img_cache != nil) {
+			UIImage *cached = (UIImage *)[wi_cal_img_cache objectForKey:imgKey];
+			if (cached != nil) {
+				hit = [cached retain];
+			}
+		}
+		pthread_mutex_unlock(&wi_cal_lock);
+	}
+
+	if (hit == nil) {
+		SEL imgSel = sel_registerName("iconImageWithInfo:traitCollection:options:");
+		if ([self respondsToSelector:imgSel]) {
+			wi_in_cal_layer++;
+			@autoreleasepool {
+				id generated = ((id (*)(id, SEL, wi_icon_image_info_t, id, unsigned long long))objc_msgSend)(
+				    self, imgSel, info, traitCollection, options);
+				if ([generated isKindOfClass:[UIImage class]] && [(UIImage *)generated CGImage] != NULL) {
+					hit = [(UIImage *)generated retain];
+				}
+			}
+			wi_in_cal_layer--;
+		}
+		if (hit != nil && dayKey != nil && imgKey != nil) {
+			NSString *oldDay = nil;
+			NSMutableDictionary *oldDict = nil;
+			pthread_mutex_lock(&wi_cal_lock);
+			if (wi_cal_img_day_key == nil || ![wi_cal_img_day_key isEqualToString:dayKey] ||
+			    wi_cal_img_cache == nil) {
+				oldDay = wi_cal_img_day_key;
+				oldDict = wi_cal_img_cache;
+				wi_cal_img_day_key = [dayKey retain];
+				wi_cal_img_cache = [[NSMutableDictionary alloc] initWithCapacity:8];
+			}
+			if ([wi_cal_img_cache count] >= 16) {
+				[wi_cal_img_cache removeAllObjects];
+			}
+			[wi_cal_img_cache setObject:hit forKey:imgKey];
+			pthread_mutex_unlock(&wi_cal_lock);
+			[oldDay release];
+			[oldDict release];
+		}
+	}
+
+	[imgKey release];
+	[dayKey release];
+
+	if (hit != nil) {
+		id flatLayer = wi_cal_make_flat_layer(hit, info);
+		[hit release];
+		if (flatLayer != nil) {
+			if (!__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED)) {
+				wi_say("waffle_island: Calendar flat CGImage layer cache active (%.1fx%.1f@%.1fx)\n",
+				    info.size.width, info.size.height, info.scale);
+			}
+			return flatLayer;
+		}
+	}
+	return orig ? orig(self, cmd, info, traitCollection, options) : nil;
+}
+
+static BOOL
+wi_cal_supports_cache(id self, SEL cmd)
+{
+	if (wi_cal_cache_is_warm(self)) {
+		return YES;
+	}
+	BOOL (*orig)(id, SEL) = __atomic_load_n(&wi_cal_supports_cache0, __ATOMIC_ACQUIRE);
+	return orig ? orig(self, cmd) : NO;
+}
+
+static bool
+wi_cal_img_is_cached(id iconSelf, wi_icon_image_info_t info, id traitCollection, unsigned long long options)
+{
+	if (!wi_cal_cache_is_warm(iconSelf)) {
+		return false;
+	}
+	id provider = nil;
+	if (iconSelf != nil) {
+		SEL provSel = sel_registerName("imageProvider");
+		if ([iconSelf respondsToSelector:provSel]) {
+			provider = ((id (*)(id, SEL))objc_msgSend)(iconSelf, provSel);
+		}
+	}
+	NSString *dayKey = wi_cal_copy_day_key(provider);
+	if (dayKey == nil) {
+		return false;
+	}
+	NSString *imgKey = wi_cal_copy_img_key(dayKey, info, traitCollection, options);
+	bool hit = false;
+	if (imgKey != nil) {
+		pthread_mutex_lock(&wi_cal_lock);
+		if (wi_cal_img_day_key != nil && [wi_cal_img_day_key isEqualToString:dayKey] &&
+		    wi_cal_img_cache != nil && [wi_cal_img_cache objectForKey:imgKey] != nil) {
+			hit = true;
+		}
+		pthread_mutex_unlock(&wi_cal_lock);
+	}
+	[imgKey release];
+	[dayKey release];
+	return hit;
+}
+
+static BOOL
+wi_cal_is_cached(id self, SEL cmd, wi_icon_image_info_t info, id traitCollection, unsigned long long options)
+{
+	if (wi_cal_img_is_cached(self, info, traitCollection, options)) {
+		return YES;
+	}
+	BOOL (*orig)(id, SEL, wi_icon_image_info_t, id, unsigned long long) =
+	    __atomic_load_n(&wi_cal_is_cached0, __ATOMIC_ACQUIRE);
+	return orig ? orig(self, cmd, info, traitCollection, options) : NO;
+}
+
+static void
+wi_cal_hook(void)
+{
+	static const char *const k_layer_enc = "@64@0:8{SBIconImageInfo={CGSize=dd}dd}16@48Q56";
+	static const char *const k_cached_enc = "B64@0:8{SBIconImageInfo={CGSize=dd}dd}16@48Q56";
+	Class provCls, iconCls;
+	int ok = 0;
+
+	if (!wi_cal_enabled || __atomic_load_n(&wi_cal_hooked, __ATOMIC_ACQUIRE)) {
+		return;
+	}
+	pthread_mutex_lock(&wi_lock);
+	if (__atomic_load_n(&wi_cal_hooked, __ATOMIC_ACQUIRE)) {
+		pthread_mutex_unlock(&wi_lock);
+		return;
+	}
+	provCls = objc_getClass("SBCalendarIconImageProvider");
+	iconCls = objc_getClass("SBHCalendarApplicationIcon");
+	if (provCls == Nil || iconCls == Nil) {
+		pthread_mutex_unlock(&wi_lock);
+		return;
+	}
+
+	ok += wi_replace(provCls, "preparedISIcon", "@16@0:8",
+	    (IMP)wi_cal_prepared_isicon, (IMP *)&wi_cal_prepared_isicon0);
+	ok += wi_replace(provCls, "reloadIconImage", "v16@0:8",
+	    (IMP)wi_cal_reload_icon, (IMP *)&wi_cal_reload_icon0);
+	ok += wi_replace(provCls, "localeChanged", "v16@0:8",
+	    (IMP)wi_cal_locale_changed, (IMP *)&wi_cal_locale_changed0);
+	(void)wi_replace(provCls, "controller:didChangeOverrideDateFromDate:", "v32@0:8@16@24",
+	    (IMP)wi_cal_override_date, (IMP *)&wi_cal_override_date0);
+	ok += wi_replace(provCls, "iconLayerWithInfo:traitCollection:options:", k_layer_enc,
+	    (IMP)wi_cal_icon_layer, (IMP *)&wi_cal_icon_layer0);
+	ok += wi_replace(iconCls, "supportsCachedIconLookup", "B16@0:8",
+	    (IMP)wi_cal_supports_cache, (IMP *)&wi_cal_supports_cache0);
+	ok += wi_replace(iconCls, "isIconImageCachedWithInfo:traitCollection:options:", k_cached_enc,
+	    (IMP)wi_cal_is_cached, (IMP *)&wi_cal_is_cached0);
+
+	__atomic_store_n(&wi_cal_hooked, 1, __ATOMIC_RELEASE);
+	pthread_mutex_unlock(&wi_lock);
+	wi_say("waffle_island: Calendar icon flicker guard armed (%d/6 hooks)\n", ok);
+}
+
 static void
 wi_image_added(const struct mach_header *mh, intptr_t slide)
 {
@@ -560,6 +968,9 @@ wi_image_added(const struct mach_header *mh, intptr_t slide)
 	}
 	if (wi_corner_enabled) {
 		wi_corner_hook();
+	}
+	if (wi_cal_enabled) {
+		wi_cal_hook();
 	}
 }
 
@@ -582,6 +993,9 @@ wi_install(void)
 	}
 	wi_corner_enabled = 1;
 
+	/* Part C: Calendar icon flicker fix (SpringBoardHome SBCalendarIconImageProvider / SBHCalendarApplicationIcon) */
+	wi_cal_enabled = 1;
+
 	/* Part B: Dynamic Island metrics (from island_w, island_h, island_top) */
 	if (wi_arg(args, "island_w", &w) && wi_arg(args, "island_h", &h) && wi_arg(args, "island_top", &top)) {
 		/* the kernel's own bounds (islandMask) */
@@ -602,9 +1016,13 @@ wi_install(void)
 	if (wi_corner_enabled) {
 		wi_corner_hook();
 	}
+	if (wi_cal_enabled) {
+		wi_cal_hook();
+	}
 	if ((wi_island_enabled && !__atomic_load_n(&wi_hooked, __ATOMIC_ACQUIRE)) ||
-	    (wi_corner_enabled && !__atomic_load_n(&wi_corner_hooked, __ATOMIC_ACQUIRE))) {
-		/* SpringBoard / SpringBoardUIServices not yet known to the runtime: retry on image load */
+	    (wi_corner_enabled && !__atomic_load_n(&wi_corner_hooked, __ATOMIC_ACQUIRE)) ||
+	    (wi_cal_enabled && !__atomic_load_n(&wi_cal_hooked, __ATOMIC_ACQUIRE))) {
+		/* SpringBoard / SpringBoardHome / SpringBoardUIServices not yet known to the runtime: retry on image load */
 		_dyld_register_func_for_add_image(wi_image_added);
 	}
 }

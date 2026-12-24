@@ -64,7 +64,7 @@
  * adreno8_speed=N     fastest GX speed: 1 (160 MHz) stays at 160 MHz; 2 (222 MHz) or 3 (342 MHz)
  *                  lets the speed follow load and touches from 160 MHz up to it (adreno8_speed_tick)
  * adreno8_touch_speed=N  the speed a touch asks for at least (default 6 K90 / 5 waffle; 0: adreno8_speed's)
- * adreno8_hurry_speed=N  the speed asked for while frames miss their refresh by little (default 10 K90 / 11 waffle; 0: none)
+ * adreno8_hurry_speed=N  the speed asked for while frames miss their refresh by little (default 10 K90 / 8 waffle; 0: none)
  * adreno8_target=N    the load, in thousandths, that the speed is chosen for (default 600)
  * adreno8_inflight=N  submissions the context queue may hold ahead of the GPU, 1 to 8 (default 4);
  *                  1 waits for each submission before the next, as stage 23 first did
@@ -428,9 +428,9 @@ adreno8_init(void)
 		adreno8_gmu.phys = 0x03d68000;
 		adreno8_gmu.size = 0x37000;
 		adreno8_cx_gen7();
-		/* A750 OPP calibration: idx 5 = 500 MHz (0x50 corner), idx 11 = 834 MHz (0x140). */
+		/* A750 OPP calibration: idx 5 = 500 MHz (0x50 corner), idx 8 = 680 MHz (0xc0). */
 		adreno8_touch_speed = 5;
-		adreno8_hurry_speed = 11;
+		adreno8_hurry_speed = 8;
 		if (asked > ADRENO8_GEN7_STEPS) {
 			printf("adreno8: the A750 port reaches step %u so far: adreno8=%u taken as %u\n", ADRENO8_GEN7_STEPS, asked,
 			    ADRENO8_GEN7_STEPS);

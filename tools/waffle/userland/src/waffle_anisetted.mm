@@ -75,6 +75,7 @@
 /* BEGIN WF_ANISETTE_PURE_LOGIC */
 #define WF_ANI_MAX_HDR_BYTES        4096u
 #define WF_ANI_MAX_BODY_BYTES       16384u
+#define WF_ANI_MAX_PROXY_BODY_BYTES 131072u
 #define WF_ANI_MAX_PROV_SESSIONS    16u
 #define WF_ANI_PROV_SESSION_TTL_SEC 120LL
 #define WF_ANI_MAX_MD_CACHE         16u
@@ -113,7 +114,8 @@ wf_ani_prefix_ci(const char *s, size_t slen, const char *prefix, size_t plen)
 }
 
 static inline bool
-wf_ani_parse_content_length(const char *hdrs, size_t hdr_len, size_t *cl_out, int *err_status_out)
+wf_ani_parse_content_length_limit(const char *hdrs, size_t hdr_len, size_t max_body,
+    size_t *cl_out, int *err_status_out)
 {
 	if (cl_out != NULL) *cl_out = 0u;
 	if (err_status_out != NULL) *err_status_out = 400;
@@ -166,7 +168,7 @@ wf_ani_parse_content_length(const char *hdrs, size_t hdr_len, size_t *cl_out, in
 				}
 				val = val * 10ULL + d;
 			}
-			if (val > (uint64_t)WF_ANI_MAX_BODY_BYTES) {
+			if (val > (uint64_t)max_body) {
 				if (err_status_out != NULL) *err_status_out = 413;
 				return false;
 			}
@@ -180,6 +182,12 @@ wf_ani_parse_content_length(const char *hdrs, size_t hdr_len, size_t *cl_out, in
 	}
 	if (cl_out != NULL) *cl_out = cl_val;
 	return true;
+}
+
+static inline __attribute__((unused)) bool
+wf_ani_parse_content_length(const char *hdrs, size_t hdr_len, size_t *cl_out, int *err_status_out)
+{
+	return wf_ani_parse_content_length_limit(hdrs, hdr_len, WF_ANI_MAX_BODY_BYTES, cl_out, err_status_out);
 }
 
 static inline bool
@@ -519,6 +527,112 @@ wf_ani_is_valid_hw_hex(const char *s, size_t len)
 		bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
 		if (!ok) return false;
 	}
+	return true;
+}
+
+static inline __attribute__((unused)) bool
+wf_ani_url_is_gsa_proxy_allowed(const char *url)
+{
+	if (url == NULL || url[0] == '\0') return false;
+	size_t len = 0u;
+	for (; url[len] != '\0'; len++) {
+		unsigned char c = (unsigned char)url[len];
+		if (len >= 2048u || c <= 0x20u || c >= 0x7fu || c == '\\' || c == '@' || c == '#') {
+			return false;
+		}
+	}
+	static const char k_scheme[] = "https://";
+	const size_t slen = sizeof(k_scheme) - 1u;
+	if (len < slen + 13u || !wf_ani_prefix_ci(url, len, k_scheme, slen)) {
+		return false;
+	}
+	const char *p = url + slen;
+	size_t rem = len - slen;
+	static const char *const k_hosts[] = { "gsa.apple.com", "gsas.apple.com" };
+	for (size_t hi = 0u; hi < sizeof(k_hosts) / sizeof(k_hosts[0]); hi++) {
+		size_t hlen = strlen(k_hosts[hi]);
+		if (rem < hlen || !wf_ani_prefix_ci(p, rem, k_hosts[hi], hlen)) continue;
+		const char *after = p + hlen;
+		if (after[0] == ':' && after[1] == '4' && after[2] == '4' && after[3] == '3') {
+			after += 4;
+		}
+		if (after[0] == '/' || after[0] == '?' || after[0] == '\0') {
+			return true;
+		}
+	}
+	return false;
+}
+
+static inline __attribute__((unused)) bool
+wf_ani_http_header_safe(const char *s, size_t len, bool is_name)
+{
+	if (s == NULL || (is_name && len == 0u) || len > 8192u) return false;
+	for (size_t i = 0u; i < len; i++) {
+		unsigned char c = (unsigned char)s[i];
+		if (c == '\r' || c == '\n' || c == '\0') return false;
+		if (is_name) {
+			if (c <= 0x20u || c >= 0x7fu || c == ':') return false;
+		} else {
+			if ((c < 0x20u && c != '\t') || c == 0x7fu) return false;
+		}
+	}
+	return true;
+}
+
+static inline __attribute__((unused)) void
+wf_ani_format_safe_path(const char *url, char *out, size_t cap)
+{
+	if (out == NULL || cap == 0u) return;
+	out[0] = '\0';
+	if (url == NULL || url[0] == '\0') {
+		if (cap > 4u) memcpy(out, "none", 5u);
+		return;
+	}
+	const char *p = strstr(url, "://");
+	p = (p != NULL) ? (p + 3) : url;
+	size_t pos = 0u;
+	for (; *p != '\0' && *p != '?' && *p != '#' && pos + 1u < cap; p++) {
+		unsigned char c = (unsigned char)*p;
+		if (c == '@') {
+			pos = 0u;
+			continue;
+		}
+		if (c > 0x20u && c < 0x7fu && c != '\\' && c != '"') {
+			out[pos++] = (char)c;
+		}
+	}
+	out[pos] = '\0';
+	if (pos == 0u && cap > 5u) {
+		memcpy(out, "other", 6u);
+	}
+}
+
+static inline __attribute__((unused)) size_t
+wf_ani_skip_http_status_line(const char *bytes, size_t hdr_block_len)
+{
+	size_t hpos = 0u;
+	while (hpos + 1u < hdr_block_len && !(bytes[hpos] == '\r' && bytes[hpos + 1u] == '\n')) hpos++;
+	if (hpos + 1u < hdr_block_len) return hpos + 2u;
+	return hdr_block_len;
+}
+
+static inline __attribute__((unused)) bool
+wf_ani_next_http_hdr_line(const char *bytes, size_t hdr_block_len, size_t *hpos_io,
+    const char **line_out, size_t *len_out)
+{
+	if (bytes == NULL || hpos_io == NULL || line_out == NULL || len_out == NULL) return false;
+	size_t hpos = *hpos_io;
+	if (hpos >= hdr_block_len) return false;
+	size_t ls = hpos;
+	while (hpos + 1u < hdr_block_len && !(bytes[hpos] == '\r' && bytes[hpos + 1u] == '\n')) hpos++;
+	size_t lend = (hpos + 1u < hdr_block_len) ? hpos : hdr_block_len;
+	size_t llen = lend - ls;
+	if (hpos + 1u < hdr_block_len) hpos += 2u;
+	else hpos = hdr_block_len;
+	*hpos_io = hpos;
+	if (llen == 0u) return false;
+	*line_out = bytes + ls;
+	*len_out = llen;
 	return true;
 }
 /* END WF_ANISETTE_PURE_LOGIC */
@@ -1030,9 +1144,11 @@ st_write(SSLConnectionRef conn, const void *data, size_t *len)
 }
 
 static NSData *
-https_apple_ipv4(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSData *body, long *statusOut)
+https_apple_ipv4_ex(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSData *body,
+    long *statusOut, NSDictionary *__autoreleasing *respHdrsOut)
 {
 	if (statusOut) *statusOut = 0;
+	if (respHdrsOut) *respHdrsOut = nil;
 	NSURL *u = [NSURL URLWithString:urlStr];
 	NSString *host = u.host;
 	if (!host.length) return nil;
@@ -1105,6 +1221,26 @@ https_apple_ipv4(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSData 
 				if (pass == 0) mark_bad_ip(ip);
 				continue;
 			}
+			/* Explicit Apple Root CA / system trust verification via SecTrustEvaluateWithError */
+			SecTrustRef peerTrust = NULL;
+			OSStatus ptSt = SSLCopyPeerTrust(cand_ssl, &peerTrust);
+			bool trustOk = false;
+			if (ptSt == noErr && peerTrust != NULL) {
+				CFErrorRef trustErr = NULL;
+				trustOk = SecTrustEvaluateWithError(peerTrust, &trustErr);
+				if (trustErr != NULL) CFRelease(trustErr);
+				CFRelease(peerTrust);
+			}
+			if (!trustOk) {
+				fprintf(stderr, "[waffle_anisetted] TLS SecTrustEvaluateWithError failed for %s (%s)\n",
+				    host.UTF8String, ipbuf);
+				SSLClose(cand_ssl);
+				CFRelease(cand_ssl);
+				close(fd);
+				fd = -1;
+				if (pass == 0) mark_bad_ip(ip);
+				continue;
+			}
 			ssl = cand_ssl;
 			break;
 		}
@@ -1115,11 +1251,31 @@ https_apple_ipv4(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSData 
 	}
 
 	NSMutableString *req = [NSMutableString stringWithFormat:@"%@ %@ HTTP/1.1\r\nHost: %@\r\nConnection: close\r\n", method, path, host];
-	for (NSString *k in hdrs) {
-		[req appendFormat:@"%@: %@\r\n", k, hdrs[k]];
+	for (id kObj in hdrs) {
+		if (![kObj isKindOfClass:[NSString class]]) continue;
+		NSString *k = (NSString *)kObj;
+		id vObj = hdrs[k];
+		if (![vObj isKindOfClass:[NSString class]]) continue;
+		NSString *v = (NSString *)vObj;
+		if ([k caseInsensitiveCompare:@"Host"] == NSOrderedSame ||
+		    [k caseInsensitiveCompare:@"Content-Length"] == NSOrderedSame ||
+		    [k caseInsensitiveCompare:@"Connection"] == NSOrderedSame ||
+		    [k caseInsensitiveCompare:@"Transfer-Encoding"] == NSOrderedSame) {
+			continue;
+		}
+		const char *kc = k.UTF8String;
+		const char *vc = v.UTF8String;
+		if (kc == NULL || vc == NULL ||
+		    !wf_ani_http_header_safe(kc, strlen(kc), true) ||
+		    !wf_ani_http_header_safe(vc, strlen(vc), false)) {
+			continue;
+		}
+		[req appendFormat:@"%@: %@\r\n", k, v];
 	}
-	if (body) {
+	if (body != nil && body.length > 0) {
 		[req appendFormat:@"Content-Length: %lu\r\n", (unsigned long)body.length];
+	} else if ([method isEqualToString:@"POST"] || [method isEqualToString:@"PUT"]) {
+		[req appendString:@"Content-Length: 0\r\n"];
 	}
 	[req appendString:@"\r\n"];
 
@@ -1128,8 +1284,17 @@ https_apple_ipv4(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSData 
 	if (!reqHdr.length || SSLWrite(ssl, reqHdr.bytes, reqHdr.length, &processed) != noErr) {
 		SSLClose(ssl); CFRelease(ssl); close(fd); return nil;
 	}
-	if (body.length > 0 && SSLWrite(ssl, body.bytes, body.length, &processed) != noErr) {
-		SSLClose(ssl); CFRelease(ssl); close(fd); return nil;
+	if (body.length > 0) {
+		const uint8_t *bp = (const uint8_t *)body.bytes;
+		size_t brem = body.length;
+		while (brem > 0u) {
+			size_t wrote = 0u;
+			if (SSLWrite(ssl, bp, brem, &wrote) != noErr || wrote == 0u) {
+				SSLClose(ssl); CFRelease(ssl); close(fd); return nil;
+			}
+			bp += wrote;
+			brem -= wrote;
+		}
 	}
 
 	NSMutableData *raw = [NSMutableData data];
@@ -1158,21 +1323,73 @@ https_apple_ipv4(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSData 
 	size_t hdr_end = 0u;
 	if (!wf_ani_find_hdr_end(bytes, len, &hdr_end) || hdr_end < 4u) return nil;
 	const char *sep = bytes + (hdr_end - 4u);
+	size_t hdr_block_len = (size_t)(sep - bytes);
 	long code = 0;
-	if (!wf_ani_parse_http_status_line(bytes, (size_t)(sep - bytes), &code)) return nil;
+	if (!wf_ani_parse_http_status_line(bytes, hdr_block_len, &code)) return nil;
 	if (statusOut) *statusOut = code;
-	NSString *hdrStr = [[NSString alloc] initWithBytes:bytes length:(size_t)(sep - bytes) encoding:NSISOLatin1StringEncoding];
+
+	bool is_chunked = false;
+	NSMutableDictionary<NSString *, NSString *> *parsedHdrs = respHdrsOut != NULL
+	    ? [NSMutableDictionary dictionaryWithCapacity:12] : nil;
+	/* Skip status line */
+	size_t hpos = wf_ani_skip_http_status_line(bytes, hdr_block_len);
+	const char *line = NULL;
+	size_t llen = 0u;
+	while (wf_ani_next_http_hdr_line(bytes, hdr_block_len, &hpos, &line, &llen)) {
+		const char *colon = (const char *)memchr(line, ':', llen);
+		if (colon == NULL || colon == line) continue;
+		size_t klen = (size_t)(colon - line);
+		const char *vstart = colon + 1;
+		size_t vlen = llen - klen - 1u;
+		while (vlen > 0u && (*vstart == ' ' || *vstart == '\t')) { vstart++; vlen--; }
+		while (vlen > 0u && (vstart[vlen - 1u] == ' ' || vstart[vlen - 1u] == '\t')) vlen--;
+		if (klen == 17u && wf_ani_prefix_ci(line, klen, "transfer-encoding", 17u)) {
+			if (vlen >= 7u && wf_ani_prefix_ci(vstart, vlen, "chunked", 7u)) {
+				is_chunked = true;
+			}
+			continue;
+		}
+		if (parsedHdrs != nil) {
+			if ((klen == 10u && wf_ani_prefix_ci(line, klen, "connection", 10u)) ||
+			    (klen == 14u && wf_ani_prefix_ci(line, klen, "content-length", 14u))) {
+				continue;
+			}
+			NSString *hk = [[NSString alloc] initWithBytes:line length:klen encoding:NSISOLatin1StringEncoding];
+			NSString *hv = [[NSString alloc] initWithBytes:vstart length:vlen encoding:NSISOLatin1StringEncoding];
+			if (hk.length > 0 && hv != nil) {
+				NSString *existing = parsedHdrs[hk];
+				if (existing != nil) {
+					parsedHdrs[hk] = [NSString stringWithFormat:@"%@, %@", existing, hv];
+				} else {
+					parsedHdrs[hk] = hv;
+				}
+			}
+		}
+	}
+
 	const uint8_t *bptr = (const uint8_t *)(sep + 4);
 	size_t blen = len - hdr_end;
-	if ([hdrStr.lowercaseString containsString:@"transfer-encoding: chunked"]) {
+	NSData *outBody = nil;
+	if (is_chunked) {
 		std::vector<uint8_t> unchunked(blen > 0u ? blen : 1u);
 		size_t out_len = 0u;
 		if (!wf_ani_decode_chunked_bounds(bptr, blen, unchunked.data(), unchunked.size(), &out_len)) {
 			return nil;
 		}
-		return [NSData dataWithBytes:unchunked.data() length:out_len];
+		outBody = [NSData dataWithBytes:unchunked.data() length:out_len];
+	} else {
+		outBody = [NSData dataWithBytes:bptr length:blen];
 	}
-	return [NSData dataWithBytes:bptr length:blen];
+	if (respHdrsOut != NULL) {
+		*respHdrsOut = [parsedHdrs copy];
+	}
+	return outBody;
+}
+
+static NSData *
+https_apple_ipv4(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSData *body, long *statusOut)
+{
+	return https_apple_ipv4_ex(method, urlStr, hdrs, body, statusOut, NULL);
 }
 #pragma clang diagnostic pop
 
@@ -1955,9 +2172,9 @@ struct AnisetteState {
 		std::string ver = wf_json_escape(apple_auth::version() ? apple_auth::version() : "unknown");
 		std::string out;
 		out.reserve(256u + ri.size() + ver.size());
-		char head[192];
+		char head[224];
 		snprintf(head, sizeof(head),
-		    "{\"status\":\"ok\",\"provisioned\":%s,\"store_provisioned\":%s,\"md_v1\":true,\"kbsync\":%s,\"md_count\":%zu,\"rinfo\":\"",
+		    "{\"status\":\"ok\",\"provisioned\":%s,\"store_provisioned\":%s,\"md_v1\":true,\"gsa_proxy\":true,\"kbsync\":%s,\"md_count\":%zu,\"rinfo\":\"",
 		    prov ? "true" : "false", sprov ? "true" : "false", WF_ANI_HAS_KBSYNC ? "true" : "false", md_cnt);
 		out += head;
 		out += ri;
@@ -2014,9 +2231,17 @@ http_reason(int status)
 	case 413: return "Payload Too Large";
 	case 500: return "Internal Server Error";
 	case 501: return "Not Implemented";
+	case 502: return "Bad Gateway";
 	case 503: return "Service Unavailable";
 	default: return "Error";
 	}
+}
+
+static bool
+path_is_endpoint(const char *path, const char *ep)
+{
+	size_t n = strlen(ep);
+	return strncmp(path, ep, n) == 0 && (path[n] == '\0' || path[n] == '?');
 }
 
 static bool
@@ -2094,7 +2319,9 @@ recv_http_request(int cfd, std::string &method_out, std::string &path_out,
 	path_out.assign(rl + pstart, plen);
 
 	size_t content_len = 0u;
-	if (!wf_ani_parse_content_length((const char *)raw.data(), hdr_end, &content_len, &err_status_out)) {
+	size_t max_body = path_is_endpoint(path_out.c_str(), "/v1/gsa_proxy")
+	    ? WF_ANI_MAX_PROXY_BODY_BYTES : WF_ANI_MAX_BODY_BYTES;
+	if (!wf_ani_parse_content_length_limit((const char *)raw.data(), hdr_end, max_body, &content_len, &err_status_out)) {
 		return false;
 	}
 
@@ -2156,11 +2383,117 @@ parse_query_params(const char *path, uint64_t *dsid_out, uint32_t *sid_out, std:
 	return true;
 }
 
-static bool
-path_is_endpoint(const char *path, const char *ep)
+static volatile int g_gsa_proxy_workers = 0;
+
+struct GsaProxyJob {
+	int cfd;
+	std::vector<uint8_t> req_body;
+};
+
+static void
+handle_gsa_proxy_request(int cfd, const std::vector<uint8_t> &req_body)
 {
-	size_t n = strlen(ep);
-	return strncmp(path, ep, n) == 0 && (path[n] == '\0' || path[n] == '?');
+	@autoreleasepool {
+		int64_t t0 = wf_ani_monotonic_ms();
+		if (req_body.empty()) {
+			send_http_json(cfd, 400, "Bad Request", "{\"error\":\"empty_body\"}");
+			return;
+		}
+		NSData *raw = [NSData dataWithBytes:req_body.data() length:req_body.size()];
+		id obj = [NSJSONSerialization JSONObjectWithData:raw options:0 error:nil];
+		if (![obj isKindOfClass:[NSDictionary class]]) {
+			send_http_json(cfd, 400, "Bad Request", "{\"error\":\"invalid_json\"}");
+			return;
+		}
+		NSDictionary *dict = (NSDictionary *)obj;
+		id methodObj = dict[@"method"];
+		id urlObj = dict[@"url"];
+		if (![methodObj isKindOfClass:[NSString class]] || ![urlObj isKindOfClass:[NSString class]]) {
+			send_http_json(cfd, 400, "Bad Request", "{\"error\":\"missing_method_or_url\"}");
+			return;
+		}
+		NSString *method = [(NSString *)methodObj uppercaseString];
+		if (![method isEqualToString:@"GET"] && ![method isEqualToString:@"POST"] &&
+		    ![method isEqualToString:@"PUT"] && ![method isEqualToString:@"HEAD"]) {
+			send_http_json(cfd, 405, "Method Not Allowed", "{\"error\":\"method_not_allowed\"}");
+			return;
+		}
+		NSString *urlStr = (NSString *)urlObj;
+		const char *urlC = urlStr.UTF8String;
+		if (urlC == NULL || !wf_ani_url_is_gsa_proxy_allowed(urlC)) {
+			send_http_json(cfd, 403, "Forbidden", "{\"error\":\"host_not_allowed\"}");
+			return;
+		}
+
+		NSMutableDictionary<NSString *, NSString *> *cleanHdrs = [NSMutableDictionary dictionary];
+		id hdrsObj = dict[@"headers"];
+		if ([hdrsObj isKindOfClass:[NSDictionary class]]) {
+			NSDictionary *hd = (NSDictionary *)hdrsObj;
+			for (id k in hd) {
+				if (![k isKindOfClass:[NSString class]]) continue;
+				id v = hd[k];
+				if (![v isKindOfClass:[NSString class]]) continue;
+				const char *kc = [(NSString *)k UTF8String];
+				const char *vc = [(NSString *)v UTF8String];
+				if (kc == NULL || vc == NULL ||
+				    !wf_ani_http_header_safe(kc, strlen(kc), true) ||
+				    !wf_ani_http_header_safe(vc, strlen(vc), false)) {
+					continue;
+				}
+				cleanHdrs[(NSString *)k] = (NSString *)v;
+			}
+		}
+
+		NSData *upBody = nil;
+		id bodyB64 = dict[@"body_b64"];
+		if ([bodyB64 isKindOfClass:[NSString class]] && [(NSString *)bodyB64 length] > 0) {
+			upBody = [[NSData alloc] initWithBase64EncodedString:(NSString *)bodyB64
+			                                             options:NSDataBase64DecodingIgnoreUnknownCharacters];
+			if (upBody == nil) {
+				send_http_json(cfd, 400, "Bad Request", "{\"error\":\"invalid_body_b64\"}");
+				return;
+			}
+		}
+
+		long upStatus = 0;
+		NSDictionary *respHdrs = nil;
+		NSData *respData = https_apple_ipv4_ex(method, urlStr, cleanHdrs, upBody, &upStatus, &respHdrs);
+		int64_t elapsed = wf_ani_monotonic_ms() - t0;
+
+		/* Zero-PII diagnostic line: safe host+path (query stripped), status, body byte count, elapsed ms */
+		char safePath[96];
+		wf_ani_format_safe_path(urlC, safePath, sizeof(safePath));
+		fprintf(stderr, "[waffle_anisetted] gsa_proxy path=%s upstream_http=%ld resp_bytes=%lu ms=%lld\n",
+		    safePath, upStatus, (unsigned long)(respData != nil ? respData.length : 0u), (long long)elapsed);
+
+		if (upStatus < 100L || upStatus > 599L || respData == nil) {
+			send_http_json(cfd, 502, "Bad Gateway", "{\"error\":\"upstream_failed\"}");
+			return;
+		}
+		NSString *respB64 = respData.length > 0 ? [respData base64EncodedStringWithOptions:0] : @"";
+		NSDictionary *outObj = @{
+			@"status": @(upStatus),
+			@"headers": respHdrs != nil ? respHdrs : @{},
+			@"body_b64": respB64 != nil ? respB64 : @"",
+		};
+		NSData *outJson = [NSJSONSerialization dataWithJSONObject:outObj options:0 error:nil];
+		if (!outJson.length) {
+			send_http_json(cfd, 500, "Internal Server Error", "{\"error\":\"encode_failed\"}");
+			return;
+		}
+		std::string outStr((const char *)outJson.bytes, outJson.length);
+		send_http_json(cfd, 200, "OK", outStr);
+	}
+}
+
+static void *
+gsa_proxy_worker_main(void *arg)
+{
+	std::unique_ptr<GsaProxyJob> job(static_cast<GsaProxyJob *>(arg));
+	handle_gsa_proxy_request(job->cfd, job->req_body);
+	close(job->cfd);
+	__atomic_fetch_sub(&g_gsa_proxy_workers, 1, __ATOMIC_ACQ_REL);
+	return NULL;
 }
 
 static void
@@ -2187,6 +2520,36 @@ handle_client(int cfd)
 
 		if (strcmp(path, "/health") == 0) {
 			send_http_json(cfd, 200, "OK", g_state.build_health_json());
+			close(cfd);
+			return;
+		}
+		/* Multi-IPv4 HTTPS relay restricted strictly to gsa.apple.com and gsas.apple.com */
+		if (path_is_endpoint(path, "/v1/gsa_proxy")) {
+			if (strcmp(method, "POST") != 0) {
+				send_http_json(cfd, 405, "Method Not Allowed", "{\"error\":\"method_not_allowed\"}");
+				close(cfd);
+				return;
+			}
+			int active = __atomic_fetch_add(&g_gsa_proxy_workers, 1, __ATOMIC_ACQ_REL);
+			if (active < 8) {
+				auto *job = new GsaProxyJob();
+				job->cfd = cfd;
+				job->req_body = std::move(req_body);
+				pthread_attr_t attr;
+				pthread_t tid;
+				if (pthread_attr_init(&attr) == 0) {
+					(void)pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+					int rc = pthread_create(&tid, &attr, gsa_proxy_worker_main, job);
+					(void)pthread_attr_destroy(&attr);
+					if (rc == 0) {
+						return;
+					}
+				}
+				req_body = std::move(job->req_body);
+				delete job;
+			}
+			__atomic_fetch_sub(&g_gsa_proxy_workers, 1, __ATOMIC_ACQ_REL);
+			handle_gsa_proxy_request(cfd, req_body);
 			close(cfd);
 			return;
 		}
@@ -2504,6 +2867,10 @@ main(int argc, char **argv)
 	}
 
 	close(lfd);
+	for (int i = 0; i < 40 && __atomic_load_n(&g_gsa_proxy_workers, __ATOMIC_ACQUIRE) > 0; i++) {
+		struct timespec nap = { 0, 25000000L };
+		(void)nanosleep(&nap, NULL);
+	}
 	fprintf(stderr, "[waffle_anisetted] clean shutdown\n");
 	return 0;
 }

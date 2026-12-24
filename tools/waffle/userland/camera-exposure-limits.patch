@@ -1,5 +1,40 @@
+diff --git a/userland/src/inject/inject_media.c b/userland/src/inject/inject_media.c
+index e7963e8..992e0f5 100644
+--- a/userland/src/inject/inject_media.c
++++ b/userland/src/inject/inject_media.c
+@@ -424,16 +424,24 @@ audio_source_start(id self, SEL selector, id *error)
+ {
+ 	BOOL started = ((BOOL (*)(id, SEL, id *))original_audio_source_start)(self, selector, error);
+ 	id made = error != NULL ? *error : NULL;
+-	static bool said;
++	static unsigned nope_count, err_count;
+ 
+-	if (started || made == NULL || ((long (*)(id, SEL))objc_msgSend)(made, sel_registerName("code")) != ERROR_NO_SUCH_THING) {
++	if (started) {
++		return started;
++	}
++	long code = made != NULL ? ((long (*)(id, SEL))objc_msgSend)(made, sel_registerName("code")) : 0;
++	if (made == NULL || code != ERROR_NO_SUCH_THING) {
++		if (++err_count <= 8u) {
++			say("annibale: mediaserverd: BWAudioSourceNode start: failed OSStatus %ld (0x%08lx, #%u)\n",
++			    code, (unsigned long)(uint32_t)code, err_count);
++		}
+ 		return started;
+ 	}
+ 	*error = NULL;                  /* (autoreleased by the capture stack: not ours to give back) */
+-	if (!said) {
+-		said = true;
+-		say("annibale: mediaserverd: there is no capture audio on this phone: the session's audio source gives nothing, "
+-		    "and the camera runs without it\n");
++	if (++nope_count <= 8u) {
++		say("annibale: mediaserverd: BWAudioSourceNode start: returned OSStatus %ld (0x%08lx 'nope', #%u); "
++		    "capture audio unavailable, camera continues without it\n",
++		    code, (unsigned long)(uint32_t)code, nope_count);
+ 	}
+ 	return true;
+ }
 diff --git a/userland/src/services/camera_device.c b/userland/src/services/camera_device.c
-index 5de77a8..84e3301 100644
+index 5de77a8..344ce43 100644
 --- a/userland/src/services/camera_device.c
 +++ b/userland/src/services/camera_device.c
 @@ -19,11 +19,14 @@
@@ -176,7 +211,23 @@ index 5de77a8..84e3301 100644
  struct stream {
  	CFArrayRef      formats;
  	CFDictionaryRef supported;
-@@ -489,6 +544,25 @@ struct stream {
+@@ -468,6 +523,8 @@ struct stream {
+ 	int             format_index;
+ 	double          min_fps, max_fps;
+ 	float           zoom;           /* ZoomFactor: the picture is the middle 1/zoom of the sensor each way */
++	uint32_t        zoom_seq;       /* bumped when ZoomFactor changes by >= 0.08x (debounced CAF trigger) */
++	float           zoom_af_ref;    /* last zoom factor that bumped zoom_seq */
+ 	/*
+ 	 * ExposureBias: the exposure the user asked for over AE's, 2^EV in 1/256ths, 1 to 65535 -- as
+ 	 * CMCapture's sender (0x1aea2eb08) makes it of the EV, llroundf(exp2f(EV) * 256): 256 none.
+@@ -483,12 +540,32 @@ struct stream {
+ 	bool            af_locked;      /* LockAFNow: no search but one asked for */
+ 	int64_t         focus_cmdid;    /* mailbox: the command id a FocusNow collection carried, until the worker takes it */
+ 	float           af_window[4];   /* AFWindowParams: where to focus, as fractions of the frame (x0, y0, x1, y1) */
++	uint32_t        af_win_seq;     /* bumped when AFWindowParams or control ROI shifts/resizes significantly */
+ 	struct output   out[OUTPUTS];
+ 	pthread_mutex_t lock;
+ 	pthread_t       worker;
  	dispatch_queue_t still_queue;     /* the photographs' renders, off the worker (still_prepare/still_run) */
  	dispatch_queue_t still_deliver_queue; /* serial PixelBufferHandler delivery, decoupled from demosaic */
  	struct still_slot still_pool[STILL_POOL_SLOTS];
@@ -202,7 +253,7 @@ index 5de77a8..84e3301 100644
  	volatile int    state;
  	bool            worker_started;
  	int             torch;
-@@ -540,6 +614,10 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
+@@ -540,6 +617,10 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
  		pthread_mutex_lock(&s->lock);
  		value = stream_raw_pool_requirements(s);
  		pthread_mutex_unlock(&s->lock);
@@ -213,7 +264,7 @@ index 5de77a8..84e3301 100644
  	} else if (key_is(key, "FaceDetectionConfiguration")) {
  		pthread_mutex_lock(&s->lock);
  		value = s->face_config != NULL ? CFRetain(s->face_config) : new_dict();
-@@ -653,9 +731,28 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
+@@ -653,9 +734,28 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
  		 * pools, and the session does not start when they differ.
  		 */
  		CFMutableDictionaryRef d = (CFMutableDictionaryRef)new_dict();
@@ -243,7 +294,7 @@ index 5de77a8..84e3301 100644
  		}
  		value = d;
  	} else if (key_is(key, "SupportedPropertiesDictionary")) {
-@@ -663,18 +760,40 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
+@@ -663,18 +763,40 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
  	} else if (key_is(key, "MaxZoomFactor")) {
  		value = number_f(MAX_ZOOM);
  	} else if (key_is(key, "ZoomFactor")) {
@@ -288,7 +339,7 @@ index 5de77a8..84e3301 100644
  	} else if (key_is(key, "FlashMode")) {
  		pthread_mutex_lock(&s->lock);
  		int fm = s->flash_mode;
-@@ -759,6 +878,68 @@ dict_number(CFDictionaryRef d, const char *name, double otherwise)
+@@ -759,6 +881,74 @@ dict_number(CFDictionaryRef d, const char *name, double otherwise)
  #include "camera_device_focus.inc"
  #include "camera_device_orient.inc"
  
@@ -348,16 +399,22 @@ index 5de77a8..84e3301 100644
 +	s->roi[2] = (float)x1;
 +	s->roi[3] = (float)y1;
 +	s->roi_valid = true;
++	float prev_win[4];
++	memcpy(prev_win, s->af_window, sizeof(prev_win));
 +	s->af_window[0] = s->roi[0];
 +	s->af_window[1] = s->roi[1];
 +	s->af_window[2] = s->roi[2];
 +	s->af_window[3] = s->roi[3];
++	af_window_clamp_zoom(s->af_window, s->zoom);
++	if (af_window_changed(prev_win, s->af_window)) {
++		s->af_win_seq++;
++	}
 +}
 +
  static OSStatus
  stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
  {
-@@ -779,7 +960,9 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
+@@ -779,7 +969,9 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
  		if (i < 0 || i >= CFArrayGetCount(s->formats)) {
  			return ERR_PARAM;
  		}
@@ -367,7 +424,7 @@ index 5de77a8..84e3301 100644
  		say("stream: format %lld", (long long)i);
  		return 0;
  	}
-@@ -790,10 +973,13 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
+@@ -790,10 +982,17 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
  			CFNumberGetValue(value, kCFNumberDoubleType, &zoom);
  		}
  		zoom = zoom < 1 ? 1 : zoom > MAX_ZOOM ? MAX_ZOOM : zoom;
@@ -375,6 +432,10 @@ index 5de77a8..84e3301 100644
 +		pthread_mutex_lock(&s->lock);
 +		float prev_zoom = s->zoom;
 +		s->zoom = (float)zoom;
++		if (fabsf(s->zoom - s->zoom_af_ref) >= 0.08f || (s->zoom == 1.0f) != (s->zoom_af_ref == 1.0f)) {
++			s->zoom_af_ref = s->zoom;
++			s->zoom_seq++;
++		}
 +		pthread_mutex_unlock(&s->lock);
 +		if (fabs(zoom - prev_zoom) >= 0.25 || (zoom == 1) != (prev_zoom == 1)) {
  			say("stream: zoom %.2fx", zoom);
@@ -383,7 +444,7 @@ index 5de77a8..84e3301 100644
  		return 0;
  	}
  	if (key_is(key, "MinimumFrameRate") || key_is(key, "MaximumFrameRate")) {
-@@ -802,18 +988,98 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
+@@ -802,18 +1001,98 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
  		if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
  			CFNumberGetValue(value, kCFNumberDoubleType, &fps);
  		}
@@ -482,7 +543,7 @@ index 5de77a8..84e3301 100644
  		CFIndex n = CFDictionaryGetCount(value);
  		const void **keys = calloc((size_t)n + 1, sizeof(void *)), **values = calloc((size_t)n + 1, sizeof(void *));
  
-@@ -849,6 +1115,7 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
+@@ -849,6 +1128,7 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
  				}
  				continue;
  			}
@@ -490,7 +551,7 @@ index 5de77a8..84e3301 100644
  			out = &s->out[k];
  			if (configs) {
  				let_go(out);
-@@ -888,9 +1155,17 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
+@@ -888,9 +1168,17 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
  				    CFDictionaryGetValue(values[i], CFSTR("PixelBufferHandler")) : NULL;
  
  				if (out->handler != NULL) {
@@ -510,7 +571,7 @@ index 5de77a8..84e3301 100644
  			}
  		}
  		free(keys);
-@@ -965,6 +1240,23 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
+@@ -965,6 +1253,23 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
  		say_value("stream: a photograph asked for", key, value);
  		return 0;
  	}
@@ -534,7 +595,7 @@ index 5de77a8..84e3301 100644
  	if (key_is(key, "FaceDetectionConfiguration")) {
  		pthread_mutex_lock(&s->lock);
  		if (s->face_config != NULL) {
-@@ -1148,13 +1440,32 @@ annibale_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options,
+@@ -1148,13 +1453,32 @@ annibale_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options,
  	if (!usable || out == NULL) {
  		return ERR_UNSUPPORTED;
  	}
@@ -571,7 +632,7 @@ index 5de77a8..84e3301 100644
  		}
  
  		if (fd < 0 && torch_fd < 0) {
-@@ -1163,8 +1474,11 @@ annibale_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options,
+@@ -1163,8 +1487,11 @@ annibale_camera_device_create(CFAllocatorRef allocator, CFDictionaryRef options,
  		if (fd >= 0) {
  			close(fd);
  		}
@@ -584,6 +645,131 @@ index 5de77a8..84e3301 100644
  		    fd >= 0 ? &profile : NULL, torch_fd);
  		if (one != NULL) {
  			stream[nstreams++] = one;
+diff --git a/userland/src/services/camera_device_focus.inc b/userland/src/services/camera_device_focus.inc
+index 3fb6d8a..975b544 100644
+--- a/userland/src/services/camera_device_focus.inc
++++ b/userland/src/services/camera_device_focus.inc
+@@ -50,6 +50,70 @@ af_search_set(struct stream *s, CFStringRef key, CFTypeRef value)
+ 	pthread_mutex_unlock(&s->lock);
+ }
+ 
++/*
++ * Clamp an AF window symmetrically to at least fmaxf(0.035f, 0.10f / zoom) and intersect it with
++ * the active visible zoom crop [0.5 - 0.5/zoom, 0.5 + 0.5/zoom] so high zoom (>10x) never focuses
++ * outside the visible viewport.
++ */
++static void
++af_window_clamp_zoom(float win[4], float zoom)
++{
++	float z = zoom >= 1.0f ? zoom : 1.0f;
++	float half_crop = 0.5f / z;
++	float crop_lo = 0.5f - half_crop;
++	float crop_hi = 0.5f + half_crop;
++	float x0 = win[0], y0 = win[1], x1 = win[2], y1 = win[3];
++
++	if (x0 < crop_lo) x0 = crop_lo;
++	if (y0 < crop_lo) y0 = crop_lo;
++	if (x1 > crop_hi) x1 = crop_hi;
++	if (y1 > crop_hi) y1 = crop_hi;
++	if (x1 <= x0 || y1 <= y0) {
++		float pad = 0.3f * (crop_hi - crop_lo);
++		x0 = y0 = crop_lo + pad;
++		x1 = y1 = crop_hi - pad;
++	}
++
++	float min_sz = fmaxf(0.035f, 0.10f / z);
++	if (min_sz > crop_hi - crop_lo) {
++		min_sz = crop_hi - crop_lo;
++	}
++	if (x1 - x0 < min_sz) {
++		float cx = 0.5f * (x0 + x1);
++		x0 = cx - 0.5f * min_sz;
++		x1 = cx + 0.5f * min_sz;
++	}
++	if (y1 - y0 < min_sz) {
++		float cy = 0.5f * (y0 + y1);
++		y0 = cy - 0.5f * min_sz;
++		y1 = cy + 0.5f * min_sz;
++	}
++	if (x0 < crop_lo) { x1 += (crop_lo - x0); x0 = crop_lo; }
++	if (x1 > crop_hi) { x0 -= (x1 - crop_hi); x1 = crop_hi; }
++	if (x0 < crop_lo) x0 = crop_lo;
++	if (x1 > crop_hi) x1 = crop_hi;
++	if (y0 < crop_lo) { y1 += (crop_lo - y0); y0 = crop_lo; }
++	if (y1 > crop_hi) { y0 -= (y1 - crop_hi); y1 = crop_hi; }
++	if (y0 < crop_lo) y0 = crop_lo;
++	if (y1 > crop_hi) y1 = crop_hi;
++
++	win[0] = x0;
++	win[1] = y0;
++	win[2] = x1;
++	win[3] = y1;
++}
++
++static bool
++af_window_changed(const float prev[4], const float cur[4])
++{
++	float pcx = 0.5f * (prev[0] + prev[2]), pcy = 0.5f * (prev[1] + prev[3]);
++	float ccx = 0.5f * (cur[0] + cur[2]), ccy = 0.5f * (cur[1] + cur[3]);
++	float pw = prev[2] - prev[0], ph = prev[3] - prev[1];
++	float cw = cur[2] - cur[0], ch = cur[3] - cur[1];
++	return fabsf(ccx - pcx) >= 0.03f || fabsf(ccy - pcy) >= 0.03f ||
++	    fabsf(cw - pw) >= 0.04f || fabsf(ch - ph) >= 0.04f;
++}
++
+ /*
+  * AFWindowParams: the windows, in thousandths of the frame. With AutoFocusModeMatrix CMCapture sends
+  * a grid of them (15 cells of 105 x 147 over 237..762 x 280..721 on 23G90) and a tap sends one; the
+@@ -60,7 +124,9 @@ af_window(struct stream *s, CFTypeRef value)
+ {
+ 	double x0 = 1, y0 = 1, x1 = 0, y1 = 0;
+ 	CFIndex count = value != NULL && CFGetTypeID(value) == CFArrayGetTypeID() ? CFArrayGetCount(value) : 0;
++	float prev[4];
+ 
++	memcpy(prev, s->af_window, sizeof(prev));
+ 	for (CFIndex i = 0; i < count; i++) {
+ 		CFDictionaryRef w = CFArrayGetValueAtIndex(value, i);
+ 		double width, height, h, v;
+@@ -76,27 +142,21 @@ af_window(struct stream *s, CFTypeRef value)
+ 		x1 = h + width / 1000 > x1 ? h + width / 1000 : x1;
+ 		y1 = v + height / 1000 > y1 ? v + height / 1000 : y1;
+ 	}
++	float win[4];
+ 	if (x1 <= x0 || y1 <= y0) {
+-		s->af_window[0] = s->af_window[1] = 0.3f;
+-		s->af_window[2] = s->af_window[3] = 0.7f;
+-		return;
+-	}
+-	if (x1 - x0 < 0.1) {
+-		x0 -= (0.1 - (x1 - x0)) / 2;
+-		x1 = x0 + 0.1;
++		win[0] = win[1] = 0.3f;
++		win[2] = win[3] = 0.7f;
++	} else {
++		win[0] = (float)x0;
++		win[1] = (float)y0;
++		win[2] = (float)x1;
++		win[3] = (float)y1;
+ 	}
+-	if (y1 - y0 < 0.1) {
+-		y0 -= (0.1 - (y1 - y0)) / 2;
+-		y1 = y0 + 0.1;
++	af_window_clamp_zoom(win, s->zoom);
++	memcpy(s->af_window, win, sizeof(s->af_window));
++	if (af_window_changed(prev, s->af_window)) {
++		s->af_win_seq++;
+ 	}
+-	x0 = x0 < 0 ? 0 : x1 > 1 ? x0 - (x1 - 1) : x0;
+-	y0 = y0 < 0 ? 0 : y1 > 1 ? y0 - (y1 - 1) : y0;
+-	x1 = x1 > 1 ? 1 : x1;
+-	y1 = y1 > 1 ? 1 : y1;
+-	s->af_window[0] = (float)x0;
+-	s->af_window[1] = (float)y0;
+-	s->af_window[2] = (float)x1;
+-	s->af_window[3] = (float)y1;
+ }
+ 
+ /*
 diff --git a/userland/src/services/camera_device_native.inc b/userland/src/services/camera_device_native.inc
 index 1a5e09c..5a35da0 100644
 --- a/userland/src/services/camera_device_native.inc
@@ -598,7 +784,7 @@ index 1a5e09c..5a35da0 100644
  		if (device >= 0 || errno != EBUSY) {
  			break;
 diff --git a/userland/src/services/camera_device_stream.inc b/userland/src/services/camera_device_stream.inc
-index 3cfa143..6f0023b 100644
+index 3cfa143..376fae1 100644
 --- a/userland/src/services/camera_device_stream.inc
 +++ b/userland/src/services/camera_device_stream.inc
 @@ -11,7 +11,9 @@ static CFDictionaryRef
@@ -1704,7 +1890,7 @@ index 3cfa143..6f0023b 100644
  	if (s->torch >= 0) {
  		close(s->torch);
  	}
-@@ -946,16 +1776,20 @@ stream_create(CFAllocatorRef allocator, const struct camera *camera, CFStringRef
+@@ -946,16 +1776,21 @@ stream_create(CFAllocatorRef allocator, const struct camera *camera, CFStringRef
  	memset(s, 0, sizeof(*s));
  	pthread_mutex_init(&s->lock, NULL);
  	pthread_mutex_init(&s->metadata_lock, NULL);
@@ -1718,6 +1904,7 @@ index 3cfa143..6f0023b 100644
 +	s->face_queue = dispatch_queue_create("annibale-camera-face", face_attr);
  	s->torch = torch_fd;
  	s->zoom = 1;
++	s->zoom_af_ref = 1.0f;
  	s->exposure_bias = s->said_bias = 256;
  	/* (CMCapture's for the wide camera, until it sends them) */
  	s->af_search = (struct af_search){ 13, { 13, 31, 48, 66, 86, 107, 128, 149, 171, 192, 213, 234, 255 }, true, 2, 56 / 256.0f,
@@ -1727,7 +1914,7 @@ index 3cfa143..6f0023b 100644
  	s->af_window[2] = s->af_window[3] = 0.7f;
  	s->camera = camera;
 diff --git a/userland/src/services/camera_device_worker.inc b/userland/src/services/camera_device_worker.inc
-index 9bdddd9..5865e8f 100644
+index 9bdddd9..e71fc49 100644
 --- a/userland/src/services/camera_device_worker.inc
 +++ b/userland/src/services/camera_device_worker.inc
 @@ -63,7 +63,7 @@ colour_temperature(const struct isp *isp)
@@ -1739,16 +1926,25 @@ index 9bdddd9..5865e8f 100644
  
  #define AF_LONG_MOVE    100             /* lens positions: a move this long takes a frame more to settle */
  
-@@ -87,15 +87,43 @@ struct af {
+@@ -87,15 +87,52 @@ struct af {
  	bool            pdaf_mode;      /* current AF_SEARCH is driven by PDAF direct jump */
  	unsigned        pdaf_iter;
  	unsigned        pdaf_defocus;
 +	float           prev_level;     /* previous frame's AF window brightness for AE-ramp gating */
-+	float           search_level;   /* AF window brightness at coarse search start for mid-search AE shift abort */
-+	unsigned        ae_hold;        /* bounded wait frames for AE stability on explicit af_now */
++	float           search_level;   /* AF window brightness at coarse search start (diagnostics) */
++	double          search_exp;     /* sensor exposure_lines * gain/unity at coarse search start */
++	uint32_t        coarse_peak;    /* coarse peak DAC preserved if fine_mode hits extreme clip */
++	unsigned        ae_hold;        /* bounded wait frames for AE stability in AF_STEADY */
 +	bool            fine_mode;      /* 3-point fine refinement around coarse peak before AF_SETTLE */
 +	uint32_t        af_near;        /* per-unit EEPROM calibrated lower search bound (0: AF_NEAR) */
 +	uint32_t        af_far;         /* per-unit EEPROM calibrated upper search bound (0: AF_FAR) */
++	uint32_t        last_zoom_seq;  /* last observed stream zoom_seq */
++	uint32_t        last_win_seq;   /* last observed stream af_win_seq */
++	float           last_zoom;      /* last observed zoom factor */
++	unsigned        refocus_debounce; /* countdown frames (~150 ms) while user drags zoom wheel */
++	bool            refocus_pending; /* debounced zoom/AF-window CAF trigger waiting to fire */
++	bool            fast_steady;    /* 2-frame AF_STEADY threshold after zoom/window trigger */
++	unsigned        steady_hold;    /* bounded total frames spent waiting in AF_STEADY */
  };
  
 +static void
@@ -1785,7 +1981,7 @@ index 9bdddd9..5865e8f 100644
  	af->steps++;
  	af->lag = 0;
  	/*
-@@ -114,14 +142,18 @@ static void
+@@ -114,20 +151,48 @@ static void
  af_search(int device, struct af *af)
  {
  	const struct af_search *p = &af->search;
@@ -1803,32 +1999,131 @@ index 9bdddd9..5865e8f 100644
  	}
  	af->state = AF_SEARCH;
 +	af->fine_mode = false;
++	af->fast_steady = false;
++	af->steady_hold = 0;
 +	af->search_level = 0;
++	af->search_exp = 0.0;
++	af->coarse_peak = af->at;
  	af->next = af->best = af->below = 0;
  	af->steps = 0;
  	af->began = mach_absolute_time();
-@@ -184,6 +216,11 @@ af_frame(int device, struct af *af, const struct annibale_camera_frame *f, const
+ 	af_go(device, af, af->pos[0]);
+ }
+ 
++static void
++af_start_pdaf(int device, struct af *af, const struct pdaf_result *pd, float sharpness, const char *tag, float zoom)
++{
++	af->pdaf_mode = true;
++	af->fine_mode = false;
++	af->fast_steady = false;
++	af->steady_hold = 0;
++	af->pdaf_iter = 0;
++	af->pdaf_defocus = 0;
++	af->state = AF_SEARCH;
++	af->steps = 0;
++	af->best = 0;
++	af->pos[0] = pd->target_dac;
++	af->sharp[0] = sharpness;
++	af->began = mach_absolute_time();
++	say("focus: pdaf %s at %u -> %u (disp %.2f px, delta %.1f, conf %u, zoom %.2fx)",
++	    tag, af->at, pd->target_dac, pd->disparity, pd->delta_dac, pd->confidence, zoom);
++	af_go(device, af, pd->target_dac);
++}
++
+ /* the sharpest position, or the peak of the parabola through it and its neighbours */
+ static uint32_t
+ af_peak(const struct af *af)
+@@ -153,9 +218,10 @@ af_peak(const struct af *af)
+ 
+ static void
+ af_frame(int device, struct af *af, const struct annibale_camera_frame *f, const uint8_t *raw,
+-    const uint8_t *pd_raw, const float window[4], bool locked)
++    const uint8_t *pd_raw, const float window[4], bool locked, float zoom)
+ {
+ 	float level, sharpness;
++	float z = zoom >= 1.0f ? zoom : 1.0f;
+ 	unsigned needed = f->gain >= 16 * f->gain_unity ? 2 : 1;      /* (in the dark, two frames to a measurement) */
+ 
+ 	if (f->focus == ANNIBALE_CAMERA_NO_FOCUS) {
+@@ -184,18 +250,50 @@ af_frame(int device, struct af *af, const struct annibale_camera_frame *f, const
  	level = af->sum_level / af->measured;
  	af->sum_sharpness = af->sum_level = 0;
  	af->measured = 0;
++	double frame_exp = f->gain_unity > 0u ?
++	    ((double)f->exposure_lines * (double)f->gain / (double)f->gain_unity) :
++	    (double)f->exposure_lines;
 +	bool ae_ramping = af->prev_level > 1.0f &&
 +	    fabsf(level - af->prev_level) > 0.25f * af->prev_level;
-+	bool ae_extreme = level < 12.0f || level > 820.0f;
++	bool ae_extreme = level < 10.0f || level > 880.0f;
 +	bool ae_unstable = ae_extreme || ae_ramping;
 +	af->prev_level = level;
  	struct pdaf_result pd;
  	bool pd_ok = af->pdaf.valid && pd_raw != NULL &&
  	    pdaf_measure(&af->pdaf, f, pd_raw, window, af->at, &pd);
-@@ -215,6 +252,31 @@ af_frame(int device, struct af *af, const struct annibale_camera_frame *f, const
++
++	/* Debounced zoom or AF-window change: invalidate stale reference and trigger CAF/PDAF directly. */
++	if (af->refocus_pending && !locked) {
++		af->refocus_pending = false;
++		af->sharpness = 0;
++		af->level = 0;
++		af->unlike = 0;
++		af->pdaf_defocus = 0;
++		af->fine_mode = false;
++		af->pdaf_mode = false;
++		if (pd_ok && !ae_extreme) {
++			af_start_pdaf(device, af, &pd, sharpness, "zoom", z);
++			return;
++		}
++		af->state = AF_STEADY;
++		af->steady = 0;
++		af->steady_hold = 0;
++		af->fast_steady = true;
++		af->ae_hold = 0;
++		af->last_sharpness = sharpness;
++		af->last_level = level;
++		return;
++	}
++
+ 	switch (af->state) {
+-	case AF_WATCH:
+-		if (!locked && pd_ok && fabsf(pd.delta_dac) >= PDAF_DEFOCUS_TRIGGER_DAC) {
++	case AF_WATCH: {
++		if (af->refocus_debounce > 0u) {
++			return;
++		}
++		float pdaf_trig = PDAF_DEFOCUS_TRIGGER_DAC / fminf(z, 2.0f);
++		if (!locked && pd_ok && !ae_extreme && fabsf(pd.delta_dac) >= pdaf_trig) {
+ 			if (++af->pdaf_defocus >= 5u) {
+-				af->pdaf_defocus = 0;
+-				af->state = AF_STEADY;
+-				af->steady = 0;
+-				af->last_sharpness = sharpness;
+-				af->last_level = level;
++				af_start_pdaf(device, af, &pd, sharpness, "trigger", z);
+ 				return;
+ 			}
+ 		} else {
+@@ -211,38 +309,68 @@ af_frame(int device, struct af *af, const struct annibale_camera_frame *f, const
+ 		}
+ 		af->state = AF_STEADY;
+ 		af->steady = 0;
++		af->steady_hold = 0;
++		af->fast_steady = false;
+ 		af->last_sharpness = sharpness;
  		af->last_level = level;
  		return;
- 	case AF_STEADY:
+-	case AF_STEADY:
+-		if (fabsf(sharpness - af->last_sharpness) < 0.15f * af->last_sharpness && fabsf(level - af->last_level) < 0.1f * af->last_level) {
++	}
++	case AF_STEADY: {
 +		if (ae_extreme) {
 +			af->steady = 0;
++			af->steady_hold = 0;
 +			af->last_sharpness = sharpness;
 +			af->last_level = level;
 +			if (af->now && ++af->ae_hold >= 8) {
 +				af->now = false;
++				af->fast_steady = false;
 +				af->ae_hold = 0;
 +				af->state = AF_WATCH;
 +				af->sharpness = 0;
@@ -1842,49 +2137,71 @@ index 9bdddd9..5865e8f 100644
 +			af->steady = 0;
 +			af->last_sharpness = sharpness;
 +			af->last_level = level;
-+			if (!af->now || ++af->ae_hold < 8) {
++			if (++af->ae_hold < 8) {
 +				return;
 +			}
 +		} else {
 +			af->ae_hold = 0;
 +		}
- 		if (fabsf(sharpness - af->last_sharpness) < 0.15f * af->last_sharpness && fabsf(level - af->last_level) < 0.1f * af->last_level) {
++		float sharp_tol = z > 1.5f ? 0.25f : 0.15f;
++		float level_tol = z > 1.5f ? 0.25f : 0.10f;
++		unsigned steady_need = af->fast_steady ? 2u : (z > 1.5f ? 4u : 10u);
++		if (fabsf(sharpness - af->last_sharpness) < sharp_tol * fmaxf(af->last_sharpness, 0.001f) &&
++		    fabsf(level - af->last_level) < level_tol * fmaxf(af->last_level, 1.0f)) {
  			af->steady++;
  		} else {
-@@ -226,6 +288,7 @@ af_frame(int device, struct af *af, const struct annibale_camera_frame *f, const
+ 			af->steady = 0;
+ 		}
++		af->steady_hold++;
+ 		af->last_sharpness = sharpness;
+ 		af->last_level = level;
+-		if (af->steady < 10 && !af->now) {
++		bool hold_expired = (z > 1.5f || af->fast_steady) && af->steady_hold >= 10u;
++		if (af->steady < steady_need && !af->now && !hold_expired) {
  			return;
  		}
  		af->now = false;
++		af->fast_steady = false;
++		af->steady_hold = 0;
 +		af->ae_hold = 0;
  		if (pd_ok) {
- 			af->pdaf_mode = true;
- 			af->pdaf_iter = 0;
-@@ -268,20 +331,70 @@ af_frame(int device, struct af *af, const struct annibale_camera_frame *f, const
+-			af->pdaf_mode = true;
+-			af->pdaf_iter = 0;
+-			af->state = AF_SEARCH;
+-			af->steps = 0;
+-			af->best = 0;
+-			af->pos[0] = pd.target_dac;
+-			af->sharp[0] = sharpness;
+-			af->began = mach_absolute_time();
+-			say("focus: pdaf start at %u -> %u (disp %.2f px, dcc %.2f, conf %u)",
+-			    af->at, pd.target_dac, pd.disparity, pd.dcc, pd.confidence);
+-			af_go(device, af, pd.target_dac);
++			af_start_pdaf(device, af, &pd, sharpness, "start", z);
+ 			return;
+ 		}
+ 		af->pdaf_mode = false;
+ 		af_search(device, af);
+ 		return;
++	}
+ 	case AF_SEARCH: {
+ 		if (af->pdaf_mode) {
+ 			if (!pd_ok) {
+@@ -268,20 +396,87 @@ af_frame(int device, struct af *af, const struct annibale_camera_frame *f, const
  		}
  		const struct af_search *p = &af->search;
  
-+		if (!af->fine_mode && af->next == 0) {
-+			af->search_level = level;
-+		}
-+		bool ae_shifted = ae_extreme ||
-+		    (af->search_level > 1.0f && fabsf(level - af->search_level) > 0.5f * fmaxf(af->search_level, 12.0f));
-+		if (ae_shifted) {
-+			say("focus: aborted (level %.1f vs %.1f, frame %llu)", level, af->search_level, f->sequence);
-+			af->fine_mode = false;
-+			af->state = AF_STEADY;
-+			af->steady = 0;
-+			af->last_sharpness = sharpness;
-+			af->last_level = level;
-+			af->now = false;
-+			af->ae_hold = 0;
-+			af->sharpness = 0;
-+			uint32_t park = af_park_pos(af);
-+			if (af->at + 8u < park || af->at > park + 8u) {
-+				af_go(device, af, park);
-+			}
-+			return;
-+		}
 +		if (af->fine_mode) {
++			if (ae_extreme) {
++				say("focus: fine aborted on extreme clip/dark (level %.1f, frame %llu) -> coarse peak %u",
++				    level, f->sequence, af->coarse_peak);
++				af->fine_mode = false;
++				af->state = AF_SETTLE;
++				af->best = 0;
++				af->pos[0] = af->coarse_peak;
++				af->sharp[0] = sharpness;
++				af_go(device, af, af->coarse_peak);
++				return;
++			}
 +			say("focus: fine %u: sharpness %.4f level %.1f frame %llu", af->at, sharpness, level, f->sequence);
 +			af->sharp[af->next] = sharpness;
 +			if (af->next == 0 || sharpness > af->sharp[af->best]) {
@@ -1897,6 +2214,32 @@ index 9bdddd9..5865e8f 100644
 +			af->fine_mode = false;
 +			af->state = AF_SETTLE;
 +			af_go(device, af, af_peak(af));
++			return;
++		}
++
++		if (af->next == 0) {
++			af->search_level = level;
++			af->search_exp = frame_exp;
++		}
++		bool exp_shifted = af->search_exp > 0.0 && frame_exp > 0.0 &&
++		    (frame_exp > af->search_exp * 1.8 || frame_exp * 1.8 < af->search_exp);
++		bool ae_shifted = ae_extreme || exp_shifted;
++		if (ae_shifted) {
++			say("focus: aborted (exp %.1f vs %.1f, level %.1f, frame %llu)",
++			    frame_exp, af->search_exp, level, f->sequence);
++			af->fine_mode = false;
++			af->state = AF_STEADY;
++			af->steady = 0;
++			af->steady_hold = 0;
++			af->last_sharpness = sharpness;
++			af->last_level = level;
++			af->now = false;
++			af->ae_hold = 0;
++			af->sharpness = 0;
++			uint32_t park = af_park_pos(af);
++			if (af->at + 8u < park || af->at > park + 8u) {
++				af_go(device, af, park);
++			}
 +			return;
 +		}
 +
@@ -1920,6 +2263,7 @@ index 9bdddd9..5865e8f 100644
 +		uint32_t near, far;
 +		af_bounds(af, &near, &far);
 +		uint32_t peak = af_peak(af);
++		af->coarse_peak = peak;
 +		uint32_t center = peak < near + 24u ? near + 24u :
 +		    (peak > far - 24u ? far - 24u : peak);
 +		bool rev = af->at > center;
@@ -1934,7 +2278,7 @@ index 9bdddd9..5865e8f 100644
  		return;
  	}
  	case AF_SETTLE: {
-@@ -292,8 +405,9 @@ af_frame(int device, struct af *af, const struct annibale_camera_frame *f, const
+@@ -292,8 +487,9 @@ af_frame(int device, struct af *af, const struct annibale_camera_frame *f, const
  		}
  		af->state = AF_WATCH;
  		af->pdaf_mode = false;
@@ -1945,7 +2289,7 @@ index 9bdddd9..5865e8f 100644
  		af->level = level;
  		af->unlike = 0;
  		say("focus: the lens at %u after %u moves in %.0f ms (sharpness %.3f, the best searched %.3f at %u)", af->at,
-@@ -347,6 +461,126 @@ flash_wait_for_exposure(struct flash_meter *meter, const struct isp *isp, const
+@@ -347,6 +543,126 @@ flash_wait_for_exposure(struct flash_meter *meter, const struct isp *isp, const
  	    (f->exposure_lines != meter->lines || f->gain != meter->gain);
  }
  
@@ -2072,7 +2416,7 @@ index 9bdddd9..5865e8f 100644
  static kern_return_t
  worker_set_realtime(const mach_timebase_info_data_t *tb, uint32_t fps_milli)
  {
-@@ -406,6 +640,10 @@ worker(void *context)
+@@ -406,6 +722,10 @@ worker(void *context)
  		s->state = CAM_STREAM_FAULTED;
  		return NULL;
  	}
@@ -2083,7 +2427,7 @@ index 9bdddd9..5865e8f 100644
  	bool eeprom_loaded = false;
  	unsigned consecutive_failures = 0;
  	/* the pace over the last 300 frames: how long between frames at most, how long each took here */
-@@ -452,6 +690,33 @@ worker(void *context)
+@@ -452,6 +772,33 @@ worker(void *context)
  		ae_trace_torch = open("/dev/annibale-torch", O_RDONLY);
  	}
  	while (s->state == CAM_STREAM_ACTIVE) {
@@ -2117,7 +2461,7 @@ index 9bdddd9..5865e8f 100644
  		uint64_t asked = mach_absolute_time();
  
  		if (camera_native_frame(device, &profile, buffer, bytes, &capture) < 0) {
-@@ -502,19 +767,49 @@ worker(void *context)
+@@ -502,19 +849,49 @@ worker(void *context)
  		}
  		const uint8_t *raw = buffer + f->header_bytes;
  		const uint8_t *pd_raw = ((f->pd_flags & ANNIBALE_CAM_PD_VALID) != 0 &&
@@ -2169,7 +2513,7 @@ index 9bdddd9..5865e8f 100644
  		mark[0] = mach_absolute_time();
  		worker_stamp(timing, METER_DONE, mark[0]);
  		if (f->sensor != tuned_for) {
-@@ -529,17 +824,20 @@ worker(void *context)
+@@ -529,17 +906,24 @@ worker(void *context)
  		if (isfinite(measured_lux)) {
  			lux = lux < 0 ? measured_lux : lux * 0.9f + measured_lux * 0.1f;
  		}
@@ -2192,36 +2536,78 @@ index 9bdddd9..5865e8f 100644
  		mark[1] = mach_absolute_time();
  		worker_stamp(timing, TUNE_DONE, mark[1]);
 -		if (isp_ae(&isp, f, &st, &c)) {
-+		if (!ae_locked && isp_ae(&isp, f, &st, &c)) {
++		bool cdaf_active = (af.state == AF_SEARCH && !af.pdaf_mode);
++		double ae_white = (f->black < 1023u) ? (double)(1023u - f->black) : 1.0;
++		bool ae_extreme_now = st.key < 10.0 || st.key > 880.0 || st.bright >= 0.98 * ae_white ||
++		    (af.prev_level > 0.0f && (af.prev_level < 10.0f || af.prev_level > 880.0f));
++		if (!ae_locked && (!cdaf_active || ae_extreme_now) && isp_ae(&isp, f, &st, &c)) {
  			(void)write(device, &c, sizeof(c));
  		}
  		mark[2] = mach_absolute_time();
-@@ -563,6 +861,7 @@ worker(void *context)
+@@ -563,6 +947,8 @@ worker(void *context)
  		}
  		worker_stamp(timing, AE_TRACE_DONE, 0);
  		bool af_now, af_locked;
 +		int64_t focus_cmdid;
++		uint32_t zoom_seq, win_seq;
  		float af_win[4];
  		pthread_mutex_lock(&s->lock);
  		if (af.state != AF_SEARCH && af.state != AF_SETTLE) {
-@@ -572,6 +871,8 @@ worker(void *context)
+@@ -572,31 +958,78 @@ worker(void *context)
  		s->last_cct = cct;
  		af_now = s->af_now;
  		s->af_now = false;
 +		focus_cmdid = s->focus_cmdid;
 +		s->focus_cmdid = 0;             /* (taken atomically with af_now; echo keeps it until done) */
  		af_locked = s->af_locked;
++		zoom_seq = s->zoom_seq;
++		win_seq = s->af_win_seq;
  		memcpy(af_win, s->af_window, sizeof(af_win));
  		pthread_mutex_unlock(&s->lock);
-@@ -579,24 +880,33 @@ worker(void *context)
++		af_window_clamp_zoom(af_win, isp.zoom);
++		float tz = target_zoom >= 1.0f ? target_zoom : 1.0f;
++		if (af.last_zoom < 1.0f) {
++			af.last_zoom = tz;
++			af.last_zoom_seq = zoom_seq;
++			af.last_win_seq = win_seq;
++		}
+ 		if (af_now) {
  			/* (whatever it was doing: at once, from the next frame) */
  			af.state = AF_STEADY;
  			af.now = true;
 +			af.ae_hold = 0;
 +			af.fine_mode = false;
++			af.fast_steady = false;
++			af.steady_hold = 0;
++			af.refocus_debounce = 0;
++			af.refocus_pending = false;
++			af.last_zoom = tz;
++			af.last_zoom_seq = zoom_seq;
++			af.last_win_seq = win_seq;
++		} else if (!af_locked) {
++			bool z_chg = (zoom_seq != af.last_zoom_seq) || fabsf(tz - af.last_zoom) >= 0.08f;
++			bool w_chg = (win_seq != af.last_win_seq);
++			if (z_chg || w_chg) {
++				af.last_zoom_seq = zoom_seq;
++				af.last_win_seq = win_seq;
++				af.last_zoom = tz;
++				af.refocus_debounce = 5u;
++				af.refocus_pending = false;
++			} else if (af.refocus_debounce > 0u) {
++				if (--af.refocus_debounce == 0u) {
++					af.refocus_pending = true;
++				}
++			}
++		} else {
++			af.refocus_debounce = 0;
++			af.refocus_pending = false;
++			af.last_zoom = tz;
++			af.last_zoom_seq = zoom_seq;
++			af.last_win_seq = win_seq;
  		}
  		worker_stamp(timing, FOCUS_BEGIN, 0);
- 		af_frame(device, &af, f, raw, pd_raw, af_win, af_locked);
+-		af_frame(device, &af, f, raw, pd_raw, af_win, af_locked);
++		af_frame(device, &af, f, raw, pd_raw, af_win, af_locked, isp.zoom);
  		mark[3] = mach_absolute_time();
  		worker_stamp(timing, FOCUS_DONE, mark[3]);
  		s->frames++;
@@ -2254,7 +2640,7 @@ index 9bdddd9..5865e8f 100644
  		/*
  		 * Only once the graph has started the stream. Its PixelBufferHandler blocks hand the buffer
 diff --git a/userland/src/services/camera_isp.c b/userland/src/services/camera_isp.c
-index e72bf2f..7376ac5 100644
+index e72bf2f..635073f 100644
 --- a/userland/src/services/camera_isp.c
 +++ b/userland/src/services/camera_isp.c
 @@ -20,18 +20,65 @@
@@ -2329,18 +2715,88 @@ index e72bf2f..7376ac5 100644
  	}
  	isp->drc = drc;
  }
-@@ -148,7 +195,9 @@ void
+@@ -86,7 +133,7 @@ green_site(const uint8_t *group, unsigned lane, int black)
+ float
+ isp_sharpness(const struct annibale_camera_frame *f, const uint8_t *raw, float x0, float y0, float x1, float y1, float *level)
+ {
+-	enum { BLOCK = 4, MAX_BLOCKS = 512 };
++	enum { MAX_BLOCKS = 512 };
+ 	uint32_t cells_w = f->width / 2, cells_h = f->height / 2;
+ 	uint32_t cx0 = (uint32_t)(x0 * cells_w), cx1 = (uint32_t)(x1 * cells_w), cy0 = (uint32_t)(y0 * cells_h),
+ 	    cy1 = (uint32_t)(y1 * cells_h);
+@@ -100,29 +147,37 @@ isp_sharpness(const struct annibale_camera_frame *f, const uint8_t *raw, float x
+ 	unsigned green_top = r == 0 || b == 0;
+ 	cx1 = cx1 > cells_w ? cells_w : cx1;
+ 	cy1 = cy1 > cells_h ? cells_h : cy1;
+-	blocks_w = cx1 > cx0 ? (cx1 - cx0) / BLOCK : 0;
++	uint32_t win_cw = cx1 > cx0 ? cx1 - cx0 : 0;
++	uint64_t unity = f->gain_unity > 0u ? (uint64_t)f->gain_unity : 1ULL;
++	uint32_t block = 4u;
++	if (win_cw < 128u && (uint64_t)f->gain < 8ULL * unity) {
++		block = 1u;
++	} else if (win_cw < 256u && (uint64_t)f->gain < 16ULL * unity) {
++		block = 2u;
++	}
++	blocks_w = cx1 > cx0 ? (cx1 - cx0) / block : 0;
+ 	blocks_w = blocks_w > MAX_BLOCKS ? MAX_BLOCKS : blocks_w;
+ 	/*
+-	 * Green's mean over blocks of 4x4 cells, and the squares of the steps between neighbouring
+-	 * blocks: a cell's own noise is a quarter of itself in a block's mean, and the picture's edges are
+-	 * not -- in the dark, at 32x and more, the steps from cell to cell were the noise's alone and the
+-	 * focus went wherever it liked.
++	 * Green's mean over adaptive blocks of 1x1 / 2x2 / 4x4 Bayer cells, and the squares of the steps
++	 * between neighbouring blocks: finer blocks at high zoom and low/medium gain preserve edge detail
++	 * in narrow windows, while 4x4 blocks suppress shot noise on wide or high-gain dark scenes.
+ 	 */
+-	for (uint32_t by = cy0; by + BLOCK <= cy1; by += BLOCK, rows++) {
++	float inv_block_g = 1.0f / (2.0f * (float)(block * block));
++	for (uint32_t by = cy0; by + block <= cy1; by += block, rows++) {
+ 		for (uint32_t bx = 0; bx < blocks_w; bx++) {
+ 			uint32_t g = 0;
+ 
+-			for (uint32_t cy = by; cy < by + BLOCK; cy++) {
++			for (uint32_t cy = by; cy < by + block; cy++) {
+ 				const uint8_t *top = raw + (size_t)cy * 2 * f->stride;
+ 
+-				for (uint32_t cx = cx0 + bx * BLOCK; cx < cx0 + bx * BLOCK + BLOCK; cx++) {
++				for (uint32_t cx = cx0 + bx * block; cx < cx0 + bx * block + block; cx++) {
+ 					const uint8_t *group = top + (size_t)(cx / 2) * 5;
+ 					unsigned first = (cx & 1) * 2;
+ 					g += green_site(group, first + green_top, (int)f->black);
+ 					g += green_site(group + f->stride, first + (1 - green_top), (int)f->black);
+ 				}
+ 			}
+-			here[bx] = g / (2.0f * BLOCK * BLOCK);
++			here[bx] = (float)g * inv_block_g;
+ 			sum += here[bx];
+ 			n++;
+ 			if (bx > 0) {
+@@ -148,7 +203,23 @@ void
  isp_measure(const struct isp *isp, const struct annibale_camera_frame *f, const uint8_t *raw, struct isp_stats *s)
  {
  	uint32_t cells_w = f->width / 2, cells_h = f->height / 2;
 -	double sum[3] = { 0, 0, 0 }, grey[2] = { 0, 0 }, neutral[2] = { 0, 0 }, logs = 0;
 +	double sum[3] = { 0, 0, 0 }, grey[2] = { 0, 0 }, neutral[2] = { 0, 0 }, logs = 0, roi_logs = 0;
 +	uint32_t roi_cells = 0;
-+	bool use_roi = isp != NULL && isp->roi_valid && isp->roi[2] > isp->roi[0] && isp->roi[3] > isp->roi[1];
++	float meter_roi[4] = { 0.0f, 0.0f, 1.0f, 1.0f };
++	bool use_roi = false;
++	if (isp != NULL) {
++		if (isp->roi_valid && isp->roi[2] > isp->roi[0] && isp->roi[3] > isp->roi[1]) {
++			memcpy(meter_roi, isp->roi, sizeof(meter_roi));
++			use_roi = true;
++		} else if (isp->zoom > 1.15f) {
++			float half = 0.5f / isp->zoom;
++			meter_roi[0] = 0.5f - half;
++			meter_roi[1] = 0.5f - half;
++			meter_roi[2] = 0.5f + half;
++			meter_roi[3] = 0.5f + half;
++			use_roi = true;
++		}
++	}
  	float gains[3] = { 1, 1, 1 };
  	int r, b;
  
-@@ -183,7 +232,16 @@ isp_measure(const struct isp *isp, const struct annibale_camera_frame *f, const
+@@ -183,7 +254,16 @@ isp_measure(const struct isp *isp, const struct annibale_camera_frame *f, const
  				cb *= gains[2];
  			}
  			/* (a cell near black counts as the near black below: there it is noise more than light) */
@@ -2349,8 +2805,8 @@ index e72bf2f..7376ac5 100644
 +			logs += lcg;
 +			if (use_roi) {
 +				float u_pos = cells_w > 1 ? (float)cx / (cells_w - 1) : 0.0f;
-+				if (u_pos >= isp->roi[0] && u_pos <= isp->roi[2] &&
-+				    v_pos >= isp->roi[1] && v_pos <= isp->roi[3]) {
++				if (u_pos >= meter_roi[0] && u_pos <= meter_roi[2] &&
++				    v_pos >= meter_roi[1] && v_pos <= meter_roi[3]) {
 +					roi_logs += lcg;
 +					roi_cells++;
 +				}
@@ -2358,7 +2814,7 @@ index e72bf2f..7376ac5 100644
  			/* the brightest colour, white balanced: a bluish screen reaches white in blue first */
  			float top = isp != NULL ? fmaxf(cg, fmaxf(cr * isp->wb[0], cb * isp->wb[2])) : fmaxf(cg, fmaxf(cr, cb));
  			/*
-@@ -222,7 +280,12 @@ isp_measure(const struct isp *isp, const struct annibale_camera_frame *f, const
+@@ -222,7 +302,12 @@ isp_measure(const struct isp *isp, const struct annibale_camera_frame *f, const
  	for (int c = 0; c < 3; c++) {
  		s->mean[c] = s->cells ? sum[c] / s->cells : 0;
  	}
@@ -2372,7 +2828,7 @@ index e72bf2f..7376ac5 100644
  	for (int c = 0; c < 2; c++) {
  		s->grey[c] = s->grey_cells ? grey[c] / s->grey_cells : 0;
  		s->neutral[c] = s->neutral_cells ? neutral[c] / s->neutral_cells : 0;
-@@ -243,8 +306,8 @@ isp_measure(const struct isp *isp, const struct annibale_camera_frame *f, const
+@@ -243,8 +328,8 @@ isp_measure(const struct isp *isp, const struct annibale_camera_frame *f, const
   * up for it). 18 %: a grey card's, which ISO 12232's standard output sensitivity puts at 118 of 255 in
   * sRGB, as the gamma here does. The log average: the scene in stops as exposure counts them, so that a
   * lamp or a window in it does not darken the rest as it would a mean's. The exposure, longest first:
@@ -2383,7 +2839,7 @@ index e72bf2f..7376ac5 100644
   */
  bool
  isp_ae(struct isp *isp, const struct annibale_camera_frame *f, const struct isp_stats *s, struct annibale_camera_command *c)
-@@ -253,10 +316,23 @@ isp_ae(struct isp *isp, const struct annibale_camera_frame *f, const struct isp_
+@@ -253,10 +338,23 @@ isp_ae(struct isp *isp, const struct annibale_camera_frame *f, const struct isp_
  	    f->gain_max < f->gain_unity || f->frame_lines_min <= f->margin || f->frame_lines_max < f->frame_lines_min) {
  		return false;
  	}
@@ -2410,7 +2866,7 @@ index e72bf2f..7376ac5 100644
  	uint32_t lines, gain, frame_lines = 0;
  	double digital = 1, drc;
  
-@@ -281,28 +357,32 @@ isp_ae(struct isp *isp, const struct annibale_camera_frame *f, const struct isp_
+@@ -281,28 +379,32 @@ isp_ae(struct isp *isp, const struct annibale_camera_frame *f, const struct isp_
  	if (bright * ratio > 0.9 * white && bright > 0) {
  		ratio = 0.9 * white / bright > target / mean * 0.5 ? 0.9 * white / bright : target / mean * 0.5;
  	}
@@ -2452,7 +2908,7 @@ index e72bf2f..7376ac5 100644
  		}
  		gain = (uint32_t)(g * f->gain_unity);
  	}
-@@ -444,11 +524,30 @@ struct pipe {
+@@ -444,11 +546,30 @@ struct pipe {
  static void
  pipe_init(const struct isp *isp, struct pipe *p, uint32_t black)
  {
@@ -2485,7 +2941,7 @@ index e72bf2f..7376ac5 100644
  		}
  	}
  }
-@@ -647,20 +746,106 @@ render_line(const struct isp *isp, const struct annibale_camera_frame *f, const
+@@ -647,20 +768,106 @@ render_line(const struct isp *isp, const struct annibale_camera_frame *f, const
  	uint32_t cy = y0 + (uint32_t)((uint64_t)row * ch / height);
  	const uint8_t *top = raw + (size_t)cy * 2 * f->stride;
  	uint64_t step = ((uint64_t)cw << 16) / width, at = (uint64_t)x0 << 16;
@@ -2601,7 +3057,7 @@ index e72bf2f..7376ac5 100644
  	}
  }
  
-@@ -711,11 +896,13 @@ thread_cell_lines(const struct isp *isp, const struct annibale_camera_frame *f,
+@@ -711,11 +918,13 @@ thread_cell_lines(const struct isp *isp, const struct annibale_camera_frame *f,
   * blue's cannot be exact: no 8-bit Y, Cb, Cr is both).
   */
  static void
@@ -2619,7 +3075,7 @@ index e72bf2f..7376ac5 100644
  	int32_t oy = (video_range ? 16 << 16 : 0) + (1 << 15);
  
  	for (int l = 0; l < 2; l++) {
-@@ -825,6 +1012,24 @@ isp_expand_10bit_plane(uint8_t *plane, size_t stride, uint32_t width, uint32_t h
+@@ -825,6 +1034,24 @@ isp_expand_10bit_plane(uint8_t *plane, size_t stride, uint32_t width, uint32_t h
  	}
  }
  
@@ -2644,7 +3100,7 @@ index e72bf2f..7376ac5 100644
  void
  isp_render_nv12(const struct isp *isp, const struct annibale_camera_frame *f, const uint8_t *raw, uint8_t *y, size_t y_stride,
      uint8_t *uv, size_t uv_stride, uint32_t width, uint32_t height, uint32_t first_row, uint32_t end_row, bool video_range)
-@@ -837,11 +1042,13 @@ isp_render_nv12(const struct isp *isp, const struct annibale_camera_frame *f, co
+@@ -837,11 +1064,13 @@ isp_render_nv12(const struct isp *isp, const struct annibale_camera_frame *f, co
  	struct cell_lines lines = thread_cell_lines(isp, f, width, height);
  	for (uint32_t row = first_row & ~1u; row < end_row && row < height; row += 2) {
  		bool second = row + 1 < height;
@@ -2659,7 +3115,7 @@ index e72bf2f..7376ac5 100644
  	}
  }
  
-@@ -909,12 +1116,12 @@ isp_render_full_nv12(const struct isp *isp, const struct annibale_camera_frame *
+@@ -909,12 +1138,12 @@ isp_render_full_nv12(const struct isp *isp, const struct annibale_camera_frame *
  	uint32_t width = f->width;
  	int colour[4];
  	struct pipe p;
@@ -2674,7 +3130,7 @@ index e72bf2f..7376ac5 100644
  			free(lines[i]);
  			lines[i] = malloc(sizeof(int) * width);
  		}
-@@ -924,30 +1131,36 @@ isp_render_full_nv12(const struct isp *isp, const struct annibale_camera_frame *
+@@ -924,30 +1153,36 @@ isp_render_full_nv12(const struct isp *isp, const struct annibale_camera_frame *
  		}
  		have = width;
  	}
@@ -2720,7 +3176,7 @@ index e72bf2f..7376ac5 100644
  	}
  	full_line(isp, f, (const int *const *)l, row, colour, p, rgb);
  }
-@@ -959,13 +1172,13 @@ isp_render_still_nv12(const struct isp *isp, const struct annibale_camera_frame
+@@ -959,13 +1194,13 @@ isp_render_still_nv12(const struct isp *isp, const struct annibale_camera_frame
  	uint32_t x0, y0, cw, ch, fw = f->width;
  	int colour[4];
  	struct pipe p;
@@ -2736,7 +3192,7 @@ index e72bf2f..7376ac5 100644
  			free(lines[i]);
  			lines[i] = malloc(sizeof(int) * fw);
  		}
-@@ -982,7 +1195,7 @@ isp_render_still_nv12(const struct isp *isp, const struct annibale_camera_frame
+@@ -982,7 +1217,7 @@ isp_render_still_nv12(const struct isp *isp, const struct annibale_camera_frame
  		}
  		have_width = width;
  	}
@@ -2745,7 +3201,7 @@ index e72bf2f..7376ac5 100644
  		return;
  	}
  	crop(isp, f, width, height, &x0, &y0, &cw, &ch);
-@@ -1033,10 +1246,376 @@ isp_render_still_nv12(const struct isp *isp, const struct annibale_camera_frame
+@@ -1033,10 +1268,376 @@ isp_render_still_nv12(const struct isp *isp, const struct annibale_camera_frame
  			}
  		}
  		bool second = row + 1 < height;
@@ -3312,7 +3768,7 @@ index 9e81b72..bd1bd45 100644
  			int horizontal = mid[x - 1] + mid[x + 1];
  			int vertical = top[x] + bottom[x];
 diff --git a/userland/src/services/camera_pdaf.inc b/userland/src/services/camera_pdaf.inc
-index bcebcf3..41dcad9 100644
+index bcebcf3..ab93405 100644
 --- a/userland/src/services/camera_pdaf.inc
 +++ b/userland/src/services/camera_pdaf.inc
 @@ -21,10 +21,11 @@
@@ -3518,7 +3974,38 @@ index bcebcf3..41dcad9 100644
  	} else {
  		say("pdaf: eeprom invalid (%zu B, vendor=%#02x)", got, raw[0x0001u]);
  	}
-@@ -282,16 +359,17 @@ pdaf_measure(const struct pdaf_cal *cal, const struct annibale_camera_frame *f,
+@@ -262,12 +339,24 @@ pdaf_measure(const struct pdaf_cal *cal, const struct annibale_camera_frame *f,
+ 	if (pairs_w <= 2u * PDAF_SEARCH_RANGE + 8u) {
+ 		return false;
+ 	}
+-	float wx0 = window[0] < 0.0f ? 0.0f : window[0] > 0.9f ? 0.9f : window[0];
+-	float wy0 = window[1] < 0.0f ? 0.0f : window[1] > 0.9f ? 0.9f : window[1];
+-	float wx1 = window[2] > 1.0f ? 1.0f : window[2] < wx0 + 0.1f ? wx0 + 0.1f : window[2];
+-	float wy1 = window[3] > 1.0f ? 1.0f : window[3] < wy0 + 0.1f ? wy0 + 0.1f : window[3];
+-	if (wx1 > 1.0f) wx1 = 1.0f;
+-	if (wy1 > 1.0f) wy1 = 1.0f;
++	float wx0 = window[0] < 0.0f ? 0.0f : window[0] > 0.96f ? 0.96f : window[0];
++	float wy0 = window[1] < 0.0f ? 0.0f : window[1] > 0.96f ? 0.96f : window[1];
++	float wx1 = window[2] > 1.0f ? 1.0f : window[2] < 0.04f ? 0.04f : window[2];
++	float wy1 = window[3] > 1.0f ? 1.0f : window[3] < 0.04f ? 0.04f : window[3];
++	if (wx1 < wx0 + 0.04f) {
++		float wcx = 0.5f * (wx0 + wx1);
++		wx0 = wcx - 0.02f;
++		wx1 = wcx + 0.02f;
++		if (wx0 < 0.0f) { wx1 -= wx0; wx0 = 0.0f; }
++		if (wx1 > 1.0f) { wx0 -= (wx1 - 1.0f); wx1 = 1.0f; }
++	}
++	if (wy1 < wy0 + 0.04f) {
++		float wcy = 0.5f * (wy0 + wy1);
++		wy0 = wcy - 0.02f;
++		wy1 = wcy + 0.02f;
++		if (wy0 < 0.0f) { wy1 -= wy0; wy0 = 0.0f; }
++		if (wy1 > 1.0f) { wy0 -= (wy1 - 1.0f); wy1 = 1.0f; }
++	}
+ 
+ 	uint32_t x0 = (uint32_t)(wx0 * (float)pairs_w);
+ 	uint32_t x1 = (uint32_t)(wx1 * (float)pairs_w);
+@@ -282,16 +371,17 @@ pdaf_measure(const struct pdaf_cal *cal, const struct annibale_camera_frame *f,
  	uint32_t read_x0 = x0 - (uint32_t)PDAF_SEARCH_RANGE;
  	uint32_t read_x1 = x1 + (uint32_t)PDAF_SEARCH_RANGE;
  	uint32_t span = read_x1 - read_x0;
@@ -3540,7 +4027,7 @@ index bcebcf3..41dcad9 100644
  	float gl = pdaf_bilerp_u16(cal->gain_l, PDAF_GAIN_W, PDAF_GAIN_H, u_center, v_center);
  	float gr = pdaf_bilerp_u16(cal->gain_r, PDAF_GAIN_W, PDAF_GAIN_H, u_center, v_center);
  	float g_mean = 0.5f * (gl + gr);
-@@ -352,8 +430,17 @@ pdaf_measure(const struct pdaf_cal *cal, const struct annibale_camera_frame *f,
+@@ -352,8 +442,17 @@ pdaf_measure(const struct pdaf_cal *cal, const struct annibale_camera_frame *f,
  	 */
  	float delta = -disparity * dcc * PDAF_MODE24_SCALE_X;
  	float target_f = (float)current_dac + delta;

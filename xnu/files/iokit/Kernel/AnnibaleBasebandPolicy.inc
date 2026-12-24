@@ -147,6 +147,14 @@ static struct {
 	uint16_t nr_band, qmi_err;
 } bb_cell_trans_last[2];
 static uint64_t bb_usage_sub1_rearm_next;
+static bool bb_waffle_sub1_usage_ok;
+static uint8_t bb_waffle_ims_ind_mask[2];
+
+static void
+bb_usage_clear_sub1_ok(void)
+{
+	bb_waffle_sub1_usage_ok = false;
+}
 
 static uint64_t
 bb_rd64(const uint8_t *p)
@@ -909,6 +917,7 @@ bb_nas_sub_local(uint32_t channel, struct bbq_result &r, const uint8_t *sdu,
 				    bb_nas_sub[r.slot].subscription == 1u) ? 1u : 0u;
 				const uint8_t *cur = r.rewritten ? (bb_out + BBQ_HDR) : sdu;
 				uint32_t tlen = bbq_rd16(cur + 5);
+				bool sub1_rearm = false;
 				if (BBQ_SDU_HDR + tlen <= r.len) {
 					const uint8_t *tlvs = cur + BBQ_SDU_HDR;
 					uint32_t off = 0u;
@@ -917,7 +926,8 @@ bb_nas_sub_local(uint32_t channel, struct bbq_result &r, const uint8_t *sdu,
 						if (l > tlen - off - 3u) {
 							break;
 						}
-						if (tlvs[off] == 0x33u && l == 1u && tlvs[off + 3u] != 0u) {
+						uint8_t tag = tlvs[off];
+						if (tag == 0x33u && l == 1u && tlvs[off + 3u] != 0u) {
 							static uint32_t logged_sa;
 							uint8_t prev = tlvs[off + 3u];
 							if (!r.rewritten) {
@@ -933,11 +943,18 @@ bb_nas_sub_local(uint32_t channel, struct bbq_result &r, const uint8_t *sdu,
 								IOLog("annibale-bb: waffle NAS 0x33 cid=%u sub=%u rewrote TLV 0x33 (nr5g_disable_mode %u->0)\n",
 								    r.cid, sub, prev);
 							}
+						} else if (sub == 1u) {
+							if (tag == 0x21u && ((l >= 4u && bbq_rd32(tlvs + off + 3u) != 2u) ||
+							    (l == 1u && tlvs[off + 3u] != 2u))) {
+								sub1_rearm = true;
+							} else if (tag == 0x31u && l >= 1u) {
+								sub1_rearm = true;
+							}
 						}
 						off += 3u + l;
 					}
 				}
-				if (sub == 1u) {
+				if (sub == 1u && sub1_rearm) {
 					bb_waffle_nas33_rearm_sub1();
 				}
 			}
@@ -1002,6 +1019,8 @@ bb_waffle_std_local(uint32_t channel, const struct bbq_result &r, const uint8_t 
 				} else {
 					if (v[0] == 0u) {
 						bb_waffle_dms_online_req = true;
+					} else if (v[0] == 1u) {
+						bb_waffle_sub1_usage_ok = false;
 					}
 					if (logged_dms_fwd++ < 64u) {
 						IOLog("annibale-bb: waffle DMS 0x002e mode=%u cid=%u forwarded to MPSS\n",
@@ -1056,46 +1075,6 @@ bb_waffle_std_local(uint32_t channel, const struct bbq_result &r, const uint8_t 
 		IOLog("annibale-bb: waffle svc 0x%x msg 0x%x cid=%u answered locally (err=0x%x)\n", r.service, message, r.cid, err);
 	}
 	return true;
-}
-
-/*
- * Waffle SM8650 WDS 0x00c7 (ResetAndModifyProfileSettings) err=0x51 (QMI_ERR_EXTENDED_INTERNAL)
- * on modem-managed IMS profile 6: rewriting the rejected reply to a clean OK prevents CommCenter
- * from leaving its 180 s BBReset timer[0] armed while preserving real MPSS replies for normal profiles.
- */
-static void
-bb_waffle_wds_patch_reply(struct bbq_result *r, uint8_t *frame, uint32_t room)
-{
-	static uint32_t logged;
-	uint32_t tlen, vlen = 0, ext_len = 0, n;
-	const uint8_t *tlvs, *res, *ext;
-	uint16_t txn, ext_err = 0u;
-
-	if (!annibale_platform_is_waffle() || r->service != BBQ_SERVICE_WDS || r->len < BBQ_HDR + BBQ_SDU_HDR ||
-	    frame[BBQ_HDR] != BBQ_RESPONSE || bbq_rd16(frame + BBQ_HDR + 3) != 0x00c7u) {
-		return;
-	}
-	tlen = bbq_rd16(frame + BBQ_HDR + 5);
-	if (BBQ_HDR + BBQ_SDU_HDR + tlen != r->len) {
-		return;
-	}
-	tlvs = frame + BBQ_HDR + BBQ_SDU_HDR;
-	res = bbq_tlv(tlvs, tlen, 0x02u, &vlen);
-	if (res == NULL || vlen != 4u || bbq_rd16(res) == 0u || bbq_rd16(res + 2u) != 0x0051u) {
-		return;
-	}
-	ext = bbq_tlv(tlvs, tlen, 0xe0u, &ext_len);
-	if (ext != NULL && ext_len >= 2u) {
-		ext_err = (uint16_t)bbq_rd16(ext);
-	}
-	txn = (uint16_t)bbq_rd16(frame + BBQ_HDR + 1);
-	n = bbq_service_message(BBQ_RESPONSE, txn, 0x00c7u, BBQ_SERVICE_WDS, r->cid, 0u, NULL, 0, frame, room);
-	if (n != 0u) {
-		r->len = n;
-		if (logged++ < 32u) {
-			IOLog("annibale-bb: waffle WDS 0x00c7 cid=%u err=0x51(ext=0x%x) rewritten to OK\n", r->cid, ext_err);
-		}
-	}
 }
 
 /*
@@ -1398,7 +1377,8 @@ static struct annibale_qrtr_port *bb_usage_port[2];    /* the worker thread's on
 static bool
 bb_usage_arm_sub1(const char *reason)
 {
-	if (!annibale_platform_is_waffle() || bb_usage_arg != 2u) {
+	if (!annibale_platform_is_waffle() || bb_usage_arg != 2u ||
+	    bb_waffle_sub1_usage_ok || bb_usage[1].want) {
 		return false;
 	}
 	if (bb_usage[1].port == 0u) {
@@ -1429,9 +1409,30 @@ bb_waffle_nas33_rearm_sub1(void)
 	if (bb_usage_sub1_rearm_next != 0u && now < bb_usage_sub1_rearm_next) {
 		return;
 	}
+	bb_waffle_sub1_usage_ok = false;
 	if (bb_usage_arm_sub1("NAS 0x33 sub 1")) {
 		clock_interval_to_deadline(5u, kSecondScale, &bb_usage_sub1_rearm_next);
 	}
+}
+
+/*
+ * True if any WDS PDN (cellular data or IMS) is currently active in the bridge.
+ * On Waffle, only spoof IMS Voice (bit 0 = 0x01) in NAS 0x0073/0x0074 when a
+ * cellular data / IMS PDN is actually up; when no PDN is active, keep SMS
+ * (bit 1 = 0x02) or the modem's real capability so CommCenter can fall back to
+ * CS/EPS-fallback outgoing calls instead of failing over a dead IMS PDN.
+ * Caller holds bb_lock.
+ */
+static bool
+bb_waffle_wds_pdn_up(void)
+{
+	for (unsigned i = 0; i < BBQ_MAX_CLIENTS; i++) {
+		const struct bbq_client *c = &bb_qmux.client[i];
+		if (c->state == BBQ_OPEN && c->service == BBQ_SERVICE_WDS && c->wds_up != 0u) {
+			return true;
+		}
+	}
+	return false;
 }
 
 static void
@@ -1441,7 +1442,8 @@ bb_waffle_send_ims_ind(unsigned sub, uint8_t rat)
 	    (rat != 0x08u && rat != 0x0cu)) {
 		return;
 	}
-	uint8_t pref9[9] = { rat, 0x03u, 0, 0, 0, 0, 0, 0, 0 };
+	uint8_t mask = bb_waffle_wds_pdn_up() ? 0x03u : 0x02u;
+	uint8_t pref9[9] = { rat, mask, 0, 0, 0, 0, 0, 0, 0 };
 	uint8_t tlv[12];
 	uint8_t ind_frame[64];
 	uint32_t tl = bb_tlv(tlv, 0x01u, pref9, sizeof(pref9));
@@ -1460,8 +1462,27 @@ bb_waffle_send_ims_ind(unsigned sub, uint8_t rat)
 	}
 	if (sent_cids > 0) {
 		bb_serving[sub].ims_ind_sent = true;
-		IOLog("annibale-bb: waffle NAS 0x0074 sub=%u synthesized IMS Voice|SMS ind (rat=0x%x, cids=%u)\n",
-		    sub, rat, sent_cids);
+		bb_waffle_ims_ind_mask[sub] = mask;
+		IOLog("annibale-bb: waffle NAS 0x0074 sub=%u synthesized IMS %s ind (rat=0x%x, mask=0x%02x, cids=%u)\n",
+		    sub, (mask & 0x01u) ? "Voice|SMS" : "SMS", rat, mask, sent_cids);
+	}
+}
+
+static void
+bb_waffle_refresh_ims_ind(void)
+{
+	if (!annibale_platform_is_waffle()) {
+		return;
+	}
+	uint8_t want_mask = bb_waffle_wds_pdn_up() ? 0x03u : 0x02u;
+	for (unsigned sub = 0; sub < 2u; sub++) {
+		if (bb_serving[sub].reg == 1u &&
+		    (bb_serving[sub].rat == 0x08u || bb_serving[sub].rat == 0x0cu) &&
+		    bb_serving[sub].ims_ind_sent && bb_waffle_ims_ind_mask[sub] != want_mask) {
+			bb_serving[sub].ims_ind_sent = false;
+			bb_waffle_ims_ind_mask[sub] = 0u;
+			bb_waffle_send_ims_ind(sub, bb_serving[sub].rat);
+		}
 	}
 }
 
@@ -1469,7 +1490,7 @@ static void
 bb_usage_pre_request_sub1(int slot)
 {
 	if (!annibale_platform_is_waffle() || slot < 0 || bb_usage_arg != 2u ||
-	    bb_serving[1].pre_usage_sent) {
+	    bb_serving[1].pre_usage_sent || bb_waffle_sub1_usage_ok || bb_usage[1].want) {
 		return;
 	}
 	bb_serving[1].pre_usage_sent = true;
@@ -1497,6 +1518,7 @@ bb_waffle_dms_online_reply(const struct bbq_result &r, const uint8_t *sdu, uint3
 		return;
 	}
 	bb_waffle_dms_online_req = false;
+	bb_waffle_sub1_usage_ok = false;
 	bb_serving[1].pre_usage_sent = false;
 	bb_usage_arm_sub1("DMS ONLINE");
 }
@@ -1539,6 +1561,7 @@ bb_waffle_dms_recover_receive(void *, uint32_t, uint32_t, const void *data, size
 		bb_waffle_dms_recover.close = true;
 		bb_waffle_dms_recover.tries = 0u;
 		bb_waffle_dms_recover.retry_after = 0u;
+		bb_waffle_sub1_usage_ok = false;
 		bb_serving[1].pre_usage_sent = false;
 		bb_usage_arm_sub1("DMS recovery ONLINE");
 	} else if (!bb_waffle_dms_recover.close && bb_waffle_dms_recover.tries < BB_DMS_RECOVER_MAX_TRIES) {
@@ -1645,8 +1668,10 @@ bb_nas_serving(unsigned sub, int slot, const uint8_t *sdu, uint32_t n)
 	if (v[0] != 1u) {
 		bb_serving[sub].usage_sent = false;
 		bb_serving[sub].ims_ind_sent = false;
+		bb_waffle_ims_ind_mask[sub] = 0u;
 		if (annibale_platform_is_waffle() && sub == 1u && bb_usage_arg == 2u &&
-		    !bb_serving[1].pre_usage_sent && (v[0] == 0u || v[0] == 2u)) {
+		    !bb_serving[1].pre_usage_sent && !bb_waffle_sub1_usage_ok && !bb_usage[1].want &&
+		    (v[0] == 0u || v[0] == 2u)) {
 			/* Proactively switch secondary subscription (e.g. VoNR-only CTCC SIM 2)
 			 * to data-centric BEFORE initial registration so MPSS does not reject
 			 * 5G SA/LTE attach in voice-centric mode while searching. */
@@ -1662,15 +1687,20 @@ bb_nas_serving(unsigned sub, int slot, const uint8_t *sdu, uint32_t n)
 	}
 	if (rat_changed) {
 		bb_serving[sub].ims_ind_sent = false;
+		bb_waffle_ims_ind_mask[sub] = 0u;
 	}
 	if (annibale_platform_is_waffle() && !bb_serving[sub].ims_ind_sent &&
 	    (rat == 0x08u || rat == 0x0cu)) {
-		/* Synthesize a NAS 0x0074 IMS IpPrefInfo indication (Voice|SMS) once per LTE/NR5G registration
+		/* Synthesize a NAS 0x0074 IMS IpPrefInfo indication once per LTE/NR5G registration
 		 * so CommCenter SignalStrengthController / tm.mgr.ssm never stays in kNotRegistered on CS-detached
 		 * 5G SA/LTE subscriptions (e.g. CTCC SIM 2) when MPSS omits 0x0074 or answers 0x0073 with 0x03/0x4a. */
 		bb_waffle_send_ims_ind(sub, rat);
 	}
 	if (bb_usage_arg != 2u || bb_serving[sub].usage_sent) {
+		return;
+	}
+	if (annibale_platform_is_waffle() && sub == 1u && (bb_waffle_sub1_usage_ok || bb_usage[1].want)) {
+		bb_serving[1].usage_sent = true;
 		return;
 	}
 	bb_serving[sub].usage_sent = true;
@@ -1728,6 +1758,9 @@ bb_qrtr_usage_receive(void *context, uint32_t, uint32_t, const void *data, size_
 				bb_usage[sub].send_tries = 0u;
 				bb_usage[sub].qmi_retries = 0u;
 				bb_usage[sub].retry_after = 0u;
+				if (sub == 1u) {
+					bb_waffle_sub1_usage_ok = true;
+				}
 			} else if (!bb_usage[sub].close && bb_usage[sub].port != 0u &&
 			    bb_usage[sub].qmi_retries < BB_USAGE_QMI_RETRIES) {
 				bb_usage[sub].qmi_retries++;

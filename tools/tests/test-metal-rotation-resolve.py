@@ -205,6 +205,7 @@ int main(void) { @autoreleasepool {
 '''
 pre = r'''
 #import <Foundation/Foundation.h>
+#include <objc/message.h>
 #include <assert.h>
 #include <stdbool.h>
 #define RW_ONCE(...) do { } while (0)

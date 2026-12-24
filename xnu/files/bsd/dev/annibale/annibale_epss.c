@@ -37,6 +37,7 @@ extern bool adreno8_gpu_gaming_hint(void);
 #include "annibale_epss_proto.h"
 
 #define EPSS_PHYS(d)            (0x17d91000UL + 0x1000UL * (d))
+#define EPSS_REG_DCVS_CTRL_BC   0x0bc   /* Linux epss_soc_data.reg_dcvs_ctrl (SM8650 per-core DCVS bit 0) */
 #define EPSS_DOM_LITTLE         0u      /* cores 0-1: Cortex-A520 */
 #define EPSS_DOM_GOLD_PLUS      1u      /* cores 5-6: Cortex-A720+ */
 #define EPSS_DOM_PRIME          2u      /* core 7:    Cortex-X4 */
@@ -56,17 +57,24 @@ extern bool adreno8_gpu_gaming_hint(void);
 #define GAMING_FLOOR_LITTLE_MHZ 900
 #define GAMING_FLOOR_GOLD_MHZ   1500
 #define GAMING_FLOOR_PRIME_MHZ  1700
+#define BATT_WARM_LITTLE_MHZ    1900
+#define BATT_WARM_BIG_MHZ       2400
+#define BATT_WARM_PRIME_MHZ     2400
 #define REPORT_MS               30000
-#define PRIME_HOT_TENTHS        860     /* progressive Stage 1: trim big/prime peak at 86 C (22 C below 108 C trip) */
-#define PRIME_RELEASE_TENTHS    830
-#define PRIME_STEP_TICKS        5       /* 100 ms per gentle step down on X4 */
-#define HOT_TENTHS              900     /* progressive Stage 2: step down all domains at 90 C */
-#define RELEASE_TENTHS          820
+#define PRIME_HOT_TENTHS        800     /* progressive Stage 1: gentle big/prime trim at 80 C (release < 75 C) */
+#define PRIME_RELEASE_TENTHS    750
+#define PRIME_STEP_TICKS        5       /* 75 ms per gentle step down on big/prime */
+#define HOT_TENTHS              860     /* progressive Stage 2: trim all domains below gaming_floor & exit Gaming at 86 C */
+#define RELEASE_TENTHS          800
 #define CUT_TENTHS              950     /* progressive Stage 3: critical cut at 95 C */
 #define RISE_TICKS              10
 #define TSENS_STALE_MS          200
-#define BATT_WARM_C             42
-#define BATT_HOT_C              45
+#define BATT_WARM_C             44      /* 44..46 C (release < 42 C): gentle ~2.4 GHz trim (allows 40-42 C USB charging) */
+#define BATT_WARM_REL_C         42
+#define BATT_HOT_C              47      /* >= 47 C (release < 45 C): cap at gaming_floor & exit Gaming */
+#define BATT_HOT_REL_C          45
+#define BATT_CRIT_C             50      /* >= 50 C (release < 48 C): critical cap at minimum clock */
+#define BATT_CRIT_REL_C         48
 #define BATT_TEMP_MIN_VALID_C   (-100)  /* sentinel -273 C before QBG/ADSP reports first valid reading */
 #define BATT_TEMP_MAX_VALID_C   120
 
@@ -107,7 +115,7 @@ static vm_offset_t tsens[SENSOR_GROUPS], gpu_tsens;
 static struct {
 	vm_offset_t base;
 	bool usable, ours, per_core;
-	uint32_t count, cores, now, limit, ceiling, boost, gaming_floor, cool_ticks, warm_ticks, changes;
+	uint32_t count, cores, now, limit, ceiling, boost, gaming_floor, batt_warm_cap, cool_ticks, warm_ticks, changes;
 	uint64_t low_since;
 	struct epss_level level[EPSS_LUT_ROWS];
 } dom[EPSS_DOMAINS];
@@ -212,7 +220,11 @@ go(uint32_t d, uint32_t i)
 	if (i == dom[d].now || i >= dom[d].count) {
 		return;
 	}
-	for (uint32_t c = 0; c < (dom[d].per_core ? dom[d].cores : 1); c++) {
+	/* Write every core's PERF_STATE slot (0x320 + 4*c) in the domain: SM8650 EPSS exposes
+	 * per-core DCVS control at 0x0bc (and/or 0x0b0) and per-core desired-state registers
+	 * for all cores in the domain. Writing only +0 left cores 1..2 of Domain 3 at row 0 (499 MHz). */
+	uint32_t slots = dom[d].cores > 0 ? dom[d].cores : 1;
+	for (uint32_t c = 0; c < slots; c++) {
 		wr32(dom[d].base + EPSS_REG_PERF_STATE + 4 * c, dom[d].level[i].row);
 	}
 	dom[d].now = i;
@@ -297,7 +309,40 @@ governor_thread(__unused void *arg, __unused wait_result_t wr)
 				active_domains++;
 			}
 		}
-		/* Adaptive Daily vs Gaming mode detector with hysteresis */
+		valid = hottest(&tenths);
+		touched = dark ? 0 : annibale_cpufreq_touched();
+		/* Smooth battery thermal hysteresis matching GPU:
+		 *  - < 44 C: no cap (allows 40-42 C normal USB charging)
+		 *  - 44..46 C (release < 42 C): gentle ~2.4 GHz trim
+		 *  - 47..49 C (release < 45 C): gaming_floor & exit Gaming
+		 *  - >= 50 C (release < 48 C): critical minimum clock */
+		static bool batt_crit, batt_hot, batt_warm;
+		if (!batt_temp_valid(battery_c)) {
+			/* Uninitialized (-273 C before QBG/ADSP) is treated as safe/unavailable rather than hot. */
+			if (battery_c <= BATT_TEMP_MIN_VALID_C) {
+				batt_crit = false;
+				batt_hot = false;
+				batt_warm = false;
+			}
+		} else {
+			if (battery_c >= BATT_CRIT_C) {
+				batt_crit = true;
+			} else if (battery_c < BATT_CRIT_REL_C) {
+				batt_crit = false;
+			}
+			if (battery_c >= BATT_HOT_C) {
+				batt_hot = true;
+			} else if (battery_c < BATT_HOT_REL_C) {
+				batt_hot = false;
+			}
+			if (battery_c >= BATT_WARM_C) {
+				batt_warm = true;
+			} else if (battery_c < BATT_WARM_REL_C) {
+				batt_warm = false;
+			}
+		}
+		/* Adaptive Daily vs Gaming mode detector with hysteresis & thermal exit */
+		bool thermal_exit = !valid || tenths >= HOT_TENTHS || batt_hot || batt_crit;
 		if (dark) {
 			if (gaming_mode) {
 				gaming_mode = false;
@@ -307,6 +352,19 @@ governor_thread(__unused void *arg, __unused wait_result_t wr)
 			gaming_lo_ticks = 0;
 		} else if (profile_override == 1) {
 			gaming_mode = false;
+		} else if (thermal_exit) {
+			if (gaming_mode) {
+				gaming_mode = false;
+				if (batt_temp_valid(battery_c)) {
+					printf("cpufreq: thermal (%d.%d C, batt %d C) Gaming -> Daily\n",
+					    tenths / 10, (tenths < 0 ? -tenths : tenths) % 10, battery_c);
+				} else {
+					printf("cpufreq: thermal (%d.%d C) Gaming -> Daily\n",
+					    tenths / 10, (tenths < 0 ? -tenths : tenths) % 10);
+				}
+			}
+			gaming_hi_ticks = 0;
+			gaming_lo_ticks = 0;
 		} else if (profile_override == 2) {
 			gaming_mode = true;
 		} else {
@@ -330,28 +388,6 @@ governor_thread(__unused void *arg, __unused wait_result_t wr)
 			}
 		}
 		down_abs = gaming_mode ? gaming_down_abs : daily_down_abs;
-		valid = hottest(&tenths);
-		touched = dark ? 0 : annibale_cpufreq_touched();
-		/* Battery thermal hysteresis: hot cut >=45 C (release <43 C); warm cap >=42 C (release <40 C). */
-		static bool batt_hot, batt_warm;
-		if (!batt_temp_valid(battery_c)) {
-			/* Uninitialized (-273 C before QBG/ADSP) is treated as safe/unavailable rather than hot. */
-			if (battery_c <= BATT_TEMP_MIN_VALID_C) {
-				batt_hot = false;
-				batt_warm = false;
-			}
-		} else {
-			if (battery_c >= BATT_HOT_C) {
-				batt_hot = true;
-			} else if (battery_c < BATT_HOT_C - 2) {
-				batt_hot = false;
-			}
-			if (battery_c >= BATT_WARM_C) {
-				batt_warm = true;
-			} else if (battery_c < BATT_WARM_C - 2) {
-				batt_warm = false;
-			}
-		}
 		for (uint32_t d = 0; d < EPSS_DOMAINS; d++) {
 			uint32_t want, floor = 0, cap, target;
 
@@ -360,10 +396,12 @@ governor_thread(__unused void *arg, __unused wait_result_t wr)
 			}
 			/*
 			 * Progressive thermal throttling:
-			 *  - Stage 1 (86..89 C): gently trim big/prime domains (1=A720+, 2=X4, 3=A720) together
-			 *    every 100 ms. On SM8650, Domain 2 (Cortex-X4) shares the APC1 rail with Domains 1/3,
-			 *    so trimming Domain 2 alone leaves its hardware runs frequency pinned at max(Dom1, Dom3).
-			 *  - Stage 2 (>= 90 C) & Stage 3 (>= 95 C / invalid): standard step_wise / cut on all domains.
+			 *  - Stage 1 (80..85.9 C, release < 75 C): gently trim big/prime domains (1=A720+, 2=X4,
+			 *    3=A720) together down to gaming_floor. On SM8650, Domain 2 (Cortex-X4) shares the APC1
+			 *    rail with Domains 1/3, so trimming them together keeps hardware runs frequency aligned.
+			 *  - Stage 2 (>= 86 C, release < 80 C): step down all domains, allowing trim below
+			 *    gaming_floor (Gaming mode also exited above).
+			 *  - Stage 3 (>= 95 C / invalid): immediate cut to level 0 on all domains.
 			 */
 			if (d != EPSS_DOM_LITTLE && valid && tenths >= PRIME_HOT_TENTHS && tenths < HOT_TENTHS) {
 				dom[d].cool_ticks = 0;
@@ -380,10 +418,12 @@ governor_thread(__unused void *arg, __unused wait_result_t wr)
 				    CUT_TENTHS, RISE_TICKS, &dom[d].cool_ticks);
 			}
 			cap = dom[d].limit < dom[d].ceiling ? dom[d].limit : dom[d].ceiling;
-			if (batt_hot) {
+			if (batt_crit) {
 				cap = 0;
-			} else if (batt_warm && cap > dom[d].gaming_floor) {
+			} else if (batt_hot && cap > dom[d].gaming_floor) {
 				cap = dom[d].gaming_floor;
+			} else if (batt_warm && cap > dom[d].batt_warm_cap) {
+				cap = dom[d].batt_warm_cap;
 			}
 			if (mode == 2) {
 				continue;
@@ -465,12 +505,22 @@ annibale_epss_init(void)
 			continue;
 		}
 		dom[d].usable = true;
-		dom[d].per_core = (rd32(dom[d].base + EPSS_REG_DCVS_CTRL) & 1) != 0;
+		uint32_t dcvs_b0 = rd32(dom[d].base + EPSS_REG_DCVS_CTRL);
+		uint32_t dcvs_bc = rd32(dom[d].base + EPSS_REG_DCVS_CTRL_BC);
+		dom[d].per_core = ((dcvs_b0 | dcvs_bc) & 1u) != 0;
 		row = rd32(dom[d].base + EPSS_REG_PERF_STATE);
 		dom[d].now = 0;
 		for (uint32_t i = 0; i < dom[d].count; i++) {
 			if (dom[d].level[i].row <= row) {
 				dom[d].now = i;
+			}
+		}
+		if (dom[d].ours && mode != 2) {
+			/* Synchronize all per-core PERF_STATE slots in this domain at init so no core
+			 * starts stuck at row 0 (e.g. Domain 3 cores 2-4 reporting 499 MHz). */
+			uint32_t slots = dom[d].cores > 0 ? dom[d].cores : 1;
+			for (uint32_t c = 0; c < slots; c++) {
+				wr32(dom[d].base + EPSS_REG_PERF_STATE + 4 * c, dom[d].level[dom[d].now].row);
 			}
 		}
 		dom[d].limit = dom[d].count - 1;
@@ -486,11 +536,21 @@ annibale_epss_init(void)
 			if (dom[d].gaming_floor > dom[d].ceiling) {
 				dom[d].gaming_floor = dom[d].ceiling;
 			}
+			uint32_t warm_mhz = (d == EPSS_DOM_LITTLE) ? BATT_WARM_LITTLE_MHZ :
+			    (d == EPSS_DOM_PRIME) ? BATT_WARM_PRIME_MHZ : BATT_WARM_BIG_MHZ;
+			dom[d].batt_warm_cap = epss_level_of_khz(dom[d].level, dom[d].count, warm_mhz * 1000);
+			if (dom[d].batt_warm_cap < dom[d].gaming_floor) {
+				dom[d].batt_warm_cap = dom[d].gaming_floor;
+			}
+			if (dom[d].batt_warm_cap > dom[d].ceiling) {
+				dom[d].batt_warm_cap = dom[d].ceiling;
+			}
 		}
-		printf("cpufreq: domain %u%s%s: %u levels, %u..%u MHz, at %u MHz (row %u), boost %u MHz, gfloor %u MHz, ceiling %u MHz\n", d,
+		printf("cpufreq: domain %u%s%s: %u levels, %u..%u MHz, at %u MHz (row %u, dcvs 0xb0=%#x 0xbc=%#x, cores %u), boost %u MHz, warmcap %u MHz, gfloor %u MHz, ceiling %u MHz\n", d,
 		    dom[d].ours ? "" : " (no core of ours)", dom[d].per_core ? ", per-core requests" : "", dom[d].count,
 		    dom[d].level[0].khz / 1000, dom[d].level[dom[d].count - 1].khz / 1000, dom[d].level[dom[d].now].khz / 1000,
-		    row, dom[d].level[dom[d].boost].khz / 1000, dom[d].level[dom[d].gaming_floor].khz / 1000,
+		    row, dcvs_b0, dcvs_bc, dom[d].cores, dom[d].level[dom[d].boost].khz / 1000,
+		    dom[d].level[dom[d].batt_warm_cap].khz / 1000, dom[d].level[dom[d].gaming_floor].khz / 1000,
 		    dom[d].level[dom[d].ceiling].khz / 1000);
 	}
 	if (kernel_thread_start(governor_thread, NULL, &thread) == KERN_SUCCESS) {

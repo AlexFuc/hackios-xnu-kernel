@@ -485,7 +485,11 @@ bb_wds_notify_start_failure(const struct bbq_result *r, const uint8_t *sdu, uint
 	}
 	vtype = bbq_rd16(vcer);
 	vreason = bbq_rd16(vcer + 2);
-	if (vtype != 6u && vtype != 1u) {
+	if (annibale_platform_is_waffle()) {
+		if (vtype != 6u || (vreason != 50u && vreason != 51u && vreason != 52u)) {
+			return;
+		}
+	} else if (vtype != 6u && vtype != 1u) {
 		return;
 	}
 	const uint8_t status_val[2] = { 0x01u, 0x00u }; /* DISCONNECTED, reconfig_required=0 */
@@ -527,9 +531,31 @@ static void
 bb_wds_reconcile(const struct bbq_result *r, const uint8_t *sdu, uint32_t n)
 {
 	uint8_t mux = r->wds_mux != 0 ? r->wds_mux : 1;
+	bool log_reconcile = true;
 
-	IOLog("annibale-bb: WDS reconcile slot=%d evt=0x%x mux=%u ip_ver=%u\n",
-	    r->slot, r->wds_event, mux, r->wds_ip_ver);
+	if (annibale_platform_is_waffle() && bb_lock != NULL) {
+		IOLockLock(bb_lock);
+		if (r->wds_event == BBQ_WDS_EVT_START_FAIL) {
+			uint32_t nfail = ++bb_wds_start_log.reconcile_fail_consec;
+			bool changed = !bb_wds_start_log.last_rec_valid ||
+			    mux != bb_wds_start_log.last_rec_mux ||
+			    r->wds_ip_ver != bb_wds_start_log.last_rec_ip_ver;
+			bb_wds_start_log.last_rec_valid = true;
+			bb_wds_start_log.last_rec_mux = mux;
+			bb_wds_start_log.last_rec_ip_ver = r->wds_ip_ver;
+			if (nfail > 32u && (nfail % 128u) != 0u && !changed) {
+				log_reconcile = false;
+			}
+		} else {
+			bb_wds_start_log.reconcile_fail_consec = 0u;
+			bb_wds_start_log.last_rec_valid = false;
+		}
+		IOLockUnlock(bb_lock);
+	}
+	if (log_reconcile) {
+		IOLog("annibale-bb: WDS reconcile slot=%d evt=0x%x mux=%u ip_ver=%u\n",
+		    r->slot, r->wds_event, mux, r->wds_ip_ver);
+	}
 	if ((r->wds_event & BBQ_WDS_EVT_DOWN) != 0) {
 		/* More than one CID can share a PDN family. Release only the last
 		 * owner, without holding bb_lock across an IPA callback. */

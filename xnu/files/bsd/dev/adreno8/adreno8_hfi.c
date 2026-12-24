@@ -767,15 +767,18 @@ adreno8_step_gx_power(void)
  *    permille) of that speed when that time, scaled to speed 1, is SPEED_UP_PERMILLE or more, or at
  *    least to adreno8_touch_speed (default 6 K90 / 5 waffle; 0: N) within adreno8_touch_ms of a touch
  *    (annibale_cpufreq.c's boost), waking immediately on touch;
- *  - at least to adreno8_hurry_speed (default 10 K90 / 11 waffle; 0: not) for SPEED_HURRY_NS after the
+ *  - at least to adreno8_hurry_speed (default 10 K90 / 8 waffle; 0: not) for SPEED_HURRY_NS after the
  *    display has found that frames miss their refresh by less than a faster GPU would save
  *    (adreno8_speed_hurry());
  *  - back to the floor, adreno8_floor (default 1, 160 MHz), once it would have stayed below 10% at
  *    speed 1 for SPEED_DOWN_NS, or down to speed 3 after SPEED_DOWN_NS when a higher speed is no longer needed;
  *  - a thermal limit moved a step at a time, as annibale_cpufreq.c does for the processors: one
- *    speed down each tick that a GPU sensor reads 90 C or more, one up every SPEED_RISE_TICKS ticks while
- *    all read under 85 C; at 95 C, or without a reading, speed 1 at once. Battery >= 42 C caps at step_floor
- *    (release < 40 C) and >= 45 C caps at speed 1 (release < 43 C). The limit goes under the floor.
+ *    speed down each tick that a GPU sensor reads SPEED_HOT_TENTHS (90 C K90 / 82 C waffle) or more,
+ *    one up every SPEED_RISE_TICKS ticks while all read under SPEED_COOL_TENTHS (85 C K90 / 77 C waffle);
+ *    at 95 C, or without a reading, speed 1 at once. Battery on K90: >= 42 C caps at step_floor
+ *    (release < 40 C) and >= 45 C caps at speed 1 (release < 43 C). Battery on waffle: < 44 C uncapped,
+ *    44..46 C (release < 42 C) caps at speed 8 (~680 MHz), 47..49 C (release < 45 C) caps at speed 5
+ *    (~500 MHz), >= 50 C (release < 48 C) caps at speed 3 (366 MHz). The limit goes under the floor.
  * A vote the GMU does not acknowledge ends the changes for the run.
  *
  * A GPU without a submission for SPEED_REST_NS gives its memory bandwidth back as well (row 0 of the table):
@@ -787,17 +790,23 @@ adreno8_step_gx_power(void)
 #define SPEED_UP_PERMILLE       150
 #define SPEED_TARGET_PERMILLE   600
 #define SPEED_DOWN_PERMILLE     100
-#define SPEED_DOWN_NS           (adreno8_gen7 ? 1500000000ull : 600000000ull)
-#define SPEED_HOT_TENTHS        900
-#define SPEED_COOL_TENTHS       850
+#define SPEED_DOWN_NS           (adreno8_gen7 ? 800000000ull : 600000000ull)
+#define SPEED_HOT_TENTHS        (adreno8_gen7 ? 820 : 900)
+#define SPEED_COOL_TENTHS       (adreno8_gen7 ? 770 : 850)
 #define SPEED_CUT_TENTHS        950
 #define SPEED_BATT_WARM_C       42
 #define SPEED_BATT_WARM_REL_C   40
 #define SPEED_BATT_HOT_C        45
 #define SPEED_BATT_HOT_REL_C    43
+#define SPEED_WAFFLE_BATT_WARM_C      44
+#define SPEED_WAFFLE_BATT_WARM_REL_C  42
+#define SPEED_WAFFLE_BATT_HOT_C       47
+#define SPEED_WAFFLE_BATT_HOT_REL_C   45
+#define SPEED_WAFFLE_BATT_CRIT_C      50
+#define SPEED_WAFFLE_BATT_CRIT_REL_C  48
 #define SPEED_RISE_TICKS        6
 #define SPEED_DRAIN_US          20000
-#define SPEED_HURRY_NS          5000000000ull
+#define SPEED_HURRY_NS          (adreno8_gen7 ? 1500000000ull : 5000000000ull)
 
 uint32_t adreno8_speed_floor = 1, adreno8_touch_ms = 600;
 uint32_t adreno8_touch_speed = 6, adreno8_target = SPEED_TARGET_PERMILLE;
@@ -941,15 +950,29 @@ adreno8_speed_tick(void)
 	{
 		int batt_c = annibale_battery_temperature();
 		uint8_t next = adreno8_speed_batt_state;
-		if (batt_c > -100) {
-			if (batt_c >= SPEED_BATT_HOT_C) {
-				next = 2;
-			} else if (batt_c >= SPEED_BATT_WARM_C) {
-				next = next == 2 && batt_c >= SPEED_BATT_HOT_REL_C ? 2 : 1;
-			} else if (batt_c < SPEED_BATT_WARM_REL_C) {
-				next = 0;
-			} else if (next == 2 && batt_c < SPEED_BATT_HOT_REL_C) {
-				next = 1;
+		if (batt_c > -100 && batt_c < 120) {
+			if (adreno8_gen7) {
+				if (batt_c >= SPEED_WAFFLE_BATT_CRIT_C) {
+					next = 3;
+				} else if (batt_c >= SPEED_WAFFLE_BATT_HOT_C) {
+					next = next == 3 && batt_c >= SPEED_WAFFLE_BATT_CRIT_REL_C ? 3 : 2;
+				} else if (batt_c >= SPEED_WAFFLE_BATT_WARM_C) {
+					next = next >= 2 && batt_c >= SPEED_WAFFLE_BATT_HOT_REL_C ? 2 : 1;
+				} else if (batt_c < SPEED_WAFFLE_BATT_WARM_REL_C) {
+					next = 0;
+				} else if (next >= 2) {
+					next = 1;
+				}
+			} else {
+				if (batt_c >= SPEED_BATT_HOT_C) {
+					next = 2;
+				} else if (batt_c >= SPEED_BATT_WARM_C) {
+					next = next == 2 && batt_c >= SPEED_BATT_HOT_REL_C ? 2 : 1;
+				} else if (batt_c < SPEED_BATT_WARM_REL_C) {
+					next = 0;
+				} else if (next == 2 && batt_c < SPEED_BATT_HOT_REL_C) {
+					next = 1;
+				}
 			}
 			adreno8_speed_batt_state = next;
 		}
@@ -982,8 +1005,15 @@ adreno8_speed_tick(void)
 	} else {
 		adreno8_speed_light_since = 0;
 	}
-	uint32_t batt_limit = adreno8_speed_batt_state == 2 ? 1u :
-	    adreno8_speed_batt_state == 1 ? step_floor : adreno8_speed_asked;
+	uint32_t batt_limit;
+	if (adreno8_gen7) {
+		batt_limit = adreno8_speed_batt_state == 3 ? MIN(3u, adreno8_speed_asked) :
+		    adreno8_speed_batt_state == 2 ? MIN(5u, adreno8_speed_asked) :
+		    adreno8_speed_batt_state == 1 ? MIN(8u, adreno8_speed_asked) : adreno8_speed_asked;
+	} else {
+		batt_limit = adreno8_speed_batt_state == 2 ? 1u :
+		    adreno8_speed_batt_state == 1 ? step_floor : adreno8_speed_asked;
+	}
 	uint32_t therm_limit = MIN(adreno8_speed_limit, batt_limit);
 	uint32_t unclamped_want = MAX(want, floor);
 	bool thermal_cut = therm_limit < adreno8_speed_now;
@@ -1017,9 +1047,9 @@ adreno8_speed_tick(void)
 
 /*
  * Exported GPU load/activity hint for annibale_epss.c's Daily vs Gaming CPU governor.
- * Returns true when the GPU has had recent submissions (within 500 ms) AND is either
- * running at a mid/high 3D OPP (>= speed 4, i.e. >= 422 MHz on A750) or sustaining
- * >= 300 permille scaled load (30% of base clock), distinguishing 3D gaming from light UI.
+ * Returns true only under real sustained GPU load (recent submissions within SPEED_DOWN_NS,
+ * scaled load >= 450 permille AND mid/high 3D OPP >= speed 4), so touch/hurry boosts on
+ * light 2% UI compositing never falsely latch [Gaming] mode.
  */
 bool
 adreno8_gpu_gaming_hint(void)
@@ -1033,7 +1063,7 @@ adreno8_gpu_gaming_hint(void)
 	if (age >= SPEED_DOWN_NS) {
 		return false;
 	}
-	return adreno8_speed_now >= 4 || speed_last_permille >= 300;
+	return speed_last_permille >= 450 && adreno8_speed_now >= 4;
 }
 
 /* Only submissions call adreno8_speed_tick(); the processor governor's tick lowers an idle GPU's vote, and ends it. */

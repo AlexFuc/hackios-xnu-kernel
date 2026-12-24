@@ -494,6 +494,50 @@ AnnibaleGPUUserClient::reclaimSpace(uint64_t size, uint32_t * refusal, struct gp
 	return address;
 }
 
+#define GPU_PHYS_STACK_RUNS     64u
+#define GPU_PHYS_HEAP_RUNS_MAX  1024u
+
+/* Pre-resolved physically contiguous runs gathered from a wired IOMemoryDescriptor outside gGPULock
+ * so newBuffer() avoids hundreds of VM segment lookups while holding gGPULock (Waffle). */
+struct gpu_phys_run {
+	addr64_t    phys;
+	uint64_t    length;
+};
+
+static const struct gpu_phys_run * gGPUPreResolvedRuns;
+static uint32_t gGPUPreResolvedCount;
+
+static uint32_t
+gpuCollectPhysRuns(IOMemoryDescriptor * memory, uint64_t from, uint64_t size,
+    struct gpu_phys_run * runs, uint32_t cap)
+{
+	uint32_t count = 0;
+
+	if (memory == NULL || runs == NULL || cap == 0 || size == 0 ||
+	    from > memory->getLength() || size > memory->getLength() - from ||
+	    ((from | size) & 4095) != 0) {
+		return 0;
+	}
+	for (uint64_t offset = 0; offset < size && count < cap;) {
+		IOByteCount segLen = 0;
+		addr64_t phys = memory->getPhysicalSegment(from + offset, &segLen, kIOMemoryMapperNone);
+
+		if (phys == 0 || (phys & 4095) != 0 || segLen < 4096) {
+			break;
+		}
+		uint64_t take = segLen < size - offset ? (uint64_t) segLen : size - offset;
+		take &= ~4095ull;
+		if (take == 0) {
+			break;
+		}
+		runs[count].phys = phys;
+		runs[count].length = take;
+		count++;
+		offset += take;
+	}
+	return count;
+}
+
 /*
  * A handle and addresses of the GPU's for `size` bytes of a memory descriptor, from byte `from`
  * of it on (wired memory; both in whole pages). With the lock held; NULL: allocation or mapping
@@ -507,6 +551,11 @@ struct gpu_buffer *
 AnnibaleGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint64_t size, uint32_t flags, uint32_t * handle, IOReturn * error,
     struct gpu_garbage * garbage)
 {
+	/* Consume caller-supplied pre-resolved runs before any early return or reclaimSpace() lock drop. */
+	const struct gpu_phys_run * runs = gGPUPreResolvedRuns;
+	uint32_t runCount = gGPUPreResolvedCount;
+	gGPUPreResolvedRuns = NULL;
+	gGPUPreResolvedCount = 0;
 	struct gpu_buffer * b = NULL;
 	bool mapped = true;
 
@@ -551,10 +600,17 @@ AnnibaleGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uin
 	/* one entry for each 4 KB, one lookup for each physically contiguous run of them */
 	addr64_t phys = 0;
 	IOByteCount length = 0;
+	uint32_t runIdx = 0;
 
 	for (uint64_t offset = 0; offset < size && mapped; offset += 4096, phys += 4096, length -= 4096) {
 		if (length < 4096) {
-			phys = memory->getPhysicalSegment(from + offset, &length, kIOMemoryMapperNone);
+			if (runIdx < runCount) {
+				phys = runs[runIdx].phys;
+				length = (IOByteCount) runs[runIdx].length;
+				runIdx++;
+			} else {
+				phys = memory->getPhysicalSegment(from + offset, &length, kIOMemoryMapperNone);
+			}
 			mapped = phys != 0 && (phys & 4095) == 0 && length >= 4096;
 		}
 		mapped = mapped && annibale_gpu_map(b->address + offset, phys, flags & MSM_BO_GPU_READONLY);
@@ -902,12 +958,35 @@ AnnibaleGPUUserClient::gemNew(struct msm_gem_new * request, uint64_t * iova, str
 	if (!gGPUCoherent) {
 		gpuPagesToMemory(memory, size, false);
 	}
+	struct gpu_phys_run stackRuns[GPU_PHYS_STACK_RUNS];
+	struct gpu_phys_run * heapRuns = NULL;
+	struct gpu_phys_run * runs = NULL;
+	uint32_t heapCap = 0, runCount = 0;
+
+	if (annibale_platform_is_waffle()) {
+		uint32_t cap = GPU_PHYS_STACK_RUNS;
+		runs = stackRuns;
+		if (size >= (256u << 10)) {
+			uint64_t pages = size / PAGE_SIZE;
+			heapCap = pages > GPU_PHYS_HEAP_RUNS_MAX ? GPU_PHYS_HEAP_RUNS_MAX : (uint32_t) pages;
+			if (heapCap > GPU_PHYS_STACK_RUNS) {
+				heapRuns = IONew(struct gpu_phys_run, heapCap);
+				if (heapRuns != NULL) {
+					runs = heapRuns;
+					cap = heapCap;
+				}
+			}
+		}
+		runCount = gpuCollectPhysRuns(memory, 0, size, runs, cap);
+	}
 	uint64_t allocated = mach_absolute_time();
 
 	acq = ioLock(io, kMsmGemNew);
 	gGPUStat.locking += mach_absolute_time() - allocated;
 	IOReturn error = kIOReturnNoMemory;
 
+	gGPUPreResolvedRuns = runs;
+	gGPUPreResolvedCount = runCount;
 	b = newBuffer(memory, 0, size, request->flags, &request->handle, &error, &garbage);
 	if (b != NULL) {
 		b->pooled = true;
@@ -920,6 +999,9 @@ AnnibaleGPUUserClient::gemNew(struct msm_gem_new * request, uint64_t * iova, str
 		__atomic_store_n(&b->memory, memory, __ATOMIC_RELEASE);
 	}
 	ioUnlock(io, acq);
+	if (heapRuns != NULL) {
+		IODelete(heapRuns, struct gpu_phys_run, heapCap);
+	}
 	gpuGarbageFlush(&garbage);
 	if (b == NULL) {
 		memory->release();
@@ -993,16 +1075,61 @@ AnnibaleGPUUserClient::surfaceBuffer(struct annibale_surface * request, struct g
 	}
 	IOReturn error = kIOReturnNoMemory;
 	struct gpu_garbage garbage = {};
+	struct gpu_phys_run stackRuns[GPU_PHYS_STACK_RUNS];
+	struct gpu_phys_run * heapRuns = NULL;
+	struct gpu_phys_run * runs = NULL;
+	uint32_t heapCap = 0, runCount = 0;
 
+	if (b == NULL && annibale_platform_is_waffle() && size >= (64u << 10)) {
+		/* Pre-resolve the wired surface's physical segments outside gGPULock before mapping
+		 * into SMMU page tables, then re-verify readiness and cache hit once re-locked. */
+		ioUnlock(io, acq);
+		uint32_t cap = GPU_PHYS_STACK_RUNS;
+		runs = stackRuns;
+		if (size >= (256u << 10)) {
+			uint64_t pages = size / PAGE_SIZE;
+			heapCap = pages > GPU_PHYS_HEAP_RUNS_MAX ? GPU_PHYS_HEAP_RUNS_MAX : (uint32_t) pages;
+			if (heapCap > GPU_PHYS_STACK_RUNS) {
+				heapRuns = IONew(struct gpu_phys_run, heapCap);
+				if (heapRuns != NULL) {
+					runs = heapRuns;
+					cap = heapCap;
+				}
+			}
+		}
+		runCount = gpuCollectPhysRuns(pixelsMemory, pixelsOffset, size, runs, cap);
+		acq = ioLock(io, kAnnibaleSurface);
+		inLock = mach_absolute_time();
+		if (gGPUReported || !annibale_gpu_ready()) {
+			ioUnlock(io, acq);
+			if (heapRuns != NULL) {
+				IODelete(heapRuns, struct gpu_phys_run, heapCap);
+			}
+			memory->release();
+			MiniIOSurfaceDrop(s);
+			return kIOReturnNotReady;
+		}
+		for (uint32_t i = 0; i < GPU_BUFFERS; i++) {
+			if (fBuffers[i].memory != NULL && fBuffers[i].surface == s) {
+				b = &fBuffers[i];
+				request->handle = i + 1;
+				break;
+			}
+		}
+	}
 	if (b != NULL) {
-		memory->release();
-		MiniIOSurfaceDrop(s);
-	} else if ((b = newBuffer(pixelsMemory, pixelsOffset, size, 0, &request->handle, &error, &garbage)) != NULL) {
-		b->surface = s;
-		b->pooled = false;
-		gGPUStat.surfaces++;
-		/* the memory reference is the slot's validity, published last for gemInfo's lock-free read */
-		__atomic_store_n(&b->memory, memory, __ATOMIC_RELEASE);
+		gpuGarbageReleaseMemory(&garbage, memory);
+		gpuGarbageDropSurface(&garbage, s);
+	} else {
+		gGPUPreResolvedRuns = runs;
+		gGPUPreResolvedCount = runCount;
+		if ((b = newBuffer(pixelsMemory, pixelsOffset, size, 0, &request->handle, &error, &garbage)) != NULL) {
+			b->surface = s;
+			b->pooled = false;
+			gGPUStat.surfaces++;
+			/* the memory reference is the slot's validity, published last for gemInfo's lock-free read */
+			__atomic_store_n(&b->memory, memory, __ATOMIC_RELEASE);
+		}
 	}
 	gGPUStat.taking += mach_absolute_time() - began;
 	if (gWaitLines) {
@@ -1016,6 +1143,9 @@ AnnibaleGPUUserClient::surfaceBuffer(struct annibale_surface * request, struct g
 		}
 	}
 	ioUnlock(io, acq);
+	if (heapRuns != NULL) {
+		IODelete(heapRuns, struct gpu_phys_run, heapCap);
+	}
 	gpuGarbageFlush(&garbage);
 	if (b == NULL) {
 		memory->release();

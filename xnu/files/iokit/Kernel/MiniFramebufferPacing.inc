@@ -130,11 +130,21 @@ IOMobileFramebuffer::swapWait(uint32_t swap, uint32_t flags)
 {
 	AbsoluteTime deadline;
 	IOReturn result = kIOReturnSuccess;
+#ifdef KERNEL
+	/* On Waffle, show() copies IOSurface pixels into DPU flip buffers before flip_present(),
+	 * so once a swap has left fInFlight and latched as fOnGlass, its IOSurface is no longer
+	 * scanned out by hardware. Treating swap == fOnGlass as busy caused CoreAnimation to
+	 * abandon its 3-buffer swap chain and allocate fresh 12 MiB IOSurfaces every frame. */
+	const bool on_glass_busy = !annibale_platform_is_waffle();
+#else
+	const bool on_glass_busy = true;
+#endif
 
 	clock_interval_to_deadline(SWAP_HELD_MS, kMillisecondScale, &deadline);
 	IOLockLock(fSwapLock);
 	for (;;) {
-		bool busy = (flags & SWAP_WAIT_ALL) ? fInFlightCount != 0 : !(flags & SWAP_WAIT_SHOWN) && swap == fOnGlass;
+		bool busy = (flags & SWAP_WAIT_ALL) ? fInFlightCount != 0 :
+		    !(flags & SWAP_WAIT_SHOWN) && on_glass_busy && swap == fOnGlass;
 
 		for (unsigned i = 0; i < fInFlightCount && !busy; i++) {
 			busy = fInFlight[i] == swap;

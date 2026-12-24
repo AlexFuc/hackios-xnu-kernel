@@ -22,7 +22,7 @@ INPUT26_TARGETS = (
 INPUT26_MEDIA_TARGET = "lib/libannibale-media.dylib"
 INPUT26_AUDIO_TARGET = "lib/AnnibaleAudio.driver/AnnibaleAudio"
 INPUT26_OPTIONAL_DYLIBS = (
-    ("lib/libannibale-audiomxd26.dylib", "/annibale/lib/libannibale-audiomxd26.dylib audiomxd"),
+    ("lib/libannibale-audiomxd26.dylib", "/annibale/lib/libannibale-audiomxd26.dylib audiomxd VoiceMemos"),
     ("lib/libannibale-compass26.dylib", "/annibale/lib/libannibale-compass26.dylib locationd geod Compass Maps Weather Measure"),
     ("lib/libannibale-store26.dylib", "/annibale/lib/libannibale-store26.dylib appstored AppStore Games Music Podcasts Books AppleTV Stocks StocksWidget itunesstored amsengagementd amsaccountsd accountsd akd Preferences BatterySettingsExtension BatteryUIExtension appleaccountd jetpackassetd storekitd itunescloudd absd cdpd ind familycircled cloudd apsd com.apple.sbd ProtectedCloudKeySyncing dataaccessd calaccessd cloudphotod photolibraryd bookdatastored findmydeviced AccountAuthenticationDialog AuthKitUIService AuthenticationServicesAgent"),
     ("lib/libannibale-waffle-bb26.dylib", "/annibale/lib/libannibale-waffle-bb26.dylib CommCenter"),

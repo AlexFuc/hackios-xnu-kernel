@@ -562,8 +562,13 @@ rw_texture_has_iosurface(id texture)
 		BOOL zDontCare = (ztex == nil) || ([za storeAction] == MTLStoreActionDontCare);
 		BOOL sDontCare = (stex == nil) || ([sa storeAction] == MTLStoreActionDontCare);
 		_discardDepthAtEnd = (_depth != nil) && zDontCare && sDontCare;
-		/* Both aspects of one texture lie in one tile buffer: one that is kept keeps the other. */
-		if (_depth != nil && [_depth sampleCount] <= 1 &&
+		/* Both aspects of one texture lie in one tile buffer: one that is kept keeps the other.
+		 * Keep RW_UNSTORED_* gated off while supportsMemorylessRenderTargets is NO (libannibaleair-r27 parity). */
+		id dev = [self device];
+		SEL memlessSel = sel_registerName("supportsMemorylessRenderTargets");
+		BOOL allowStoreDiscard = dev != nil && [dev respondsToSelector:memlessSel] &&
+		    ((BOOL (*)(id, SEL))objc_msgSend)(dev, memlessSel);
+		if (allowStoreDiscard && _depth != nil && [_depth sampleCount] <= 1 &&
 		    (ztex == nil || ([za storeAction] == MTLStoreActionDontCare && [za resolveTexture] == nil)) &&
 		    (stex != nil ? [sa storeAction] == MTLStoreActionDontCare && [sa resolveTexture] == nil :
 		     [_depth pixelFormat] == MTLPixelFormatDepth32Float || [_depth pixelFormat] == MTLPixelFormatDepth16Unorm)) {
@@ -574,9 +579,17 @@ rw_texture_has_iosurface(id texture)
 }
 
 /* Whether attachment i's MTLStoreActionDontCare can be taken at its word: the plain case of a texture of
- * this process, drawn into directly. A resolve or a surface goes through a copy that reads it. */
+ * this process, drawn into directly. A resolve or a surface goes through a copy that reads it.
+ * Also gated off while supportsMemorylessRenderTargets is NO for libannibaleair-r27 parity. */
 - (BOOL)storeMayBeDropped:(NSUInteger)i
 {
+	SEL devSel = sel_registerName("device");
+	id dev = [self respondsToSelector:devSel] ? ((id (*)(id, SEL))objc_msgSend)(self, devSel) : nil;
+	SEL memlessSel = sel_registerName("supportsMemorylessRenderTargets");
+	if (dev != nil && (![dev respondsToSelector:memlessSel] ||
+	    !((BOOL (*)(id, SEL))objc_msgSend)(dev, memlessSel))) {
+		return NO;
+	}
 	return i < _colorCount && _color[i] != nil && _color[i] == _attachment[i] && _resolve[i] == nil &&
 	       _resolveTo[i] == nil && [_color[i] sampleCount] <= 1 && !rw_texture_has_iosurface(_color[i]);
 }

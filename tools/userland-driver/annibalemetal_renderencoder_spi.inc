@@ -791,9 +791,18 @@ controlPointIndexBufferOffset:(NSUInteger)controlPointOffset
 {
 	if (_ended) return;
 	[self recordPassClearBeforeEnding:YES];
-	/* (a resolve texture may have been set since) */
-	for (unsigned i = 0; i < _colorCount; i++) {
-		if (![self storeMayBeDropped:i]) _storeDiscards &= ~RW_UNSTORED_COLOR(i);
+	SEL devSel = sel_registerName("device");
+	id dev = [self respondsToSelector:devSel] ? ((id (*)(id, SEL))objc_msgSend)(self, devSel) : nil;
+	SEL memlessSel = sel_registerName("supportsMemorylessRenderTargets");
+	BOOL allowStoreDiscard = (dev == nil) ||
+	    ([dev respondsToSelector:memlessSel] && ((BOOL (*)(id, SEL))objc_msgSend)(dev, memlessSel));
+	if (!allowStoreDiscard) {
+		_storeDiscards = 0;
+	} else {
+		/* (a resolve texture may have been set since) */
+		for (unsigned i = 0; i < _colorCount; i++) {
+			if (![self storeMayBeDropped:i]) _storeDiscards &= ~RW_UNSTORED_COLOR(i);
+		}
 	}
 	if (_lastDraw != nil) _lastDraw->discards |= _storeDiscards;
 	[_lastDraw release];

@@ -156,6 +156,7 @@ rw_texture_layout_new(MTLTextureDescriptor *d)
 @implementation AnnibaleTextureLayout
 - (unsigned long long)size { return _size; }
 - (unsigned long long)alignment { return 256; }
+- (unsigned long long)watermark { return 0; }
 - (MTLSize)copyGranularity { return MTLSizeMake(_block.width, _block.height, 1); }
 - (void)initializeTextureMemory:(void *)memory { if (memory != NULL) memset(memory, 0, _size); }
 - (void)finalizeTextureMemory:(void *)memory { (void)memory; }

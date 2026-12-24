@@ -479,6 +479,7 @@ static struct {
 } bb_sim_reads[16];
 static uint32_t bb_sim_next;
 static bool bb_usage_arm_sub1(const char *reason);
+static void bb_usage_clear_sub1_ok(void);
 
 static void
 bb_activation_indicate(void)
@@ -566,6 +567,7 @@ bb_sim_answer(const struct bbq_result &r, const uint8_t *sdu, uint32_t n)
 			bb_act.imsi2_known = false;
 			memset(bb_act.iccid2, 0, sizeof(bb_act.iccid2));
 			memset(bb_act.imsi2, 0, sizeof(bb_act.imsi2));
+			bb_usage_clear_sub1_ok();
 			changed = true;
 		}
 		if (changed) {
@@ -691,6 +693,18 @@ bb_bsp(uint32_t channel, const struct bbq_result &r, const uint8_t *sdu)
 #include "AnnibaleBasebandPolicy.inc"
 #include "AnnibaleBasebandPds.inc"
 
+/* Waffle WDS Start consecutive-error IOLog rate-limiting state (bb_lock held). */
+static struct {
+	uint32_t consec_err;
+	uint32_t cer_logged;
+	uint32_t last_err;
+	uint8_t last_req_mux, last_req_profile, last_req_reg, last_req_rat;
+	bool last_req_valid;
+	uint32_t reconcile_fail_consec;
+	uint8_t last_rec_mux, last_rec_ip_ver;
+	bool last_rec_valid;
+} bb_wds_start_log;
+
 /*
  * Waffle host-side virtual baseband reset (BBB_SEL_RESET / BBB_SEL_POWERCYCLE / BBQ_CTL_SYNC on qmux1):
  * CommCenter tears down its QMI session without restarting physical SM8650 MPSS. Release all open
@@ -714,12 +728,15 @@ bb_waffle_host_reset_locked(bool arm_dms_online, const char *reason)
 		bb_nas_port_state_reset(m);
 	}
 	memset(bb_serving, 0, sizeof(bb_serving));
+	bb_waffle_ims_ind_mask[0] = 0u;
+	bb_waffle_ims_ind_mask[1] = 0u;
 	bb_act.registered = false;
 	memset(bb_sim_reads, 0, sizeof(bb_sim_reads));
 	memset(bb_pending, 0, sizeof(bb_pending));
 	memset(bb_nas_cell_trans, 0, sizeof(bb_nas_cell_trans));
 	bb_nas_cell_trans_order = 0u;
 	memset(bb_cell_trans_last, 0, sizeof(bb_cell_trans_last));
+	memset(&bb_wds_start_log, 0, sizeof(bb_wds_start_log));
 	for (unsigned i = 0; i < 2u; i++) {
 		bb_usage[i].want = false;
 		bb_usage[i].close = true;
@@ -730,6 +747,7 @@ bb_waffle_host_reset_locked(bool arm_dms_online, const char *reason)
 		bb_usage[i].retry_after = 0u;
 	}
 	bb_usage_sub1_rearm_next = 0u;
+	bb_waffle_sub1_usage_ok = false;
 	bb_waffle_dms_online_req = false;
 	bb_pds_reconcile_reset();
 	bool recover = (arm_dms_online && bb_dms_mode != 0) || (!arm_dms_online && bb_dms_mode > 0);
@@ -799,6 +817,23 @@ bb_host_qmux(uint32_t channel, const uint8_t *data, uint32_t len, void *owner = 
 			}
 		}
 	}
+	bool waffle_sync_active = false;
+	if (annibale_platform_is_waffle() && qmux == 0u && len >= BBQ_HDR + BBQ_CTL_HDR &&
+	    data[0] == BBQ_IF_TYPE && data[4] == 0 && data[BBQ_HDR] == BBQ_REQUEST &&
+	    bbq_rd16(data + BBQ_HDR + 2) == BBQ_CTL_SYNC) {
+		for (unsigned i = 0; i < BBQ_MAX_CLIENTS; i++) {
+			if (bb_qmux.client[i].state == BBQ_OPEN) {
+				waffle_sync_active = true;
+				break;
+			}
+		}
+		if (!waffle_sync_active && (bb_nas_port_bound[0] != 0u || bb_nas_port_bound[1] != 0u ||
+		    bb_serving[0].known || bb_serving[1].known || bb_act.registered ||
+		    (bb_mux_port[0] != NULL && bb_qmux.mux[0].reopen == 0u) ||
+		    (bb_mux_port[1] != NULL && bb_qmux.mux[1].reopen == 0u))) {
+			waffle_sync_active = true;
+		}
+	}
 	r = bbq_host(&bb_qmux, qmux, data, len, bb_out, sizeof(bb_out));
 
 	if (len >= BBQ_HDR) {
@@ -828,7 +863,8 @@ bb_host_qmux(uint32_t channel, const uint8_t *data, uint32_t len, void *owner = 
 			IOLog("annibale-bb: svc 0x%x msg 0x%x from cid %u answered locally\n", r.service, r.message, r.cid);
 		}
 		bb_push(channel, bb_out, r.len, -1, owner);
-		if (annibale_platform_is_waffle() && data[4] == 0 && r.message == BBQ_CTL_SYNC && qmux == 0u) {
+		if (annibale_platform_is_waffle() && data[4] == 0 && r.message == BBQ_CTL_SYNC && qmux == 0u &&
+		    waffle_sync_active) {
 			bb_waffle_host_reset_locked(false, "BBQ_CTL_SYNC");
 		}
 		break;
@@ -974,17 +1010,59 @@ bb_qrtr_receive(void *context, uint32_t node, uint32_t port, const void *data, s
 	if (r.action == BBQ_REPLY) {
 		bb_waffle_dms_patch_imei(&r, bb_out, sizeof(bb_out));
 		bb_waffle_dms_online_reply(r, sdu, (uint32_t)length);
-		bb_waffle_wds_patch_reply(&r, bb_out, sizeof(bb_out));
 		if (r.service == BBQ_SERVICE_WDS && sdu[0] == BBQ_RESPONSE &&
 		    bbq_rd16(sdu + 3) == BBQ_WDS_START_NETWORK) {
 			uint32_t result = 0, error = 0;
 			int valid = bbq_wds_result(sdu, (uint32_t)length, &result, &error);
-			IOLog("annibale-bb: WDS Start reply cid=%u txn=%u valid=%d result=%u error=%u events=%#x\n",
-			    r.cid, bbq_rd16(sdu + 1), valid, result, error, r.wds_event);
+			if (annibale_platform_is_waffle()) {
+				bool is_err = !valid || result != 0u || error != 0u;
+				if (!is_err) {
+					uint32_t prev_err = bb_wds_start_log.consec_err;
+					bb_wds_start_log.consec_err = 0u;
+					bb_wds_start_log.last_err = 0u;
+					bb_wds_start_log.reconcile_fail_consec = 0u;
+					if (prev_err > 0u) {
+						IOLog("annibale-bb: WDS Start reply cid=%u txn=%u valid=%d result=%u error=%u events=%#x (recovered after %u errs)\n",
+						    r.cid, bbq_rd16(sdu + 1), valid, result, error, r.wds_event, prev_err);
+					} else {
+						IOLog("annibale-bb: WDS Start reply cid=%u txn=%u valid=%d result=%u error=%u events=%#x\n",
+						    r.cid, bbq_rd16(sdu + 1), valid, result, error, r.wds_event);
+					}
+				} else {
+					uint32_t nerr = ++bb_wds_start_log.consec_err;
+					bool err_changed = (nerr == 1u) || (error != bb_wds_start_log.last_err);
+					bb_wds_start_log.last_err = error;
+					if (nerr <= 32u || (nerr % 128u) == 0u || err_changed) {
+						if (bb_wds_start_log.cer_logged < 8u && length >= BBQ_SDU_HDR) {
+							uint32_t tlen = bbq_rd16(sdu + 5);
+							uint32_t avail = (BBQ_SDU_HDR + tlen <= (uint32_t)length) ? tlen : ((uint32_t)length - BBQ_SDU_HDR);
+							uint32_t cer_len = 0u, vcer_len = 0u;
+							const uint8_t *cer = bbq_tlv(sdu + BBQ_SDU_HDR, avail, 0x10u, &cer_len);
+							const uint8_t *vcer = bbq_tlv(sdu + BBQ_SDU_HDR, avail, 0x11u, &vcer_len);
+							uint32_t cer_code = (cer != NULL && cer_len == 2u) ? bbq_rd16(cer) : 0u;
+							uint32_t vtype = (vcer != NULL && vcer_len == 4u) ? bbq_rd16(vcer) : 0u;
+							uint32_t vreason = (vcer != NULL && vcer_len == 4u) ? bbq_rd16(vcer + 2u) : 0u;
+							bb_wds_start_log.cer_logged++;
+							IOLog("annibale-bb: WDS Start reply cid=%u txn=%u valid=%d result=%u error=%u events=%#x cer=%u vcer=%u:%u (err#%u)\n",
+							    r.cid, bbq_rd16(sdu + 1), valid, result, error, r.wds_event, cer_code, vtype, vreason, nerr);
+						} else {
+							IOLog("annibale-bb: WDS Start reply cid=%u txn=%u valid=%d result=%u error=%u events=%#x (err#%u)\n",
+							    r.cid, bbq_rd16(sdu + 1), valid, result, error, r.wds_event, nerr);
+						}
+					}
+				}
+			} else {
+				IOLog("annibale-bb: WDS Start reply cid=%u txn=%u valid=%d result=%u error=%u events=%#x\n",
+				    r.cid, bbq_rd16(sdu + 1), valid, result, error, r.wds_event);
+			}
 		}
 		bb_trace("modem", r.channel + 1u, r.service, r.cid, bb_out + BBQ_HDR, r.len - BBQ_HDR);
 		bb_push(bb_qmux_channel(r.channel), bb_out, r.len, r.slot);
 		bb_sim_answer(r, sdu, (uint32_t)length);
+		if (annibale_platform_is_waffle() &&
+		    (r.wds_event & (BBQ_WDS_EVT_START_OK | BBQ_WDS_EVT_DOWN)) != 0u) {
+			bb_waffle_refresh_ims_ind();
+		}
 	}
 	IOLockUnlock(bb_lock);
 	if (r.action == BBQ_REPLY && r.wds_event != 0) {
@@ -1032,6 +1110,8 @@ bb_nas_patch_ims_voice_pref(unsigned sub, struct bbq_result *r, uint8_t *frame, 
 	if (BBQ_SDU_HDR + (uint32_t)tlen > len) {
 		return;
 	}
+	bool pdn_up = bb_waffle_wds_pdn_up();
+	uint8_t want_mask = pdn_up ? 0x03u : 0x02u;
 	uint8_t *tlvs = sdu + BBQ_SDU_HDR;
 	if (type == BBQ_RESPONSE && msg == 0x0073u) {
 		uint32_t rlen = 0;
@@ -1047,7 +1127,7 @@ bb_nas_patch_ims_voice_pref(unsigned sub, struct bbq_result *r, uint8_t *frame, 
 					rat = 0x0cu;
 				}
 				if (rat != 0u) {
-					uint8_t pref9[9] = { rat, 0x03u, 0, 0, 0, 0, 0, 0, 0 };
+					uint8_t pref9[9] = { rat, want_mask, 0, 0, 0, 0, 0, 0, 0 };
 					uint8_t extra[12];
 					uint32_t elen = bb_tlv(extra, 0x10u, pref9, sizeof(pref9));
 					uint32_t n = bbq_service_message(BBQ_RESPONSE, txn, msg, 0x03u, r->cid,
@@ -1055,8 +1135,8 @@ bb_nas_patch_ims_voice_pref(unsigned sub, struct bbq_result *r, uint8_t *frame, 
 					if (n != 0) {
 						r->len = n;
 						if (log_once && logged_synth++ < 16u) {
-							IOLog("annibale-bb: NAS 0x73 sub=%u err=0x%x synthesized IpPrefInfo (rat=0x%x, mask=0x03)\n",
-							    sub, qerr, rat);
+							IOLog("annibale-bb: NAS 0x73 sub=%u err=0x%x synthesized IpPrefInfo (rat=0x%x, mask=0x%02x)\n",
+							    sub, qerr, rat, want_mask);
 						}
 					}
 				}
@@ -1086,18 +1166,25 @@ bb_nas_patch_ims_voice_pref(unsigned sub, struct bbq_result *r, uint8_t *frame, 
 			    bb_serving[sub].reg == 1u &&
 			    (bb_serving[sub].rat == 0x08u || bb_serving[sub].rat == 0x0cu)) {
 				v[0] = bb_serving[sub].rat;
-				v[1] |= 0x03u;
+				v[1] |= want_mask;
 				if (log_once && logged_patch < 32u) {
 					logged_patch++;
-					IOLog("annibale-bb: NAS 0x0074 sub=%u IpPrefInfo NO_SRV->0x%x patched IMS voice|sms (m64=0x%llx -> 0x%02x)\n",
-					    sub, v[0], (unsigned long long)m64, v[1]);
+					IOLog("annibale-bb: NAS 0x0074 sub=%u IpPrefInfo NO_SRV->0x%x patched IMS %s (m64=0x%llx -> 0x%02x)\n",
+					    sub, v[0], pdn_up ? "voice|sms" : "sms", (unsigned long long)m64, v[1]);
 				}
 			} else if (sm == 0x08u || sm == 0x0cu) {
-				if ((m64 & 0x01ULL) == 0ULL) {
+				if (pdn_up && (m64 & 0x01ULL) == 0ULL) {
 					v[1] |= 0x03u;
 					if (log_once && logged_patch < 32u) {
 						logged_patch++;
 						IOLog("annibale-bb: NAS 0x%x sub=%u IpPrefInfo sys_mode=0x%x patched IMS voice|sms (m64=0x%llx -> 0x%02x)\n",
+						    msg, sub, sm, (unsigned long long)m64, v[1]);
+					}
+				} else if (!pdn_up && (m64 & 0x03ULL) == 0ULL) {
+					v[1] |= 0x02u;
+					if (log_once && logged_patch < 32u) {
+						logged_patch++;
+						IOLog("annibale-bb: NAS 0x%x sub=%u IpPrefInfo sys_mode=0x%x patched IMS sms (pdn_down, m64=0x%llx -> 0x%02x)\n",
 						    msg, sub, sm, (unsigned long long)m64, v[1]);
 					}
 				}
@@ -1643,9 +1730,30 @@ annibale_bb_poll(void)
 			if (tx.service == BBQ_SERVICE_WDS && bbq_rd16(tx.data + 3) == BBQ_WDS_START_NETWORK) {
 				uint32_t len = 0;
 				const uint8_t *profile = bbq_tlv(tx.data + BBQ_SDU_HDR, tx.len - BBQ_SDU_HDR, 0x31, &len);
-				IOLog("annibale-bb: WDS Start request cid=%u txn=%u mux=%u profile=%u known=%u reg=%u ps=%u rat=%u\n",
-				    tx.cid, bbq_rd16(tx.data + 1), bb_qmux.client[tx.slot].wds_mux_id,
-				    profile && len == 1 ? profile[0] : 0, bb_serving[0].known, bb_serving[0].reg, bb_serving[0].ps, bb_serving[0].rat);
+				uint8_t mux_id = bb_qmux.client[tx.slot].wds_mux_id;
+				uint8_t prof = (profile != NULL && len == 1u) ? profile[0] : 0u;
+				bool do_log = true;
+				if (annibale_platform_is_waffle()) {
+					bool changed = !bb_wds_start_log.last_req_valid ||
+					    mux_id != bb_wds_start_log.last_req_mux ||
+					    prof != bb_wds_start_log.last_req_profile ||
+					    bb_serving[0].reg != bb_wds_start_log.last_req_reg ||
+					    bb_serving[0].rat != bb_wds_start_log.last_req_rat;
+					bb_wds_start_log.last_req_valid = true;
+					bb_wds_start_log.last_req_mux = mux_id;
+					bb_wds_start_log.last_req_profile = prof;
+					bb_wds_start_log.last_req_reg = bb_serving[0].reg;
+					bb_wds_start_log.last_req_rat = bb_serving[0].rat;
+					if (bb_wds_start_log.consec_err >= 32u &&
+					    (bb_wds_start_log.consec_err % 128u) != 0u && !changed) {
+						do_log = false;
+					}
+				}
+				if (do_log) {
+					IOLog("annibale-bb: WDS Start request cid=%u txn=%u mux=%u profile=%u known=%u reg=%u ps=%u rat=%u\n",
+					    tx.cid, bbq_rd16(tx.data + 1), mux_id, prof,
+					    bb_serving[0].known, bb_serving[0].reg, bb_serving[0].ps, bb_serving[0].rat);
+				}
 			}
 			pending = bb_pending_add(tx);
 			IOLockUnlock(bb_lock);
@@ -1735,6 +1843,9 @@ annibale_bb_modem_reset(void)
 	memset(bb_sim_reads, 0, sizeof(bb_sim_reads));
 	memset(bb_pending, 0, sizeof(bb_pending));
 	memset(bb_serving, 0, sizeof(bb_serving));
+	bb_waffle_ims_ind_mask[0] = 0u;
+	bb_waffle_ims_ind_mask[1] = 0u;
+	memset(&bb_wds_start_log, 0, sizeof(bb_wds_start_log));
 	bb_appender.pdp_blocked_mask = 0;
 	for (unsigned sub = 0; sub < 2u; sub++) {
 		bb_usage[sub].want = false;
@@ -1756,6 +1867,7 @@ annibale_bb_modem_reset(void)
 	bb_nas_cell_trans_order = 0u;
 	memset(&bb_cell_trans_last, 0, sizeof(bb_cell_trans_last));
 	bb_usage_sub1_rearm_next = 0u;
+	bb_waffle_sub1_usage_ok = false;
 	bb_mpss_stops++;
 	bb_recent_dump();
 	n = bbq_restart(&bb_qmux, bb_out, sizeof(bb_out));

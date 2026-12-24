@@ -231,6 +231,10 @@ rw_work_time(int kind, uint64_t began)
 	rw_work_stats[kind].us += (mach_absolute_time() - began) * tb.numer / tb.denom / 1000;
 }
 
+@interface AnnibaleMetalCommandBuffer (AnnibaleScheduledWait)
+- (void)annibaleAwaitScheduled;
+@end
+
 @implementation AnnibaleMetalCommandBuffer {
 	AnnibaleMetalCommandQueue *_queue;
 	NSMutableArray *_work;
@@ -876,7 +880,19 @@ rw_pixel_probe(AnnibaleMetalWork *work, unsigned commit, unsigned index)
 	pthread_mutex_unlock(&rw_commit_lock);
 }
 
-- (void)waitUntilScheduled { }
+- (void)waitUntilScheduled
+{
+	if (__atomic_load_n(&_phase, __ATOMIC_ACQUIRE) >= RW_CB_PHASE_SCHEDULED) {
+		return;
+	}
+	[self annibaleAwaitScheduled];
+}
+
+- (void)commitAndWaitUntilSubmitted
+{
+	[self commit];
+	[self waitUntilScheduled];
+}
 
 /*
  * HANDLERS, AND WHERE THEY RUN.

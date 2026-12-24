@@ -12,6 +12,7 @@ SCAN_INC = ROOT / "xnu/files/bsd/dev/annibale/annibale_sensors_scan.inc"
 SSC_INC = ROOT / "xnu/files/bsd/dev/annibale/annibale_sensors_ssc.inc"
 SENSORS_H = ROOT / "xnu/files/bsd/sys/annibale_sensors.h"
 SENSORS_C = ROOT / "xnu/files/bsd/dev/annibale/annibale_sensors.c"
+SPU_CPP = ROOT / "xnu/files/iokit/Kernel/AnnibaleSPU.cpp"
 
 HARNESS = r"""
 #include <assert.h>
@@ -886,6 +887,217 @@ def extract_scan_forbidden(text: str) -> str:
     return text[start:end]
 
 
+def verify_spu_timesync(td: Path) -> None:
+    """Regression check for SpringBoard wake crash: AppleSPUTimesync must expose all 4 64-bit keys statically and dynamically."""
+    spu_text = SPU_CPP.read_text()
+    for required in (
+        '"ap"',
+        '"ap-cont"',
+        '"spu"',
+        '"calendar"',
+        "buildTimesyncDict",
+        "mach_continuous_time",
+        "clock_get_calendar_nanotime",
+        "using IOService::copyProperty;",
+        "copyProperty(const char *aKey) const",
+        "copyProperty(const OSSymbol *aKey) const",
+        "copyProperty(const OSString *aKey) const",
+    ):
+        assert required in spu_text, f"AnnibaleSPU.cpp missing required timesync symbol/key: {required}"
+
+    cls_start = spu_text.index("class AppleSPUTimesync : public IOService")
+    cls_end = spu_text.index("class AppleSPU : public IOService", cls_start)
+    impl_start = spu_text.index("static OSDictionary *\nbuildTimesyncDict(")
+    impl_end = spu_text.index("bool\nAppleSPU::start(", impl_start)
+
+    cpp_harness = r"""
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <map>
+#include <string>
+
+#define APPLE_KEXT_OVERRIDE override
+#define OSDeclareDefaultStructors(cls)
+#define OSDefineMetaClassAndStructors(cls, sup)
+#define kIOServiceSynchronous 0
+#define OSSafeReleaseNULL(p) do { if (p) { (p)->release(); (p) = nullptr; } } while (0)
+
+typedef unsigned long clock_sec_t;
+typedef uint32_t clock_nsec_t;
+static uint64_t fake_abs = 1000000ULL;
+static uint64_t fake_cont = 2000000ULL;
+static clock_sec_t fake_cal_sec = 1766534400UL;
+static clock_nsec_t fake_cal_nsec = 123456789U;
+static uint64_t mach_absolute_time(void) { return fake_abs; }
+static uint64_t mach_continuous_time(void) { return fake_cont; }
+static void clock_get_calendar_nanotime(clock_sec_t *s, clock_nsec_t *ns) { *s = fake_cal_sec; *ns = fake_cal_nsec; }
+
+struct OSObject {
+    mutable int refcount = 1;
+    virtual ~OSObject() = default;
+    void retain() const { refcount++; }
+    void release() const { if (--refcount == 0) delete this; }
+};
+struct OSNumber : OSObject {
+    uint64_t value = 0;
+    unsigned bits = 0;
+    static OSNumber *withNumber(unsigned long long v, unsigned b) {
+        auto *n = new OSNumber;
+        n->value = (uint64_t)v;
+        n->bits = b;
+        return n;
+    }
+};
+struct OSString : OSObject {
+    std::string s;
+    static OSString *withCString(const char *c) { auto *o = new OSString; o->s = c; return o; }
+    bool isEqualTo(const char *c) const { return c != nullptr && s == c; }
+};
+struct OSSymbol : OSString {
+    static const OSSymbol *withCString(const char *c) { auto *o = new OSSymbol; o->s = c; return o; }
+};
+struct OSDictionary : OSObject {
+    std::map<std::string, OSObject *> entries;
+    static OSDictionary *withCapacity(unsigned) { return new OSDictionary; }
+    ~OSDictionary() override {
+        for (auto &kv : entries) kv.second->release();
+    }
+    bool setObject(const char *k, OSObject *v) {
+        if (!k || !v) return false;
+        v->retain();
+        if (auto it = entries.find(k); it != entries.end()) it->second->release();
+        entries[k] = v;
+        return true;
+    }
+    OSObject *getObject(const char *k) const {
+        auto it = entries.find(k);
+        return it == entries.end() ? nullptr : it->second;
+    }
+};
+struct IORegistryPlane {};
+typedef uint32_t IOOptionBits;
+
+class IOService : public OSObject {
+    std::map<std::string, OSObject *> props;
+public:
+    ~IOService() override {
+        for (auto &kv : props) kv.second->release();
+    }
+    virtual bool start(IOService *) { return true; }
+    void registerService(uint32_t = 0) {}
+    bool setProperty(const char *k, OSObject *v) {
+        if (!k || !v) return false;
+        v->retain();
+        if (auto it = props.find(k); it != props.end()) it->second->release();
+        props[k] = v;
+        return true;
+    }
+    virtual OSObject *copyProperty(const char *aKey) const {
+        if (!aKey) return nullptr;
+        auto it = props.find(aKey);
+        if (it == props.end()) return nullptr;
+        it->second->retain();
+        return it->second;
+    }
+    virtual OSObject *copyProperty(const OSSymbol *aKey) const {
+        return aKey ? copyProperty(aKey->s.c_str()) : nullptr;
+    }
+    virtual OSObject *copyProperty(const OSString *aKey) const {
+        return aKey ? copyProperty(aKey->s.c_str()) : nullptr;
+    }
+    virtual OSObject *copyProperty(const char *aKey, const IORegistryPlane *, IOOptionBits = 0) const {
+        return copyProperty(aKey);
+    }
+};
+""" + spu_text[cls_start:cls_end] + "\n" + spu_text[impl_start:impl_end] + r"""
+
+static void check_timesync_dict(OSObject *obj, uint64_t exp_abs, uint64_t exp_cont, uint64_t exp_cal) {
+    assert(obj != nullptr);
+    auto *d = dynamic_cast<OSDictionary *>(obj);
+    assert(d != nullptr && d->entries.size() == 4);
+    auto check_key = [&](const char *k, uint64_t exp) {
+        auto *n = dynamic_cast<OSNumber *>(d->getObject(k));
+        assert(n != nullptr && n->bits == 64 && n->value == exp);
+    };
+    check_key("ap", exp_abs);
+    check_key("ap-cont", exp_cont);
+    check_key("spu", exp_abs);
+    check_key("calendar", exp_cal);
+    obj->release();
+}
+
+int main(void) {
+    AppleSPUTimesync *ts = new AppleSPUTimesync;
+    IOService provider;
+    assert(ts->start(&provider));
+
+    /* Verify static property set by start() */
+    OSObject *static_obj = ts->IOService::copyProperty("timesync");
+    check_timesync_dict(static_obj, 1000000ULL, 2000000ULL, 1766534400ULL * 1000000000ULL + 123456789ULL);
+
+    /* Advance clocks and verify dynamic copyProperty for all 3 overloads */
+    fake_abs = 5555555ULL;
+    fake_cont = 7777777ULL;
+    fake_cal_sec = 1766534500UL;
+    fake_cal_nsec = 987654321U;
+    uint64_t exp_cal = (uint64_t)fake_cal_sec * 1000000000ULL + (uint64_t)fake_cal_nsec;
+
+    check_timesync_dict(ts->copyProperty("timesync"), fake_abs, fake_cont, exp_cal);
+
+    const OSSymbol *sym = OSSymbol::withCString("timesync");
+    check_timesync_dict(ts->copyProperty(sym), fake_abs, fake_cont, exp_cal);
+    sym->release();
+
+    OSString *str = OSString::withCString("timesync");
+    check_timesync_dict(ts->copyProperty(str), fake_abs, fake_cont, exp_cal);
+    str->release();
+
+    /* Non-timesync keys and NULL keys fall back cleanly to IOService::copyProperty */
+    OSNumber *marker = OSNumber::withNumber(42ULL, 32);
+    ts->setProperty("other", marker);
+    marker->release();
+    OSObject *other = ts->copyProperty("other");
+    assert(dynamic_cast<OSNumber *>(other) != nullptr && dynamic_cast<OSNumber *>(other)->value == 42ULL);
+    other->release();
+    assert(ts->copyProperty((const char *)nullptr) == nullptr);
+    assert(ts->copyProperty((const OSSymbol *)nullptr) == nullptr);
+    assert(ts->copyProperty((const OSString *)nullptr) == nullptr);
+
+    /* 3-arg overload remains unhidden via using IOService::copyProperty */
+    IORegistryPlane plane;
+    check_timesync_dict(ts->copyProperty("timesync", &plane, 0), fake_abs, fake_cont, exp_cal);
+
+    ts->release();
+    printf("PASS: AppleSPUTimesync 4-key timesync static + dynamic copyProperty (ASan+UBSan)\n");
+    return 0;
+}
+"""
+    ts_src = td / "test_spu_timesync.cpp"
+    ts_exe = td / "test_spu_timesync"
+    ts_src.write_text(cpp_harness)
+    subprocess.run(
+        [
+            "clang++",
+            "-std=c++20",
+            "-O1",
+            "-g",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-Woverloaded-virtual",
+            "-fsanitize=address,undefined",
+            "-fno-omit-frame-pointer",
+            str(ts_src),
+            "-o",
+            str(ts_exe),
+        ],
+        check=True,
+    )
+    subprocess.run([str(ts_exe)], check=True)
+
+
 def main() -> None:
     ssc_text = SSC_INC.read_text().replace("#include <sys/annibale_qrtr.h>", "")
     sensor_abi = SENSORS_H.read_text().replace("#include <sys/ioccom.h>", "#include <sys/ioctl.h>")
@@ -924,6 +1136,7 @@ def main() -> None:
             check=True,
         )
         subprocess.run([str(exe)], check=True)
+        verify_spu_timesync(td)
 
 
 if __name__ == "__main__":

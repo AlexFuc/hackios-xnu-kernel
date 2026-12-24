@@ -24,10 +24,13 @@
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOKitKeys.h>
 #include <IOKit/IOPlatformExpert.h>
+#include <kern/clock.h>
+#include <mach/mach_time.h>
 #include <sys/errno.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
+#include <libkern/c++/OSSymbol.h>
 
 extern "C" uint64_t gAnnibaleSPUVirtualID;
 extern "C" bool AnnibaleSPUStart(void);
@@ -360,7 +363,11 @@ class AppleSPUTimesync : public IOService
 	OSDeclareDefaultStructors(AppleSPUTimesync);
 
 public:
+	using IOService::copyProperty;
 	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+	OSObject *copyProperty(const char *aKey) const APPLE_KEXT_OVERRIDE;
+	OSObject *copyProperty(const OSSymbol *aKey) const APPLE_KEXT_OVERRIDE;
+	OSObject *copyProperty(const OSString *aKey) const APPLE_KEXT_OVERRIDE;
 };
 
 OSDefineMetaClassAndStructors(AppleSPUTimesync, IOService);
@@ -375,29 +382,98 @@ public:
 
 OSDefineMetaClassAndStructors(AppleSPU, IOService);
 
+/*
+ * SpringBoardFoundation -[SBWakeLogger _lock_wakeDidBegin:] queries
+ * IORegistryEntryCreateCFProperty(AppleSPUTimesync, CFSTR("timesync")) and
+ * passes all four 64-bit numeric keys ("ap", "ap-cont", "spu", "calendar")
+ * directly to CFNumberGetValue without NULL checks.
+ */
+static OSDictionary *
+buildTimesyncDict(void)
+{
+	OSDictionary *timesync = OSDictionary::withCapacity(4);
+	if (timesync == nullptr) {
+		return nullptr;
+	}
+	uint64_t apNow = mach_absolute_time();
+	uint64_t apContNow = mach_continuous_time();
+	clock_sec_t secs = 0;
+	clock_nsec_t nsecs = 0;
+	clock_get_calendar_nanotime(&secs, &nsecs);
+	uint64_t calendarNs = (uint64_t)secs * 1000000000ULL + (uint64_t)nsecs;
+
+	OSNumber *ap = OSNumber::withNumber((unsigned long long)apNow, 64);
+	OSNumber *apCont = OSNumber::withNumber((unsigned long long)apContNow, 64);
+	OSNumber *spu = OSNumber::withNumber((unsigned long long)apNow, 64);
+	OSNumber *calendar = OSNumber::withNumber((unsigned long long)calendarNs, 64);
+
+	bool ok = (ap != nullptr && apCont != nullptr && spu != nullptr && calendar != nullptr &&
+	    timesync->setObject("ap", ap) &&
+	    timesync->setObject("ap-cont", apCont) &&
+	    timesync->setObject("spu", spu) &&
+	    timesync->setObject("calendar", calendar));
+
+	OSSafeReleaseNULL(ap);
+	OSSafeReleaseNULL(apCont);
+	OSSafeReleaseNULL(spu);
+	OSSafeReleaseNULL(calendar);
+
+	if (!ok) {
+		timesync->release();
+		return nullptr;
+	}
+	return timesync;
+}
+
 bool
 AppleSPUTimesync::start(IOService *provider)
 {
 	if (!IOService::start(provider)) {
 		return false;
 	}
-	OSDictionary *timesync = OSDictionary::withCapacity(2);
-	OSNumber *spu = OSNumber::withNumber((uint64_t)0, 64);
-	OSNumber *ap = OSNumber::withNumber((uint64_t)0, 64);
+	OSDictionary *timesync = buildTimesyncDict();
 	if (timesync != nullptr) {
-		if (spu != nullptr) {
-			timesync->setObject("spu", spu);
-		}
-		if (ap != nullptr) {
-			timesync->setObject("ap", ap);
-		}
 		setProperty("timesync", timesync);
 		timesync->release();
 	}
-	if (spu != nullptr) spu->release();
-	if (ap != nullptr) ap->release();
 	registerService(kIOServiceSynchronous);
 	return true;
+}
+
+OSObject *
+AppleSPUTimesync::copyProperty(const char *aKey) const
+{
+	if (aKey != nullptr && strcmp(aKey, "timesync") == 0) {
+		OSDictionary *timesync = buildTimesyncDict();
+		if (timesync != nullptr) {
+			return timesync;
+		}
+	}
+	return IOService::copyProperty(aKey);
+}
+
+OSObject *
+AppleSPUTimesync::copyProperty(const OSSymbol *aKey) const
+{
+	if (aKey != nullptr && aKey->isEqualTo("timesync")) {
+		OSDictionary *timesync = buildTimesyncDict();
+		if (timesync != nullptr) {
+			return timesync;
+		}
+	}
+	return IOService::copyProperty(aKey);
+}
+
+OSObject *
+AppleSPUTimesync::copyProperty(const OSString *aKey) const
+{
+	if (aKey != nullptr && aKey->isEqualTo("timesync")) {
+		OSDictionary *timesync = buildTimesyncDict();
+		if (timesync != nullptr) {
+			return timesync;
+		}
+	}
+	return IOService::copyProperty(aKey);
 }
 
 bool

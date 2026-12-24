@@ -199,6 +199,7 @@ static void *rw_completion_main(void *unused);
 	scheduled = _scheduled;
 	_scheduled = nil;
 	__atomic_store_n(&_phase, RW_CB_PHASE_SCHEDULED, __ATOMIC_RELEASE);
+	pthread_cond_broadcast(&rw_completion_done);
 	if (item != NULL && worker_ready) {
 		item->buffer = [self retain];
 		item->commit = commit;
@@ -289,12 +290,15 @@ static void *rw_completion_main(void *unused);
 		mesa.buffer_textures_writeback(device);
 		writeback_us = rw_now_us() - writeback_began;
 	}
-	/* Still-capture triage (A1 first-shot dark): after the fence, a compute work that
-	 * touched an IOSurface gets every internal texture it bound sampled at the centre
-	 * texel -- written-vs-unwritten separates "the fusion read an empty input" from
-	 * "the fusion read a populated input and still wrote zeros". */
+	/* Still-capture triage (A1 first-shot dark): opt-in via ANNIBALE_PROBE_SURFACE=1 (default OFF
+	 * so synchronous [t getBytes:] readbacks never stall interactive apps like Weather). */
+	static int probe_enabled = -1;
+	if (__builtin_expect(probe_enabled < 0, 0)) {
+		const char *env = getenv("ANNIBALE_PROBE_SURFACE");
+		probe_enabled = (env != NULL && env[0] != '\0' && strcmp(env, "0") != 0) ? 1 : 0;
+	}
 	static unsigned probe_budget;
-	if (!wait_failed && probe_budget < 128) {
+	if (__builtin_expect(probe_enabled != 0, 0) && !wait_failed && probe_budget < 128) {
 		for (AnnibaleMetalWork *work in _work) {
 			if (work->pipeline == nil || work->textureCount == 0)
 				continue;
@@ -395,6 +399,28 @@ static void *rw_completion_main(void *unused);
 	if (handler != nil) {
 		[self annibaleDeliverLater:@[ [[handler copy] autorelease] ]];
 	}
+}
+
+/* -waitUntilScheduled: wait under rw_completion_lock until _phase >= RW_CB_PHASE_SCHEDULED
+ * (with bounded timeout; returns immediately if already scheduled or never committed). */
+- (void)annibaleAwaitScheduled
+{
+	if (__atomic_load_n(&_phase, __ATOMIC_ACQUIRE) >= RW_CB_PHASE_SCHEDULED) {
+		return;
+	}
+	pthread_mutex_lock(&rw_completion_lock);
+	if (__atomic_load_n(&_phase, __ATOMIC_ACQUIRE) >= RW_CB_PHASE_COMMITTED) {
+		struct timespec deadline;
+		clock_gettime(CLOCK_REALTIME, &deadline);
+		deadline.tv_sec += 4;
+		while (__atomic_load_n(&_phase, __ATOMIC_ACQUIRE) < RW_CB_PHASE_SCHEDULED) {
+			if (pthread_cond_timedwait(&rw_completion_done, &rw_completion_lock,
+			                           &deadline) != 0) {
+				break;
+			}
+		}
+	}
+	pthread_mutex_unlock(&rw_completion_lock);
 }
 
 /* -waitUntilCompleted for a committed buffer: YES once it has completed or failed. NO for one

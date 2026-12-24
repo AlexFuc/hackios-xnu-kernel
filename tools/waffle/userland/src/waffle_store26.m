@@ -102,6 +102,7 @@ static volatile int g_sapd_native_ok = 0;
 
 static bool ws_has_native_api_token(void);
 static void ws_attach_stocks_protocol(id cfg);
+static void ws_configure_akd_session_config(id cfg);
 
 static inline bool
 ws_stocks_bridge_active(void)
@@ -143,6 +144,8 @@ typedef struct { double x, y; } ws_cgpoint_t;
 typedef struct { double w, h; } ws_cgsize_t;
 typedef struct { ws_cgpoint_t origin; ws_cgsize_t size; } ws_cgrect_t;
 typedef id (*ws_renderer_init_sz_fn_t)(__attribute__((ns_consumed)) id, SEL, ws_cgsize_t)
+    __attribute__((ns_returns_retained));
+typedef id (*ws_if_img_init_fn_t)(__attribute__((ns_consumed)) id, SEL, void *, double)
     __attribute__((ns_returns_retained));
 
 /* Atomic acquire load for saved original IMPs (paired with release store before swizzle) */
@@ -332,6 +335,50 @@ ws_url_is_gsa_host(const char *url)
 		"appleid.apple.com",
 		"account.apple.com",
 	};
+	for (size_t hi = 0u; hi < sizeof(k_hosts) / sizeof(k_hosts[0]); hi++) {
+		size_t hlen = strlen(k_hosts[hi]);
+		if (len < slen + hlen) continue;
+		bool eq = true;
+		for (size_t i = 0u; i < hlen; i++) {
+			if (ws_ascii_tolower((unsigned char)p[i]) != (unsigned char)k_hosts[hi][i]) {
+				eq = false;
+				break;
+			}
+		}
+		if (eq) {
+			const char *after = p + hlen;
+			if (after[0] == ':' && after[1] == '4' && after[2] == '4' && after[3] == '3') {
+				after += 4;
+			}
+			if (after[0] == '/' || after[0] == '?' || after[0] == '\0') {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+static bool
+ws_url_is_gsa_proxy_host(const char *url)
+{
+	if (url == NULL || url[0] == '\0') return false;
+	size_t len = 0u;
+	for (; url[len] != '\0'; len++) {
+		unsigned char c = (unsigned char)url[len];
+		if (len >= 2048u || c <= 0x20u || c >= 0x7fu || c == '\\' || c == '@' || c == '#') {
+			return false;
+		}
+	}
+	static const char k_scheme[] = "https://";
+	const size_t slen = sizeof(k_scheme) - 1u;
+	if (len < slen + 13u) return false;
+	for (size_t i = 0u; i < slen; i++) {
+		if (ws_ascii_tolower((unsigned char)url[i]) != (unsigned char)k_scheme[i]) {
+			return false;
+		}
+	}
+	const char *p = url + slen;
+	static const char *const k_hosts[] = { "gsa.apple.com", "gsas.apple.com" };
 	for (size_t hi = 0u; hi < sizeof(k_hosts) / sizeof(k_hosts[0]); hi++) {
 		size_t hlen = strlen(k_hosts[hi]);
 		if (len < slen + hlen) continue;
@@ -1438,6 +1485,7 @@ hook_cfg_default(id self, SEL cmd)
 	if (cfg != nil) {
 		ws_disable_http3_on_config(cfg);
 		ws_attach_stocks_protocol(cfg);
+		ws_configure_akd_session_config(cfg);
 	}
 	return cfg;
 }
@@ -1451,8 +1499,29 @@ hook_cfg_ephemeral(id self, SEL cmd)
 	if (cfg != nil) {
 		ws_disable_http3_on_config(cfg);
 		ws_attach_stocks_protocol(cfg);
+		ws_configure_akd_session_config(cfg);
 	}
 	return cfg;
+}
+
+static void (*orig_cfg_set_waits)(id, SEL, BOOL);
+static void
+hook_cfg_set_waits(id self, SEL cmd, BOOL waits)
+{
+	__typeof__(orig_cfg_set_waits) orig = WS_LOAD_ORIG(orig_cfg_set_waits);
+	if (orig != NULL) {
+		orig(self, cmd, g_is_akd ? NO : waits);
+	}
+}
+
+static void (*orig_cfg_set_waits_cf)(id, SEL, BOOL);
+static void
+hook_cfg_set_waits_cf(id self, SEL cmd, BOOL waits)
+{
+	__typeof__(orig_cfg_set_waits_cf) orig = WS_LOAD_ORIG(orig_cfg_set_waits_cf);
+	if (orig != NULL) {
+		orig(self, cmd, g_is_akd ? NO : waits);
+	}
 }
 
 static id (*orig_cfg_background)(id, SEL, id);
@@ -4006,6 +4075,23 @@ ws_dict_set_key_ci(NSMutableDictionary *dict, NSString *key, id val)
 	if (val != nil) dict[key] = val;
 }
 
+static void
+ws_dict_remove_key_ci(NSMutableDictionary *dict, NSString *key)
+{
+	if (dict == nil || key == nil) return;
+	NSMutableArray<NSString *> *hits = nil;
+	for (id ek in dict) {
+		if ([ek isKindOfClass:[NSString class]] &&
+		    [(NSString *)ek caseInsensitiveCompare:key] == NSOrderedSame) {
+			if (hits == nil) hits = [NSMutableArray arrayWithCapacity:2];
+			[hits addObject:(NSString *)ek];
+		}
+	}
+	for (NSString *hk in hits) {
+		[dict removeObjectForKey:hk];
+	}
+}
+
 static id
 ws_dict_get_key_ci(NSDictionary *dict, NSString *key)
 {
@@ -5162,6 +5248,9 @@ hook_ak_srl_sign_async(id self, SEL cmd, id request, id completionHandler)
 static id (*orig_aias_req_with_url)(id, SEL, id, id, id, id, id, id, id, id);
 static _Thread_local int t_in_aias_hook = 0;
 static volatile uint32_t g_aias_diag_cnt = 0u;
+static volatile uint32_t g_aias_done_diag_cnt = 0u;
+static volatile uint32_t g_aias_wait_diag_cnt = 0u;
+static int64_t g_aias_last_req_ms = 0LL;
 
 static id
 hook_aias_request_with_url(id self, SEL cmd, id url, id data, id clientInfo,
@@ -5175,6 +5264,7 @@ hook_aias_request_with_url(id self, SEL cmd, id url, id data, id clientInfo,
 	    [url isKindOfClass:[NSURL class]]) {
 		NSString *urlStr = [(NSURL *)url absoluteString];
 		if (urlStr != nil && ws_url_is_gsa_host(urlStr.UTF8String)) {
+			__atomic_store_n(&g_aias_last_req_ms, ws_monotonic_ms(), __ATOMIC_RELEASE);
 			t_in_aias_hook++;
 			NSDictionary *hdrs = ws_fetch_anisette_headers_ex(true);
 			id gsaCi = hdrs[@"X-Waffle-GSA-Client-Info"];
@@ -5193,7 +5283,8 @@ hook_aias_request_with_url(id self, SEL cmd, id url, id data, id clientInfo,
 				NSMutableDictionary *mHdrs = [additionalHeaders isKindOfClass:[NSDictionary class]]
 				    ? [(NSDictionary *)additionalHeaders mutableCopy]
 				    : [NSMutableDictionary dictionaryWithCapacity:8];
-				ws_dict_set_key_ci(mHdrs, @"X-MMe-Client-Info", gsaCi);
+				/* AppleIDAuthSupport populates X-MMe-Client-Info from effClientInfo and rejects it in additionalHeaders. */
+				ws_dict_remove_key_ci(mHdrs, @"X-MMe-Client-Info");
 				ws_dict_set_key_ci(mHdrs, @"X-Mme-Device-Id", gsaDevId);
 				if (mHdrs[@"X-Apple-I-Provisioning-Device-Id"] != nil) {
 					ws_dict_set_key_ci(mHdrs, @"X-Apple-I-Provisioning-Device-Id", gsaDevId);
@@ -5249,6 +5340,448 @@ hook_aias_request_with_url(id self, SEL cmd, id url, id data, id clientInfo,
 	    ? orig(self, cmd, url, effData, effClientInfo, proxiedClientInfo,
 	          companionClientInfo, teamId, clientId, effAddHdrs)
 	    : nil;
+}
+
+static void (*orig_aias_task_complete)(id, SEL, id, id, id);
+static void
+hook_aias_task_complete(id self, SEL cmd, id session, id task, id error)
+{
+	if (g_is_akd && __atomic_fetch_add(&g_aias_done_diag_cnt, 1u, __ATOMIC_RELAXED) < 32u) {
+		NSURL *u = nil;
+		long httpSt = 0L;
+		if ([task isKindOfClass:[NSURLSessionTask class]]) {
+			NSURLSessionTask *t = (NSURLSessionTask *)task;
+			u = t.currentRequest.URL ?: t.originalRequest.URL;
+			if ([t.response isKindOfClass:[NSHTTPURLResponse class]]) {
+				httpSt = (long)[(NSHTTPURLResponse *)t.response statusCode];
+			}
+		}
+		const char *errDom = "none";
+		long errCode = 0L;
+		if ([error isKindOfClass:[NSError class]]) {
+			NSError *ne = (NSError *)error;
+			if (ne.domain.length > 0) errDom = ne.domain.UTF8String;
+			errCode = (long)ne.code;
+		}
+		int64_t t0 = __atomic_load_n(&g_aias_last_req_ms, __ATOMIC_ACQUIRE);
+		int64_t nowMs = ws_monotonic_ms();
+		long long elapsed = (t0 > 0LL && nowMs >= t0) ? (long long)(nowMs - t0) : -1LL;
+		char safePath[96];
+		char lbuf[224];
+		ws_format_safe_url_path(u.absoluteString != nil ? u.absoluteString.UTF8String : NULL,
+		    safePath, sizeof(safePath));
+		snprintf(lbuf, sizeof(lbuf),
+		    "waffle_store26(akd): AIASSession done path=%s http=%ld err=%s:%ld ms=%lld\n",
+		    safePath, httpSt, errDom != NULL ? errDom : "none", errCode, elapsed);
+		ws_log(lbuf);
+	}
+	__typeof__(orig_aias_task_complete) orig = WS_LOAD_ORIG(orig_aias_task_complete);
+	if (orig != NULL) {
+		orig(self, cmd, session, task, error);
+	}
+}
+
+static void (*orig_aias_waiting_for_conn)(id, SEL, id, id);
+static void
+hook_aias_waiting_for_conn(id self, SEL cmd, id session, id task)
+{
+	if (g_is_akd && __atomic_fetch_add(&g_aias_wait_diag_cnt, 1u, __ATOMIC_RELAXED) < 16u) {
+		NSURL *u = nil;
+		if ([task isKindOfClass:[NSURLSessionTask class]]) {
+			NSURLSessionTask *t = (NSURLSessionTask *)task;
+			u = t.currentRequest.URL ?: t.originalRequest.URL;
+		}
+		int64_t t0 = __atomic_load_n(&g_aias_last_req_ms, __ATOMIC_ACQUIRE);
+		int64_t nowMs = ws_monotonic_ms();
+		long long elapsed = (t0 > 0LL && nowMs >= t0) ? (long long)(nowMs - t0) : -1LL;
+		char safePath[96];
+		char lbuf[192];
+		ws_format_safe_url_path(u.absoluteString != nil ? u.absoluteString.UTF8String : NULL,
+		    safePath, sizeof(safePath));
+		snprintf(lbuf, sizeof(lbuf),
+		    "waffle_store26(akd): AIASSession waitingForConnectivity path=%s ms=%lld\n",
+		    safePath, elapsed);
+		ws_log(lbuf);
+	}
+	__typeof__(orig_aias_waiting_for_conn) orig = WS_LOAD_ORIG(orig_aias_waiting_for_conn);
+	if (orig != NULL) {
+		orig(self, cmd, session, task);
+	}
+}
+
+/* ---- Loopback Multi-IPv4 GSA Proxy NSURLProtocol (WS_SCOPE_AKD ONLY) ---- */
+
+static pthread_mutex_t g_gsa_proxy_cb_mu = PTHREAD_MUTEX_INITIALIZER;
+static ws_cb_t g_gsa_proxy_cb = { 0u, 0LL };
+static volatile uint32_t g_gsa_proxy_log_cnt = 0u;
+static volatile uint32_t g_gsa_proxy_fb_log_cnt = 0u;
+
+static NSURLSession *
+ws_gsa_proxy_session(void)
+{
+	static NSURLSession *session = nil;
+	static dispatch_once_t onceToken;
+	dispatch_once(&onceToken, ^{
+		__typeof__(orig_cfg_ephemeral) orig = WS_LOAD_ORIG(orig_cfg_ephemeral);
+		NSURLSessionConfiguration *cfg = (orig != NULL)
+		    ? (NSURLSessionConfiguration *)orig([NSURLSessionConfiguration class],
+		          @selector(ephemeralSessionConfiguration))
+		    : [NSURLSessionConfiguration ephemeralSessionConfiguration];
+		if (cfg == nil) cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+		cfg.protocolClasses = @[];
+		cfg.waitsForConnectivity = NO;
+		ws_disable_http3_on_config(cfg);
+		cfg.timeoutIntervalForRequest = 15.0;
+		cfg.timeoutIntervalForResource = 20.0;
+		cfg.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+		cfg.HTTPShouldSetCookies = NO;
+		cfg.HTTPCookieStorage = nil;
+		cfg.URLCache = nil;
+		cfg.HTTPMaximumConnectionsPerHost = 8;
+		session = [NSURLSession sessionWithConfiguration:cfg];
+	});
+	return session;
+}
+
+static NSURLSession *
+ws_gsa_direct_fallback_session(void)
+{
+	static NSURLSession *session = nil;
+	static dispatch_once_t onceToken;
+	dispatch_once(&onceToken, ^{
+		__typeof__(orig_cfg_ephemeral) orig = WS_LOAD_ORIG(orig_cfg_ephemeral);
+		NSURLSessionConfiguration *cfg = (orig != NULL)
+		    ? (NSURLSessionConfiguration *)orig([NSURLSessionConfiguration class],
+		          @selector(ephemeralSessionConfiguration))
+		    : [NSURLSessionConfiguration ephemeralSessionConfiguration];
+		if (cfg == nil) cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+		cfg.protocolClasses = @[];
+		cfg.waitsForConnectivity = NO;
+		ws_disable_http3_on_config(cfg);
+		cfg.timeoutIntervalForRequest = 20.0;
+		cfg.timeoutIntervalForResource = 30.0;
+		cfg.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+		cfg.HTTPMaximumConnectionsPerHost = 6;
+		session = [NSURLSession sessionWithConfiguration:cfg];
+	});
+	return session;
+}
+
+static bool
+ws_gsa_request_exceeds_proxy_cap(NSURLRequest *req)
+{
+	if (req == nil) return false;
+	if (req.HTTPBody != nil && req.HTTPBody.length > 96000u) return true;
+	NSString *clHdr = [req valueForHTTPHeaderField:@"Content-Length"];
+	if (clHdr != nil && clHdr.length > 0) {
+		const char *s = clHdr.UTF8String;
+		if (s != NULL) {
+			while (*s == ' ' || *s == '\t') s++;
+			if (*s >= '0' && *s <= '9') {
+				char *endp = NULL;
+				unsigned long long cl = strtoull(s, &endp, 10);
+				if (endp != s && cl > 96000ULL) return true;
+			}
+		}
+	}
+	return false;
+}
+
+static NSData *
+ws_gsa_read_request_body(NSURLRequest *req)
+{
+	if (req == nil) return nil;
+	if (req.HTTPBody != nil && req.HTTPBody.length > 0) {
+		return req.HTTPBody;
+	}
+	NSInputStream *stream = req.HTTPBodyStream;
+	if (stream == nil) return nil;
+	NSMutableData *buf = [NSMutableData data];
+	uint8_t chunk[4096];
+	[stream open];
+	while (buf.length < 2097152u) {
+		NSInteger n = [stream read:chunk maxLength:sizeof(chunk)];
+		if (n <= 0) break;
+		[buf appendBytes:chunk length:(NSUInteger)n];
+	}
+	[stream close];
+	return buf;
+}
+
+@interface WSGsaProxyURLProtocol : NSURLProtocol {
+	volatile int _cancelled;
+	NSURLSessionDataTask *_proxyTask;
+	NSURLSessionDataTask *_fallbackTask;
+}
+@end
+
+@implementation WSGsaProxyURLProtocol
+
++ (BOOL)canInitWithRequest:(NSURLRequest *)request
+{
+	if (!g_is_akd || request == nil) {
+		return NO;
+	}
+	if ([NSURLProtocol propertyForKey:@"WSGsaProxyHandled" inRequest:request] != nil) {
+		return NO;
+	}
+	if (ws_gsa_request_exceeds_proxy_cap(request)) {
+		return NO;
+	}
+	if (ws_cb_is_open(&g_gsa_proxy_cb_mu, &g_gsa_proxy_cb)) {
+		return NO;
+	}
+	NSString *baseStr = ws_anisette_configured_url();
+	if (baseStr == nil || !ws_anisette_is_loopback_url(baseStr.UTF8String)) {
+		return NO;
+	}
+	NSString *urlStr = request.URL.absoluteString;
+	if (urlStr == nil || !ws_url_is_gsa_proxy_host(urlStr.UTF8String)) {
+		return NO;
+	}
+	return YES;
+}
+
++ (NSURLRequest *)canonicalRequestForRequest:(NSURLRequest *)request
+{
+	return request;
+}
+
+- (void)stopLoading
+{
+	NSURLSessionDataTask *pt = nil;
+	NSURLSessionDataTask *ft = nil;
+	@synchronized(self) {
+		__atomic_store_n(&_cancelled, 1, __ATOMIC_RELEASE);
+		pt = _proxyTask;
+		_proxyTask = nil;
+		ft = _fallbackTask;
+		_fallbackTask = nil;
+	}
+	if (pt != nil) [pt cancel];
+	if (ft != nil) [ft cancel];
+}
+
+- (void)ws_runDirectFallback:(NSURLRequest *)origReq body:(NSData *)reqBody
+{
+	if (__atomic_load_n(&_cancelled, __ATOMIC_ACQUIRE) != 0) return;
+	NSMutableURLRequest *fbReq = [origReq mutableCopy];
+	if (fbReq == nil) {
+		@synchronized(self) {
+			if (__atomic_load_n(&_cancelled, __ATOMIC_ACQUIRE) != 0) return;
+			NSError *err = [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCannotConnectToHost userInfo:nil];
+			[self.client URLProtocol:self didFailWithError:err];
+		}
+		return;
+	}
+	if (fbReq.HTTPBody == nil && reqBody != nil && reqBody.length > 0) {
+		fbReq.HTTPBody = reqBody;
+	}
+	[NSURLProtocol setProperty:@YES forKey:@"WSGsaProxyHandled" inRequest:fbReq];
+	ws_apply_request_flags(fbReq, fbReq.URL);
+
+	NSURLSessionDataTask *ft = [ws_gsa_direct_fallback_session() dataTaskWithRequest:fbReq
+	    completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+		@synchronized(self) {
+			self->_fallbackTask = nil;
+			if (__atomic_load_n(&self->_cancelled, __ATOMIC_ACQUIRE) != 0) return;
+			id<NSURLProtocolClient> c = self.client;
+			if (c == nil) return;
+			if (err != nil || resp == nil) {
+				NSError *fe = err ?: [NSError errorWithDomain:NSURLErrorDomain
+				                                         code:NSURLErrorUnknown
+				                                     userInfo:nil];
+				[c URLProtocol:self didFailWithError:fe];
+				return;
+			}
+			[c URLProtocol:self didReceiveResponse:resp cacheStoragePolicy:NSURLCacheStorageNotAllowed];
+			if (data.length > 0) {
+				[c URLProtocol:self didLoadData:data];
+			}
+			[c URLProtocolDidFinishLoading:self];
+		}
+	}];
+	@synchronized(self) {
+		if (__atomic_load_n(&_cancelled, __ATOMIC_ACQUIRE) != 0) {
+			[ft cancel];
+			return;
+		}
+		_fallbackTask = ft;
+	}
+	[ft resume];
+}
+
+- (void)startLoading
+{
+	NSURLRequest *req = self.request;
+	NSURL *origURL = req.URL;
+	NSString *urlStr = origURL.absoluteString;
+	NSString *baseStr = ws_anisette_configured_url();
+	if (origURL == nil || urlStr == nil || baseStr == nil || !ws_anisette_is_loopback_url(baseStr.UTF8String)) {
+		[self ws_runDirectFallback:req body:nil];
+		return;
+	}
+	NSString *trimmed = [baseStr hasSuffix:@"/"] ? [baseStr substringToIndex:baseStr.length - 1] : baseStr;
+	NSURL *proxyURL = [NSURL URLWithString:[trimmed stringByAppendingString:@"/v1/gsa_proxy"]];
+	if (proxyURL == nil) {
+		[self ws_runDirectFallback:req body:nil];
+		return;
+	}
+	if (ws_gsa_request_exceeds_proxy_cap(req)) {
+		[self ws_runDirectFallback:req body:nil];
+		return;
+	}
+
+	NSData *reqBody = ws_gsa_read_request_body(req);
+	if (reqBody.length > 96000u) {
+		[self ws_runDirectFallback:req body:reqBody];
+		return;
+	}
+	NSMutableDictionary<NSString *, NSString *> *hdrs = [NSMutableDictionary dictionary];
+	NSDictionary<NSString *, NSString *> *allHdrs = req.allHTTPHeaderFields;
+	for (id k in allHdrs) {
+		if (![k isKindOfClass:[NSString class]]) continue;
+		id v = allHdrs[k];
+		if ([v isKindOfClass:[NSString class]]) {
+			hdrs[(NSString *)k] = (NSString *)v;
+		}
+	}
+	NSString *method = req.HTTPMethod.length > 0 ? req.HTTPMethod : @"GET";
+	NSString *bodyB64 = reqBody.length > 0 ? [reqBody base64EncodedStringWithOptions:0] : @"";
+	NSDictionary *payload = @{
+		@"method": method,
+		@"url": urlStr,
+		@"headers": hdrs,
+		@"body_b64": bodyB64 != nil ? bodyB64 : @"",
+	};
+	NSData *jsonPayload = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+	if (jsonPayload == nil || jsonPayload.length == 0 || jsonPayload.length > 130000u) {
+		[self ws_runDirectFallback:req body:reqBody];
+		return;
+	}
+
+	NSMutableURLRequest *pReq = [NSMutableURLRequest requestWithURL:proxyURL];
+	pReq.HTTPMethod = @"POST";
+	pReq.HTTPBody = jsonPayload;
+	pReq.timeoutInterval = 15.0;
+	[pReq setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+	[pReq setValue:@"application/json" forHTTPHeaderField:@"Accept"];
+	[NSURLProtocol setProperty:@YES forKey:@"WSGsaProxyHandled" inRequest:pReq];
+
+	int64_t startMs = ws_monotonic_ms();
+	char safePath[96];
+	ws_format_safe_url_path(urlStr.UTF8String, safePath, sizeof(safePath));
+	NSString *safePathNS = [NSString stringWithUTF8String:safePath];
+
+	NSURLSessionDataTask *pt = [ws_gsa_proxy_session() dataTaskWithRequest:pReq
+	    completionHandler:^(NSData *body, NSURLResponse *resp, NSError *err) {
+		@synchronized(self) {
+			self->_proxyTask = nil;
+			if (__atomic_load_n(&self->_cancelled, __ATOMIC_ACQUIRE) != 0) return;
+		}
+		long proxyHttp = [resp isKindOfClass:[NSHTTPURLResponse class]]
+		    ? (long)[(NSHTTPURLResponse *)resp statusCode] : 0L;
+		if (err == nil && proxyHttp == 200L && body.length > 0) {
+			id parsed = [NSJSONSerialization JSONObjectWithData:body options:0 error:nil];
+			if ([parsed isKindOfClass:[NSDictionary class]]) {
+				NSDictionary *d = (NSDictionary *)parsed;
+				id stObj = d[@"status"];
+				id hdrObj = d[@"headers"];
+				id b64Obj = d[@"body_b64"];
+				if ([stObj isKindOfClass:[NSNumber class]]) {
+					NSInteger upSt = [(NSNumber *)stObj integerValue];
+					if (upSt >= 100 && upSt <= 599) {
+						ws_cb_ok(&g_gsa_proxy_cb_mu, &g_gsa_proxy_cb);
+						NSDictionary<NSString *, NSString *> *respHdrs =
+						    [hdrObj isKindOfClass:[NSDictionary class]] ? (NSDictionary *)hdrObj : @{};
+						NSData *upData = ([b64Obj isKindOfClass:[NSString class]] && [(NSString *)b64Obj length] > 0)
+						    ? [[NSData alloc] initWithBase64EncodedString:(NSString *)b64Obj
+						                                          options:NSDataBase64DecodingIgnoreUnknownCharacters]
+						    : [NSData data];
+						if (upData == nil) upData = [NSData data];
+						NSHTTPURLResponse *httpResp = [[NSHTTPURLResponse alloc]
+						    initWithURL:origURL
+						     statusCode:upSt
+						    HTTPVersion:@"HTTP/1.1"
+						   headerFields:respHdrs];
+						if (__atomic_fetch_add(&g_gsa_proxy_log_cnt, 1u, __ATOMIC_RELAXED) < 24u) {
+							long long ms = (long long)(ws_monotonic_ms() - startMs);
+							char lbuf[224];
+							snprintf(lbuf, sizeof(lbuf),
+							    "waffle_store26(akd): gsa_proxy ok path=%s http=%ld bytes=%lu ms=%lld\n",
+							    safePathNS != nil ? safePathNS.UTF8String : "gsa",
+							    (long)upSt, (unsigned long)upData.length, ms);
+							ws_log(lbuf);
+						}
+						@synchronized(self) {
+							if (__atomic_load_n(&self->_cancelled, __ATOMIC_ACQUIRE) != 0) return;
+							id<NSURLProtocolClient> c = self.client;
+							if (c == nil) return;
+							[c URLProtocol:self didReceiveResponse:httpResp cacheStoragePolicy:NSURLCacheStorageNotAllowed];
+							if (upData.length > 0) {
+								[c URLProtocol:self didLoadData:upData];
+							}
+							[c URLProtocolDidFinishLoading:self];
+						}
+						return;
+					}
+				}
+			}
+		}
+		if (proxyHttp == 0L || proxyHttp == 404L || proxyHttp == 503L) {
+			ws_cb_fail(&g_gsa_proxy_cb_mu, &g_gsa_proxy_cb, 10000LL, 60000LL);
+		}
+		if (__atomic_fetch_add(&g_gsa_proxy_fb_log_cnt, 1u, __ATOMIC_RELAXED) < 8u) {
+			long long ms = (long long)(ws_monotonic_ms() - startMs);
+			char lbuf[224];
+			snprintf(lbuf, sizeof(lbuf),
+			    "waffle_store26(akd): gsa_proxy fallback direct path=%s proxy_http=%ld ms=%lld\n",
+			    safePathNS != nil ? safePathNS.UTF8String : "gsa", proxyHttp, ms);
+			ws_log(lbuf);
+		}
+		[self ws_runDirectFallback:req body:reqBody];
+	}];
+
+	@synchronized(self) {
+		if (__atomic_load_n(&_cancelled, __ATOMIC_ACQUIRE) != 0) {
+			[pt cancel];
+			return;
+		}
+		_proxyTask = pt;
+	}
+	[pt resume];
+}
+
+@end
+
+static void
+ws_attach_gsa_proxy_protocol(id cfg)
+{
+	if (!g_is_akd || cfg == nil || ![cfg isKindOfClass:[NSURLSessionConfiguration class]]) {
+		return;
+	}
+	NSURLSessionConfiguration *sc = (NSURLSessionConfiguration *)cfg;
+	Class protoCls = [WSGsaProxyURLProtocol class];
+	NSArray<Class> *existing = sc.protocolClasses;
+	if (existing != nil && [existing containsObject:protoCls]) {
+		return;
+	}
+	NSMutableArray<Class> *list = [NSMutableArray arrayWithCapacity:(existing != nil ? existing.count : 0u) + 1u];
+	[list addObject:protoCls];
+	if (existing != nil) {
+		[list addObjectsFromArray:existing];
+	}
+	sc.protocolClasses = list;
+}
+
+static void
+ws_configure_akd_session_config(id cfg)
+{
+	if (!g_is_akd || cfg == nil) return;
+	if ([cfg respondsToSelector:@selector(setWaitsForConnectivity:)]) {
+		((void (*)(id, SEL, BOOL))objc_msgSend)(cfg, @selector(setWaitsForConnectivity:), NO);
+	}
+	ws_attach_gsa_proxy_protocol(cfg);
 }
 
 static NSData *(*orig_ak_public_aps_token)(id, SEL);
@@ -7149,8 +7682,9 @@ ws_read_live_battery_health(ws_battery_health_t *out)
 }
 
 static bool
-ws_powerlog_helper_available(void)
+ws_mach_service_available(const char *svc_name)
 {
+	if (svc_name == NULL || svc_name[0] == '\0') return false;
 	mach_port_t bp = bootstrap_port;
 	bool dealloc_bp = false;
 	if (bp == MACH_PORT_NULL) {
@@ -7162,7 +7696,7 @@ ws_powerlog_helper_available(void)
 	bool avail = false;
 	if (bp != MACH_PORT_NULL) {
 		mach_port_t port = MACH_PORT_NULL;
-		kern_return_t kr = ws_real_bootstrap_look_up(bp, "com.apple.powerlogHelperd.XPCService.xpc", &port);
+		kern_return_t kr = ws_real_bootstrap_look_up(bp, svc_name, &port);
 		if (kr == KERN_SUCCESS) {
 			avail = true;
 			if (port != MACH_PORT_NULL) {
@@ -7174,6 +7708,19 @@ ws_powerlog_helper_available(void)
 		(void)mach_port_deallocate(mach_task_self(), bp);
 	}
 	return avail;
+}
+
+static bool
+ws_powerlog_helper_available(void)
+{
+	return ws_mach_service_available("com.apple.powerlogHelperd.XPCService.xpc");
+}
+
+static bool
+ws_powerui_should_fallback(void)
+{
+	return g_is_preferences &&
+	       (!ws_powerlog_helper_available() || !ws_mach_service_available("com.apple.powerui.smartCharge"));
 }
 
 static NSDictionary *
@@ -7507,12 +8054,978 @@ hook_bhds_cycles(id self, SEL cmd)
 	return v;
 }
 
-/* ---- Preferences-scoped Battery row icon fallback (public UIKit via objc_getClass) ---- */
+/* ---- PLClientLogger, CoreRepairKit, PowerUISmartChargeClient & Dynamic BatteryHealth Discovery ---- */
+
+static volatile int g_pl_logger_logged = 0;
+static volatile int g_cr_health_logged = 0;
+static volatile int g_pui_fallback_logged = 0;
+
+static NSDictionary *
+ws_make_powerlog_query_fallback(void)
+{
+	ws_battery_health_t bh;
+	ws_read_live_battery_health(&bh);
+	NSMutableDictionary *d = [ws_make_battery_fallback_response() mutableCopy];
+	if (d == nil) d = [NSMutableDictionary dictionaryWithCapacity:16];
+	d[@"MaximumCapacityPercent"] = @(bh.max_capacity_percent);
+	d[@"CycleCount"] = @(bh.cycle_count);
+	d[@"DesignCapacity"] = @(bh.design_capacity);
+	d[@"NominalChargeCapacity"] = @(bh.nominal_charge_capacity > 0 ? bh.nominal_charge_capacity : bh.design_capacity);
+	d[@"AppleRawMaxCapacity"] = @(bh.raw_max_capacity > 0 ? bh.raw_max_capacity : bh.design_capacity);
+	d[@"ManufactureDate"] = @(bh.manufacture_date);
+	d[@"BatteryHealthServiceState"] = @0;
+	d[@"PeakPerformanceCapability"] = @0;
+	d[@"BatteryHealthMetric"] = @0;
+	d[@"status"] = @0;
+	return [d copy];
+}
+
+static id (*orig_pl_query_client)(id, SEL, short, id, id);
+static id
+hook_pl_query_client(id self, SEL cmd, short clientID, id key, id payload)
+{
+	if (g_is_preferences && !ws_powerlog_helper_available()) {
+		if (__atomic_exchange_n(&g_pl_logger_logged, 1, __ATOMIC_ACQ_REL) == 0) {
+			char lbuf[160];
+			snprintf(lbuf, sizeof(lbuf),
+			    "waffle_store26(Preferences): PLClientLogger live IORegistry fallback (clientID=%d)\n",
+			    (int)clientID);
+			ws_log(lbuf);
+		}
+		return ws_make_powerlog_query_fallback();
+	}
+	__typeof__(orig_pl_query_client) orig = WS_LOAD_ORIG(orig_pl_query_client);
+	return orig != NULL ? orig(self, cmd, clientID, key, payload) : nil;
+}
+
+static id (*orig_pl_xpc_send_reply)(id, SEL, id, short, id, id);
+static id
+hook_pl_xpc_send_reply(id self, SEL cmd, id message, short clientID, id key, id payload)
+{
+	if (g_is_preferences && !ws_powerlog_helper_available()) {
+		if (__atomic_exchange_n(&g_pl_logger_logged, 1, __ATOMIC_ACQ_REL) == 0) {
+			char lbuf[160];
+			snprintf(lbuf, sizeof(lbuf),
+			    "waffle_store26(Preferences): PLClientLogger XPC reply fallback (clientID=%d)\n",
+			    (int)clientID);
+			ws_log(lbuf);
+		}
+		return ws_make_powerlog_query_fallback();
+	}
+	__typeof__(orig_pl_xpc_send_reply) orig = WS_LOAD_ORIG(orig_pl_xpc_send_reply);
+	return orig != NULL ? orig(self, cmd, message, clientID, key, payload) : nil;
+}
+
+/* Clang Block ABI signature inspector (100% public ABI) so reply blocks can NEVER mismatch on ARM64 */
+struct ws_block_desc_copy {
+	unsigned long reserved;
+	unsigned long size;
+	void (*copy_helper)(void *, void *);
+	void (*dispose_helper)(void *);
+	const char *signature;
+};
+
+struct ws_block_desc_nocopy {
+	unsigned long reserved;
+	unsigned long size;
+	const char *signature;
+};
+
+struct ws_block_layout {
+	void *isa;
+	int flags;
+	int reserved;
+	void (*invoke)(void *, ...);
+	void *descriptor;
+};
+
+static const char *
+ws_block_get_signature(id blk)
+{
+	if (blk == nil) return NULL;
+	struct ws_block_layout *b = (__bridge struct ws_block_layout *)blk;
+	if ((b->flags & (1 << 30)) == 0 || b->descriptor == NULL) {
+		return NULL;
+	}
+	if ((b->flags & (1 << 25)) != 0) {
+		return ((struct ws_block_desc_copy *)b->descriptor)->signature;
+	}
+	return ((struct ws_block_desc_nocopy *)b->descriptor)->signature;
+}
+
+static const char *
+ws_objc_skip_type_qualifiers(const char *t)
+{
+	if (t == NULL) return NULL;
+	while (*t == 'r' || *t == 'n' || *t == 'N' || *t == 'o' ||
+	       *t == 'O' || *t == 'R' || *t == 'V' || *t == 'A') {
+		t++;
+	}
+	return t;
+}
+
+static char
+ws_objc_base_type_char(const char *t)
+{
+	const char *p = ws_objc_skip_type_qualifiers(t);
+	return p != NULL ? *p : '\0';
+}
+
+static bool
+ws_objc_is_scalar_or_obj_type(char c)
+{
+	return c == '@' || c == 'B' || c == 'c' || c == 'C' ||
+	       c == 's' || c == 'S' || c == 'i' || c == 'I' ||
+	       c == 'l' || c == 'L' || c == 'q' || c == 'Q';
+}
+
+static bool
+ws_invoke_validated_reply_block(id replyBlock, NSUInteger uVal, BOOL bVal, id objVal,
+    NSUInteger *nargsOut, char *arg1Out)
+{
+	if (replyBlock == nil) return false;
+	id cb = [replyBlock copy];
+	if (cb == nil) return false;
+	const char *sig = ws_block_get_signature(cb);
+	if (sig == NULL || sig[0] == '\0') return false;
+
+	NSMethodSignature *ms = nil;
+	@try {
+		ms = [NSMethodSignature signatureWithObjCTypes:sig];
+	} @catch (NSException *ex) {
+		(void)ex;
+		ms = nil;
+	}
+	if (ms == nil) return false;
+	if (ws_objc_base_type_char(ms.methodReturnType) != 'v') return false;
+
+	NSUInteger nargs = ms.numberOfArguments;
+	if (nargs < 2u || nargs > 5u) return false;
+
+	for (NSUInteger i = 1u; i < nargs; i++) {
+		char tc = ws_objc_base_type_char([ms getArgumentTypeAtIndex:i]);
+		if (!ws_objc_is_scalar_or_obj_type(tc)) return false;
+	}
+	char arg1 = ws_objc_base_type_char([ms getArgumentTypeAtIndex:1u]);
+	if (nargsOut != NULL) *nargsOut = nargs;
+	if (arg1Out != NULL) *arg1Out = arg1;
+
+	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+		@autoreleasepool {
+			switch (nargs) {
+			case 2u:
+				if (arg1 == '@') ((void (^)(id))cb)(objVal);
+				else if (arg1 == 'B' || arg1 == 'c') ((void (^)(BOOL))cb)(bVal);
+				else if (arg1 == 'C') ((void (^)(uint8_t))cb)((uint8_t)uVal);
+				else ((void (^)(NSUInteger))cb)(uVal);
+				break;
+			case 3u:
+				if (arg1 == '@') ((void (^)(id, uintptr_t))cb)(objVal, 0u);
+				else if (arg1 == 'B' || arg1 == 'c') ((void (^)(BOOL, uintptr_t))cb)(bVal, 0u);
+				else if (arg1 == 'C') ((void (^)(uint8_t, uintptr_t))cb)((uint8_t)uVal, 0u);
+				else ((void (^)(NSUInteger, uintptr_t))cb)(uVal, 0u);
+				break;
+			case 4u:
+				if (arg1 == '@') ((void (^)(id, uintptr_t, uintptr_t))cb)(objVal, 0u, 0u);
+				else if (arg1 == 'B' || arg1 == 'c') ((void (^)(BOOL, uintptr_t, uintptr_t))cb)(bVal, 0u, 0u);
+				else if (arg1 == 'C') ((void (^)(uint8_t, uintptr_t, uintptr_t))cb)((uint8_t)uVal, 0u, 0u);
+				else ((void (^)(NSUInteger, uintptr_t, uintptr_t))cb)(uVal, 0u, 0u);
+				break;
+			case 5u:
+				if (arg1 == '@') ((void (^)(id, uintptr_t, uintptr_t, uintptr_t))cb)(objVal, 0u, 0u, 0u);
+				else if (arg1 == 'B' || arg1 == 'c') ((void (^)(BOOL, uintptr_t, uintptr_t, uintptr_t))cb)(bVal, 0u, 0u, 0u);
+				else if (arg1 == 'C') ((void (^)(uint8_t, uintptr_t, uintptr_t, uintptr_t))cb)((uint8_t)uVal, 0u, 0u, 0u);
+				else ((void (^)(NSUInteger, uintptr_t, uintptr_t, uintptr_t))cb)(uVal, 0u, 0u, 0u);
+				break;
+			default:
+				break;
+			}
+		}
+	});
+	return true;
+}
+
+static bool
+ws_invoke_cr_health_reply(id replyBlock)
+{
+	NSDictionary *healthyDict = @{
+		@"Battery": @0,
+		@"CRComponentBattery": @0,
+		@"status": @0,
+	};
+	NSUInteger nargs = 0u;
+	char arg1 = '?';
+	if (!ws_invoke_validated_reply_block(replyBlock, 0u, YES, healthyDict, &nargs, &arg1)) {
+		return false;
+	}
+	if (__atomic_exchange_n(&g_cr_health_logged, 1, __ATOMIC_ACQ_REL) == 0) {
+		char lbuf[160];
+		snprintf(lbuf, sizeof(lbuf),
+		    "waffle_store26(Preferences): CoreRepairKit healthy battery reply (nargs=%lu arg1=%c)\n",
+		    (unsigned long)nargs, (arg1 >= 0x20 && arg1 < 0x7f) ? arg1 : '?');
+		ws_log(lbuf);
+	}
+	return true;
+}
+
+static BOOL (*orig_cr_sys_health)(id, SEL, unsigned long long, id);
+static BOOL
+hook_cr_sys_health(id self, SEL cmd, unsigned long long components, id reply)
+{
+	if (g_is_preferences && ws_invoke_cr_health_reply(reply)) {
+		(void)components;
+		return YES;
+	}
+	__typeof__(orig_cr_sys_health) orig = WS_LOAD_ORIG(orig_cr_sys_health);
+	return orig != NULL ? orig(self, cmd, components, reply) : NO;
+}
+
+static id (*orig_cr_is_service_part)(id, SEL, NSError *__autoreleasing *);
+static id
+hook_cr_is_service_part(id self, SEL cmd, NSError *__autoreleasing *error)
+{
+	if (g_is_preferences) {
+		if (error != NULL) *error = nil;
+		return @"0";
+	}
+	__typeof__(orig_cr_is_service_part) orig = WS_LOAD_ORIG(orig_cr_is_service_part);
+	return orig != NULL ? orig(self, cmd, error) : nil;
+}
+
+static BOOL (*orig_cr_veridian_req)(id, SEL);
+static BOOL
+hook_cr_veridian_req(id self, SEL cmd)
+{
+	if (g_is_preferences) return NO;
+	__typeof__(orig_cr_veridian_req) orig = WS_LOAD_ORIG(orig_cr_veridian_req);
+	return orig != NULL ? orig(self, cmd) : NO;
+}
+
+static BOOL (*orig_cr_veridian_lite)(id, SEL);
+static BOOL
+hook_cr_veridian_lite(id self, SEL cmd)
+{
+	if (g_is_preferences) return NO;
+	__typeof__(orig_cr_veridian_lite) orig = WS_LOAD_ORIG(orig_cr_veridian_lite);
+	return orig != NULL ? orig(self, cmd) : NO;
+}
+
+static bool
+ws_invoke_pui_handler(id handler, NSUInteger uVal, BOOL bVal, id objVal)
+{
+	if (!ws_invoke_validated_reply_block(handler, uVal, bVal, objVal, NULL, NULL)) {
+		return false;
+	}
+	if (__atomic_exchange_n(&g_pui_fallback_logged, 1, __ATOMIC_ACQ_REL) == 0) {
+		ws_log("waffle_store26(Preferences): PowerUISmartChargeClient fallback active\n");
+	}
+	return true;
+}
+
+static void (*orig_pui_smart_enabled_h)(id, SEL, id);
+static void
+hook_pui_smart_enabled_h(id self, SEL cmd, id handler)
+{
+	if (ws_powerui_should_fallback() && ws_invoke_pui_handler(handler, 0u, NO, nil)) return;
+	__typeof__(orig_pui_smart_enabled_h) orig = WS_LOAD_ORIG(orig_pui_smart_enabled_h);
+	if (orig != NULL) orig(self, cmd, handler);
+}
+
+static void (*orig_pui_mcl_supp_h)(id, SEL, id);
+static void
+hook_pui_mcl_supp_h(id self, SEL cmd, id handler)
+{
+	if (ws_powerui_should_fallback() && ws_invoke_pui_handler(handler, 0u, NO, nil)) return;
+	__typeof__(orig_pui_mcl_supp_h) orig = WS_LOAD_ORIG(orig_pui_mcl_supp_h);
+	if (orig != NULL) orig(self, cmd, handler);
+}
+
+static void (*orig_pui_mcl_enabled_h)(id, SEL, id);
+static void
+hook_pui_mcl_enabled_h(id self, SEL cmd, id handler)
+{
+	if (ws_powerui_should_fallback() && ws_invoke_pui_handler(handler, 0u, NO, nil)) return;
+	__typeof__(orig_pui_mcl_enabled_h) orig = WS_LOAD_ORIG(orig_pui_mcl_enabled_h);
+	if (orig != NULL) orig(self, cmd, handler);
+}
+
+static void (*orig_pui_deoc_supp_h)(id, SEL, id);
+static void
+hook_pui_deoc_supp_h(id self, SEL cmd, id handler)
+{
+	if (ws_powerui_should_fallback() && ws_invoke_pui_handler(handler, 0u, NO, nil)) return;
+	__typeof__(orig_pui_deoc_supp_h) orig = WS_LOAD_ORIG(orig_pui_deoc_supp_h);
+	if (orig != NULL) orig(self, cmd, handler);
+}
+
+static void (*orig_pui_deoc_enabled_h)(id, SEL, id);
+static void
+hook_pui_deoc_enabled_h(id self, SEL cmd, id handler)
+{
+	if (ws_powerui_should_fallback() && ws_invoke_pui_handler(handler, 0u, NO, nil)) return;
+	__typeof__(orig_pui_deoc_enabled_h) orig = WS_LOAD_ORIG(orig_pui_deoc_enabled_h);
+	if (orig != NULL) orig(self, cmd, handler);
+}
+
+static void (*orig_pui_avail_limits_h)(id, SEL, id);
+static void
+hook_pui_avail_limits_h(id self, SEL cmd, id handler)
+{
+	if (ws_powerui_should_fallback() &&
+	    ws_invoke_pui_handler(handler, 100u, YES, @[ @80, @85, @90, @95, @100 ])) {
+		return;
+	}
+	__typeof__(orig_pui_avail_limits_h) orig = WS_LOAD_ORIG(orig_pui_avail_limits_h);
+	if (orig != NULL) orig(self, cmd, handler);
+}
+
+static void (*orig_pui_rec_limit_h)(id, SEL, id);
+static void
+hook_pui_rec_limit_h(id self, SEL cmd, id handler)
+{
+	if (ws_powerui_should_fallback() && ws_invoke_pui_handler(handler, 100u, YES, @100)) return;
+	__typeof__(orig_pui_rec_limit_h) orig = WS_LOAD_ORIG(orig_pui_rec_limit_h);
+	if (orig != NULL) orig(self, cmd, handler);
+}
+
+static void (*orig_pui_mcl_limit_h)(id, SEL, id);
+static void
+hook_pui_mcl_limit_h(id self, SEL cmd, id handler)
+{
+	if (ws_powerui_should_fallback() && ws_invoke_pui_handler(handler, 100u, YES, @100)) return;
+	__typeof__(orig_pui_mcl_limit_h) orig = WS_LOAD_ORIG(orig_pui_mcl_limit_h);
+	if (orig != NULL) orig(self, cmd, handler);
+}
+
+static void (*orig_pui_deadline_h)(id, SEL, id);
+static void
+hook_pui_deadline_h(id self, SEL cmd, id handler)
+{
+	if (ws_powerui_should_fallback() && ws_invoke_pui_handler(handler, 0u, NO, nil)) return;
+	__typeof__(orig_pui_deadline_h) orig = WS_LOAD_ORIG(orig_pui_deadline_h);
+	if (orig != NULL) orig(self, cmd, handler);
+}
+
+static void (*orig_pui_cec_deadline_h)(id, SEL, id);
+static void
+hook_pui_cec_deadline_h(id self, SEL cmd, id handler)
+{
+	if (ws_powerui_should_fallback() && ws_invoke_pui_handler(handler, 0u, NO, nil)) return;
+	__typeof__(orig_pui_cec_deadline_h) orig = WS_LOAD_ORIG(orig_pui_cec_deadline_h);
+	if (orig != NULL) orig(self, cmd, handler);
+}
+
+static void (*orig_pui_obc_engaged_h)(id, SEL, id);
+static void
+hook_pui_obc_engaged_h(id self, SEL cmd, id handler)
+{
+	if (ws_powerui_should_fallback() && ws_invoke_pui_handler(handler, 0u, NO, nil)) return;
+	__typeof__(orig_pui_obc_engaged_h) orig = WS_LOAD_ORIG(orig_pui_obc_engaged_h);
+	if (orig != NULL) orig(self, cmd, handler);
+}
+
+static id (*orig_pui_smart_enabled_obj)(id, SEL, NSError *__autoreleasing *);
+static id
+hook_pui_smart_enabled_obj(id self, SEL cmd, NSError *__autoreleasing *error)
+{
+	if (ws_powerui_should_fallback()) { if (error != NULL) *error = nil; return @0; }
+	__typeof__(orig_pui_smart_enabled_obj) orig = WS_LOAD_ORIG(orig_pui_smart_enabled_obj);
+	return orig != NULL ? orig(self, cmd, error) : nil;
+}
+
+static NSUInteger (*orig_pui_smart_enabled)(id, SEL, NSError *__autoreleasing *);
+static NSUInteger
+hook_pui_smart_enabled(id self, SEL cmd, NSError *__autoreleasing *error)
+{
+	if (ws_powerui_should_fallback()) { if (error != NULL) *error = nil; return 0u; }
+	__typeof__(orig_pui_smart_enabled) orig = WS_LOAD_ORIG(orig_pui_smart_enabled);
+	return orig != NULL ? orig(self, cmd, error) : 0u;
+}
+
+static unsigned char (*orig_pui_smart_enabled_byte)(id, SEL, NSError *__autoreleasing *);
+static unsigned char
+hook_pui_smart_enabled_byte(id self, SEL cmd, NSError *__autoreleasing *error)
+{
+	if (ws_powerui_should_fallback()) { if (error != NULL) *error = nil; return 0u; }
+	__typeof__(orig_pui_smart_enabled_byte) orig = WS_LOAD_ORIG(orig_pui_smart_enabled_byte);
+	return orig != NULL ? orig(self, cmd, error) : 0u;
+}
+
+static id (*orig_pui_mcl_enabled_obj)(id, SEL, NSError *__autoreleasing *);
+static id
+hook_pui_mcl_enabled_obj(id self, SEL cmd, NSError *__autoreleasing *error)
+{
+	if (ws_powerui_should_fallback()) { if (error != NULL) *error = nil; return @0; }
+	__typeof__(orig_pui_mcl_enabled_obj) orig = WS_LOAD_ORIG(orig_pui_mcl_enabled_obj);
+	return orig != NULL ? orig(self, cmd, error) : nil;
+}
+
+static NSUInteger (*orig_pui_mcl_enabled)(id, SEL, NSError *__autoreleasing *);
+static NSUInteger
+hook_pui_mcl_enabled(id self, SEL cmd, NSError *__autoreleasing *error)
+{
+	if (ws_powerui_should_fallback()) { if (error != NULL) *error = nil; return 0u; }
+	__typeof__(orig_pui_mcl_enabled) orig = WS_LOAD_ORIG(orig_pui_mcl_enabled);
+	return orig != NULL ? orig(self, cmd, error) : 0u;
+}
+
+static unsigned char (*orig_pui_mcl_enabled_byte)(id, SEL, NSError *__autoreleasing *);
+static unsigned char
+hook_pui_mcl_enabled_byte(id self, SEL cmd, NSError *__autoreleasing *error)
+{
+	if (ws_powerui_should_fallback()) { if (error != NULL) *error = nil; return 0u; }
+	__typeof__(orig_pui_mcl_enabled_byte) orig = WS_LOAD_ORIG(orig_pui_mcl_enabled_byte);
+	return orig != NULL ? orig(self, cmd, error) : 0u;
+}
+
+static id (*orig_pui_deoc_enabled_obj)(id, SEL, NSError *__autoreleasing *);
+static id
+hook_pui_deoc_enabled_obj(id self, SEL cmd, NSError *__autoreleasing *error)
+{
+	if (ws_powerui_should_fallback()) { if (error != NULL) *error = nil; return @0; }
+	__typeof__(orig_pui_deoc_enabled_obj) orig = WS_LOAD_ORIG(orig_pui_deoc_enabled_obj);
+	return orig != NULL ? orig(self, cmd, error) : nil;
+}
+
+static NSUInteger (*orig_pui_deoc_enabled)(id, SEL, NSError *__autoreleasing *);
+static NSUInteger
+hook_pui_deoc_enabled(id self, SEL cmd, NSError *__autoreleasing *error)
+{
+	if (ws_powerui_should_fallback()) { if (error != NULL) *error = nil; return 0u; }
+	__typeof__(orig_pui_deoc_enabled) orig = WS_LOAD_ORIG(orig_pui_deoc_enabled);
+	return orig != NULL ? orig(self, cmd, error) : 0u;
+}
+
+static unsigned char (*orig_pui_deoc_enabled_byte)(id, SEL, NSError *__autoreleasing *);
+static unsigned char
+hook_pui_deoc_enabled_byte(id self, SEL cmd, NSError *__autoreleasing *error)
+{
+	if (ws_powerui_should_fallback()) { if (error != NULL) *error = nil; return 0u; }
+	__typeof__(orig_pui_deoc_enabled_byte) orig = WS_LOAD_ORIG(orig_pui_deoc_enabled_byte);
+	return orig != NULL ? orig(self, cmd, error) : 0u;
+}
+
+static id (*orig_pui_cur_limit_obj)(id, SEL, NSError *__autoreleasing *);
+static id
+hook_pui_cur_limit_obj(id self, SEL cmd, NSError *__autoreleasing *error)
+{
+	if (ws_powerui_should_fallback()) { if (error != NULL) *error = nil; return @100; }
+	__typeof__(orig_pui_cur_limit_obj) orig = WS_LOAD_ORIG(orig_pui_cur_limit_obj);
+	return orig != NULL ? orig(self, cmd, error) : nil;
+}
+
+static NSUInteger (*orig_pui_cur_limit)(id, SEL, NSError *__autoreleasing *);
+static NSUInteger
+hook_pui_cur_limit(id self, SEL cmd, NSError *__autoreleasing *error)
+{
+	if (ws_powerui_should_fallback()) { if (error != NULL) *error = nil; return 100u; }
+	__typeof__(orig_pui_cur_limit) orig = WS_LOAD_ORIG(orig_pui_cur_limit);
+	return orig != NULL ? orig(self, cmd, error) : 100u;
+}
+
+static unsigned char (*orig_pui_cur_limit_byte)(id, SEL, NSError *__autoreleasing *);
+static unsigned char
+hook_pui_cur_limit_byte(id self, SEL cmd, NSError *__autoreleasing *error)
+{
+	if (ws_powerui_should_fallback()) { if (error != NULL) *error = nil; return 100u; }
+	__typeof__(orig_pui_cur_limit_byte) orig = WS_LOAD_ORIG(orig_pui_cur_limit_byte);
+	return orig != NULL ? orig(self, cmd, error) : 100u;
+}
+
+static id (*orig_pui_rec_limit_obj)(id, SEL, NSError *__autoreleasing *);
+static id
+hook_pui_rec_limit_obj(id self, SEL cmd, NSError *__autoreleasing *error)
+{
+	if (ws_powerui_should_fallback()) { if (error != NULL) *error = nil; return @100; }
+	__typeof__(orig_pui_rec_limit_obj) orig = WS_LOAD_ORIG(orig_pui_rec_limit_obj);
+	return orig != NULL ? orig(self, cmd, error) : nil;
+}
+
+static NSUInteger (*orig_pui_rec_limit)(id, SEL, NSError *__autoreleasing *);
+static NSUInteger
+hook_pui_rec_limit(id self, SEL cmd, NSError *__autoreleasing *error)
+{
+	if (ws_powerui_should_fallback()) { if (error != NULL) *error = nil; return 100u; }
+	__typeof__(orig_pui_rec_limit) orig = WS_LOAD_ORIG(orig_pui_rec_limit);
+	return orig != NULL ? orig(self, cmd, error) : 100u;
+}
+
+static unsigned char (*orig_pui_rec_limit_byte)(id, SEL, NSError *__autoreleasing *);
+static unsigned char
+hook_pui_rec_limit_byte(id self, SEL cmd, NSError *__autoreleasing *error)
+{
+	if (ws_powerui_should_fallback()) { if (error != NULL) *error = nil; return 100u; }
+	__typeof__(orig_pui_rec_limit_byte) orig = WS_LOAD_ORIG(orig_pui_rec_limit_byte);
+	return orig != NULL ? orig(self, cmd, error) : 100u;
+}
+
+static id (*orig_pui_avail_limits)(id, SEL, NSError *__autoreleasing *);
+static id
+hook_pui_avail_limits(id self, SEL cmd, NSError *__autoreleasing *error)
+{
+	if (ws_powerui_should_fallback()) { if (error != NULL) *error = nil; return @[ @80, @85, @90, @95, @100 ]; }
+	__typeof__(orig_pui_avail_limits) orig = WS_LOAD_ORIG(orig_pui_avail_limits);
+	return orig != NULL ? orig(self, cmd, error) : nil;
+}
+
+static id (*orig_pui_mcl_limit_obj)(id, SEL, NSError *__autoreleasing *);
+static id
+hook_pui_mcl_limit_obj(id self, SEL cmd, NSError *__autoreleasing *error)
+{
+	if (ws_powerui_should_fallback()) { if (error != NULL) *error = nil; return @100; }
+	__typeof__(orig_pui_mcl_limit_obj) orig = WS_LOAD_ORIG(orig_pui_mcl_limit_obj);
+	return orig != NULL ? orig(self, cmd, error) : nil;
+}
+
+static NSUInteger (*orig_pui_mcl_limit_int)(id, SEL, NSError *__autoreleasing *);
+static NSUInteger
+hook_pui_mcl_limit_int(id self, SEL cmd, NSError *__autoreleasing *error)
+{
+	if (ws_powerui_should_fallback()) { if (error != NULL) *error = nil; return 100u; }
+	__typeof__(orig_pui_mcl_limit_int) orig = WS_LOAD_ORIG(orig_pui_mcl_limit_int);
+	return orig != NULL ? orig(self, cmd, error) : 100u;
+}
+
+static unsigned char (*orig_pui_mcl_limit)(id, SEL, NSError *__autoreleasing *);
+static unsigned char
+hook_pui_mcl_limit(id self, SEL cmd, NSError *__autoreleasing *error)
+{
+	if (ws_powerui_should_fallback()) { if (error != NULL) *error = nil; return 100u; }
+	__typeof__(orig_pui_mcl_limit) orig = WS_LOAD_ORIG(orig_pui_mcl_limit);
+	return orig != NULL ? orig(self, cmd, error) : 100u;
+}
+
+static id (*orig_pui_status)(id, SEL);
+static id
+hook_pui_status(id self, SEL cmd)
+{
+	if (ws_powerui_should_fallback()) return @{ @"status": @"disabled", @"chargeLimit": @100 };
+	__typeof__(orig_pui_status) orig = WS_LOAD_ORIG(orig_pui_status);
+	return orig != NULL ? orig(self, cmd) : nil;
+}
+
+static id (*orig_pui_pl_status)(id, SEL);
+static id
+hook_pui_pl_status(id self, SEL cmd)
+{
+	if (ws_powerui_should_fallback()) return @{ @"status": @"disabled", @"chargeLimit": @100 };
+	__typeof__(orig_pui_pl_status) orig = WS_LOAD_ORIG(orig_pui_pl_status);
+	return orig != NULL ? orig(self, cmd) : nil;
+}
+
+/* Bounded zero-PII runtime class/method discovery for iOS 26 BatteryHealth bundles */
+#define WS_DYN_BH_CAP 32u
+#define WS_BUI_IMG_CAP 8u
+
+struct ws_dyn_bh_entry {
+	Class cls;
+	SEL   sel;
+	IMP   saved_imp;
+};
+
+static pthread_mutex_t g_bui_disc_mu = PTHREAD_MUTEX_INITIALIZER;
+static char g_bui_img_paths[WS_BUI_IMG_CAP][256];
+static bool g_bui_img_scanned[WS_BUI_IMG_CAP];
+static size_t g_bui_img_count = 0u;
+static struct ws_dyn_bh_entry g_dyn_bh_entries[WS_DYN_BH_CAP];
+static size_t g_dyn_bh_count = 0u;
+
+static IMP
+ws_dyn_bh_lookup_saved(id self, SEL cmd)
+{
+	Class cls = object_getClass(self);
+	size_t n = __atomic_load_n(&g_dyn_bh_count, __ATOMIC_ACQUIRE);
+	if (n > WS_DYN_BH_CAP) n = WS_DYN_BH_CAP;
+	for (Class c = cls; c != Nil; c = class_getSuperclass(c)) {
+		for (size_t i = 0u; i < n; i++) {
+			if (g_dyn_bh_entries[i].cls == c && g_dyn_bh_entries[i].sel == cmd) {
+				return __atomic_load_n(&g_dyn_bh_entries[i].saved_imp, __ATOMIC_ACQUIRE);
+			}
+		}
+	}
+	return NULL;
+}
+
+static id
+hook_dyn_bh_max_cap_obj(id self, SEL cmd)
+{
+	if (g_is_preferences && !ws_powerlog_helper_available()) {
+		ws_battery_health_t bh;
+		ws_read_live_battery_health(&bh);
+		ws_log_bh_fallback_once(&bh);
+		return @(bh.max_capacity_percent);
+	}
+	IMP fn = ws_dyn_bh_lookup_saved(self, cmd);
+	return fn != NULL ? ((id (*)(id, SEL))fn)(self, cmd) : nil;
+}
+
+static NSInteger
+hook_dyn_bh_max_cap_int(id self, SEL cmd)
+{
+	if (g_is_preferences && !ws_powerlog_helper_available()) {
+		ws_battery_health_t bh;
+		ws_read_live_battery_health(&bh);
+		ws_log_bh_fallback_once(&bh);
+		return (NSInteger)bh.max_capacity_percent;
+	}
+	IMP fn = ws_dyn_bh_lookup_saved(self, cmd);
+	return fn != NULL ? ((NSInteger (*)(id, SEL))fn)(self, cmd) : 100;
+}
+
+static id
+hook_dyn_bh_cycles_obj(id self, SEL cmd)
+{
+	if (g_is_preferences && !ws_powerlog_helper_available()) {
+		ws_battery_health_t bh;
+		ws_read_live_battery_health(&bh);
+		ws_log_bh_fallback_once(&bh);
+		return @(bh.cycle_count);
+	}
+	IMP fn = ws_dyn_bh_lookup_saved(self, cmd);
+	return fn != NULL ? ((id (*)(id, SEL))fn)(self, cmd) : nil;
+}
+
+static NSInteger
+hook_dyn_bh_cycles_int(id self, SEL cmd)
+{
+	if (g_is_preferences && !ws_powerlog_helper_available()) {
+		ws_battery_health_t bh;
+		ws_read_live_battery_health(&bh);
+		ws_log_bh_fallback_once(&bh);
+		return (NSInteger)bh.cycle_count;
+	}
+	IMP fn = ws_dyn_bh_lookup_saved(self, cmd);
+	return fn != NULL ? ((NSInteger (*)(id, SEL))fn)(self, cmd) : 0;
+}
+
+static BOOL
+hook_dyn_bh_bool_yes(id self, SEL cmd)
+{
+	if (g_is_preferences && !ws_powerlog_helper_available()) return YES;
+	IMP fn = ws_dyn_bh_lookup_saved(self, cmd);
+	return fn != NULL ? ((BOOL (*)(id, SEL))fn)(self, cmd) : YES;
+}
+
+static BOOL
+hook_dyn_bh_bool_no(id self, SEL cmd)
+{
+	if (g_is_preferences && !ws_powerlog_helper_available()) return NO;
+	IMP fn = ws_dyn_bh_lookup_saved(self, cmd);
+	return fn != NULL ? ((BOOL (*)(id, SEL))fn)(self, cmd) : NO;
+}
+
+static NSInteger
+hook_dyn_bh_int_zero(id self, SEL cmd)
+{
+	if (g_is_preferences && !ws_powerlog_helper_available()) return 0;
+	IMP fn = ws_dyn_bh_lookup_saved(self, cmd);
+	return fn != NULL ? ((NSInteger (*)(id, SEL))fn)(self, cmd) : 0;
+}
+
+static void
+ws_register_battery_image(const char *path)
+{
+	if (!g_is_preferences || path == NULL || path[0] == '\0') return;
+	if (!ws_match_battery_bundle_name(path, NULL, 0u)) return;
+	pthread_mutex_lock(&g_bui_disc_mu);
+	for (size_t i = 0u; i < g_bui_img_count; i++) {
+		if (strcmp(g_bui_img_paths[i], path) == 0) {
+			pthread_mutex_unlock(&g_bui_disc_mu);
+			return;
+		}
+	}
+	if (g_bui_img_count < WS_BUI_IMG_CAP) {
+		strlcpy(g_bui_img_paths[g_bui_img_count], path, sizeof(g_bui_img_paths[0]));
+		g_bui_img_scanned[g_bui_img_count] = false;
+		g_bui_img_count++;
+	}
+	pthread_mutex_unlock(&g_bui_disc_mu);
+}
+
+static void *
+ws_self_dylib_base(void)
+{
+	static void *s_base = NULL;
+	static dispatch_once_t onceToken;
+	dispatch_once(&onceToken, ^{
+		Dl_info info;
+		if (dladdr((const void *)&ws_self_dylib_base, &info) != 0) {
+			s_base = info.dli_fbase;
+		}
+	});
+	return s_base;
+}
+
+static bool
+ws_imp_belongs_to_self(IMP imp)
+{
+	if (imp == NULL) return false;
+	void *selfBase = ws_self_dylib_base();
+	if (selfBase == NULL) return false;
+	Dl_info info;
+	if (dladdr((const void *)imp, &info) != 0 && info.dli_fbase == selfBase) {
+		return true;
+	}
+	return false;
+}
+
+static bool
+ws_dyn_bh_install_one(Class cls, Method m, IMP rep)
+{
+	if (cls == Nil || m == NULL || rep == NULL) return false;
+	SEL sel = method_getName(m);
+	IMP cur = method_getImplementation(m);
+	if (cur == NULL || cur == rep || ws_imp_belongs_to_self(cur)) return false;
+	size_t idx = __atomic_load_n(&g_dyn_bh_count, __ATOMIC_ACQUIRE);
+	for (size_t i = 0u; i < idx && i < WS_DYN_BH_CAP; i++) {
+		if (g_dyn_bh_entries[i].cls == cls && g_dyn_bh_entries[i].sel == sel) {
+			return false;
+		}
+	}
+	if (idx >= WS_DYN_BH_CAP) return false;
+	g_dyn_bh_entries[idx].cls = cls;
+	g_dyn_bh_entries[idx].sel = sel;
+	__atomic_store_n(&g_dyn_bh_entries[idx].saved_imp, cur, __ATOMIC_RELEASE);
+	__atomic_store_n(&g_dyn_bh_count, idx + 1u, __ATOMIC_RELEASE);
+	(void)method_setImplementation(m, rep);
+	return true;
+}
+
+static void
+ws_discover_battery_health_classes(void)
+{
+	if (!g_is_preferences) return;
+
+	/* Seed from already-loaded images if dyld add_image ran before Preferences init or late */
+	uint32_t imgCnt = _dyld_image_count();
+	for (uint32_t i = 0u; i < imgCnt; i++) {
+		const char *iname = _dyld_get_image_name(i);
+		if (iname != NULL && ws_match_battery_bundle_name(iname, NULL, 0u)) {
+			ws_register_battery_image(iname);
+		}
+	}
+
+	for (size_t slot = 0u; slot < WS_BUI_IMG_CAP; slot++) {
+		char path[256] = "";
+		pthread_mutex_lock(&g_bui_disc_mu);
+		if (slot < g_bui_img_count && !g_bui_img_scanned[slot]) {
+			strlcpy(path, g_bui_img_paths[slot], sizeof(path));
+		}
+		pthread_mutex_unlock(&g_bui_disc_mu);
+		if (path[0] == '\0') continue;
+
+		unsigned int clsCnt = 0u;
+		const char **clsNames = objc_copyClassNamesForImage(path, &clsCnt);
+		if (clsNames == NULL || clsCnt == 0u) {
+			free(clsNames);
+			continue;
+		}
+		pthread_mutex_lock(&g_bui_disc_mu);
+		g_bui_img_scanned[slot] = true;
+		pthread_mutex_unlock(&g_bui_disc_mu);
+
+		char matchedLog[200] = "";
+		size_t logPos = 0u;
+		unsigned matchedCls = 0u;
+		unsigned hookedMethods = 0u;
+		unsigned int limit = clsCnt > 512u ? 512u : clsCnt;
+
+		for (unsigned int ci = 0u; ci < limit; ci++) {
+			const char *cname = clsNames[ci];
+			if (cname == NULL || cname[0] == '\0') continue;
+			if (ws_strcasestr_ascii(cname, "Accessibility") || strncmp(cname, "AX", 2u) == 0) continue;
+			bool isHealth = ws_strcasestr_ascii(cname, "BatteryHealth") ||
+			                ws_strcasestr_ascii(cname, "BatteryCapacity") ||
+			                ws_strcasestr_ascii(cname, "BatteryState");
+			bool isBat = isHealth ||
+			             ws_strcasestr_ascii(cname, "BatteryUsage") ||
+			             ws_strcasestr_ascii(cname, "ChargingOptimization") ||
+			             ws_strcasestr_ascii(cname, "BatteryUI");
+			if (!isBat) continue;
+
+			if (matchedCls < 8u && logPos + 2u < sizeof(matchedLog)) {
+				int w = snprintf(matchedLog + logPos, sizeof(matchedLog) - logPos,
+				    "%s%.32s", matchedCls > 0u ? "," : "", cname);
+				if (w > 0 && (size_t)w < sizeof(matchedLog) - logPos) logPos += (size_t)w;
+			}
+			matchedCls++;
+			if (matchedCls > 24u) continue;
+
+			Class cls = objc_getClass(cname);
+			if (cls == Nil) continue;
+			unsigned int mcnt = 0u;
+			Method *methods = class_copyMethodList(cls, &mcnt);
+			if (methods == NULL) continue;
+			unsigned int mlim = mcnt > 256u ? 256u : mcnt;
+			for (unsigned int mi = 0u; mi < mlim; mi++) {
+				Method m = methods[mi];
+				if (method_getNumberOfArguments(m) != 2u) continue;
+				IMP curImp = method_getImplementation(m);
+				if (curImp == NULL || ws_imp_belongs_to_self(curImp)) continue;
+				const char *sname = sel_getName(method_getName(m));
+				const char *enc = method_getTypeEncoding(m);
+				if (sname == NULL || enc == NULL || enc[0] == '\0') continue;
+
+				IMP rep = NULL;
+				if (strcmp(sname, "maximumCapacityPercent") == 0 ||
+				    strcmp(sname, "maxCapacityPercent") == 0 ||
+				    strcmp(sname, "batteryHealthPercent") == 0 ||
+				    strcmp(sname, "batteryMaximumCapacity") == 0) {
+					if (enc[0] == '@') rep = (IMP)hook_dyn_bh_max_cap_obj;
+					else if (ws_bh_is_int_encoding(enc)) rep = (IMP)hook_dyn_bh_max_cap_int;
+				} else if (strcmp(sname, "batteryCycleCount") == 0 ||
+				    strcmp(sname, "cycleCount") == 0 ||
+				    strcmp(sname, "getChargeCycles") == 0 ||
+				    strcmp(sname, "chargeCycles") == 0) {
+					if (enc[0] == '@') rep = (IMP)hook_dyn_bh_cycles_obj;
+					else if (ws_bh_is_int_encoding(enc)) rep = (IMP)hook_dyn_bh_cycles_int;
+				} else if (strcmp(sname, "isBatteryHealthDataReady") == 0 ||
+				    strcmp(sname, "batteryHealthDataReady") == 0 ||
+				    strcmp(sname, "hasLoadedBatteryHealth") == 0) {
+					if (enc[0] == 'B' || enc[0] == 'c') rep = (IMP)hook_dyn_bh_bool_yes;
+				} else if (isHealth &&
+				    (strcmp(sname, "isLoading") == 0 ||
+				     strcmp(sname, "isFetchingBatteryHealth") == 0 ||
+				     strcmp(sname, "isUpdatingBatteryHealth") == 0)) {
+					if (enc[0] == 'B' || enc[0] == 'c') rep = (IMP)hook_dyn_bh_bool_no;
+				} else if (strcmp(sname, "batteryHealthServiceState") == 0 ||
+				    strcmp(sname, "peakPerformanceCapability") == 0 ||
+				    strcmp(sname, "batteryHealthStatus") == 0) {
+					if (ws_bh_is_int_encoding(enc)) rep = (IMP)hook_dyn_bh_int_zero;
+				}
+				if (rep != NULL) {
+					os_unfair_lock_lock(&g_lock);
+					if (ws_dyn_bh_install_one(cls, m, rep)) hookedMethods++;
+					os_unfair_lock_unlock(&g_lock);
+				}
+			}
+			free(methods);
+		}
+		free(clsNames);
+
+		if (matchedCls > 0u) {
+			char bname[64] = "";
+			(void)ws_match_battery_bundle_name(path, bname, sizeof(bname));
+			char lbuf[320];
+			snprintf(lbuf, sizeof(lbuf),
+			    "waffle_store26(Preferences): BatteryHealth discovery bundle=%s matched=%u dyn_hooks=%u classes=[%s]\n",
+			    bname[0] != '\0' ? bname : "BatteryUI", matchedCls, hookedMethods, matchedLog);
+			ws_log(lbuf);
+		}
+	}
+}
+
+/* ---- Preferences-scoped Battery row icon fallback (iOS 26 PKIconImageCache/IconServices/UIListContentConfiguration) ---- */
 
 static pthread_mutex_t g_bui_icon_mu = PTHREAD_MUTEX_INITIALIZER;
 static id g_bui_cached_icon = nil;
+static volatile int g_bui_icon_hit_logged = 0;
 static _Thread_local int t_in_spec_prop = 0;
 static _Thread_local int t_in_spec_bundle = 0;
+static _Thread_local int t_in_cell_cfg = 0;
+static _Thread_local int t_in_is_icon = 0;
+
+static void
+ws_log_battery_icon_hit_once(const char *via)
+{
+	if (__atomic_exchange_n(&g_bui_icon_hit_logged, 1, __ATOMIC_ACQ_REL) == 0) {
+		char lbuf[160];
+		snprintf(lbuf, sizeof(lbuf),
+		    "waffle_store26(Preferences): Battery row fallback icon served via %s\n",
+		    via != NULL ? via : "hook");
+		ws_log(lbuf);
+	}
+}
+
+static bool
+ws_cgimage_is_blank(void *cgImg)
+{
+	if (cgImg == NULL) return true;
+	typedef size_t (*cg_dim_fn)(void *);
+	typedef void *(*cg_cs_rgb_fn)(void);
+	typedef void (*cg_rel_fn)(void *);
+	typedef void *(*cg_ctx_create_fn)(void *, size_t, size_t, size_t, size_t, void *, uint32_t);
+	typedef void (*cg_draw_img_fn)(void *, ws_cgrect_t, void *);
+	static cg_dim_fn fn_w = NULL;
+	static cg_dim_fn fn_h = NULL;
+	static cg_cs_rgb_fn fn_cs_rgb = NULL;
+	static cg_rel_fn fn_cs_rel = NULL;
+	static cg_ctx_create_fn fn_ctx_create = NULL;
+	static cg_draw_img_fn fn_draw = NULL;
+	static cg_rel_fn fn_ctx_rel = NULL;
+	static dispatch_once_t onceToken;
+	dispatch_once(&onceToken, ^{
+		void *h = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_LAZY | RTLD_LOCAL);
+		if (h != NULL) {
+			fn_w = (cg_dim_fn)dlsym(h, "CGImageGetWidth");
+			fn_h = (cg_dim_fn)dlsym(h, "CGImageGetHeight");
+			fn_cs_rgb = (cg_cs_rgb_fn)dlsym(h, "CGColorSpaceCreateDeviceRGB");
+			fn_cs_rel = (cg_rel_fn)dlsym(h, "CGColorSpaceRelease");
+			fn_ctx_create = (cg_ctx_create_fn)dlsym(h, "CGBitmapContextCreate");
+			fn_draw = (cg_draw_img_fn)dlsym(h, "CGContextDrawImage");
+			fn_ctx_rel = (cg_rel_fn)dlsym(h, "CGContextRelease");
+		}
+	});
+	if (fn_w == NULL || fn_h == NULL) return false;
+	if (fn_w(cgImg) == 0u || fn_h(cgImg) == 0u) return true;
+	if (fn_cs_rgb == NULL || fn_cs_rel == NULL || fn_ctx_create == NULL || fn_draw == NULL || fn_ctx_rel == NULL) {
+		return false;
+	}
+	uint8_t px[8u * 8u * 4u];
+	memset(px, 0, sizeof(px));
+	void *cs = fn_cs_rgb();
+	if (cs == NULL) return false;
+	/* kCGImageAlphaPremultipliedLast (1) | kCGBitmapByteOrder32Big (4 << 12) */
+	void *ctx = fn_ctx_create(px, 8u, 8u, 8u, 8u * 4u, cs, 1u | (4u << 12));
+	fn_cs_rel(cs);
+	if (ctx == NULL) return false;
+	ws_cgrect_t r = { { 0.0, 0.0 }, { 8.0, 8.0 } };
+	fn_draw(ctx, r, cgImg);
+	fn_ctx_rel(ctx);
+	uint8_t max_a = 0u;
+	for (size_t i = 3u; i < sizeof(px); i += 4u) {
+		if (px[i] > max_a) max_a = px[i];
+	}
+	return max_a < 8u;
+}
+
+static bool
+ws_uiimage_is_blank(id img)
+{
+	if (img == nil) return true;
+	if ([img respondsToSelector:sel_registerName("size")]) {
+		ws_cgsize_t sz = ((ws_cgsize_t (*)(id, SEL))objc_msgSend)(img, sel_registerName("size"));
+		if (!(sz.w > 0.0) || !(sz.h > 0.0)) return true;
+	}
+	SEL symSel = sel_registerName("isSymbolImage");
+	if ([img respondsToSelector:symSel] && ((BOOL (*)(id, SEL))objc_msgSend)(img, symSel)) {
+		return false;
+	}
+	SEL cgSel = sel_registerName("CGImage");
+	if ([img respondsToSelector:cgSel]) {
+		void *cg = ((void *(*)(id, SEL))objc_msgSend)(img, cgSel);
+		if (cg != NULL && ws_cgimage_is_blank(cg)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool
+ws_ifimage_is_blank(id img)
+{
+	if (img == nil) return true;
+	SEL phSel = sel_registerName("placeholder");
+	if ([img respondsToSelector:phSel] && ((BOOL (*)(id, SEL))objc_msgSend)(img, phSel)) {
+		return true;
+	}
+	SEL cgSel = sel_registerName("CGImage");
+	if ([img respondsToSelector:cgSel]) {
+		void *cg = ((void *(*)(id, SEL))objc_msgSend)(img, cgSel);
+		return ws_cgimage_is_blank(cg);
+	}
+	return false;
+}
 
 static id
 ws_battery_fallback_icon_image(void)
@@ -7604,6 +9117,73 @@ ws_battery_fallback_icon_image(void)
 	return cached;
 }
 
+static id
+ws_make_battery_fallback_ifimage(id descriptor)
+{
+	id uiImg = ws_battery_fallback_icon_image();
+	if (uiImg == nil || ![uiImg respondsToSelector:sel_registerName("CGImage")]) return nil;
+	void *cg = ((void *(*)(id, SEL))objc_msgSend)(uiImg, sel_registerName("CGImage"));
+	if (cg == NULL) return nil;
+	Class ifCls = objc_getClass("IFConcreteImage");
+	if (ifCls == Nil) return nil;
+	SEL initSel = sel_registerName("initWithCGImage:scale:");
+	if (![ifCls instancesRespondToSelector:initSel]) return nil;
+	Method initMethod = class_getInstanceMethod(ifCls, initSel);
+	if (initMethod == NULL || method_getNumberOfArguments(initMethod) != 4u) return nil;
+	char retType[16] = "";
+	char arg2Type[32] = "";
+	char arg3Type[16] = "";
+	method_getReturnType(initMethod, retType, sizeof(retType));
+	method_getArgumentType(initMethod, 2u, arg2Type, sizeof(arg2Type));
+	method_getArgumentType(initMethod, 3u, arg3Type, sizeof(arg3Type));
+	if (ws_objc_base_type_char(retType) != '@' ||
+	    ws_objc_base_type_char(arg2Type) != '^' ||
+	    ws_objc_base_type_char(arg3Type) != 'd') {
+		return nil;
+	}
+	double scale = 3.0;
+	if (descriptor != nil && [descriptor respondsToSelector:sel_registerName("scale")]) {
+		double ds = ((double (*)(id, SEL))objc_msgSend)(descriptor, sel_registerName("scale"));
+		if (ds > 0.0 && ds <= 6.0) scale = ds;
+	}
+	id allocImg = ((ws_objc_alloc_fn_t)objc_msgSend)((id)ifCls, sel_registerName("alloc"));
+	if (allocImg == nil) return nil;
+	id ifImg = ((ws_if_img_init_fn_t)objc_msgSend)(allocImg, initSel, cg, scale);
+	if (ifImg != nil && [ifImg respondsToSelector:sel_registerName("setPlaceholder:")]) {
+		((void (*)(id, SEL, BOOL))objc_msgSend)(ifImg, sel_registerName("setPlaceholder:"), NO);
+	}
+	return ifImg;
+}
+
+static bool
+ws_str_is_battery_icon_key(id obj, bool allow_contains)
+{
+	if (![obj isKindOfClass:[NSString class]]) return false;
+	NSString *s = (NSString *)obj;
+	if (s.length == 0) return false;
+	if ([s caseInsensitiveCompare:@"BATTERY_USAGE"] == NSOrderedSame ||
+	    [s caseInsensitiveCompare:@"BATTERY"] == NSOrderedSame ||
+	    [s isEqualToString:@"电池"] ||
+	    [s caseInsensitiveCompare:@"com.apple.graphic-icon.battery"] == NSOrderedSame ||
+	    [s caseInsensitiveCompare:@"com.apple.settings.battery"] == NSOrderedSame ||
+	    [s caseInsensitiveCompare:@"com.apple.preferences.battery"] == NSOrderedSame) {
+		return true;
+	}
+	const char *u = s.UTF8String;
+	if (u == NULL) return false;
+	if (ws_strcasestr_ascii(u, "graphic-icon.battery") ||
+	    ws_strcasestr_ascii(u, "settings.battery") ||
+	    ws_strcasestr_ascii(u, "preferences.battery") ||
+	    ws_strcasestr_ascii(u, "BatteryUsageUI") ||
+	    ws_strcasestr_ascii(u, "BatterySettings")) {
+		return true;
+	}
+	if (allow_contains && ws_strcasestr_ascii(u, "battery")) {
+		return true;
+	}
+	return false;
+}
+
 static bool
 ws_is_battery_specifier(id spec)
 {
@@ -7611,31 +9191,193 @@ ws_is_battery_specifier(id spec)
 	SEL idSel = sel_registerName("identifier");
 	if ([spec respondsToSelector:idSel]) {
 		id ident = ((id (*)(id, SEL))objc_msgSend)(spec, idSel);
-		if ([ident isKindOfClass:[NSString class]]) {
-			NSString *s = (NSString *)ident;
-			if ([s caseInsensitiveCompare:@"BATTERY_USAGE"] == NSOrderedSame ||
-			    [s caseInsensitiveCompare:@"BATTERY"] == NSOrderedSame ||
-			    [s caseInsensitiveCompare:@"com.apple.settings.battery"] == NSOrderedSame ||
-			    [s caseInsensitiveCompare:@"com.apple.preferences.battery"] == NSOrderedSame) {
+		if (ws_str_is_battery_icon_key(ident, false)) return true;
+	}
+	SEL nameSel = sel_registerName("name");
+	if ([spec respondsToSelector:nameSel]) {
+		id nm = ((id (*)(id, SEL))objc_msgSend)(spec, nameSel);
+		if ([nm isKindOfClass:[NSString class]]) {
+			NSString *ns = (NSString *)nm;
+			if ([ns caseInsensitiveCompare:@"Battery"] == NSOrderedSame ||
+			    [ns isEqualToString:@"电池"]) {
 				return true;
 			}
 		}
 	}
 	if (t_in_spec_bundle == 0 && [spec respondsToSelector:sel_registerName("propertyForKey:")]) {
+		static NSString *const kPropKeys[] = {
+			@"bundle",
+			@"lazyIconID",
+			@"iconUTTypeIdentifier",
+			@"graphicIconIdentifier",
+			@"iconCacheKey",
+			@"iconImagePersistentID",
+		};
 		t_in_spec_bundle++;
 		t_in_spec_prop++;
-		id bundle = ((id (*)(id, SEL, id))objc_msgSend)(spec, sel_registerName("propertyForKey:"), @"bundle");
+		bool matched = false;
+		for (size_t i = 0u; i < sizeof(kPropKeys) / sizeof(kPropKeys[0]) && !matched; i++) {
+			id v = ((id (*)(id, SEL, id))objc_msgSend)(spec, sel_registerName("propertyForKey:"), kPropKeys[i]);
+			bool broad = (i >= 1u);
+			if (ws_str_is_battery_icon_key(v, broad)) {
+				matched = true;
+			}
+		}
 		t_in_spec_prop--;
 		t_in_spec_bundle--;
-		if ([bundle isKindOfClass:[NSString class]]) {
-			NSString *bs = (NSString *)bundle;
-			if ([bs rangeOfString:@"BatteryUsageUI" options:NSCaseInsensitiveSearch].location != NSNotFound ||
-			    [bs rangeOfString:@"BatterySettings" options:NSCaseInsensitiveSearch].location != NSNotFound) {
-				return true;
+		if (matched) return true;
+	}
+	return false;
+}
+
+static bool
+ws_cell_is_battery_row(id cell, id specifierOpt)
+{
+	if (specifierOpt != nil && ws_is_battery_specifier(specifierOpt)) return true;
+	if (cell == nil) return false;
+	if ([cell respondsToSelector:sel_registerName("specifier")]) {
+		id spec = ((id (*)(id, SEL))objc_msgSend)(cell, sel_registerName("specifier"));
+		if (ws_is_battery_specifier(spec)) return true;
+	}
+	if ([cell respondsToSelector:sel_registerName("getLazyIconID")]) {
+		id lid = ((id (*)(id, SEL))objc_msgSend)(cell, sel_registerName("getLazyIconID"));
+		if (ws_str_is_battery_icon_key(lid, true)) return true;
+	}
+	if ([cell respondsToSelector:sel_registerName("lazyIconUTTypeIdentifier")]) {
+		id uti = ((id (*)(id, SEL))objc_msgSend)(cell, sel_registerName("lazyIconUTTypeIdentifier"));
+		if (ws_str_is_battery_icon_key(uti, true)) return true;
+	}
+	return false;
+}
+
+static void
+ws_apply_battery_icon_to_cell(id cell, const char *via)
+{
+	if (cell == nil) return;
+	id fb = ws_battery_fallback_icon_image();
+	if (fb == nil) return;
+
+	if (t_in_cell_cfg == 0 &&
+	    [cell respondsToSelector:sel_registerName("contentConfiguration")] &&
+	    [cell respondsToSelector:sel_registerName("setContentConfiguration:")]) {
+		id cfg = ((id (*)(id, SEL))objc_msgSend)(cell, sel_registerName("contentConfiguration"));
+		if (cfg != nil &&
+		    [cfg respondsToSelector:sel_registerName("image")] &&
+		    [cfg respondsToSelector:sel_registerName("setImage:")]) {
+			id cur = ((id (*)(id, SEL))objc_msgSend)(cfg, sel_registerName("image"));
+			if (ws_uiimage_is_blank(cur)) {
+				id mutCfg = [cfg respondsToSelector:@selector(copy)] ? [cfg copy] : cfg;
+				((void (*)(id, SEL, id))objc_msgSend)(mutCfg, sel_registerName("setImage:"), fb);
+				t_in_cell_cfg++;
+				((void (*)(id, SEL, id))objc_msgSend)(cell, sel_registerName("setContentConfiguration:"), mutCfg);
+				t_in_cell_cfg--;
+				ws_log_battery_icon_hit_once(via);
+				return;
 			}
 		}
 	}
+
+	if ([cell respondsToSelector:sel_registerName("imageView")]) {
+		id iv = ((id (*)(id, SEL))objc_msgSend)(cell, sel_registerName("imageView"));
+		if (iv != nil && [iv respondsToSelector:sel_registerName("image")] &&
+		    [iv respondsToSelector:sel_registerName("setImage:")]) {
+			id cur = ((id (*)(id, SEL))objc_msgSend)(iv, sel_registerName("image"));
+			if (ws_uiimage_is_blank(cur)) {
+				((void (*)(id, SEL, id))objc_msgSend)(iv, sel_registerName("setImage:"), fb);
+				ws_log_battery_icon_hit_once(via);
+			}
+		}
+	}
+}
+
+static id (*orig_pk_icon_cache_img)(id, SEL, id);
+static id
+hook_pk_icon_cache_img(id self, SEL cmd, id key)
+{
+	__typeof__(orig_pk_icon_cache_img) orig = WS_LOAD_ORIG(orig_pk_icon_cache_img);
+	id img = orig != NULL ? orig(self, cmd, key) : nil;
+	if (g_is_preferences && ws_str_is_battery_icon_key(key, false) && ws_uiimage_is_blank(img)) {
+		id fb = ws_battery_fallback_icon_image();
+		if (fb != nil) {
+			ws_log_battery_icon_hit_once("PKIconImageCache");
+			return fb;
+		}
+	}
+	return img;
+}
+
+static id (*orig_uiimage_ps_sync_icon)(id, SEL, id);
+static id
+hook_uiimage_ps_sync_icon(id self, SEL cmd, id typeID)
+{
+	__typeof__(orig_uiimage_ps_sync_icon) orig = WS_LOAD_ORIG(orig_uiimage_ps_sync_icon);
+	id img = orig != NULL ? orig(self, cmd, typeID) : nil;
+	if (g_is_preferences && ws_str_is_battery_icon_key(typeID, true) && ws_uiimage_is_blank(img)) {
+		id fb = ws_battery_fallback_icon_image();
+		if (fb != nil) {
+			ws_log_battery_icon_hit_once("UIImage+ps_synchronousIcon");
+			return fb;
+		}
+	}
+	return img;
+}
+
+static bool
+ws_is_icon_matches_battery(id iconObj)
+{
+	if (iconObj == nil) return false;
+	SEL typeSel = sel_registerName("type");
+	if ([iconObj respondsToSelector:typeSel]) {
+		id t = ((id (*)(id, SEL))objc_msgSend)(iconObj, typeSel);
+		if (ws_str_is_battery_icon_key(t, true)) return true;
+	}
+	SEL bidSel = sel_registerName("bundleIdentifier");
+	if ([iconObj respondsToSelector:bidSel]) {
+		id bid = ((id (*)(id, SEL))objc_msgSend)(iconObj, bidSel);
+		if (ws_str_is_battery_icon_key(bid, true)) return true;
+	}
+	SEL idSel = sel_registerName("identifier");
+	if ([iconObj respondsToSelector:idSel]) {
+		id ident = ((id (*)(id, SEL))objc_msgSend)(iconObj, idSel);
+		if (ws_str_is_battery_icon_key(ident, true)) return true;
+	}
 	return false;
+}
+
+static id (*orig_is_concrete_img_desc)(id, SEL, id);
+static id
+hook_is_concrete_img_desc(id self, SEL cmd, id descriptor)
+{
+	__typeof__(orig_is_concrete_img_desc) orig = WS_LOAD_ORIG(orig_is_concrete_img_desc);
+	id img = orig != NULL ? orig(self, cmd, descriptor) : nil;
+	if (g_is_preferences && t_in_is_icon == 0 && ws_is_icon_matches_battery(self) && ws_ifimage_is_blank(img)) {
+		t_in_is_icon++;
+		id fb = ws_make_battery_fallback_ifimage(descriptor);
+		t_in_is_icon--;
+		if (fb != nil) {
+			ws_log_battery_icon_hit_once("ISConcreteIcon");
+			return fb;
+		}
+	}
+	return img;
+}
+
+static id (*orig_is_type_img_desc)(id, SEL, id);
+static id
+hook_is_type_img_desc(id self, SEL cmd, id descriptor)
+{
+	__typeof__(orig_is_type_img_desc) orig = WS_LOAD_ORIG(orig_is_type_img_desc);
+	id img = orig != NULL ? orig(self, cmd, descriptor) : nil;
+	if (g_is_preferences && t_in_is_icon == 0 && ws_is_icon_matches_battery(self) && ws_ifimage_is_blank(img)) {
+		t_in_is_icon++;
+		id fb = ws_make_battery_fallback_ifimage(descriptor);
+		t_in_is_icon--;
+		if (fb != nil) {
+			ws_log_battery_icon_hit_once("ISTypeIcon");
+			return fb;
+		}
+	}
+	return img;
 }
 
 static id (*orig_spec_prop_for_key)(id, SEL, id);
@@ -7644,13 +9386,18 @@ hook_spec_prop_for_key(id self, SEL cmd, id key)
 {
 	__typeof__(orig_spec_prop_for_key) orig = WS_LOAD_ORIG(orig_spec_prop_for_key);
 	id val = orig != NULL ? orig(self, cmd, key) : nil;
-	if (g_is_preferences && val == nil && t_in_spec_prop == 0 &&
-	    [key isKindOfClass:[NSString class]] && [(NSString *)key isEqualToString:@"iconImage"]) {
+	if (g_is_preferences && t_in_spec_prop == 0 &&
+	    [key isKindOfClass:[NSString class]] && [(NSString *)key isEqualToString:@"iconImage"] &&
+	    ws_uiimage_is_blank(val)) {
 		t_in_spec_prop++;
 		bool isBat = ws_is_battery_specifier(self);
 		t_in_spec_prop--;
 		if (isBat) {
-			return ws_battery_fallback_icon_image();
+			id fb = ws_battery_fallback_icon_image();
+			if (fb != nil) {
+				ws_log_battery_icon_hit_once("PSSpecifier");
+				return fb;
+			}
 		}
 	}
 	return val;
@@ -7662,13 +9409,57 @@ hook_cell_get_icon(id self, SEL cmd)
 {
 	__typeof__(orig_cell_get_icon) orig = WS_LOAD_ORIG(orig_cell_get_icon);
 	id img = orig != NULL ? orig(self, cmd) : nil;
-	if (g_is_preferences && img == nil && [self respondsToSelector:sel_registerName("specifier")]) {
-		id spec = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("specifier"));
-		if (ws_is_battery_specifier(spec)) {
-			return ws_battery_fallback_icon_image();
+	if (g_is_preferences && ws_uiimage_is_blank(img) && ws_cell_is_battery_row(self, nil)) {
+		id fb = ws_battery_fallback_icon_image();
+		if (fb != nil) {
+			ws_log_battery_icon_hit_once("PSTableCell.getIcon");
+			return fb;
 		}
 	}
 	return img;
+}
+
+static id (*orig_cell_get_is_icon)(id, SEL);
+static id
+hook_cell_get_is_icon(id self, SEL cmd)
+{
+	__typeof__(orig_cell_get_is_icon) orig = WS_LOAD_ORIG(orig_cell_get_is_icon);
+	id img = orig != NULL ? orig(self, cmd) : nil;
+	if (g_is_preferences && ws_uiimage_is_blank(img) && ws_cell_is_battery_row(self, nil)) {
+		id fb = ws_battery_fallback_icon_image();
+		if (fb != nil) {
+			ws_log_battery_icon_hit_once("PSTableCell.getIconFromIconServices");
+			return fb;
+		}
+	}
+	return img;
+}
+
+static id (*orig_cell_get_lazy_icon)(id, SEL);
+static id
+hook_cell_get_lazy_icon(id self, SEL cmd)
+{
+	__typeof__(orig_cell_get_lazy_icon) orig = WS_LOAD_ORIG(orig_cell_get_lazy_icon);
+	id img = orig != NULL ? orig(self, cmd) : nil;
+	if (g_is_preferences && ws_uiimage_is_blank(img) && ws_cell_is_battery_row(self, nil)) {
+		id fb = ws_battery_fallback_icon_image();
+		if (fb != nil) {
+			ws_log_battery_icon_hit_once("PSTableCell.getLazyIcon");
+			return fb;
+		}
+	}
+	return img;
+}
+
+static void (*orig_cell_load_is_icon)(id, SEL, id);
+static void
+hook_cell_load_is_icon(id self, SEL cmd, id specifier)
+{
+	__typeof__(orig_cell_load_is_icon) orig = WS_LOAD_ORIG(orig_cell_load_is_icon);
+	if (orig != NULL) orig(self, cmd, specifier);
+	if (g_is_preferences && ws_cell_is_battery_row(self, specifier)) {
+		ws_apply_battery_icon_to_cell(self, "PSTableCell.loadISIcon");
+	}
 }
 
 static void (*orig_cell_refresh_spec)(id, SEL, id);
@@ -7677,19 +9468,62 @@ hook_cell_refresh_spec(id self, SEL cmd, id specifier)
 {
 	__typeof__(orig_cell_refresh_spec) orig = WS_LOAD_ORIG(orig_cell_refresh_spec);
 	if (orig != NULL) orig(self, cmd, specifier);
-	if (g_is_preferences && ws_is_battery_specifier(specifier) &&
-	    [self respondsToSelector:sel_registerName("imageView")]) {
-		id iv = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("imageView"));
-		if (iv != nil && [iv respondsToSelector:sel_registerName("image")] &&
-		    [iv respondsToSelector:sel_registerName("setImage:")]) {
-			id cur = ((id (*)(id, SEL))objc_msgSend)(iv, sel_registerName("image"));
-			if (cur == nil) {
-				id fb = ws_battery_fallback_icon_image();
-				if (fb != nil) {
-					((void (*)(id, SEL, id))objc_msgSend)(iv, sel_registerName("setImage:"), fb);
+	if (g_is_preferences && ws_cell_is_battery_row(self, specifier)) {
+		ws_apply_battery_icon_to_cell(self, "PSTableCell.refresh");
+	}
+}
+
+static void (*orig_swift_cell_refresh_spec)(id, SEL, id);
+static void
+hook_swift_cell_refresh_spec(id self, SEL cmd, id specifier)
+{
+	__typeof__(orig_swift_cell_refresh_spec) orig = WS_LOAD_ORIG(orig_swift_cell_refresh_spec);
+	if (orig != NULL) orig(self, cmd, specifier);
+	if (g_is_preferences && ws_cell_is_battery_row(self, specifier)) {
+		ws_apply_battery_icon_to_cell(self, "PSSpecifierContentConfigurationCell");
+	}
+}
+
+static void (*orig_tvcell_set_content_cfg)(id, SEL, id);
+static void
+hook_tvcell_set_content_cfg(id self, SEL cmd, id config)
+{
+	id effCfg = config;
+	if (g_is_preferences && t_in_cell_cfg == 0 && config != nil &&
+	    [config respondsToSelector:sel_registerName("image")] &&
+	    [config respondsToSelector:sel_registerName("setImage:")]) {
+		bool isBatCell = ws_cell_is_battery_row(self, nil);
+		if (!isBatCell && [config respondsToSelector:sel_registerName("text")]) {
+			id txt = ((id (*)(id, SEL))objc_msgSend)(config, sel_registerName("text"));
+			if ([txt isKindOfClass:[NSString class]] &&
+			    ([(NSString *)txt caseInsensitiveCompare:@"Battery"] == NSOrderedSame ||
+			     [(NSString *)txt isEqualToString:@"电池"])) {
+				const char *cname = object_getClassName(self);
+				if (cname != NULL &&
+				    (strstr(cname, "PS") != NULL || strstr(cname, "Preferences") != NULL ||
+				     strstr(cname, "Settings") != NULL)) {
+					isBatCell = true;
 				}
 			}
 		}
+		if (isBatCell) {
+			id curImg = ((id (*)(id, SEL))objc_msgSend)(config, sel_registerName("image"));
+			if (ws_uiimage_is_blank(curImg)) {
+				id fb = ws_battery_fallback_icon_image();
+				if (fb != nil) {
+					id mutCfg = [config respondsToSelector:@selector(copy)] ? [config copy] : config;
+					((void (*)(id, SEL, id))objc_msgSend)(mutCfg, sel_registerName("setImage:"), fb);
+					effCfg = mutCfg;
+					ws_log_battery_icon_hit_once("UITableViewCell.setContentConfiguration");
+				}
+			}
+		}
+	}
+	__typeof__(orig_tvcell_set_content_cfg) orig = WS_LOAD_ORIG(orig_tvcell_set_content_cfg);
+	if (orig != NULL) {
+		t_in_cell_cfg++;
+		orig(self, cmd, effCfg);
+		t_in_cell_cfg--;
 	}
 }
 
@@ -7699,8 +9533,12 @@ hook_list_ctrl_icon_for_spec(id self, SEL cmd, id specifier)
 {
 	__typeof__(orig_list_ctrl_icon_for_spec) orig = WS_LOAD_ORIG(orig_list_ctrl_icon_for_spec);
 	id img = orig != NULL ? orig(self, cmd, specifier) : nil;
-	if (g_is_preferences && img == nil && ws_is_battery_specifier(specifier)) {
-		return ws_battery_fallback_icon_image();
+	if (g_is_preferences && ws_uiimage_is_blank(img) && ws_is_battery_specifier(specifier)) {
+		id fb = ws_battery_fallback_icon_image();
+		if (fb != nil) {
+			ws_log_battery_icon_hit_once("PSListController");
+			return fb;
+		}
 	}
 	return img;
 }
@@ -8348,6 +10186,8 @@ static struct ws_hook g_hooks[] = {
 	{ "NSURLSessionConfiguration",  "defaultSessionConfiguration",                                 true,  WS_SCOPE_HTTP3_CFG, (IMP)hook_cfg_default,     (IMP *)&orig_cfg_default,     false },
 	{ "NSURLSessionConfiguration",  "ephemeralSessionConfiguration",                               true,  WS_SCOPE_HTTP3_CFG, (IMP)hook_cfg_ephemeral,   (IMP *)&orig_cfg_ephemeral,   false },
 	{ "NSURLSessionConfiguration",  "backgroundSessionConfigurationWithIdentifier:",               true,  WS_SCOPE_HTTP3_CFG, (IMP)hook_cfg_background,  (IMP *)&orig_cfg_background,  false },
+	{ "NSURLSessionConfiguration",  "setWaitsForConnectivity:",                                    false, WS_SCOPE_AKD,       (IMP)hook_cfg_set_waits,   (IMP *)&orig_cfg_set_waits,   false },
+	{ "__NSCFURLSessionConfiguration", "setWaitsForConnectivity:",                                 false, WS_SCOPE_AKD,       (IMP)hook_cfg_set_waits_cf,(IMP *)&orig_cfg_set_waits_cf,false },
 	{ "AMSURLSession",              "initWithConfiguration:delegate:delegateQueue:",               false, WS_SCOPE_STORE | WS_SCOPE_ACCOUNTSD, (IMP)hook_ams_sess_init_cfg, (IMP *)&orig_ams_sess_init_cfg, false },
 	{ "C2RequestOptions",           "sessionConfigurationWithName:",                               false, WS_SCOPE_CLOUDD,    (IMP)hook_c2_sess_cfg_name,(IMP *)&orig_c2_sess_cfg_name,false },
 	{ "C2RequestOptions",           "copyAndDecorateRequest:",                                     false, WS_SCOPE_CLOUDD,    (IMP)hook_c2_copy_decorate_req, (IMP *)&orig_c2_copy_decorate_req, false },
@@ -8465,6 +10305,8 @@ static struct ws_hook g_hooks[] = {
 
 	/* Stage A akd AIASSession & PushHelperService */
 	{ "AIASSession",                "requestWithURL:data:clientInfo:proxiedClientInfo:companionClientInfo:appleITeamId:appleIClientId:additionalHeaders:", false, WS_SCOPE_AKD, (IMP)hook_aias_request_with_url, (IMP *)&orig_aias_req_with_url, false },
+	{ "AIASSession",                "URLSession:task:didCompleteWithError:",                       false, WS_SCOPE_AKD, (IMP)hook_aias_task_complete,    (IMP *)&orig_aias_task_complete,    false },
+	{ "AIASSession",                "URLSession:taskIsWaitingForConnectivity:",                    false, WS_SCOPE_AKD, (IMP)hook_aias_waiting_for_conn, (IMP *)&orig_aias_waiting_for_conn, false },
 	{ "AKAppleIDPushHelperService", "_publicAPSToken",                                             false, WS_SCOPE_AKD, (IMP)hook_ak_public_aps_token,       (IMP *)&orig_ak_public_aps_token,       false },
 	{ "AKAppleIDPushHelperService", "_shouldProcessPushMessage:withAccount:",                      false, WS_SCOPE_AKD, (IMP)hook_ak_should_process_push,    (IMP *)&orig_ak_should_process_push,    false },
 
@@ -8501,10 +10343,36 @@ static struct ws_hook g_hooks[] = {
 	/* Settings -> Battery 24h Usage Graph, Battery Health & Row Icon fallback (Preferences only) */
 	{ "BatteryUsageQueryModule",   "queryBackend:withCompletion:",                                 false, WS_SCOPE_PREFS, (IMP)hook_bui_query_backend,       (IMP *)&orig_bui_query_backend,         false },
 	{ "PLBatteryUIBackendModel",   "runQuery",                                                     false, WS_SCOPE_PREFS, (IMP)hook_bui_run_query,           (IMP *)&orig_bui_run_query,             false },
+	{ "PLClientLogger",            "queryForClientID:withKey:withPayload:",                        false, WS_SCOPE_PREFS, (IMP)hook_pl_query_client,         (IMP *)&orig_pl_query_client,           false },
+	{ "PLClientLogger",            "xpcSendMessageWithReply:withClientID:withKey:withPayload:",    false, WS_SCOPE_PREFS, (IMP)hook_pl_xpc_send_reply,       (IMP *)&orig_pl_xpc_send_reply,         false },
+	{ "CRSystemHealthStatus",      "getCurrentSystemHealthStatusForComponents:WithReply:",         false, WS_SCOPE_PREFS, (IMP)hook_cr_sys_health,           (IMP *)&orig_cr_sys_health,             false },
+	{ "CRRepairStatus",            "isServicePartWithError:",                                      true,  WS_SCOPE_PREFS, (IMP)hook_cr_is_service_part,      (IMP *)&orig_cr_is_service_part,        false },
+	{ "CRRepairStatus",            "isVeridianFWUpdateRequired",                                   true,  WS_SCOPE_PREFS, (IMP)hook_cr_veridian_req,         (IMP *)&orig_cr_veridian_req,           false },
+	{ "CRRepairStatus",            "isVeridianFWUpdateRequiredLite",                               true,  WS_SCOPE_PREFS, (IMP)hook_cr_veridian_lite,        (IMP *)&orig_cr_veridian_lite,          false },
+	{ "PowerUISmartChargeClient",  "isSmartChargingCurrentlyEnabledWithHandler:",                  false, WS_SCOPE_PREFS, (IMP)hook_pui_smart_enabled_h,     (IMP *)&orig_pui_smart_enabled_h,       false },
+	{ "PowerUISmartChargeClient",  "isMCLSupportedWithHandler:",                                   false, WS_SCOPE_PREFS, (IMP)hook_pui_mcl_supp_h,          (IMP *)&orig_pui_mcl_supp_h,            false },
+	{ "PowerUISmartChargeClient",  "isMCLCurrentlyEnabledWithHandler:",                            false, WS_SCOPE_PREFS, (IMP)hook_pui_mcl_enabled_h,       (IMP *)&orig_pui_mcl_enabled_h,         false },
+	{ "PowerUISmartChargeClient",  "isDEoCSupportedWithHandler:",                                  false, WS_SCOPE_PREFS, (IMP)hook_pui_deoc_supp_h,         (IMP *)&orig_pui_deoc_supp_h,           false },
+	{ "PowerUISmartChargeClient",  "isDEoCCurrentlyEnabledWithHandler:",                           false, WS_SCOPE_PREFS, (IMP)hook_pui_deoc_enabled_h,      (IMP *)&orig_pui_deoc_enabled_h,        false },
+	{ "PowerUISmartChargeClient",  "availableChargeLimitsWithHandler:",                            false, WS_SCOPE_PREFS, (IMP)hook_pui_avail_limits_h,      (IMP *)&orig_pui_avail_limits_h,        false },
+	{ "PowerUISmartChargeClient",  "currentRecommendedChargeLimitWithHandler:",                    false, WS_SCOPE_PREFS, (IMP)hook_pui_rec_limit_h,         (IMP *)&orig_pui_rec_limit_h,           false },
+	{ "PowerUISmartChargeClient",  "getMCLLimitWithHandler:",                                      false, WS_SCOPE_PREFS, (IMP)hook_pui_mcl_limit_h,         (IMP *)&orig_pui_mcl_limit_h,           false },
+	{ "PowerUISmartChargeClient",  "fullChargeDeadlineWithHandler:",                               false, WS_SCOPE_PREFS, (IMP)hook_pui_deadline_h,          (IMP *)&orig_pui_deadline_h,            false },
+	{ "PowerUISmartChargeClient",  "cecFullChargeDeadlineWithHandler:",                            false, WS_SCOPE_PREFS, (IMP)hook_pui_cec_deadline_h,      (IMP *)&orig_pui_cec_deadline_h,        false },
+	{ "PowerUISmartChargeClient",  "isOBCEngagedOrChargeLimitedWithHandler:",                      false, WS_SCOPE_PREFS, (IMP)hook_pui_obc_engaged_h,       (IMP *)&orig_pui_obc_engaged_h,         false },
 	{ "BatteryHealthUIController", "isBatteryHealthDataReady",                                     false, WS_SCOPE_PREFS, (IMP)hook_bh_data_ready,           (IMP *)&orig_bh_data_ready,             false },
+	{ "PKIconImageCache",          "imageForKey:",                                                 false, WS_SCOPE_PREFS, (IMP)hook_pk_icon_cache_img,       (IMP *)&orig_pk_icon_cache_img,         false },
+	{ "UIImage",                   "ps_synchronousIconWithTypeIdentifier:",                        true,  WS_SCOPE_PREFS, (IMP)hook_uiimage_ps_sync_icon,    (IMP *)&orig_uiimage_ps_sync_icon,      false },
+	{ "ISConcreteIcon",            "imageForDescriptor:",                                          false, WS_SCOPE_PREFS, (IMP)hook_is_concrete_img_desc,    (IMP *)&orig_is_concrete_img_desc,      false },
+	{ "ISTypeIcon",                "imageForDescriptor:",                                          false, WS_SCOPE_PREFS, (IMP)hook_is_type_img_desc,        (IMP *)&orig_is_type_img_desc,          false },
 	{ "PSSpecifier",               "propertyForKey:",                                              false, WS_SCOPE_PREFS, (IMP)hook_spec_prop_for_key,       (IMP *)&orig_spec_prop_for_key,         false },
 	{ "PSTableCell",               "getIcon",                                                      false, WS_SCOPE_PREFS, (IMP)hook_cell_get_icon,           (IMP *)&orig_cell_get_icon,             false },
+	{ "PSTableCell",               "getIconFromIconServices",                                      false, WS_SCOPE_PREFS, (IMP)hook_cell_get_is_icon,        (IMP *)&orig_cell_get_is_icon,          false },
+	{ "PSTableCell",               "getLazyIcon",                                                  false, WS_SCOPE_PREFS, (IMP)hook_cell_get_lazy_icon,      (IMP *)&orig_cell_get_lazy_icon,        false },
+	{ "PSTableCell",               "loadISIconFromSpecifier:",                                     false, WS_SCOPE_PREFS, (IMP)hook_cell_load_is_icon,       (IMP *)&orig_cell_load_is_icon,         false },
 	{ "PSTableCell",               "refreshCellContentsWithSpecifier:",                            false, WS_SCOPE_PREFS, (IMP)hook_cell_refresh_spec,       (IMP *)&orig_cell_refresh_spec,         false },
+	{ "_TtC11Preferences35PSSpecifierContentConfigurationCell", "refreshCellContentsWithSpecifier:", false, WS_SCOPE_PREFS, (IMP)hook_swift_cell_refresh_spec, (IMP *)&orig_swift_cell_refresh_spec, false },
+	{ "UITableViewCell",           "setContentConfiguration:",                                     false, WS_SCOPE_PREFS, (IMP)hook_tvcell_set_content_cfg,  (IMP *)&orig_tvcell_set_content_cfg,    false },
 	{ "PSListController",          "getIconForSpecifier:",                                         false, WS_SCOPE_PREFS, (IMP)hook_list_ctrl_icon_for_spec, (IMP *)&orig_list_ctrl_icon_for_spec,   false },
 
 	/* Standalone apsd P12 client identity & BAA opt-out (apsd only) */
@@ -8516,26 +10384,38 @@ static struct ws_hook g_hooks[] = {
 	{ "APSKeychainClientIdentityProvider", "hasUnderlyingIdentityChanged",                         false, WS_SCOPE_APSD,  (IMP)hook_aps_kc_has_underlying_changed, (IMP *)&orig_aps_kc_has_underlying_changed, false },
 };
 
-/* Return-type-inspected hooks: choose '@' (id/NSNumber) vs integer ('q'/'i'/'l'/'Q'/'I') IMP at swizzle time. */
+/* Return-type & arity inspected hooks: choose '@' (id/NSNumber), integer ('q'/'i'/'l'/'Q'/'I'/'L'/'s'/'S'), or byte/bool ('C'/'B'/'c') IMP at swizzle time. */
 struct ws_typed_hook {
 	const char *cls_name;
 	const char *sel_name;
+	unsigned    expected_nargs;
 	unsigned    scope;
 	IMP         obj_replacement;
 	IMP        *obj_original;
 	IMP         int_replacement;
 	IMP        *int_original;
+	IMP         byte_replacement;
+	IMP        *byte_original;
 	bool        installed;
 };
 
 static struct ws_typed_hook g_typed_hooks[] = {
-	{ "BatteryHealthUIController", "maximumCapacityPercent",    WS_SCOPE_PREFS, (IMP)hook_bh_max_cap_obj,     (IMP *)&orig_bh_max_cap_obj,     (IMP)hook_bh_max_cap,       (IMP *)&orig_bh_max_cap,       false },
-	{ "BatteryHealthUIController", "batteryCycleCount",         WS_SCOPE_PREFS, (IMP)hook_bh_cycle_count_obj, (IMP *)&orig_bh_cycle_count_obj, (IMP)hook_bh_cycle_count,   (IMP *)&orig_bh_cycle_count,   false },
-	{ "BatteryHealthUIController", "getChargeCycles",           WS_SCOPE_PREFS, (IMP)hook_bh_cycles_obj,      (IMP *)&orig_bh_cycles_obj,      (IMP)hook_bh_cycles,        (IMP *)&orig_bh_cycles,        false },
-	{ "BatteryHealthUIController", "batteryHealthServiceState", WS_SCOPE_PREFS, NULL,                         NULL,                            (IMP)hook_bh_service_state, (IMP *)&orig_bh_service_state, false },
-	{ "BatteryHealthUIController", "peakPerformanceCapability", WS_SCOPE_PREFS, NULL,                         NULL,                            (IMP)hook_bh_peak_perf,     (IMP *)&orig_bh_peak_perf,     false },
-	{ "BHBatteryHealthDataSource", "maximumCapacityPercent",    WS_SCOPE_PREFS, (IMP)hook_bhds_max_cap_obj,   (IMP *)&orig_bhds_max_cap_obj,   (IMP)hook_bhds_max_cap,     (IMP *)&orig_bhds_max_cap,     false },
-	{ "BHBatteryHealthDataSource", "cycleCount",                WS_SCOPE_PREFS, (IMP)hook_bhds_cycles_obj,    (IMP *)&orig_bhds_cycles_obj,    (IMP)hook_bhds_cycles,      (IMP *)&orig_bhds_cycles,      false },
+	{ "BatteryHealthUIController", "maximumCapacityPercent",                 2u, WS_SCOPE_PREFS, (IMP)hook_bh_max_cap_obj,          (IMP *)&orig_bh_max_cap_obj,          (IMP)hook_bh_max_cap,        (IMP *)&orig_bh_max_cap,        NULL,                            NULL,                                 false },
+	{ "BatteryHealthUIController", "batteryCycleCount",                      2u, WS_SCOPE_PREFS, (IMP)hook_bh_cycle_count_obj,      (IMP *)&orig_bh_cycle_count_obj,      (IMP)hook_bh_cycle_count,    (IMP *)&orig_bh_cycle_count,    NULL,                            NULL,                                 false },
+	{ "BatteryHealthUIController", "getChargeCycles",                        2u, WS_SCOPE_PREFS, (IMP)hook_bh_cycles_obj,           (IMP *)&orig_bh_cycles_obj,           (IMP)hook_bh_cycles,         (IMP *)&orig_bh_cycles,         NULL,                            NULL,                                 false },
+	{ "BatteryHealthUIController", "batteryHealthServiceState",              2u, WS_SCOPE_PREFS, NULL,                              NULL,                                 (IMP)hook_bh_service_state,  (IMP *)&orig_bh_service_state,  NULL,                            NULL,                                 false },
+	{ "BatteryHealthUIController", "peakPerformanceCapability",              2u, WS_SCOPE_PREFS, NULL,                              NULL,                                 (IMP)hook_bh_peak_perf,      (IMP *)&orig_bh_peak_perf,      NULL,                            NULL,                                 false },
+	{ "BHBatteryHealthDataSource", "maximumCapacityPercent",                 2u, WS_SCOPE_PREFS, (IMP)hook_bhds_max_cap_obj,        (IMP *)&orig_bhds_max_cap_obj,        (IMP)hook_bhds_max_cap,      (IMP *)&orig_bhds_max_cap,      NULL,                            NULL,                                 false },
+	{ "BHBatteryHealthDataSource", "cycleCount",                             2u, WS_SCOPE_PREFS, (IMP)hook_bhds_cycles_obj,         (IMP *)&orig_bhds_cycles_obj,         (IMP)hook_bhds_cycles,       (IMP *)&orig_bhds_cycles,       NULL,                            NULL,                                 false },
+	{ "PowerUISmartChargeClient",  "isSmartChargingCurrentlyEnabled:",       3u, WS_SCOPE_PREFS, (IMP)hook_pui_smart_enabled_obj,   (IMP *)&orig_pui_smart_enabled_obj,   (IMP)hook_pui_smart_enabled, (IMP *)&orig_pui_smart_enabled, (IMP)hook_pui_smart_enabled_byte,(IMP *)&orig_pui_smart_enabled_byte,  false },
+	{ "PowerUISmartChargeClient",  "isMCLCurrentlyEnabled:",                 3u, WS_SCOPE_PREFS, (IMP)hook_pui_mcl_enabled_obj,     (IMP *)&orig_pui_mcl_enabled_obj,     (IMP)hook_pui_mcl_enabled,   (IMP *)&orig_pui_mcl_enabled,   (IMP)hook_pui_mcl_enabled_byte,  (IMP *)&orig_pui_mcl_enabled_byte,    false },
+	{ "PowerUISmartChargeClient",  "isDEoCCurrentlyEnabled:",                3u, WS_SCOPE_PREFS, (IMP)hook_pui_deoc_enabled_obj,    (IMP *)&orig_pui_deoc_enabled_obj,    (IMP)hook_pui_deoc_enabled,  (IMP *)&orig_pui_deoc_enabled,  (IMP)hook_pui_deoc_enabled_byte, (IMP *)&orig_pui_deoc_enabled_byte,   false },
+	{ "PowerUISmartChargeClient",  "currentChargeLimit:",                    3u, WS_SCOPE_PREFS, (IMP)hook_pui_cur_limit_obj,       (IMP *)&orig_pui_cur_limit_obj,       (IMP)hook_pui_cur_limit,     (IMP *)&orig_pui_cur_limit,     (IMP)hook_pui_cur_limit_byte,    (IMP *)&orig_pui_cur_limit_byte,      false },
+	{ "PowerUISmartChargeClient",  "currentRecommendedChargeLimitWithError:",3u, WS_SCOPE_PREFS, (IMP)hook_pui_rec_limit_obj,       (IMP *)&orig_pui_rec_limit_obj,       (IMP)hook_pui_rec_limit,     (IMP *)&orig_pui_rec_limit,     (IMP)hook_pui_rec_limit_byte,    (IMP *)&orig_pui_rec_limit_byte,      false },
+	{ "PowerUISmartChargeClient",  "availableChargeLimitsWithError:",        3u, WS_SCOPE_PREFS, (IMP)hook_pui_avail_limits,        (IMP *)&orig_pui_avail_limits,        NULL,                        NULL,                           NULL,                            NULL,                                 false },
+	{ "PowerUISmartChargeClient",  "getMCLLimitWithError:",                  3u, WS_SCOPE_PREFS, (IMP)hook_pui_mcl_limit_obj,       (IMP *)&orig_pui_mcl_limit_obj,       (IMP)hook_pui_mcl_limit_int, (IMP *)&orig_pui_mcl_limit_int, (IMP)hook_pui_mcl_limit,         (IMP *)&orig_pui_mcl_limit,           false },
+	{ "PowerUISmartChargeClient",  "status",                                 2u, WS_SCOPE_PREFS, (IMP)hook_pui_status,              (IMP *)&orig_pui_status,              NULL,                        NULL,                           NULL,                            NULL,                                 false },
+	{ "PowerUISmartChargeClient",  "powerLogStatus",                         2u, WS_SCOPE_PREFS, (IMP)hook_pui_pl_status,           (IMP *)&orig_pui_pl_status,           NULL,                        NULL,                           NULL,                            NULL,                                 false },
 };
 
 static unsigned
@@ -8606,16 +10486,30 @@ ws_install_hooks(void)
 		SEL sel = sel_registerName(th->sel_name);
 		Method m = class_getInstanceMethod(cls, sel);
 		if (!m) continue;
+		if (method_getNumberOfArguments(m) != th->expected_nargs) continue;
+		if (th->expected_nargs == 3u) {
+			char arg2[32] = "";
+			method_getArgumentType(m, 2u, arg2, sizeof(arg2));
+			const char *a2p = ws_objc_skip_type_qualifiers(arg2);
+			if (a2p == NULL || a2p[0] != '^' || a2p[1] != '@') continue;
+		}
 		const char *types = method_getTypeEncoding(m);
 		if (types == NULL) continue;
+		char ret = ws_objc_base_type_char(types);
 		IMP rep = NULL;
 		IMP *saved_slot = NULL;
-		if (types[0] == '@' && th->obj_replacement != NULL) {
+		if (ret == '@' && th->obj_replacement != NULL) {
 			rep = th->obj_replacement;
 			saved_slot = th->obj_original;
-		} else if (ws_bh_is_int_encoding(types) && th->int_replacement != NULL) {
+		} else if ((ret == 'q' || ret == 'i' || ret == 'l' || ret == 'Q' ||
+		            ret == 'I' || ret == 'L' || ret == 's' || ret == 'S') &&
+		           th->int_replacement != NULL) {
 			rep = th->int_replacement;
 			saved_slot = th->int_original;
+		} else if ((ret == 'C' || ret == 'B' || ret == 'c') &&
+		           th->byte_replacement != NULL) {
+			rep = th->byte_replacement;
+			saved_slot = th->byte_original;
 		} else {
 			continue;
 		}
@@ -8637,6 +10531,15 @@ ws_install_hooks(void)
 			newly++;
 		}
 	}
+	if (g_is_akd) {
+		Class aiasCls = objc_getClass("AIASSession");
+		if (aiasCls != Nil) {
+			SEL waitSel = sel_registerName("URLSession:taskIsWaitingForConnectivity:");
+			if (class_getInstanceMethod(aiasCls, waitSel) == NULL) {
+				(void)class_addMethod(aiasCls, waitSel, (IMP)hook_aias_waiting_for_conn, "v32@0:8@16@24");
+			}
+		}
+	}
 	os_unfair_lock_unlock(&g_lock);
 	return newly;
 }
@@ -8645,6 +10548,9 @@ static void
 ws_rehook_and_log(void)
 {
 	unsigned n = ws_install_hooks();
+	if (g_is_preferences) {
+		ws_discover_battery_health_classes();
+	}
 	if (n > 0u) {
 		unsigned mask = ws_current_scope_mask();
 		unsigned total = 0u, eligible = 0u;
@@ -8759,13 +10665,15 @@ ws_on_image_added(const struct mach_header *hdr, intptr_t slide __unused)
 		Dl_info dli;
 		if (dladdr(hdr, &dli) != 0 && dli.dli_fname != NULL) {
 			char bname[64] = "";
-			if (ws_match_battery_bundle_name(dli.dli_fname, bname, sizeof(bname)) &&
-			    __atomic_exchange_n(&g_bui_image_logged, 1, __ATOMIC_ACQ_REL) == 0) {
-				char lbuf[160];
-				snprintf(lbuf, sizeof(lbuf),
-				    "waffle_store26(Preferences): detected battery/settings bundle %s\n",
-				    bname[0] != '\0' ? bname : "BatteryUI");
-				ws_log(lbuf);
+			if (ws_match_battery_bundle_name(dli.dli_fname, bname, sizeof(bname))) {
+				ws_register_battery_image(dli.dli_fname);
+				if (__atomic_exchange_n(&g_bui_image_logged, 1, __ATOMIC_ACQ_REL) == 0) {
+					char lbuf[160];
+					snprintf(lbuf, sizeof(lbuf),
+					    "waffle_store26(Preferences): detected battery/settings bundle %s\n",
+					    bname[0] != '\0' ? bname : "BatteryUI");
+					ws_log(lbuf);
+				}
 			}
 		}
 	}
@@ -8869,6 +10777,9 @@ waffle_store26_init(void)
 
 	if (g_is_stocks) {
 		[NSURLProtocol registerClass:[WSStocksBridgeURLProtocol class]];
+	}
+	if (g_is_akd) {
+		[NSURLProtocol registerClass:[WSGsaProxyURLProtocol class]];
 	}
 
 	ws_install_bundle_rehook();

@@ -164,7 +164,7 @@ jobs:
           SRC="$PWD/tools/waffle/userland/src"
           xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 \
             -dynamiclib -install_name /annibale/lib/libannibale-audiomxd26.dylib \
-            -Os -fblocks -Wall -Wextra -Werror -framework CoreFoundation \
+            -Os -fblocks -Wall -Wextra -Werror -framework CoreFoundation -lobjc \
             "$SRC/waffle_audiomxd26.c" -o out/libannibale-audiomxd26.dylib
           codesign --force --sign - out/libannibale-audiomxd26.dylib
           codesign --verify --strict out/libannibale-audiomxd26.dylib

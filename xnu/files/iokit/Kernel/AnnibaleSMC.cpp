@@ -122,12 +122,25 @@ ann_smc_put_u16_le(uint8_t * dst, uint16_t v)
 	dst[1] = (uint8_t)((v >> 8) & 0xffu);
 }
 
+static inline int
+ann_smc_printable(uint8_t c)
+{
+	return (c >= 0x20u && c <= 0x7eu) ? (int)c : '?';
+}
+
+#define ANN_SMC_WAFFLE_MFG_DATE       0x582fu /* SBS 1.1: 2024-01-15 */
+#define ANN_SMC_WAFFLE_FIRST_USE_DATE 0x5841u /* SBS 1.1: 2024-02-01 */
+#define ANN_SMC_WAFFLE_SERIAL         "OP12WAFFLE01"
+#define ANN_SMC_WAFFLE_SERIAL_LEN     12u
+
 static bool
 ann_smc_key_meta(uint32_t key, uint32_t * sizeOut, uint32_t * typeOut)
 {
 	const uint32_t t_ui16 = ANN_SMC_FOURCC('u', 'i', '1', '6');
 	const uint32_t t_si16 = ANN_SMC_FOURCC('s', 'i', '1', '6');
 	const uint32_t t_hex  = ANN_SMC_FOURCC('h', 'e', 'x', '_');
+	const uint32_t t_flag = ANN_SMC_FOURCC('f', 'l', 'a', 'g');
+	const uint32_t t_ch8s = ANN_SMC_FOURCC('c', 'h', '8', '*');
 
 	switch (key) {
 	case ANN_SMC_FOURCC('B', '0', 'C', 'T'):
@@ -142,6 +155,11 @@ ann_smc_key_meta(uint32_t key, uint32_t * sizeOut, uint32_t * typeOut)
 	case ANN_SMC_FOURCC('B', 'M', 'A', 'X'):
 	case ANN_SMC_FOURCC('B', '0', 'T', 'E'):
 	case ANN_SMC_FOURCC('B', '0', 'T', 'F'):
+	case ANN_SMC_FOURCC('B', '0', 'M', 'D'):
+	case ANN_SMC_FOURCC('B', '0', 'F', 'U'):
+	case ANN_SMC_FOURCC('B', '0', 'H', 'S'):
+	case ANN_SMC_FOURCC('B', '0', 'H', 'D'):
+	case ANN_SMC_FOURCC('B', '0', 'L', 'I'):
 	case ANN_SMC_FOURCC('D', '0', 'I', 'R'):
 		*sizeOut = 2u;
 		*typeOut = t_ui16;
@@ -150,6 +168,14 @@ ann_smc_key_meta(uint32_t key, uint32_t * sizeOut, uint32_t * typeOut)
 	case ANN_SMC_FOURCC('B', '0', 'A', 'm'):
 		*sizeOut = 2u;
 		*typeOut = t_si16;
+		return true;
+	case ANN_SMC_FOURCC('B', '0', 'S', 'N'):
+		*sizeOut = ANN_SMC_WAFFLE_SERIAL_LEN;
+		*typeOut = t_ch8s;
+		return true;
+	case ANN_SMC_FOURCC('B', 'B', 'A', 'D'):
+		*sizeOut = 1u;
+		*typeOut = t_flag;
 		return true;
 	case ANN_SMC_FOURCC('C', 'H', '0', 'C'):
 	case ANN_SMC_FOURCC('C', 'H', '0', 'I'):
@@ -172,12 +198,17 @@ ann_smc_waffle_handle(AnnSmcParamStruct * out)
 	}
 	if (!ann_smc_key_meta(out->key, &dataSize, &dataType)) {
 		uint32_t key = out->key;
-		if ((key >> 16) == 0x4230u /* "B0" */ || (key >> 8) == 0x434830u /* "CH0" */) {
+		uint8_t k0 = (uint8_t)((key >> 24) & 0xffu);
+		if (k0 == 'B' || k0 == 'C') {
 			static uint32_t unknownLogged;
-			if (__atomic_fetch_add(&unknownLogged, 1u, __ATOMIC_RELAXED) < 16u) {
+			if (__atomic_load_n(&unknownLogged, __ATOMIC_RELAXED) < 16u &&
+			    __atomic_fetch_add(&unknownLogged, 1u, __ATOMIC_RELAXED) < 16u) {
 				IOLog("AppleSMC: waffle unknown key '%c%c%c%c' (%#x) op=%u\n",
-				    (int)((key >> 24) & 0xffu), (int)((key >> 16) & 0xffu),
-				    (int)((key >> 8) & 0xffu), (int)(key & 0xffu), key, (unsigned)out->data8);
+				    ann_smc_printable((uint8_t)((key >> 24) & 0xffu)),
+				    ann_smc_printable((uint8_t)((key >> 16) & 0xffu)),
+				    ann_smc_printable((uint8_t)((key >> 8) & 0xffu)),
+				    ann_smc_printable((uint8_t)(key & 0xffu)),
+				    key, (unsigned)out->data8);
 			}
 		}
 		return false;
@@ -246,6 +277,17 @@ ann_smc_waffle_handle(AnnSmcParamStruct * out)
 		}
 	}
 
+	uint16_t healthPct = 100u;
+	if (designMah > 0u && fullMah > 0u) {
+		uint64_t pct = ((uint64_t)fullMah * 100ULL + (uint64_t)(designMah / 2u)) / (uint64_t)designMah;
+		if (pct < 1ULL) {
+			pct = 1ULL;
+		} else if (pct > 100ULL) {
+			pct = 100ULL;
+		}
+		healthPct = (uint16_t)pct;
+	}
+
 	bzero(out->bytes, sizeof(out->bytes));
 	switch (out->key) {
 	case ANN_SMC_FOURCC('B', '0', 'C', 'T'):
@@ -281,6 +323,25 @@ ann_smc_waffle_handle(AnnSmcParamStruct * out)
 	case ANN_SMC_FOURCC('B', '0', 'T', 'E'):
 	case ANN_SMC_FOURCC('B', '0', 'T', 'F'):
 		ann_smc_put_u16_le(out->bytes, 0xffffu);
+		break;
+	case ANN_SMC_FOURCC('B', '0', 'M', 'D'):
+		ann_smc_put_u16_le(out->bytes, ANN_SMC_WAFFLE_MFG_DATE);
+		break;
+	case ANN_SMC_FOURCC('B', '0', 'F', 'U'):
+		ann_smc_put_u16_le(out->bytes, ANN_SMC_WAFFLE_FIRST_USE_DATE);
+		break;
+	case ANN_SMC_FOURCC('B', '0', 'S', 'N'):
+		memcpy(out->bytes, ANN_SMC_WAFFLE_SERIAL, ANN_SMC_WAFFLE_SERIAL_LEN);
+		break;
+	case ANN_SMC_FOURCC('B', '0', 'H', 'S'):
+	case ANN_SMC_FOURCC('B', '0', 'H', 'D'):
+		ann_smc_put_u16_le(out->bytes, 0u);
+		break;
+	case ANN_SMC_FOURCC('B', 'B', 'A', 'D'):
+		out->bytes[0] = 0u;
+		break;
+	case ANN_SMC_FOURCC('B', '0', 'L', 'I'):
+		ann_smc_put_u16_le(out->bytes, healthPct);
 		break;
 	case ANN_SMC_FOURCC('D', '0', 'I', 'R'):
 		ann_smc_put_u16_le(out->bytes, usbMa);
