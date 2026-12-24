@@ -35,12 +35,15 @@ PREFIX = r'''
 #import <objc/message.h>
 #import <objc/runtime.h>
 #include <mach/mach_time.h>
+#include <notify.h>
+#include <assert.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+struct rwa_texture_shape;
 #include "annibalemetal_work_private.h"
 struct rwa_device { int unused; };
 struct rwa_texture { int unused; };
@@ -57,7 +60,11 @@ struct rwa_bindings {
 };
 static char events[10000];
 static unsigned at, draw_calls, waits, thumbs, dumps, copies, async_calls, sync_calls;
-static unsigned returned_slots, completions;
+static unsigned returned_slots, completions, last_enqueued, sync_fallbacks;
+static unsigned memory_barriers, texture_barriers, fences_taken, fences_waited, fences_released;
+static uint32_t barrier_flags;
+static int64_t rw_buffers_alive, rw_textures_alive;
+static bool force_sync_fallback;
 static bool draw_error, finish_error, read_error;
 static bool partial_read, sparse;
 static void event(char c) { events[at++]=c; events[at]=0; }
@@ -80,6 +87,23 @@ static int flush(struct rwa_device *d,char *why,size_t n) { (void)d;(void)why;(v
 static int finish(struct rwa_device *d,char *why,size_t n) {
  (void)d; waits++;event('W');snprintf(why,n,"fixture finish");return finish_error ? -1:0;
 }
+static void memory_barrier_mock(struct rwa_device *d,uint32_t flags) {
+ assert(d);memory_barriers++;barrier_flags=flags;event('B');
+}
+static void texture_barrier_mock(struct rwa_device *d) { assert(d);texture_barriers++;event('X'); }
+static struct rwa_fence fixture_fence;
+static struct rwa_fence *fence_take_mock(struct rwa_device *d) {
+ assert(d && at && events[at-1]=='F');assert(fences_taken==fences_released);
+ fences_taken++;event('G');return &fixture_fence;
+}
+static int fence_wait_mock(struct rwa_device *d,struct rwa_fence *f) {
+ assert(d && f==&fixture_fence && fences_waited+1==fences_taken);
+ fences_waited++;event('H');return 0;
+}
+static void fence_release_mock(struct rwa_device *d,struct rwa_fence *f) {
+ assert(d && f==&fixture_fence && fences_released+1==fences_waited);
+ fences_released++;event('L');
+}
 static int thumbnail(struct rwa_texture *t,unsigned w,unsigned h,uint8_t *p) {
  (void)t; thumbs++;event('T');memset(p,0,w*h*4);return read_error || (partial_read && thumbs==2) ? -1:0;
 }
@@ -97,6 +121,8 @@ static struct {
  struct rwa_fence *(*fence_take)(struct rwa_device *);
  int (*fence_wait)(struct rwa_device *, struct rwa_fence *);
  void (*fence_release)(struct rwa_device *, struct rwa_fence *);
+ void (*memory_barrier)(struct rwa_device *, uint32_t);
+ void (*texture_barrier)(struct rwa_device *);
  int (*texture_rgb2p_pass)(struct rwa_texture *,bool,char *,size_t);
  int (*texture_thumbnail)(struct rwa_texture *,unsigned,unsigned,uint8_t *);
  void (*buffer_textures_refresh)(struct rwa_device *);
@@ -128,6 +154,16 @@ static struct {
 - (id)buffer { return nil; }
 - (void *)iosurface { return NULL; }
 @end
+@interface FixtureBuffer : FixtureResource @end
+@implementation FixtureBuffer
+- (id)init { self=[super init];if(self) __atomic_add_fetch(&rw_buffers_alive,1,__ATOMIC_RELAXED);return self; }
+- (void)dealloc { __atomic_sub_fetch(&rw_buffers_alive,1,__ATOMIC_RELAXED);[super dealloc]; }
+@end
+@interface FixtureTexture : FixtureResource @end
+@implementation FixtureTexture
+- (id)init { self=[super init];if(self) __atomic_add_fetch(&rw_textures_alive,1,__ATOMIC_RELAXED);return self; }
+- (void)dealloc { __atomic_sub_fetch(&rw_textures_alive,1,__ATOMIC_RELAXED);[super dealloc]; }
+@end
 @interface FixtureData : NSObject @end
 @implementation FixtureData
 - (id)copyWithZone:(NSZone *)z { (void)z; copies++;return [self retain]; }
@@ -156,7 +192,7 @@ static bool rw_audit_frame_active(unsigned c) { (void)c;return false; }
 #define RW_TRACE_COMMITS 0
 static struct { unsigned count; uint64_t us; } rw_work_stats[3];
 enum { RW_WORK_DRAW,RW_WORK_COPY,RW_WORK_DISPATCH };
-enum { RW_CB_COMMITTED=2,RW_CB_COMPLETED=4,RW_CB_ERROR=5 };
+enum { RW_CB_COMMITTED=2,RW_CB_SCHEDULED=3,RW_CB_COMPLETED=4,RW_CB_ERROR=5 };
 static unsigned commit_count,commit_in_flight,commit_phase;
 static uint64_t commit_started,commit_progress_us;
 static pthread_once_t rw_watch_once=PTHREAD_ONCE_INIT;
@@ -174,16 +210,45 @@ static int rw_run_copy(AnnibaleMetalWork *w,char *why,size_t n) { (void)w;(void)
 @end
 @interface AnnibaleMetalCommandBuffer : NSObject {
  @public FixtureQueue *_queue; NSMutableArray *_work; unsigned _phase,_status; bool _failed;
+ struct rwa_fence *_fixtureFence;
 }
 - (void)commit;
+- (void)annibaleReturnSlot;
+- (NSArray *)annibaleEnqueueCompletion:(unsigned)c fence:(struct rwa_fence *)f syncFallback:(BOOL *)fallback;
+- (void)annibaleDeliverLater:(NSArray *)handlers;
+- (void)annibaleCompleteWithFence:(struct rwa_fence *)f commit:(unsigned)c queued:(uint64_t)q;
 - (BOOL)runDraw:(AnnibaleMetalWork *)w why:(char *)why size:(size_t)n;
+- (BOOL)syncDraw:(AnnibaleMetalWork *)w index:(unsigned)i sample:(BOOL)sample why:(char *)why size:(size_t)n;
+- (void)failWith:(const char *)why;
 - (void)thumbWork:(AnnibaleMetalWork *)w index:(unsigned)i after:(BOOL)after;
 @end
 @implementation AnnibaleMetalCommandBuffer
 - (id)init { self=[super init];_queue=[FixtureQueue new];_work=[NSMutableArray new];return self; }
 - (void)dealloc { [_queue release];[_work release];[super dealloc]; }
 - (void)annibaleReturnSlot { returned_slots++; }
-- (void)annibaleCompleteLater:(unsigned)c fence:(struct rwa_fence *)f { (void)c;(void)f;completions++; }
+/* Mock the current submission/completion contract, not the retired selector.
+ * Real completion worker behavior has its own test-metal-completion fixture. */
+- (NSArray *)annibaleEnqueueCompletion:(unsigned)c fence:(struct rwa_fence *)f syncFallback:(BOOL *)fallback {
+ assert(c>last_enqueued && !_fixtureFence);last_enqueued=c;completions++;
+ __atomic_store_n(&_status,RW_CB_SCHEDULED,__ATOMIC_RELEASE);
+ __atomic_store_n(&_phase,RW_CB_PHASE_SCHEDULED,__ATOMIC_RELEASE);
+ assert(fallback);*fallback=force_sync_fallback;
+ if(!force_sync_fallback) _fixtureFence=f;
+ return [NSArray new]; /* retained as in production */
+}
+- (void)annibaleDeliverLater:(NSArray *)handlers {
+ assert(handlers && [handlers count]==0);
+ if(_fixtureFence) {
+  struct rwa_fence *f=_fixtureFence;_fixtureFence=NULL;
+  struct rwa_device *d=[[_queue device] mesaDevice];
+  assert(mesa.fence_wait(d,f)==0);mesa.fence_release(d,f);
+ }
+}
+- (void)annibaleCompleteWithFence:(struct rwa_fence *)f commit:(unsigned)c queued:(uint64_t)q {
+ assert(force_sync_fallback && f && c==last_enqueued && q>0);sync_fallbacks++;
+ struct rwa_device *d=[[_queue device] mesaDevice];
+ assert(mesa.fence_wait(d,f)==0);mesa.fence_release(d,f);
+}
 - (void)failWith:(const char *)why { (void)why;_failed=true; }
 - (BOOL)runDraw:(AnnibaleMetalWork *)w why:(char *)why size:(size_t)n {
  draw_calls++;event('D');snprintf(why,n,"fixture draw");
@@ -194,7 +259,10 @@ FIXTURE = r'''
 @end
 static FixtureResource *matching,*other,*texture;
 static FixtureData *data;
-static void keep(FixtureResource *p,const char *name) { rw_keep_air([p render],(id)data,"vertex",(id)data,name); }
+static void keep_named(FixtureResource *p,const char *vertex,const char *fragment,const char *label) {
+ rw_keep_air([p render],(id)data,vertex,(id)data,fragment,label);
+}
+static void keep(FixtureResource *p,const char *name) { keep_named(p,"vertex",name,"unrelated label"); }
 static AnnibaleMetalWork *draw(FixtureResource *p) {
  AnnibaleMetalWork *w=[AnnibaleMetalWork new];w->render=(id)p;w->colorCount=1;
  w->color[0]=texture;w->textures[0]=texture;w->textureCount=1;
@@ -213,9 +281,15 @@ static void *publish_thread(void *unused) {
 }
 int main(int argc,char **argv) { @autoreleasepool {
  const char *scenario=argc>1?argv[1]:"ordinary";
- matching=[FixtureResource new];other=[FixtureResource new];texture=[FixtureResource new];data=[FixtureData new];
+ matching=[FixtureResource new];other=[FixtureResource new];texture=[FixtureTexture new];data=[FixtureData new];
  keep(matching,"target");keep(other,"other");
  if(!strcmp(scenario,"reuse-other")) keep(matching,"other");
+ if(!strcmp(scenario,"label-match")) keep_named(matching,"xlatMtlMain","xlatMtlMain","target shader");
+ if(!strcmp(scenario,"vertex-match")) keep_named(matching,"target vertex","other fragment",NULL);
+ if(!strcmp(scenario,"label-reused")) {
+  keep_named(matching,"xlatMtlMain","xlatMtlMain","target shader");
+  keep_named(matching,"xlatMtlMain","xlatMtlMain","another shader");
+ }
  if(!strcmp(scenario,"reuse-match")) {keep(matching,"other");keep(matching,"target");}
  if(!strcmp(scenario,"reuse-different")) {keep(matching,"other");keep(other,"target");}
  if(!strcmp(scenario,"finish-error")) finish_error=true;
@@ -232,8 +306,31 @@ int main(int argc,char **argv) { @autoreleasepool {
   NSMutableArray *works=[NSMutableArray array];for(unsigned i=0;i<20;i++) [works addObject:draw(matching)];
   [buffer(works) commit];
  } else if(!strcmp(scenario,"table-full")) {
-  for(unsigned i=0;i<256;i++) rw_keep_air((void *)(uintptr_t)(i+1),(id)data,"v",(id)data,"target");
+  for(unsigned i=0;i<256;i++) rw_keep_air((void *)(uintptr_t)(i+1),(id)data,"v",(id)data,"target",NULL);
   keep(other,"target");[buffer(@[draw(other)]) commit];
+ } else if(!strcmp(scenario,"barriers") || !strcmp(scenario,"barriers-fallback") ||
+           !strcmp(scenario,"barriers-unavailable")) {
+  bool available=strcmp(scenario,"barriers-unavailable")!=0;
+  force_sync_fallback=!strcmp(scenario,"barriers-fallback");
+  if(available) { mesa.memory_barrier=memory_barrier_mock;mesa.texture_barrier=texture_barrier_mock; }
+  mesa.fence_take=fence_take_mock;mesa.fence_wait=fence_wait_mock;mesa.fence_release=fence_release_mock;
+  AnnibaleMetalWork *m=[AnnibaleMetalWork new],*t=[AnnibaleMetalWork new];
+  m->copyKind=RW_COPY_MEMORY_BARRIER;m->copySize[0]=0x35;t->copyKind=RW_COPY_TEXTURE_BARRIER;
+  [buffer(@[draw(other),m,t,draw(matching)]) commit];
+  [m release];[t release];
+ } else if(!strcmp(scenario,"ownership")) {
+  long long baseline_buffers=rw_buffers_alive, baseline_textures=rw_textures_alive;
+  FixtureBuffer *b=[FixtureBuffer new];FixtureTexture *t=[FixtureTexture new];
+  AnnibaleMetalWork *w=[AnnibaleMetalWork new],*discarded=[AnnibaleMetalWork new];
+  w->buffers[0]=b;w->buffers[1]=b;w->count=2;w->color[0]=t;w->resolve[0]=t;w->colorCount=1;
+  w->textures[0]=t;w->textureCount=1;
+  discarded->buffers[0]=b;discarded->count=1;discarded->textures[0]=t;discarded->textureCount=1;
+  [discarded release]; /* unrecorded work owns neither borrowed slot */
+  [w retainResources];[w retainResources]; /* recording is idempotent, slots not deduplicated */
+  [b release];[t release];
+  assert(rw_buffers_alive==baseline_buffers+1&&rw_textures_alive==baseline_textures+1);
+  [w release];
+  assert(rw_buffers_alive==baseline_buffers&&rw_textures_alive==baseline_textures);
  } else if(!strcmp(scenario,"compute-copy")) {
   AnnibaleMetalWork *c=[AnnibaleMetalWork new];c->pipeline=(id)matching;
   AnnibaleMetalWork *copy=[AnnibaleMetalWork new];copy->copyKind=RW_COPY_CLEAR;
@@ -251,8 +348,9 @@ int main(int argc,char **argv) { @autoreleasepool {
   [buffer(@[draw(matching)]) commit];
  }
  rw_dump_kept_air([matching render],"fixture");
- printf("RESULT draws=%u waits=%u thumbs=%u dumps=%u copies=%u async=%u sync=%u slots=%u complete=%u events=%s\n",
-  draw_calls,waits,thumbs,dumps,copies,async_calls,sync_calls,returned_slots,completions,events);
+ printf("RESULT draws=%u waits=%u thumbs=%u dumps=%u copies=%u async=%u sync=%u slots=%u complete=%u memory_barriers=%u texture_barriers=%u barrier_flags=%u fences_taken=%u fences_waited=%u fences_released=%u sync_fallbacks=%u events=%s\n",
+  draw_calls,waits,thumbs,dumps,copies,async_calls,sync_calls,returned_slots,completions,memory_barriers,texture_barriers,barrier_flags,
+  fences_taken,fences_waited,fences_released,sync_fallbacks,events);
  [matching release];[other release];[texture release];[data release];
  }return 0; }
 '''
@@ -283,7 +381,7 @@ class MatchedSync(unittest.TestCase):
         cls.exe = Path(cls.temp.name) / 'test'
         path = cls.exe.with_suffix('.m'); path.write_text(source)
         result = subprocess.run(['xcrun','clang','-fno-objc-arc','-fblocks','-fsanitize=address,undefined',
-            '-Wno-incompatible-pointer-types','-Wno-objc-method-access','-framework','Foundation','-framework','Metal',
+            '-Wno-incompatible-pointer-types','-Werror=objc-method-access','-framework','Foundation','-framework','Metal',
             '-I',str(DRIVER),str(path),'-o',str(cls.exe)],capture_output=True,text=True)
         if result.returncode:
             raise RuntimeError(result.stderr)
@@ -321,6 +419,30 @@ class MatchedSync(unittest.TestCase):
         for scenario,waits in [('reuse-other',0),('reuse-match',2),('reuse-different',1)]:
             with self.subTest(scenario=scenario):
                 r,_=self.run_case(scenario);self.assertEqual((r['waits'],r['copies']),(waits,0))
+    def test_named_pipeline_fields(self):
+        for scenario,waits in [('label-match',2),('vertex-match',2),('label-reused',0)]:
+            with self.subTest(scenario=scenario):
+                r,_=self.run_case(scenario);self.assertEqual((r['waits'],r['copies']),(waits,0))
+
+    def test_submit_barriers_and_fence_handoff(self):
+        for scenario,events,count,fallback in [
+            ('barriers','DBXDFGHL',1,0),
+            ('barriers-fallback','DBXDFGHL',1,1),
+            ('barriers-unavailable','DDFGHL',0,0),
+        ]:
+            with self.subTest(scenario=scenario):
+                r,_=self.run_case(scenario,matched=None,thumbs='0')
+                self.assertEqual(r['events'],events)
+                self.assertEqual((r['draws'],r['waits'],r['slots'],r['complete']),(2,0,1,1))
+                self.assertEqual((r['memory_barriers'],r['texture_barriers']),(count,count))
+                self.assertEqual(r['barrier_flags'],0x35 if count else 0)
+                self.assertEqual((r['fences_taken'],r['fences_waited'],r['fences_released']),(1,1,1))
+                self.assertEqual(r['sync_fallbacks'],fallback)
+
+    def test_work_slot_ownership(self):
+        r,_=self.run_case('ownership',matched=None,thumbs='0')
+        self.assertEqual((r['draws'],r['complete']),(0,0))
+
     def test_budget_insufficient(self):
         r,out=self.run_case(thumbs='2');self.assertEqual((r['waits'],r['thumbs']),(2,0));self.assertIn('need 3 samples have 2',out)
     def test_budget_for_last_group(self):
