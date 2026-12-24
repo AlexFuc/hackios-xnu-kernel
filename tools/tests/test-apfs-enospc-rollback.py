@@ -19,6 +19,13 @@ STUBS = r"""
 #include <string.h>
 #include <sys/types.h>
 
+/* XNU's LP64 user-space residual type is signed 64-bit. Linux libc
+   does not expose its Darwin name. Keep the same fixture range. */
+#ifndef __APPLE__
+typedef int64_t user_ssize_t;
+#endif
+_Static_assert(sizeof(user_ssize_t) == 8, "64-bit residual fixture");
+
 #define WTX_HASH 16
 #define WTX_MAXLEV 4
 #define WCL_CHUNK (64 * 1024)
@@ -145,7 +152,9 @@ struct apfs_mount {
 
 struct apfs_node {
     struct apfs_mount *an_mount;
-    uint64_t an_id;
+    /* Model Darwin's unsigned long long uint64_t for the extracted
+       vnode code's %llu diagnostic calls, even on Linux LP64. */
+    unsigned long long an_id;
     uint64_t an_size;
     uint64_t an_wseq;
     struct apfs_inode an_ino;
@@ -157,6 +166,8 @@ typedef struct vnode {
     off_t ubc_size;
     struct apfs_node node;
 } *vnode_t;
+
+_Static_assert(sizeof(((struct apfs_node *)0)->an_id) == sizeof(uint64_t), "64-bit vnode id fixture");
 
 struct uio {
     off_t offset;
