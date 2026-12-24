@@ -1,0 +1,19 @@
+--- a/userland/src/services/input26_service.c
++++ b/userland/src/services/input26_service.c
+@@ -192,6 +192,16 @@
+ static pthread_mutex_t environment_lock = PTHREAD_MUTEX_INITIALIZER;
+ static struct annibale_environment_snapshot_v1 cached_environment;
+ 
++bool waffle_proximity_clear(void);
++bool
++waffle_proximity_clear(void)
++{
++	pthread_mutex_lock(&environment_lock);
++	bool clear = cached_environment.prox_received_at != 0 && !cached_environment.sample.prox_near;
++	pthread_mutex_unlock(&environment_lock);
++	return clear;
++}
++
+ static IOHIDEventRef
+ create_als_event(uint64_t ts, uint32_t lux, uint32_t clear_raw, uint32_t ir_raw)
+ {

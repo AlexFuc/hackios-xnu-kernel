@@ -511,6 +511,37 @@ int main(void){
             self.assertNotIn(forbidden, store_src.lower())
 
     @unittest.skipUnless(shutil.which('cc'), 'host C compiler required')
+    def test_lift(self):
+        src = (TOOLS / 'userland/src/waffle_accel.c').read_text(encoding='utf-8')
+        func = src[src.index('/* BEGIN WAFFLE_LIFT'):src.index('/* END WAFFLE_LIFT')]
+        code = '''
+#include <stdint.h>
+#include <stdbool.h>
+#include <math.h>
+#include <assert.h>
+''' + func + '''
+static int motion(bool clear, unsigned gap, double x, double y, double z) {
+    struct lift_state state = {0};
+    int hits = 0;
+    for (int i=1; i<=10; i++) hits += lift_step(&state, i*40, 0,0,1,true);
+    for (int i=11; i<=40; i++) hits += lift_step(&state, gap+i*40, x,y,z,clear);
+    return hits;
+}
+int main(void) {
+    assert(motion(true,0,0,0.85,0.52)==1);
+    assert(!motion(false,0,0,0.85,0.52));
+    assert(!motion(true,500,0,0.85,0.52));
+    assert(!motion(true,0,0.85,0,0.52));
+    assert(!motion(true,0,0,0.85,-0.52));
+    assert(!motion(true,0,0,2,0.20));
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / 'lift'
+            subprocess.run(['cc', '-x', 'c', '-', '-o', str(exe), '-lm'], input=code, text=True, check=True)
+            subprocess.run([str(exe)], check=True)
+
+    @unittest.skipUnless(shutil.which('cc'), 'host C compiler required')
     def test_compass_filter(self):
         src = (TOOLS / 'userland/src/waffle_compass26.c').read_text(encoding='utf-8')
         func = src[src.index('static bool\nwc_compute_enu_locked'):src.index('static void\nwc_rot3x3_to_quat')]

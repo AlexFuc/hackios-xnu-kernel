@@ -693,6 +693,72 @@ orient_name(uint32_t o)
 	}
 }
 
+/* BEGIN WAFFLE_LIFT
+ * The local sns_tilt_to_wake registry uses a 1.1 s window and 160 ms
+ * stability check. Require a flat start and an upright, face-up finish.
+ * Samples are Android-specific force, in g, before the HID sign inversion. */
+struct lift_state {
+	uint64_t last, flat, armed, held, cooldown;
+};
+
+static bool
+lift_step(struct lift_state *s, uint64_t now, double x, double y, double z, bool clear)
+{
+	if (!clear || now <= s->last || now - s->last > 150 || now < s->cooldown) {
+		s->flat = s->held = s->armed = 0;
+	}
+	s->last = now;
+	if (!clear || now < s->cooldown) return false;
+	double g2 = x*x + y*y + z*z;
+	bool stable = g2 >= 0.78 && g2 <= 1.25;
+	if (stable && z > 0.90 && fabs(x) < 0.24 && fabs(y) < 0.20) {
+		if (!s->flat) s->flat = now;
+		if (now - s->flat >= 160) s->armed = now;
+		s->held = 0;
+		return false;
+	}
+	s->flat = 0;
+	if (!s->armed || now - s->armed > 1100 || z < -0.15) {
+		s->armed = s->held = 0;
+		return false;
+	}
+	if (!stable || y < 0.76 || z < 0 || z > 0.66 || fabs(x) > 0.38) {
+		s->held = 0;
+		return false;
+	}
+	if (!s->held) s->held = now;
+	if (now - s->held < 160) return false;
+	s->armed = s->held = 0;
+	s->cooldown = now + 5000;
+	return true;
+}
+/* END WAFFLE_LIFT */
+
+extern bool waffle_proximity_clear(void);
+static int lift_token = -1;
+static void
+lift_poll(double x, double y, double z)
+{
+	static struct lift_state lift;
+	if (lift_token < 0) return;
+	uint64_t now = (uint64_t)((double)mach_absolute_time() * g_timebase.numer / g_timebase.denom / 1e6);
+	if (now - lift.last < 32u) return;
+	if (!lift_step(&lift, now, x, y, z, waffle_proximity_clear())) return;
+	uint64_t blanked = 0;
+	if (notify_get_state(lift_token, &blanked) != NOTIFY_STATUS_OK || blanked != 1) return;
+	/* A local activity assertion can request illumination only. Never
+	 * synthesize a lock key or change the phone's authentication state. */
+	typedef int (*declare_fn)(CFStringRef, int, uint32_t *);
+	typedef int (*release_fn)(uint32_t);
+	declare_fn declare_activity = (declare_fn)dlsym(RTLD_DEFAULT, "IOPMAssertionDeclareUserActivity");
+	release_fn release_activity = (release_fn)dlsym(RTLD_DEFAULT, "IOPMAssertionRelease");
+	if (!declare_activity || !release_activity) return;
+	uint32_t assertion = 0;
+	int result = declare_activity(CFSTR("Waffle lift"), 0, &assertion);
+	if (result == 0 && assertion) (void)release_activity(assertion);
+	accel_say("input26: lift activity status=%d\n", result);
+}
+
 static void
 parse_accel_bootargs(void)
 {
@@ -702,6 +768,9 @@ parse_accel_bootargs(void)
 	if (sysctlbyname("kern.bootargs", args, &sz, NULL, 0) != 0) {
 		return;
 	}
+	if (strstr(args, "waffle_raise=1") != NULL &&
+	    notify_register_check("com.apple.springboard.hasBlankedScreen", &lift_token) != NOTIFY_STATUS_OK)
+		lift_token = -1;
 	if (strstr(args, "waffle_orient_notify=1") != NULL) {
 		opt_notify_fallback = true;
 	}
@@ -773,6 +842,7 @@ poll_accel(IOHIDEventSystemClientRef client)
 	double gy = ry * opt_sign_y;
 	double gz = rz * opt_sign_z;
 
+	lift_poll(gx, gy, gz);
 	/* Apple accelerometer events report gravity direction (opposite of Android specific force). */
 	double ax = -gx, ay = -gy, az = -gz;
 	uint64_t ts = snap.received_at;
@@ -984,7 +1054,7 @@ poll_mag(IOHIDEventSystemClientRef client)
 
 	if (!g_mag_service) {
 		g_mag_service = register_simple_sensor_service(client, "compass", CFSTR("Annibale compass"),
-		    HID_PAGE_APPLE_SENSOR, HID_USAGE_APPLE_COMPASS, 50000);
+		    HID_PAGE_APPLE_SENSOR, HID_USAGE_APPLE_COMPASS, 20000);
 	}
 	if (!g_mag_service) {
 		return;
@@ -1044,7 +1114,7 @@ waffle_accel_start(IOHIDEventSystemClientRef client, dispatch_queue_t sensor_que
 	g_gyro_service = register_simple_sensor_service(client, "gyro", CFSTR("Annibale gyroscope"),
 	    HID_PAGE_APPLE_VENDOR, HID_USAGE_APPLE_GYRO, 25000);
 	g_mag_service = register_simple_sensor_service(client, "compass", CFSTR("Annibale compass"),
-	    HID_PAGE_APPLE_SENSOR, HID_USAGE_APPLE_COMPASS, 50000);
+	    HID_PAGE_APPLE_SENSOR, HID_USAGE_APPLE_COMPASS, 20000);
 	g_fusion_service = register_simple_sensor_service(client, "fusion", CFSTR("Annibale SPU fusion"),
 	    HID_PAGE_APPLE_SENSOR, HID_USAGE_APPLE_FUSION, 25000);
 	accel_say("input26: waffle_accel: eager HID registered accel=%p gyro=%p compass=%p fusion=%p\n",
