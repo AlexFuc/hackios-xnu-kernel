@@ -785,7 +785,7 @@ int main(void) {
         ssc_qrtr_rx(NULL, 5u, 18u, bad, n);
     }
 
-    /* 8. OnePlus 12 (waffle): 100 Hz IMU, proto3 zero-omitted prox FAR, rear ALS V2, uid 501 reads */
+    /* 8. OnePlus 12 (waffle): 200 Hz IMU, proto3 zero-omitted prox FAR, rear ALS V2, uid 501 reads */
     {
         waffle = true;
         waffle_sensors_ext = 1u;
@@ -795,10 +795,10 @@ int main(void) {
         g_qrtr_tx_count = 0;
         ssc_qrtr_server(NULL, true, QMI_SVC_SNS_CLIENT, 1u, 0u, 5u, 30u);
         sensors_ssc_tick();
-        assert(g_qrtr_tx_count == 12u); /* all waffle sensors enabled */
+        assert(g_qrtr_tx_count == SSC_SENSOR_COUNT); /* all waffle sensors enabled */
         g_qrtr_tx_count = 0;
 
-        /* Accel on waffle subscribes at 100.0 Hz (0x42c80000) and is readable by uid 501 */
+        /* Accel on waffle subscribes at 200.0 Hz (0x43480000) and is readable by uid 501 */
         const uint64_t w_acc_lo = 0x71001ULL, w_acc_hi = 0x72001ULL;
         const uint64_t w_prx_lo = 0x71002ULL, w_prx_hi = 0x72002ULL;
         const uint64_t w_bak_lo = 0x71003ULL, w_bak_hi = 0x72003ULL;
@@ -812,12 +812,12 @@ int main(void) {
             ssc_qrtr_rx(NULL, 5u, 30u, qmi, build_qmi_ind(qmi, pb, plen));
             sensors_ssc_tick();
             assert(g_qrtr_tx_count == 1u);
-            const uint8_t want_100hz[5] = { 0x0du, 0x00u, 0x00u, 0xc8u, 0x42u };
-            bool has_100hz = false;
+            const uint8_t want_200hz[5] = { 0x0du, 0x00u, 0x00u, 0x48u, 0x43u };
+            bool has_200hz = false;
             for (size_t i = 0; i + 5u <= g_qrtr_tx_lens[0]; i++) {
-                has_100hz |= memcmp(g_qrtr_tx_pkts[0] + i, want_100hz, 5u) == 0;
+                has_200hz |= memcmp(g_qrtr_tx_pkts[0] + i, want_200hz, 5u) == 0;
             }
-            assert(has_100hz);
+            assert(has_200hz);
         }
         {
             uint32_t vals[3] = { 0x3f800000u, 0x00000000u, 0x411ce80au };
@@ -831,6 +831,48 @@ int main(void) {
             assert(accel_ioctl(ANNIBALE_SENSORS_GET_ACCEL_V1, &wsnap) == 0);
             assert(wsnap.sensor_xyz_milli[0] == 1000 && wsnap.sensor_xyz_milli[2] == 9806);
             mock_euid = 0;
+        }
+        /* Independent readers: backlog > 64, partial 32-sample drains, cursor wrap. */
+        {
+            struct annibale_motion_drain_v1 d = { .sensor = ANNIBALE_MOTION_SENSOR_ACCEL };
+            assert(accel_ioctl(ANNIBALE_SENSORS_DRAIN_MOTION_V1, &d) == 0 && d.count == 1);
+            uint32_t start = d.samples[0].sequence;
+            const uint32_t xyz[3] = { 0, 0, 0x411ce80a };
+            for (unsigned i = 0; i < 72u; i++) {
+                clock_ticks++;
+                ssc_handle_motion_sample(&ssc_accel, &ssc_accel.suid, xyz, 3u, 3u, NULL);
+            }
+            d.since_sequence = start;
+            assert(accel_ioctl(ANNIBALE_SENSORS_DRAIN_MOTION_V1, &d) == 0 && d.dropped == 8u && d.count == 32u);
+            assert(d.samples[0].sequence == start + 9u && d.samples[31].sequence == start + 40u);
+            d.since_sequence = d.samples[31].sequence;
+            assert(accel_ioctl(ANNIBALE_SENSORS_DRAIN_MOTION_V1, &d) == 0 && !d.dropped && d.count == 32u);
+            d.since_sequence = d.samples[31].sequence;
+            assert(accel_ioctl(ANNIBALE_SENSORS_DRAIN_MOTION_V1, &d) == 0 && !d.count);
+            d.since_sequence = ssc_accel.sample.sequence = UINT32_MAX-1u;
+            ssc_accel.used = 0;
+            for (unsigned i = 0; i < 3; i++) ssc_handle_motion_sample(&ssc_accel, &ssc_accel.suid, xyz, 3, 3, NULL);
+            assert(accel_ioctl(ANNIBALE_SENSORS_DRAIN_MOTION_V1, &d) == 0 && !d.dropped && d.count == 3);
+            assert(d.samples[0].sequence == UINT32_MAX && d.samples[1].sequence == 1u && d.samples[2].sequence == 2u);
+            d.sensor = 3; assert(accel_ioctl(ANNIBALE_SENSORS_DRAIN_MOTION_V1, &d) == EINVAL);
+            waffle = false; assert(accel_ioctl(ANNIBALE_SENSORS_DRAIN_MOTION_V1, &d) == ENOTTY); waffle = true;
+        }
+        /* Color requires meaningful data on the distinct explicit CCT SUID, not three floats of lux. */
+        {
+            struct annibale_color_snapshot_v1 color;
+            assert(accel_ioctl(ANNIBALE_SENSORS_GET_COLOR_V1, &color) == EAGAIN);
+            ssc_color_suids[0] = (struct ssc_suid){ 61, 62, true };
+            uint32_t val = 0x45cb2000u; /* 6500.0 */
+            struct pb_writer ew = { ep, sizeof(ep), 0, false };
+            pb_put_fixed32(&ew, 1u, val);
+            pb_put_tag(&ew, 2u, 0u); pb_put_varint(&ew, 3u);
+            size_t plen = build_event_msg(pb,sizeof(pb),61,62,1025,ep,ew.pos);
+            ssc_qrtr_rx(NULL,5,30,qmi,build_qmi_ind(qmi,pb,plen));
+            assert(accel_ioctl(ANNIBALE_SENSORS_GET_COLOR_V1,&color)==0);
+            assert(color.cct_kelvin==6500 && color.flags==ANNIBALE_COLOR_HAS_CCT && color.sequence==1);
+            clock_ticks+=38400001ULL;
+            assert(accel_ioctl(ANNIBALE_SENSORS_GET_COLOR_V1,&color)==EAGAIN);
+
         }
         /* Waffle mag_cal shares message 1022 with other SUIDs. */
         {
@@ -852,6 +894,17 @@ int main(void) {
             plen = build_event_msg(pb, sizeof(pb), 53, 54, 1022, ep, ew.pos);
             ssc_qrtr_rx(NULL, 5u, 30u, qmi, build_qmi_ind(qmi, pb, plen));
             assert(ssc_mag_cal_seen && ssc_mag_bias_milli[0] == 86000);
+            const uint32_t zeros[3] = {0};
+            ew.pos = 0;
+            pb_put_len_delim(&ew, 1u, zeros, sizeof(zeros));
+            pb_put_tag(&ew, 2u, 0u); pb_put_varint(&ew, 3u); /* not cal status */
+            plen=build_event_msg(pb,sizeof(pb),53,54,1022,ep,ew.pos);
+            ssc_qrtr_rx(NULL,5,30,qmi,build_qmi_ind(qmi,pb,plen));
+            assert(ssc_mag_bias_milli[0] == 86000);
+            pb_put_tag(&ew, 4u, 0u); pb_put_varint(&ew, 3u);
+            plen=build_event_msg(pb,sizeof(pb),53,54,1022,ep,ew.pos);
+            ssc_qrtr_rx(NULL,5,30,qmi,build_qmi_ind(qmi,pb,plen));
+            assert(ssc_mag_cal_seen && ssc_mag_bias_milli[0] == 0);
         }
         /* Waffle proto3 proximity FAR with omitted zero fields must still transition NEAR -> FAR */
         {
@@ -893,6 +946,13 @@ int main(void) {
             assert(env2.back_received_at == clock_ticks && env2.back_als_lux == 200u && env2.back_raw == 800u);
             assert((env2.valid & ANNIBALE_ENV_VALID_BACK_RAW) != 0);
         }
+        struct annibale_motion_drain_v1 reset_d = {.sensor = 0};
+        struct annibale_color_snapshot_v1 reset_c;
+        _Static_assert(sizeof(struct annibale_motion_drain_v1) == 1040, "motion ABI");
+        _Static_assert(sizeof(struct annibale_color_snapshot_v1) == 56, "color ABI");
+        ssc_qrtr_server(NULL, false, QMI_SVC_SNS_CLIENT, 1u, 0u, 5u, 30u);
+        assert(accel_ioctl(ANNIBALE_SENSORS_DRAIN_MOTION_V1, &reset_d) == EAGAIN);
+        assert(accel_ioctl(ANNIBALE_SENSORS_GET_COLOR_V1, &reset_c) == EAGAIN);
         waffle = false;
     }
 

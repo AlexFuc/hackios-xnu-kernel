@@ -368,13 +368,18 @@ int main(void) {
     int32_t lower[4] = { 0, 600, (int32_t)W, 1000 };
     fb.fBase = flip_target(fb.fBase);
     fb.drawLayer(&surf, full, lower);
-    assert(!fb.fIslandFresh);
+    /* A partial base clears its margins (including the island) so the previous
+     * scanout slot cannot leak through a later transparent overlay. */
+    assert(fb.fIslandFresh);
+    assert(((const uint32_t *)fb.fBase)[edge] == 0u);
+    fb.islandPanel();
+    assert(!fb.fIslandFresh && ((const uint32_t *)fb.fBase)[edge] == 0u);
     flip_present();
     fb.fSingleLayer = true;
     fill_band(&surf, 0, H, 0xff102030u);
     step(16, "one-layer-after-several");
     step(16, "one-layer-after-several-2");
-    printf("  [PASS] several layers: the island once, after the layers; a lower layer leaves it alone\n");
+    printf("  [PASS] several layers: the island once, after the layers; a partial base clears stale margins\n");
 
     /* 3. fb_dpu_scale: the copy gets the island in display pixels, the surface stays as it was */
     uint8_t *slot = (uint8_t *)calloc(H, W * 4);

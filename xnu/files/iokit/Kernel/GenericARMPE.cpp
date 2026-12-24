@@ -344,6 +344,8 @@ publishWaffleCapabilities(void)
 		OSSafeReleaseNULL(accel);
 		IORegistryEntry * gyro = ensureDTChild(armio, "/arm-io/gyro", "gyro");
 		OSSafeReleaseNULL(gyro);
+		IORegistryEntry * compass = ensureDTChild(armio, "/arm-io/compass", "compass");
+		OSSafeReleaseNULL(compass);
 		setDTPropIfAbsent(armio, "soc-generation", socGen, sizeof(socGen));
 
 		IORegistryEntry * isp = ensureDTChild(armio, "/arm-io/isp", "isp");

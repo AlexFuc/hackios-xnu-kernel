@@ -84,6 +84,7 @@ struct annibale_battery_state {
 	int32_t charge_uah, full_uah, design_uah, cycles;      /* 0 when not known (yet) */
 	int32_t usb_type;               /* Linux's POWER_SUPPLY_USB_TYPE_*: 1 a computer's port, 2 a charger, ... */
 	int32_t usb_voltage_uv, usb_current_ua;                 /* what the port gives */
+	uint32_t cycles_valid;          /* distinguishes a measured zero from no measurement */
 };
 void annibale_battery_report(const struct annibale_battery_state *state);
 void annibale_battery_loader_init(void);  /* waffle, battery=1: the battery as the loader reads it (annibale_battery_loader.c) */

@@ -15,12 +15,12 @@ echo "794b3d1729075dae7ebd47c7283b7ca0cdb5dec668f7f11cc0a5d82f6138a0a5  $src.tar
 tar xf "$src.tar.xz"
 for p in upstream/tools/mesa/*.patch upstream/tools/mesa/rebase-26/*.patch; do
     case "$p" in */0038-a830-*) continue ;; esac
-    gpatch -s --fuzz=0 --batch -d "$src" -p1 < "$p"
+    gpatch -N -s --fuzz=0 --batch -d "$src" -p1 < "$p"
 done
 cp -R upstream/tools/mesa/annibale-drm "$src/src/"
 cp -R upstream/tools/mesa/air "$src/src/compiler/"
-gpatch --fuzz=0 --batch -d "$src" -p1 < tools/waffle/mesa/fast-pow.patch
-gpatch --fuzz=0 --batch -d "$src" -p1 < tools/waffle/mesa/barriers.patch
+gpatch -N --fuzz=0 --batch -d "$src" -p1 < tools/waffle/mesa/fast-pow.patch
+gpatch -N --fuzz=0 --batch -d "$src" -p1 < tools/waffle/mesa/barriers.patch
 grep -F 'sizeof(struct rwa_draw) == 344' "$src/src/compiler/air/air_metal_render_create.inc"
 sdk=$(xcrun --sdk iphoneos --show-sdk-path)
 cat > cross.ini <<EOF
@@ -42,7 +42,7 @@ endian = 'little'
 needs_exe_wrapper = true
 EOF
 meson setup build "$src" --cross-file cross.ini --wrap-mode=nofallback \
-    --prefix=/annibale --libdir=lib --buildtype=release -Db_ndebug=true \
+    --prefix=/annibale --libdir=lib --buildtype=plain -Doptimization=2 -Db_ndebug=true \
     -Dplatforms= -Dgallium-drivers=softpipe,freedreno -Dfreedreno-kmds=msm \
     -Dvulkan-drivers= -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dosmesa=true \
     -Dllvm=disabled -Dshared-glapi=enabled -Dgles1=disabled -Dgles2=enabled -Dopengl=true \

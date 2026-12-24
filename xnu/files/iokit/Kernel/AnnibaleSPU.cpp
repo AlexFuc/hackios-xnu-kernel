@@ -34,6 +34,7 @@
 
 extern "C" uint64_t gAnnibaleSPUVirtualID;
 extern "C" bool AnnibaleSPUStart(void);
+extern "C" bool annibale_platform_is_waffle(void);
 
 class AnnibaleSPUHIDNode;
 class AppleSPUHIDDevice;
@@ -492,6 +493,10 @@ setSPUProviderProperties(IOService *service)
 {
 	service->setProperty("Built-In", kOSBooleanTrue);
 	service->setProperty("Transport", "SPU");
+	/* The Waffle root anchors the virtual service/driver chain; only the
+	 * endpoints receive events. Do not invite plugin opens on the root. */
+	if (annibale_platform_is_waffle() && OSDynamicCast(AppleSPUHIDDevice, service) != nullptr)
+		return;
 	service->setProperty("HIDServiceSupport", kOSBooleanTrue);
 	setNumberProperty(service, "UsagePercent", 100);
 	setNumberProperty(service, "QueueSize", 0x4000);

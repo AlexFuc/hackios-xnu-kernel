@@ -581,6 +581,53 @@ int main() {
     bb_published = 1;
     bbq_init(&bb_qmux, bb_find_server, NULL);
 
+    /* No manufactured identifiers: invalid modem placeholders are absent;
+     * malformed envelopes are unchanged, including their reported length. */
+    {
+        uint8_t f[96] = {}, saved[96] = {};
+        uint8_t v[14]; memset(v, '0', sizeof(v)); /* invalid placeholder */
+        uint8_t t[32]; uint32_t nt = bb_tlv(t, 0x12, v, sizeof(v));
+        struct bbq_result r = {};
+        r.service = 2; r.slot = 0;
+        r.len = bbq_service_message(BBQ_RESPONSE, 1, 0x25, 2, 1, 0, t, nt, f, sizeof(f));
+        uint32_t old = r.len;
+        assert(old && r.len <= sizeof(f));
+        waffle_stub = false; memcpy(saved,f,sizeof(f));
+        bb_waffle_dms_filter_ids(&r,f,sizeof(f)); assert(r.len==old && !memcmp(f,saved,sizeof(f)));
+        waffle_stub = true;
+        f[r.len-16] = 0xff; memcpy(saved,f,sizeof(f)); /* malformed length */
+        bb_waffle_dms_filter_ids(&r,f,sizeof(f)); assert(r.len==old && !memcmp(f,saved,sizeof(f)));
+        r.len=bbq_service_message(BBQ_RESPONSE,1,0x25,2,1,0,t,nt,f,sizeof(f));
+        bb_waffle_dms_filter_ids(&r,f,sizeof(f));
+        uint32_t l=0;
+        assert(r.len==old-nt && bbq_rd16(f+1)==r.len-1 && bbq_rd16(f+BBQ_HDR+5)==7);
+        assert(bbq_tlv(f+BBQ_HDR+BBQ_SDU_HDR,7,0x11,&l)==NULL);
+        assert(bbq_tlv(f+BBQ_HDR+BBQ_SDU_HDR,7,2,&l)!=NULL);
+        /* Fake modem-only byte fixtures never leave this process. The bind
+         * acknowledgement must succeed before the primary/secondary filter acts. */
+        auto bind = [&](uint8_t sub, uint16_t err) {
+            uint8_t req[BBQ_SDU_HDR+7] = {BBQ_REQUEST};
+            bbq_wr16(req+1,9); bbq_wr16(req+3,0x54); bbq_wr16(req+5,7);
+            const uint8_t sub_enum[4] = {sub,0,0,0}; bb_tlv(req+BBQ_SDU_HDR,1,sub_enum,4);
+            r.len=sizeof(req); bb_waffle_dms_track_sub(r,req);
+            r.len=bbq_service_message(BBQ_RESPONSE,9,0x54,2,1,err,NULL,0,f,sizeof(f));
+            bb_waffle_dms_filter_ids(&r,f,sizeof(f));
+        };
+        auto probe = [&](uint8_t marker) {
+            memset(v,marker,sizeof(v));
+            nt=bb_tlv(t,0x12,v,sizeof(v));
+            r.len=bbq_service_message(BBQ_RESPONSE,2,0x25,2,1,0,t,nt,f,sizeof(f));
+            bb_waffle_dms_filter_ids(&r,f,sizeof(f));
+            return bbq_tlv(f+BBQ_HDR+BBQ_SDU_HDR,r.len-BBQ_HDR-BBQ_SDU_HDR,0x12,&l)!=NULL;
+        };
+        bind(1,0); assert(probe('A'));
+        bind(2,1); assert(probe('A')); /* rejected switch is still primary */
+        bind(2,0); assert(!probe('a')); assert(probe('B')); /* distinct real responses preserved */
+        memset(bb_waffle_primary_cdma,0,sizeof(bb_waffle_primary_cdma));
+        memset(bb_waffle_dms_sub,0,sizeof(bb_waffle_dms_sub));
+
+        waffle_stub = false;
+    }
     /* 19 NAS clients over both channels, one WDS and one UIM; each asks once, the NAS clients all with transaction 5 */
     client nas[19];
     for (unsigned i = 0; i < 19; i++) nas[i] = open_client(i < 10 ? 0 : 1, 0x03);

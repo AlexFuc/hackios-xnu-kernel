@@ -687,6 +687,20 @@ sensors_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, _
 		if (mag_diag_enabled != 1 && (!waffle || waffle_sensors_ext == 0)) return ENOTTY;
 		if (!waffle && suser(kauth_cred_get(), NULL) != 0) return EPERM;
 		return ssc_motion_snapshot(&ssc_mag, data, cmd == ANNIBALE_SENSORS_GET_MAG_V2);
+	case ANNIBALE_SENSORS_DRAIN_MOTION_V1:
+		return ssc_drain_motion((struct annibale_motion_drain_v1 *)data);
+	case ANNIBALE_SENSORS_GET_COLOR_V1: {
+		if (!waffle) return ENOTTY;
+		lck_mtx_lock(&sensors_lck);
+		/* Waffle AP counter is 19.2 MHz. The explicit CCT stream is
+		 * requested at 2 Hz; after 4 missed periods do not reuse it. */
+		uint64_t now = mach_absolute_time();
+		bool have = ssc_srv_up && ssc_color.received_at != 0 &&
+		    now >= ssc_color.received_at && now - ssc_color.received_at <= 38400000ULL;
+		if (have) *(struct annibale_color_snapshot_v1 *)data = ssc_color;
+		lck_mtx_unlock(&sensors_lck);
+		return have ? 0 : EAGAIN;
+	}
 	case ANNIBALE_SENSORS_GET_ENVIRONMENT_V1: {
 		struct annibale_environment_snapshot_v1 *out = (struct annibale_environment_snapshot_v1 *)data;
 		lck_mtx_lock(&sensors_lck);

@@ -76,6 +76,29 @@ typedef struct annibale_accel_snapshot_v1 annibale_motion_snapshot_v1;
 #define ANNIBALE_SENSORS_GET_GYRO_V1     _IOR('S', 5, annibale_motion_snapshot_v1)
 #define ANNIBALE_SENSORS_GET_MAG_V1      _IOR('S', 7, annibale_motion_snapshot_v1)
 
+/* Independent, non-destructive cursors. Zero starts at the newest sample. */
+#define ANNIBALE_MOTION_SENSOR_ACCEL    0u
+#define ANNIBALE_MOTION_SENSOR_GYRO     1u
+#define ANNIBALE_MOTION_SENSOR_MAG      2u
+#define ANNIBALE_MOTION_DRAIN_MAX       32u
+struct annibale_motion_drain_v1 {
+	uint32_t sensor, since_sequence;
+	uint32_t count, dropped;
+	annibale_motion_snapshot_v1 samples[ANNIBALE_MOTION_DRAIN_MAX];
+};
+#define ANNIBALE_SENSORS_DRAIN_MOTION_V1 _IOWR('S', 12, struct annibale_motion_drain_v1)
+
+/* An absent channel has its flag clear; do not infer chromaticity from lux. */
+struct annibale_color_snapshot_v1 {
+	uint64_t received_at;
+	uint32_t sequence, cct_kelvin, cie_x_milli, cie_y_milli; /* xy scaled by 10000 */
+	uint32_t lux, raw_rgbc[4], flags, reserved;
+};
+#define ANNIBALE_COLOR_HAS_XY       (1u << 0)
+#define ANNIBALE_COLOR_HAS_CCT      (1u << 1)
+#define ANNIBALE_COLOR_HAS_RGBC     (1u << 2)
+#define ANNIBALE_SENSORS_GET_COLOR_V1 _IOR('S', 13, struct annibale_color_snapshot_v1)
+
 /* Per-channel AP receive times are zero until that channel has a valid sample. */
 struct annibale_environment_snapshot_v1 {
 	struct annibale_sensor_sample sample;

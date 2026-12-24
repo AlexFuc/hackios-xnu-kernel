@@ -10,6 +10,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
+#include "MiniFramebufferIsland.h"
 
 #ifndef FOURCC
 #define FOURCC(a, b, c, d) ((uint32_t)(a) << 24 | (uint32_t)(b) << 16 | (uint32_t)(c) << 8 | (uint32_t)(d))
@@ -73,6 +74,21 @@ fbYuvToBgra(uint8_t y8, uint8_t cb8, uint8_t cr8, bool fullRange, uint32_t matri
 	return (uint32_t) b | ((uint32_t) g << 8) | ((uint32_t) r << 16) | 0xff000000u;
 }
 
+/* Exact round(v * 255 / 1023) for unsigned 10-bit components. */
+static inline uint32_t
+fbVideoU10ToU8(uint32_t v)
+{
+	uint32_t t = (v & 1023u) * 255u + 512u;
+	return (t + (t >> 10)) >> 10;
+}
+
+static inline uint32_t
+fbVideoL10rToBgra(uint32_t p)
+{
+	return fbVideoU10ToU8(p) | (fbVideoU10ToU8(p >> 10) << 8) |
+	    (fbVideoU10ToU8(p >> 20) << 16) | (((p >> 30) * 85u) << 24);
+}
+
 /* Premultiplied srcOver: out = clamp255(src + dst * (255 - srcA) / 255), BGRA8888 little-endian. */
 static inline uint32_t
 fbBlendPremulSrcOver(uint32_t dst, uint32_t src)
@@ -115,7 +131,8 @@ static bool
 fbDrawYuv420Rect(uint8_t * dstBase, uint32_t dstW, uint32_t dstH, uint32_t dstRowBytes,
     const struct fb_yuv420_plane_view * v,
     int32_t sx, int32_t sy, int32_t sw, int32_t sh,
-    int32_t px0, int32_t py0, int32_t px1, int32_t py1, uint32_t *columns = NULL)
+    int32_t px0, int32_t py0, int32_t px1, int32_t py1, uint32_t *columns = NULL,
+    bool cachedDestination = false)
 {
 	if (dstBase == NULL || v == NULL || v->yBase == NULL || v->uvBase == NULL ||
 	    dstW == 0 || dstH == 0 || dstRowBytes < dstW * 4u ||
@@ -156,6 +173,11 @@ fbDrawYuv420Rect(uint8_t * dstBase, uint32_t dstW, uint32_t dstH, uint32_t dstRo
 		for (int32_t x = cx0; x < cx1; x++)
 			columns[x] = (uint32_t)(sx + ((int64_t)x - px0) * sw / dw);
 	}
+	/* Consecutive destination rows can sample exactly the same Y and UV
+	 * rows during upscaling. The private video band is ordinary cached RAM.
+	 * Never read back a WC scanout row for this optimization. */
+	cachedDestination = cachedDestination && sh < dh;
+	uint32_t lastSyRow = UINT32_MAX;
 	for (int32_t y = cy0; y < cy1; y++) {
 		uint32_t syRow = (uint32_t) (sy + ((int64_t) y - py0) * sh / dh);
 		if (syRow >= v->yH) {
@@ -165,6 +187,12 @@ fbDrawYuv420Rect(uint8_t * dstBase, uint32_t dstW, uint32_t dstH, uint32_t dstRo
 		if (uvRow >= v->uvH) {
 			uvRow = v->uvH - 1u;
 		}
+		if (cachedDestination && lastSyRow == syRow) {
+			memcpy(dstBase + (size_t)y * dstRowBytes + (size_t)cx0 * 4u,
+			    dstBase + (size_t)(y - 1) * dstRowBytes + (size_t)cx0 * 4u, (size_t)(cx1 - cx0) * 4u);
+			continue;
+		}
+		lastSyRow = syRow;
 		const uint8_t * yPtr = v->yBase + (size_t) syRow * v->yBPR;
 		const uint8_t * uvPtr = v->uvBase + (size_t) uvRow * v->uvBPR;
 		uint32_t * to = (uint32_t *) (dstBase + (size_t) y * dstRowBytes);
@@ -263,11 +291,25 @@ fbCompositeOverRect(uint8_t * dstBase, uint32_t dstW, uint32_t dstH, uint32_t ds
 }
 
 /* Safari submits the control layer alone between video frames. Reuse only
- * the previous full-width video band, never a UI frame, and never past a clear. */
+ * the previous valid video rectangle, never a UI frame, and never past a clear. */
 static inline bool
 fbReuseVideoBand(uint32_t mask, uint32_t cleared, uint64_t stamp, uint64_t now)
 {
-	return mask == 2u && !(cleared & 4u) && stamp && now >= stamp && now - stamp <= 100000u;
+	/* Recovery traces show gaps longer than 100 ms when controls arrive alone.
+	 * A control-only frame must never extend the lifetime of a cached video. */
+	return (mask == 2u || mask == 3u) && !(cleared & 4u) && stamp && now >= stamp && now - stamp <= 300000u;
+}
+
+/* A portrait full-screen frame can exceed the old 1024-row scratch. Allocate
+ * small bands separately; bound growth to one Waffle panel (18 MiB), and
+ * never convert a partial frame when the validated rectangle cannot fit. */
+static inline uint32_t
+fbVideoStoragePixels(uint32_t w, uint32_t h, uint32_t rows)
+{
+	if (!w || w > 1440u || !rows || rows > h) return 0;
+	uint32_t capRows = rows <= 1024u && h > 1024u ? 1024u : h;
+	uint64_t count = (uint64_t)w * capRows;
+	return count <= 18u * 1024u * 1024u / sizeof(uint32_t) ? (uint32_t)count : 0u;
 }
 
 /* The panel mapping is slow to read. Produce each pixel exactly once, using
@@ -275,22 +317,31 @@ fbReuseVideoBand(uint32_t mask, uint32_t cleared, uint64_t stamp, uint64_t now)
 static void
 fbComposeVideoBand(uint8_t *dst, uint32_t w, uint32_t h, uint32_t stride,
     const uint8_t *ui, uint32_t uw, uint32_t uh, uint32_t pitch, bool l10,
-    const uint32_t *band, uint32_t top, uint32_t rows, uint32_t *cols)
+    const uint32_t *band, uint32_t top, uint32_t rows, uint32_t *cols,
+    const struct fb_island_mask *island = NULL, uint32_t *scratch = NULL,
+    uint32_t left = 0u, uint32_t right = UINT32_MAX)
 {
 	for (uint32_t x = 0; x < w; x++) cols[x] = (uint32_t)((uint64_t)x * uw / w);
 	for (uint32_t y = 0; y < h; y++) {
 		const uint32_t *src = (const uint32_t *)(ui + ((uint64_t)y * uh / h) * pitch);
-		uint32_t *out = (uint32_t *)(dst + (size_t)y * stride);
+		uint32_t *panel = (uint32_t *)(dst + (size_t)y * stride);
+		bool maskRow = island && (int32_t)y >= island->y0 && (int32_t)y - island->y0 < island->h;
+		uint32_t *out = maskRow && scratch ? scratch : panel;
 		const uint32_t *video = y >= top && y - top < rows ? band + (size_t)(y - top) * w : NULL;
-		for (uint32_t x = 0; x < w; x++) {
-			uint32_t px = src[cols[x]];
-			if (l10) {
-				uint32_t b = ((px & 1023u) * 255u + 511u) / 1023u;
-				uint32_t g = (((px >> 10) & 1023u) * 255u + 511u) / 1023u;
-				uint32_t r = (((px >> 20) & 1023u) * 255u + 511u) / 1023u;
-				px = b | (g << 8) | (r << 16) | ((px >> 30) * 85u << 24);
+		/* No video and no scaling/conversion: just copy the finished UI row. */
+		if (!l10 && !video && uw == w) {
+			memcpy(out, src, (size_t)w * sizeof(*out));
+		} else {
+			for (uint32_t x = 0; x < w; x++) {
+				uint32_t px = src[cols[x]];
+				if (l10) px = fbVideoL10rToBgra(px);
+				out[x] = !video || x < left || x >= right || (px >> 24) == 255u
+				    ? px : fbBlendPremulSrcOver(video[x], px);
 			}
-			out[x] = !video || (px >> 24) == 255u ? px : fbBlendPremulSrcOver(video[x], px);
+		}
+		if (maskRow) {
+			fb_island_row(island, (int32_t)y, out, false);
+			if (out != panel) memcpy(panel, out, (size_t)w * sizeof(*out));
 		}
 	}
 }
@@ -350,12 +401,12 @@ fbValidateYuv420Surface(const MiniIOSurface * s, struct fb_yuv420_plane_view * o
 	return true;
 }
 
-void
+bool
 IOMobileFramebuffer::drawYuvLayer(MiniIOSurface * s, const int32_t * src, const int32_t * dst, bool clearBg)
 {
 	struct fb_yuv420_plane_view view;
 	if (!fbValidateYuv420Surface(s, &view)) {
-		return;
+		return false;
 	}
 	int32_t sx = src[0], sy = src[1], sw = src[2], sh = src[3];
 	int32_t dx = dst[0], dy = dst[1], dw = dst[2], dh = dst[3];
@@ -393,6 +444,7 @@ IOMobileFramebuffer::drawYuvLayer(MiniIOSurface * s, const int32_t * src, const 
 		fBufferSeq[flip_target_slot()] = fRowSeq;
 		fLastBy0 = 0; fLastBy1 = (int32_t) fPanelHeight; fLastBufSeqAfter = fRowSeq; fLastAllDirty = true;
 	}
+	return drawn || cleared;
 }
 
 void
@@ -447,11 +499,12 @@ IOMobileFramebuffer::showLayers(const uint8_t * swap, MiniIOSurface ** surfaces,
 	}
 	*layersOut = layers;
 
-	/* Waffle portrait Safari: full-screen layer 1 with a transparent hole
-	 * over layer 2. Keep all single-layer desktop and DPU paths unchanged. */
+	/* Safari: the UI on 1 can have a transparent hole onto video on 2,
+	 * with controls on 0. Keep the single-layer desktop/DPU path unchanged. */
 	if (annibale_platform_is_waffle() && fGraphics && fPanelWidth && fPanelWidth <= 1440 &&
 	    fPanelHeight && fWidth && fHeight && fRowBytes >= fPanelWidth * 4u &&
-	    (layers == 6u || layers == 2u) && surfaces[1] != NULL) {
+	    (layers == 6u || layers == 2u || layers == 7u || layers == 3u) && surfaces[1] != NULL &&
+	    (!(layers & 1u) || (surfaces[0] && surfaces[0]->info.bytesPerElement == 4 && !surfaces[0]->info.planeCount))) {
 		MiniIOSurface *ui = surfaces[1];
 		int32_t us[4], ud[4], vs[4], vd[4];
 		memcpy(us, swap + SWAP_SOURCE(1), sizeof(us));
@@ -474,17 +527,32 @@ IOMobileFramebuffer::showLayers(const uint8_t * swap, MiniIOSurface ** surfaces,
 		}
 		bool reuse = fbReuseVideoBand(layers, cleared, fVideoAtUs, now);
 		if (!reuse) fVideoAtUs = 0;
-		if (full && layers == 6u && vd[0] == 0 && (uint32_t)vd[2] == fWidth &&
+		if (full && (layers & 4u) && vd[0] >= 0 && vd[2] > 0 && (uint64_t)vd[0] + vd[2] <= fWidth &&
 		    vd[1] >= 0 && vd[3] > 0 && (uint64_t)vd[1] + vd[3] <= fHeight) {
+			uint32_t left = (uint32_t)((uint64_t)vd[0] * fPanelWidth / fWidth);
+			uint32_t right = (uint32_t)(((uint64_t)vd[0] + vd[2]) * fPanelWidth / fWidth);
 			uint32_t top = (uint32_t)((uint64_t)vd[1] * fPanelHeight / fHeight);
 			uint32_t bottom = (uint32_t)(((uint64_t)vd[1] + vd[3]) * fPanelHeight / fHeight);
 			struct fb_yuv420_plane_view view;
-			if (bottom > top && bottom - top <= 1024 && fbValidateYuv420Surface(surfaces[2], &view)) {
-				if (!fVideoBand) fVideoBand = IONew(uint32_t, fPanelWidth * 1024u);
-				if (!fVideoCols) fVideoCols = IONew(uint32_t, fPanelWidth);
-				if (fVideoBand && fVideoCols && fbDrawYuv420Rect((uint8_t *)fVideoBand,
+			uint32_t count = bottom > top ? fbVideoStoragePixels(fPanelWidth, fPanelHeight, bottom - top) : 0;
+			if (count && right > left && fbValidateYuv420Surface(surfaces[2], &view)) {
+				if (now >= fVideoAllocationRetryUs && (count > fVideoCapacity || !fVideoCols)) {
+					if (!fVideoCols) fVideoCols = IONew(uint32_t, 2u * fPanelWidth);
+					if (fVideoCols && count > fVideoCapacity) {
+						uint32_t *next = IONew(uint32_t, count);
+						if (next) {
+							if (fVideoBand) IODelete(fVideoBand, uint32_t, fVideoCapacity);
+							fVideoBand = next;
+							fVideoCapacity = count;
+						}
+					}
+					if (!fVideoCols || count > fVideoCapacity) fVideoAllocationRetryUs = now + 1000000u;
+				}
+				if (count <= fVideoCapacity && fVideoCols && fbDrawYuv420Rect((uint8_t *)fVideoBand,
 				    fPanelWidth, bottom - top, fPanelWidth * 4u, &view, vs[0], vs[1], vs[2], vs[3],
-				    0, 0, (int32_t)fPanelWidth, (int32_t)(bottom-top), fVideoCols)) {
+				    (int32_t)left, 0, (int32_t)right, (int32_t)(bottom-top), fVideoCols, true)) {
+					fVideoLeft = left;
+					fVideoRight = right;
 					fVideoTop = top;
 					fVideoRows = bottom - top;
 					fVideoAtUs = now;
@@ -495,14 +563,23 @@ IOMobileFramebuffer::showLayers(const uint8_t * swap, MiniIOSurface ** surfaces,
 			flip_dpu_scale_fallback();
 			fbComposeVideoBand(fBase, fPanelWidth, fPanelHeight, fRowBytes,
 			    ui->pixels(), uw, uh, pitch, ui->info.pixelFormat == FOURCC('l','1','0','r'),
-			    fVideoBand, fVideoTop, fVideoRows, fVideoCols);
+			    fVideoBand, fVideoTop, fVideoRows, fVideoCols, layers & 1u ? NULL : &fIsland,
+			    fVideoCols + fPanelWidth, fVideoLeft, fVideoRight);
+			if (layers & 1u) {
+				int32_t src[4], dst[4];
+				memcpy(src, swap + SWAP_SOURCE(0), sizeof(src));
+				memcpy(dst, swap + SWAP_DEST(0), sizeof(dst));
+				compositeLayerOver(surfaces[0], src, dst);
+				*recordedOut = surfaces[0];
+				islandPanel();
+			}
 			fRowHashRows = 0;
 			flip_whole();
 			fAllChangedSeq = ++fRowSeq;
 			fBufferSeq[flip_target_slot()] = fRowSeq;
 			fLastBy0 = 0; fLastBy1 = (int32_t)fPanelHeight; fLastBufSeqAfter = fRowSeq; fLastAllDirty = true;
-			fIslandFresh = true;
-			islandPanel();
+			/* Applied exactly once, after the final layer. */
+			fIslandFresh = false;
 			if (fVideoLogs < 12u && (reuse || fVideoLogs == 1u)) {
 				fVideoLogs++;
 				IOLog("MiniIOMobileFramebuffer: video band rows=%u reuse=%u set=%x clear=%x\n",
@@ -563,8 +640,9 @@ IOMobileFramebuffer::showLayers(const uint8_t * swap, MiniIOSurface ** surfaces,
 				    src[0], src[1], src[2], src[3], dst[0], dst[1], dst[2], dst[3],
 				    s->planes[0].bytesPerRow, s->planes[1].bytesPerRow, fbSurfaceYCbCrMatrix(s), layers);
 			}
-			drawYuvLayer(s, src, dst, !hasUnderlay);
-			hasUnderlay = true;
+			/* A rejected video isn't an underlay. Otherwise a transparent
+			 * UI would blend against the previous occupant of this slot. */
+			if (drawYuvLayer(s, src, dst, !hasUnderlay) || !annibale_platform_is_waffle()) hasUnderlay = true;
 		} else if (s->info.bytesPerElement == 4 && s->info.planeCount == 0) {
 			if (!fGraphics) {
 				fGraphics = true;

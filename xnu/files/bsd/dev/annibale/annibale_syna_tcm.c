@@ -56,6 +56,7 @@ static struct syna_identify ident;
 static struct syna_app_info app;
 static uint32_t max_x = 14400, max_y = 31680;   /* replaced by the chip's application info */
 static uint32_t flip;
+static uint32_t touch_short_spi;                /* opt-in until the bounded one-CS read is checked on PJD110 */
 static uint32_t touch_sleep;                    /* boot-arg touch_sleep=1: deep sleep S3910 while display is off */
 static bool syna_quiescing;
 static bool syna_deep_sleeping;
@@ -112,7 +113,7 @@ syna_read_message(uint8_t *code, uint32_t *length)
 		return false;
 	}
 	have = first_read - SYNA_HEADER;
-	memcpy(message, rx_buf, first_read);
+	memcpy(message, rx_buf, SYNA_HEADER + (*length < have ? *length : have));
 	if (*length > have) {
 		remaining = *length - have;
 		/* the rest, its end-of-message byte, and room for a CRC and status byte if the chip appends them */
@@ -128,6 +129,53 @@ syna_read_message(uint8_t *code, uint32_t *length)
 	if (*code == SYNA_STATUS_IDLE && *length == 0) {
 		seen.idle++;
 	}
+	return true;
+}
+
+/* Runtime reports only. On GPIO SPI the length can be known while CS is
+ * still asserted: never split a message across a separate continued-read
+ * transaction. Keep the vendor's legacy transaction for setup and GENI. */
+static bool
+syna_gpio_report(uint8_t *buf, uint32_t limit, uint8_t *code, uint32_t *length)
+{
+	uint32_t stop = SYNA_HEADER;
+	bool ok = false;
+
+	if (limit < SYNA_HEADER + 1) return false;
+	gpio_set(PIN_CS, false);
+	gpio_set(bitbang_out, true); /* the read dummy byte is always 0xff */
+	for (uint32_t i = 0; i < stop; ++i) {
+		uint8_t byte = 0;
+		for (unsigned bit = 0; bit < 8; ++bit) {
+			gpio_set(PIN_CLK, true);
+			byte = (uint8_t)(byte << 1 | gpio_get(bitbang_in));
+			gpio_set(PIN_CLK, false);
+		}
+		buf[i] = byte;
+		if (i == 0 && byte != SYNA_MARKER) break;
+		if (i + 1 == SYNA_HEADER) {
+			if (!syna_header(buf, code, length) || *length > limit - SYNA_HEADER - 1u) break;
+			/* Padding plus up to three optional trailer bytes (same
+			 * allowance as the normal report/continued-read path). */
+			stop = SYNA_HEADER + *length + 1u;
+			if (limit - stop >= 3u) stop += 3u;
+			ok = true;
+		}
+	}
+	gpio_set(PIN_CS, true);
+	return ok;
+}
+
+static bool
+syna_poll_read(uint8_t *code, uint32_t *length)
+{
+	if (touch_short_spi != 1 || spi_transfer != bitbang_transfer) return syna_read_message(code, length);
+	if (!syna_gpio_report(message, SYNA_FRAME_MAX, code, length)) {
+		seen.bad++;
+		return false;
+	}
+	seen.messages++;
+	if (*code == SYNA_STATUS_IDLE && *length == 0) seen.idle++;
 	return true;
 }
 
@@ -526,6 +574,24 @@ int_latch_on(void)
 	wr(GPIO_INTR_STATUS(PIN_INT), 0);
 }
 
+/* Consume the sticky falling edge only when another read will actually be
+ * attempted. After CS rises, an active-low level can briefly describe the
+ * report we just read. Re-sample it before starting another 268-byte GPIO
+ * transfer, but do not lose a short new pulse whose level is high again. */
+static bool
+syna_report_waiting(bool just_read)
+{
+	uint32_t edge = rd(GPIO_INTR_STATUS(PIN_INT)) & 1u;
+	bool low = !gpio_get(PIN_INT);
+	if (!edge && low && just_read) {
+		sleep_us(8);
+		edge = rd(GPIO_INTR_STATUS(PIN_INT)) & 1u;
+		low = !gpio_get(PIN_INT);
+	}
+	if (edge) wr(GPIO_INTR_STATUS(PIN_INT), 0);
+	return edge || low;
+}
+
 static uint64_t
 micros_now(void)
 {
@@ -705,31 +771,18 @@ syna_thread(__unused void *parameter, __unused wait_result_t result)
 			}
 		}
 		uint64_t now = micros_now();
-		bool waiting = !gpio_get(PIN_INT);
-
-		if (rd(GPIO_INTR_STATUS(PIN_INT)) & 1) {
-			wr(GPIO_INTR_STATUS(PIN_INT), 0);
-			waiting = true;
-		}
-		/* a message waits while the line is low; read until the chip has nothing more */
-		for (int i = 0; waiting && i < 16; i++) {
+		/* Check the drain budget first; a seventeenth edge belongs to the next poll. */
+		for (int i = 0; i < 16 && syna_report_waiting(i != 0); i++) {
 			uint8_t code;
 			uint32_t length;
 
-			if (!syna_read_message(&code, &length)) {
+			if (!syna_poll_read(&code, &length)) {
 				break;
 			}
 			if (code >= SYNA_REPORT_IDENTIFY) {
 				syna_handle_report(code, message + SYNA_HEADER, length);
 			}
-			last_active = now;
-			waiting = !gpio_get(PIN_INT);
-			/* A second report can arrive during the SPI transfer. Acknowledge
-			 * its latched edge before consuming it, just as for the first
-			 * report. Leave the final edge pending at the drain limit. */
-			if (waiting && i < 15 && (rd(GPIO_INTR_STATUS(PIN_INT)) & 1u)) {
-				wr(GPIO_INTR_STATUS(PIN_INT), 0);
-			}
+			if (code >= SYNA_REPORT_IDENTIFY) last_active = now;
 		}
 		if (reinit_needed) {
 			reinit_needed = false;
@@ -769,6 +822,7 @@ annibale_syna_tcm_init(void)
 	}
 	PE_parse_boot_argn("touch_flip", &flip, sizeof(flip));
 	PE_parse_boot_argn("touch_sleep", &touch_sleep, sizeof(touch_sleep));
+	PE_parse_boot_argn("touch_short_spi", &touch_short_spi, sizeof(touch_short_spi));
 	if (kernel_thread_start(syna_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
 	}

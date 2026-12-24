@@ -16,7 +16,7 @@
  *
  * Boot-args: battery=1 (asks the loader for the page; nothing happens without it);
  * battery_current_sign=-1 when the firmware's current turns out to count charge as negative
- * (to be checked on the phone with a charger attached); battery_design_mah=N (default 5400).
+ * (to be checked on the phone with a charger attached); battery_design_mah=N (optional known design capacity).
  */
 #include <kern/clock.h>
 #include <kern/thread.h>
@@ -61,7 +61,7 @@ battery_loader_thread(__unused void *parameter, __unused wait_result_t result)
 	struct loader_battery now;
 	struct annibale_battery_state state;
 	int32_t sign = 1;
-	uint32_t design_mah = 5400, last_polls = 0, stale = 0, shown = 0;
+	uint32_t design_mah = 0, last_polls = 0, stale = 0, shown = 0;
 	bool warned_hot = false, warned_stale = false;
 
 	PE_parse_boot_argn("battery_current_sign", &sign, sizeof(sign));

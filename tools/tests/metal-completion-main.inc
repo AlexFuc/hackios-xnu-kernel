@@ -20,6 +20,9 @@ static void callbacks(AnnibaleMetalCommandBuffer *buffer) {
 }
 static AnnibaleMetalCommandBuffer *make_buffer(BOOL fails) {
     AnnibaleMetalCommandBuffer *buffer = [[AnnibaleMetalCommandBuffer alloc] initWithAnnibaleQueue:queue];
+    require([buffer status] == RW_CB_NOT_ENQUEUED, "brand-new buffer is not enqueued");
+    [buffer enqueue]; [buffer enqueue];
+    require([buffer status] == RW_CB_ENQUEUED, "enqueue transition is idempotent");
     AnnibaleMetalWork *work = [AnnibaleMetalWork new];
     AnnibaleMetalRenderPipeline *pipeline = [AnnibaleMetalRenderPipeline new];
     work->render = pipeline; [buffer recordWork:work]; [work release]; [pipeline release];
@@ -88,10 +91,10 @@ static void asynchronous(BOOL fails, BOOL timeout, BOOL legacy) {
     require(wait_count(&wait_entries, 1), "completion waits on submitted work");
     require(phase(buffer) < RW_CB_PHASE_FINISHED, "pending GPU work has no completion");
     NSError *original = [[buffer error] retain];
-    if (fails) require([original code] == 4, "encoding error recorded before completion");
+    if (fails) require([original code] == 1, "encoding error recorded before completion");
     resolve_fence(1, !timeout); drain(buffer);
     require([buffer status] == (fails || timeout ? RW_CB_ERROR : RW_CB_COMPLETED), "real GPU outcome sets command status");
-    if (fails) require([buffer error] == original && [[buffer error] code] == 4, "original error survives fence timeout");
+    if (fails) require([buffer error] == original && [[buffer error] code] == 1, "original error survives fence timeout");
     if (timeout && !fails) require([[buffer error] code] == 3, "GPU timeout supplies an error");
     require(callback_count == 1 && scheduled_count == 1, "each initial handler delivered once");
     require(queue->returned == 1, "queue slot returned exactly once");

@@ -5,6 +5,7 @@ Also checks where the device tree's /baseband node is made: launchd picks CommCe
 so the node has to exist before process 1, which holds while annibale_bb_start() runs on bsd_init's own thread.
 """
 from pathlib import Path
+import os
 import re
 import subprocess
 import sys
@@ -44,7 +45,7 @@ static uint32_t ctl_request(uint8_t *f, uint32_t txn, uint32_t id, const uint8_t
     uint32_t n = BBQ_HDR + BBQ_CTL_HDR + tlen;
     f[0] = 1; bbq_wr16(f + 1, n - 1); f[3] = 0; f[4] = 0; f[5] = 0;
     f[6] = 0; f[7] = (uint8_t)txn; bbq_wr16(f + 8, id); bbq_wr16(f + 10, tlen);
-    memcpy(f + 12, tlvs, tlen);
+    if (tlen) memcpy(f + 12, tlvs, tlen);
     return n;
 }
 static uint32_t get_client(uint8_t *f, uint32_t txn, uint8_t service) {
@@ -55,7 +56,7 @@ static uint32_t qmi_request(uint8_t *f, uint8_t service, uint8_t cid, uint32_t t
     uint32_t n = BBQ_HDR + BBQ_SDU_HDR + tlen;
     f[0] = 1; bbq_wr16(f + 1, n - 1); f[3] = 0; f[4] = service; f[5] = cid;
     f[6] = 0; bbq_wr16(f + 7, txn); bbq_wr16(f + 9, msg); bbq_wr16(f + 11, tlen);
-    memcpy(f + 13, tlvs, tlen);
+    if (tlen) memcpy(f + 13, tlvs, tlen);
     return n;
 }
 /* the result TLV of a CTL response in out[] */
@@ -367,6 +368,44 @@ static void test_board(void) {
     assert(c.unsupported_seen == ((1ull << BBB_SEL_RESET_SPMI) | (1ull << BBB_SEL_DEBUG_COMMAND)));
 }
 
+/* Exercise all guarded board selectors with zero, insufficient, exact, and
+ * surplus scalar counts. Rejected calls must not mutate board state or output. */
+static void test_board_scalar_counts(void) {
+    static const struct { uint32_t selector, required_in, required_out; } cases[] = {
+        {BBB_SEL_RESET,1,0}, {BBB_SEL_POWER,1,0}, {BBB_SEL_MUX,1,0},
+        {BBB_SEL_VBUS,1,0}, {BBB_SEL_COREDUMP_GPIO,1,0}, {BBB_SEL_CLEAR_FREQ_LIST,1,0},
+        {BBB_SEL_GET_RESET,0,1}, {BBB_SEL_GET_RESET_REQUEST,0,1}, {BBB_SEL_GET_COREDUMP_READY,0,1},
+        {BBB_SEL_GET_PMU_EXTON,0,1}, {BBB_SEL_SET_MANAGER_STATE,1,0}, {BBB_SEL_GET_MANAGER_STATE,0,1},
+        {BBB_SEL_SET_BASEBAND_STATE,1,0}, {BBB_SEL_GET_BASEBAND_STATE,0,1},
+        {BBB_SEL_SET_BUDGET_POLICY,1,0}, {BBB_SEL_GET_BUDGET_POLICY,0,1},
+        {BBB_SEL_SET_PROPERTY,2,0}, {BBB_SEL_GET_PROPERTY,1,1},
+        {BBB_SEL_SELF_IDENTIFY,0,0}, {BBB_SEL_POWERCYCLE,0,0},
+    };
+    for (unsigned i = 0; i < sizeof(cases)/sizeof(cases[0]); ++i) {
+        for (uint32_t nin = 0; nin <= 3; ++nin) {
+            for (uint32_t room = 0; room <= 2; ++room) {
+                const uint64_t in[3] = {1, 9, 0};
+                uint64_t out[2] = {123, 456};
+                struct bbb_control state, expect;
+                bbb_control_init(&state);
+                memcpy(&expect,&state,sizeof(expect));
+                uint32_t nout = room;
+                int rc = bbb_control_call(&state, cases[i].selector, nin ? in : NULL,
+                    nin, room ? out : NULL, &nout);
+                if (nin < cases[i].required_in || room < cases[i].required_out) {
+                    expect.calls += 1;
+                    assert(rc == BBB_BAD_ARGUMENT && !nout && out[0] == 123);
+                    assert(memcmp(&state,&expect,sizeof(state)) == 0);
+                } else {
+                    assert(rc == BBB_OK && nout == cases[i].required_out);
+                    if (!nout) assert(out[0] == 123);
+                }
+                assert(out[1] == 456);
+            }
+        }
+    }
+}
+
 /* /baseband as in DeviceTree.v57ap of 23G90: the strings with their zero, class 3 and imeisv 10 as little-endian words */
 static void test_device_tree_node(void) {
     static const struct { const char *name; const char *bytes; uint32_t length; } want[] = {
@@ -601,6 +640,7 @@ int main(void) {
     test_wds_seq();
     test_wds_bind_rebuild();
     test_board();
+    test_board_scalar_counts();
     test_device_tree_node();
     test_sahara();
     test_sahara_staging();
@@ -750,7 +790,7 @@ int main() {
     src = Path(tmp) / "start-channel.cpp"
     exe = Path(tmp) / "start-channel"
     src.write_text(source)
-    subprocess.run(["c++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-Wno-unused-const-variable",
+    subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-Wall", "-Wextra", "-Werror", "-Wno-unused-const-variable",
                     "-fsanitize=address,undefined", "-I", str(DEV), str(src), "-o", str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
     print("bb selector 7 wake-port ownership: PASS")
@@ -994,7 +1034,7 @@ int main() {
     fixed = prelude + glue + ucclass + body + scenario_fixed
     src = Path(tmp) / "shared-open.cpp"; exe = Path(tmp) / "shared-open"
     src.write_text(fixed)
-    subprocess.run(["c++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+    subprocess.run([os.environ.get("CXX", "c++"), "-std=c++17", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
                     "-Wno-unused-const-variable", "-fsanitize=address,undefined", "-I", str(DEV), str(src), "-o", str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
 
@@ -1018,7 +1058,7 @@ def main():
             sliced.append(wds[i:wds.index("\n}\n", i) + 3])
         src.write_text(HARNESS.replace("/*__BBWDS_SLICE__*/", "\n".join(sliced)))
         for std, extra in (("c11", []), ("c++17", ["-x", "c++"])):
-            cmd = ["cc", *extra, f"-std={std}", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
+            cmd = [os.environ.get("CXX", "c++") if extra else os.environ.get("CC", "cc"), *extra, f"-std={std}", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function",
                    "-fsanitize=address,undefined", "-I", str(DEV), "-I", str(Path(__file__).parent), str(src), "-o", str(exe)]
             subprocess.run(cmd, check=True)
             subprocess.run([str(exe)], check=True)

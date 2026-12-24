@@ -78,8 +78,7 @@ battery_loader_convert(const struct loader_battery *b, int32_t current_sign, uin
 		s->status = BATTERY_STATUS_NOT_CHARGING;
 	}
 	s->design_uah = design_mah > 0 && design_mah < 20000 ? (int32_t)design_mah * 1000 : 0;
-	s->charge_uah = s->design_uah ? (int32_t)((int64_t)s->design_uah * soc / 100) : 0;
-	s->full_uah = s->design_uah;
+	/* A configured design is not a learned full charge or raw charge counter. */
 	s->usb_type = plugged ? 2 : 0;  /* a charger; the loader does not tell a computer's port apart */
 	return true;
 }

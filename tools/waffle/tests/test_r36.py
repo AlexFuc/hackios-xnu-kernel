@@ -542,6 +542,8 @@ static int motion(bool clear, unsigned gap, double x, double y, double z) {
 }
 int main(void) {
     assert(motion(true,0,0,0.85,0.52)==1);
+    assert(motion(true,0,0,0.55,0.84)==1);
+    assert(!motion(true,0,0,0.25,0.97));
     assert(!motion(false,0,0,0.85,0.52));
     assert(!motion(true,500,0,0.85,0.52));
     assert(!motion(true,0,0.85,0,0.52));
@@ -557,9 +559,10 @@ int main(void) {
     @unittest.skipUnless(shutil.which('cc'), 'host C compiler required')
     def test_compass_filter(self):
         src = (TOOLS / 'userland/src/waffle_compass26.c').read_text(encoding='utf-8')
-        func = src[src.index('static bool\nwc_compute_enu_locked'):src.index('static void\nwc_rot3x3_to_quat')]
+        func = src[src.index('/* BEGIN WC_VECTOR_FILTER'):src.index('static void\nwc_rot3x3_to_quat')]
         code = '''
 #include <stdbool.h>
+#include <stddef.h>
 #include <assert.h>
 #include <math.h>
 static bool g_has_accel = true, g_has_mag = true, g_heading_init, g_heading_pending;
@@ -585,6 +588,20 @@ int main(void) {
     assert(read_heading(true) > 359);
     g_mx = -0.1;
     assert(read_heading(true) < 1);
+    double a[3] = {0,0,9.81}, m[3] = {0,40,-20}, w[3] = {0,0,-M_PI/2};
+    wc_update_vectors(&g_vectors, 10, w, a, m);
+    for(int i=1; i<=20; i++) wc_update_vectors(&g_vectors, 10+i*0.01, w, a, 0);
+    g_heading_init = false;
+    assert(fabs(read_heading(true)-18) < 0.01);
+    wc_update_vectors(&g_vectors, 10.208, NULL, a, NULL);
+    wc_update_vectors(&g_vectors, 10.205, w, NULL, NULL);
+    wc_update_vectors(&g_vectors, 10.205, w, NULL, NULL);
+    assert(g_vectors.valid && g_vectors.ready);
+    assert(fabs(read_heading(true)-18.45) < 0.01);
+    wc_update_vectors(&g_vectors, 11, w, a, 0);
+    assert(!g_vectors.valid);
+    wc_update_vectors(&g_vectors, 11.01, w, a, m);
+    assert(g_vectors.valid && fabs(g_vectors.field[1]-40) < 0.01);
 }
 '''
         with tempfile.TemporaryDirectory() as tmp:
@@ -1019,8 +1036,8 @@ int main(void) {
     assert(ws_compute_battery_health_pct(96, 5100, 5100, 5400) == 96);
     assert(ws_compute_battery_health_pct(0, 5130, 0, 5400) == 95);
     assert(ws_compute_battery_health_pct(0, 0, 5292, 5400) == 98);
-    assert(ws_compute_battery_health_pct(0, 0, 0, 0) == 100);
-    assert(ws_compute_battery_health_pct(0, 1000, 0, 5400) == 50);
+    assert(ws_compute_battery_health_pct(0, 0, 0, 0) == 0);
+    assert(ws_compute_battery_health_pct(0, 1000, 0, 5400) == 19);
     return 0;
 }
 '''

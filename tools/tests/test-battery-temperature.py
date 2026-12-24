@@ -12,7 +12,7 @@ BATTERY = "xnu/files/bsd/dev/annibale/annibale_battery.c"
 STATE = "xnu/files/bsd/dev/annibale/annibale_battery_state.c"
 IOKIT = "xnu/files/iokit/Kernel/AnnibaleBattery.cpp"
 SMC = "xnu/files/iokit/Kernel/AnnibaleSMC.cpp"
-CASES = 43
+CASES = 44
 
 
 def function(source, name):
@@ -35,6 +35,7 @@ def source(path, revision):
 def build(revision):
     battery = source(BATTERY, revision)
     state = source(STATE, revision)
+    qbg = source("xnu/files/bsd/dev/annibale/annibale_waffle_qbg.inc", revision)
     iokit = source(IOKIT, revision)
     smc = source(SMC, revision)
     header = (ROOT / "xnu/files/bsd/sys/annibale_input.h").read_text()
@@ -154,6 +155,7 @@ public:
     uint32_t lastFullMah = 0;
     uint32_t lastDesignMah = 0;
     uint32_t lastCycles = 0;
+    bool lastCyclesValid = false;
     bool     waffleLifetimeInit = false;
     uint32_t waffleMinVoltageMv = 0;
     uint32_t waffleMaxVoltageMv = 0;
@@ -329,6 +331,20 @@ static int record_waffle_tx(const void *data, uint32_t len) {
     return 0;
 }
 '''
+    if "qbg_read_sample_block(" in qbg:
+        code += "\n#define HAS_QBG_SAMPLE_BURST 1\n"
+        code += "\n".join(re.findall(r"^#define QBG_(?:BLOCK_BASE|BLOCK_SIZE|VOLTAGE|CURRENT)\s+.*$", qbg, re.M))
+        code += r'''
+static int qbg_main;
+static unsigned qbg_reads, qbg_fail = 0;
+static const char *spmi_read(int *dev, uint8_t first, uint8_t *out, unsigned n) {
+    assert(dev == &qbg_main && n == 8 && first >= QBG_BLOCK_BASE && first + n <= QBG_BLOCK_BASE + QBG_BLOCK_SIZE);
+    if (++qbg_reads == qbg_fail) return "read failed";
+    for (unsigned i = 0; i < n; ++i) out[i] = (uint8_t)(first + i);
+    return nullptr;
+}
+'''
+        code += "\nstatic const char *\n" + function(qbg, "qbg_read_sample_block")
     code += "\nvoid\n" + function(battery, "annibale_pmic_glink_set_tx")
     code += "\nstatic void\n" + function(battery, "pmic_glink_mca_send_buf")
     code += "\nstatic void\n" + function(battery, "pmic_glink_mca_send")
@@ -870,33 +886,12 @@ int main(int argc, char **argv) {
         dict_properties.clear();
         AnnibaleBattery wb;
         wb.placeholders();
-        assert(string_properties["Serial"] == "OP12-WAFFLE-BATT01");
-        assert(flags["BuiltIn"] == true && flags["AtCriticalLevel"] == false && flags["BatteryInstalled"] == true);
-        assert(properties["PermanentFailureStatus"] == 0 && properties["PostChargeWaitSeconds"] == 120);
-        assert(properties["PostDischargeWaitSeconds"] == 120 && properties["BatteryInvalidWakeSeconds"] == 30);
-        assert(properties["AvgTimeToEmpty"] == 65535 && properties["AvgTimeToFull"] == 65535);
-        assert(properties["UpdateTime"] == fake_calendar_sec);
-        assert(properties["MaximumCapacityPercent"] == 100);
-        assert(properties["NominalChargeCapacity"] == 5400);
-        assert(properties["AppleRawMaxCapacity"] == 5400);
-        assert(properties["DesignCapacity"] == 5400);
-        assert(properties["CycleCount"] == 0);
-        assert(properties["ManufactureDate"] == 0x582fu);
-        assert(properties["FirstUseDate"] == 0x5841u);
-        assert(properties["BatteryHealthMetric"] == 0);
-        assert(properties["BatteryHealthServiceState"] == 0);
-        assert(dict_properties["BatteryData"].strings["Serial"] == "OP12-WAFFLE-BATT01");
-        assert(dict_properties["BatteryData"].numbers["DesignCapacity"] == 5400);
-        assert(dict_properties["BatteryData"].numbers["AppleRawMaxCapacity"] == 5400);
-        assert(dict_properties["BatteryData"].numbers["NominalChargeCapacity"] == 5400);
-        assert(dict_properties["BatteryData"].numbers["MaxCapacity"] == 5400);
-        assert(dict_properties["BatteryData"].numbers["ManufactureDate"] == 0x582fu);
-        assert(dict_properties["BatteryData"].numbers["FirstUseDate"] == 0x5841u);
-        assert(dict_properties["BatteryData"].numbers["MaximumCapacityPercent"] == 100);
-        assert(dict_properties["BatteryData"].arrays["WeightedRa"].size() == 1 &&
-               dict_properties["BatteryData"].arrays["WeightedRa"][0] == 60);
-
-        /* Early report() before battmgr slow_queries complete: fallback designMah/fullMah/cycleCount */
+        assert(!string_properties.count("Serial") && flags["BuiltIn"] && !flags.count("BatteryInstalled"));
+        assert(!properties.count("ManufactureDate") && !properties.count("FirstUseDate"));
+        assert(!properties.count("MaximumCapacityPercent") && !properties.count("CycleCount"));
+        assert(!dict_properties["BatteryData"].numbers.count("AppleRawMaxCapacity"));
+        assert(dict_properties.count("ChargerData"));
+        /* Early report: no gauge capacity data yet. */
         properties.clear();
         flags.clear();
         dict_properties.clear();
@@ -908,17 +903,11 @@ int main(int argc, char **argv) {
         early.current_ua = -300000;
         early.temperature_hundredths = 2700;
         wb.report(&early);
-        assert(flags["BatteryInstalled"] == true);
-        assert(properties["DesignCapacity"] == 5400);
-        assert(properties["AppleRawMaxCapacity"] == 5400);
-        assert(properties["NominalChargeCapacity"] == 5400);
-        assert(properties["MaximumCapacityPercent"] == 100);
-        assert(properties["CycleCount"] == 0);
-        assert(properties["ManufactureDate"] == 0x582fu);
-        assert(properties["FirstUseDate"] == 0x5841u);
-        assert(properties["BatteryHealthMetric"] == 0);
-        assert(properties["BatteryHealthServiceState"] == 0);
-        assert(properties["BatteryInvalidWakeSeconds"] == 30);
+        assert(!flags["BatteryInstalled"]);
+        assert(!properties.count("DesignCapacity") && !properties.count("AppleRawMaxCapacity"));
+        assert(!properties.count("NominalChargeCapacity") && !properties.count("MaximumCapacityPercent"));
+        assert(!properties.count("CycleCount") && !properties.count("BatteryHealthMetric"));
+        assert(!properties.count("ManufactureDate") && !properties.count("FirstUseDate"));
 
         /* Full report() with slow_queries completed */
         annibale_battery_state st = {};
@@ -948,8 +937,8 @@ int main(int argc, char **argv) {
         assert(bd.numbers["MaxCapacity"] == 5130);
         assert(bd.numbers["MaximumCapacityPercent"] == 95);
         assert(bd.numbers["StateOfCharge"] == 82);
-        assert(bd.numbers["ChemID"] == 0x3251u);
-        assert(bd.arrays["WeightedRa"].size() == 1 && bd.arrays["WeightedRa"][0] == 60);
+        assert(!bd.numbers.count("ChemID"));
+        assert(!bd.arrays.count("WeightedRa"));
         assert(bd.arrays["Qmax"].size() == 1 && bd.arrays["Qmax"][0] == 5130);
         assert(bd.arrays["CellVoltage"].size() == 1 && bd.arrays["CellVoltage"][0] == 4210);
         assert(bd.children["LifetimeData"].datas["TimeAtHighSoc"].size() >= 4);
@@ -1027,6 +1016,26 @@ int main(int argc, char **argv) {
         int32_t raw_t = 0;
         assert(annibale_waffle_battmgr_build_state(CHGR_DISABLE, -1, 0, &out, &raw_t));
         assert(out.design_uah == 5400000 && out.full_uah == 5180000 && out.cycles == 142 && out.charge_uah == 4000000);
+        /* Core gauges remain fresh past the slow gauge TTL. No made-up full
+         * charge, design capacity, cycle count or raw remaining counter. */
+        fake_now = t0 + 185 * NSEC_PER_SEC;
+        feed(BATTMGR_OP_BATT_GET, BATTMGR_BATT_CAPACITY, 7700);
+        feed(BATTMGR_OP_BATT_GET, BATTMGR_BATT_VOLT_NOW, 4120000);
+        feed(BATTMGR_OP_BATT_GET, BATTMGR_BATT_CURR_NOW, -500000);
+        feed(BATTMGR_OP_BATT_GET, BATTMGR_BATT_TEMP, 2950);
+        assert(annibale_waffle_battmgr_build_state(CHGR_DISABLE,-1,0,&out,&raw_t));
+        assert(!out.design_uah && !out.full_uah && !out.cycles && !out.cycles_valid && !out.charge_uah);
+        feed(BATTMGR_OP_BATT_GET, BATTMGR_BATT_CYCLES, 0);
+        assert(annibale_waffle_battmgr_build_state(CHGR_DISABLE,-1,0,&out,&raw_t));
+        assert(out.cycles == 0 && out.cycles_valid);
+        fake_is_waffle = true;
+        annibale_battery_report(&out);
+        assert(properties.count("CycleCount") == 1 && properties["CycleCount"] == 0);
+        out.cycles_valid = 0;
+        annibale_battery_report(&out);
+        annibale_battery_state saved = {};
+        assert(annibale_battery_get_snapshot(&saved, sizeof(saved)) && saved.cycles_valid && !saved.cycles);
+
     } else if (which == 42) {
         /* AnnibaleSMC Waffle live battery keys vs K90 0x84 stub + rate-limited unknown B0/CH0 log */
         annibale_battery_state st = {};
@@ -1086,12 +1095,7 @@ int main(int argc, char **argv) {
             { ANN_SMC_FOURCC('B','M','A','X'), 2, 5210 },
             { ANN_SMC_FOURCC('B','0','T','E'), 2, 0xffff },
             { ANN_SMC_FOURCC('B','0','T','F'), 2, 0xffff },
-            { ANN_SMC_FOURCC('B','0','M','D'), 2, 0x582f },
-            { ANN_SMC_FOURCC('B','0','F','U'), 2, 0x5841 },
-            { ANN_SMC_FOURCC('B','0','H','S'), 2, 0 },
-            { ANN_SMC_FOURCC('B','0','H','D'), 2, 0 },
             { ANN_SMC_FOURCC('B','0','L','I'), 2, 96 },
-            { ANN_SMC_FOURCC('B','B','A','D'), 1, 0 },
             { ANN_SMC_FOURCC('D','0','I','R'), 2, 1900 },
             { ANN_SMC_FOURCC('C','H','0','C'), 1, 0 },
             { ANN_SMC_FOURCC('C','H','0','I'), 1, 0 },
@@ -1108,12 +1112,12 @@ int main(int argc, char **argv) {
                 assert(out.bytes[0] == (uint8_t)c.expected);
             }
         }
-        /* B0SN: non-PII 12-byte serial "OP12WAFFLE01" */
-        smc_call(ANN_SMC_FOURCC('B','0','S','N'), ANN_SMC_OP_GET_KEY_INFO, out);
-        assert(out.result == ANN_SMC_SUCCESS && out.keyInfo.dataSize == 12 &&
-               out.keyInfo.dataType == ANN_SMC_FOURCC('c','h','8','*'));
-        smc_call(ANN_SMC_FOURCC('B','0','S','N'), ANN_SMC_OP_READ_KEY, out);
-        assert(out.result == ANN_SMC_SUCCESS && memcmp(out.bytes, "OP12WAFFLE01", 12) == 0);
+        /* A gauge response never fabricates pack identity or service dates. */
+        for (uint32_t k : { ANN_SMC_FOURCC('B','0','S','N'), ANN_SMC_FOURCC('B','0','M','D'),
+                            ANN_SMC_FOURCC('B','0','F','U') }) {
+            uint32_t sz = 0, type = 0;
+            assert(!ann_smc_key_meta(k, &sz, &type));
+        }
 
         /* Non-B/C unknown keys return 0x84 without logging; unknown B* / C* keys rate-limit log at 16 */
         smc_iolog_count = 0;
@@ -1126,6 +1130,20 @@ int main(int argc, char **argv) {
         }
         assert(smc_iolog_count == 16);
         fake_is_waffle = false;
+    } else if (which == 43) {
+#ifdef HAS_QBG_SAMPLE_BURST
+        uint8_t diagnostic[QBG_BLOCK_SIZE], quick[QBG_BLOCK_SIZE];
+        memset(quick, 0, sizeof(quick));
+        assert(!qbg_read_sample_block(diagnostic, true) && qbg_reads == 10);
+        qbg_reads = 0;
+        assert(!qbg_read_sample_block(quick, false) && qbg_reads == 1);
+        assert(memcmp(quick + (QBG_VOLTAGE-QBG_BLOCK_BASE), diagnostic + (QBG_VOLTAGE-QBG_BLOCK_BASE), 8) == 0);
+        assert(quick[QBG_CURRENT-QBG_BLOCK_BASE] == QBG_CURRENT && !quick[0]);
+        qbg_reads = 0; qbg_fail = 1;
+        assert(qbg_read_sample_block(quick, false) && qbg_reads == 1);
+        qbg_reads = 0; qbg_fail = 4;
+        assert(qbg_read_sample_block(diagnostic, true) && qbg_reads == 4);
+#endif
     } else {
         /* the raw charge at the edges of the shown 99% and 100%, and what is published with it */
         assert(shown_percent(6092, 6397, 96) == 99 && shown_percent(6205, 6397, 97) == 99);

@@ -133,6 +133,7 @@ static TUNABLE(uint32_t, gIslandH, "island_h", 0);
 static TUNABLE(uint32_t, gIslandTop, "island_top", 0);
 /* Boot-arg fbtrace=N: log the first N calls of every selector (default 3). */
 static TUNABLE(uint32_t, gFBTrace, "fbtrace", 3);
+static TUNABLE(uint32_t, gFBMatrixTrace, "fb_matrix_trace", 0);
 
 /*
  * A recording of the screen, for a machine one cannot look at while it runs (the phone is
@@ -301,8 +302,10 @@ public:
 	/* Presenter-owned scratch, no IOSurface retained after its fence. */
 	uint32_t *      fVideoBand;
 	uint32_t *      fVideoCols;
-	uint32_t        fVideoTop, fVideoRows, fVideoLogs;
-	uint64_t        fVideoAtUs;
+	uint32_t        fVideoLeft, fVideoRight, fVideoTop, fVideoRows, fVideoLogs, fVideoCapacity;
+	uint64_t        fVideoAtUs, fVideoAllocationRetryUs;
+	uint64_t        fMatrixLast[9];         /* optional matrix ABI trace; protected by fLock */
+	uint32_t        fMatrixSamples;
 	bool            fGraphics;              /* the text console has been told to stop */
 	/*
 	 * A frame goes to the panel when the GPU is done with it: a thread of ours waits for that
@@ -450,7 +453,7 @@ public:
 	void settle(const uint8_t * swap, MiniIOSurface ** surfaces);
 	void reportFrameTimes(void);
 	void drawLayer(MiniIOSurface * s, const int32_t * src, const int32_t * dst, RowTiming * timing = NULL);
-	void drawYuvLayer(MiniIOSurface * s, const int32_t * src, const int32_t * dst, bool clearBg);
+	bool drawYuvLayer(MiniIOSurface * s, const int32_t * src, const int32_t * dst, bool clearBg);
 	void compositeLayerOver(MiniIOSurface * s, const int32_t * src, const int32_t * dst);
 	void showLayers(const uint8_t * swap, MiniIOSurface ** surfaces, uint32_t set, bool report,
 	    uint32_t * layersOut, MiniIOSurface ** recordedOut, bool * clearedBlackOut, RowTiming * timing);

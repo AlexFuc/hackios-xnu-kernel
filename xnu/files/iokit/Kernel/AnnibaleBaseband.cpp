@@ -733,6 +733,8 @@ bb_waffle_host_reset_locked(bool arm_dms_online, const char *reason)
 	bb_act.registered = false;
 	memset(bb_sim_reads, 0, sizeof(bb_sim_reads));
 	memset(bb_pending, 0, sizeof(bb_pending));
+	memset(bb_waffle_primary_cdma, 0, sizeof(bb_waffle_primary_cdma));
+	memset(bb_waffle_dms_sub, 0, sizeof(bb_waffle_dms_sub));
 	memset(bb_nas_cell_trans, 0, sizeof(bb_nas_cell_trans));
 	bb_nas_cell_trans_order = 0u;
 	memset(bb_cell_trans_last, 0, sizeof(bb_cell_trans_last));
@@ -876,10 +878,11 @@ bb_host_qmux(uint32_t channel, const uint8_t *data, uint32_t len, void *owner = 
 		    bb_waffle_std_local(channel, r, data + BBQ_HDR)) {
 			break;
 		}
-		bb_waffle_dms_track_sub(r, data + BBQ_HDR);
 		bb_sim_request(qmux, r, data + BBQ_HDR);
 		const uint8_t *tx_sdu = (r.rewritten ? bb_out : data) + BBQ_HDR;
-		if (!bb_queue_tx(r, tx_sdu) && annibale_platform_is_waffle() && r.service == 0x03u) {
+		if (bb_queue_tx(r, tx_sdu)) {
+			bb_waffle_dms_track_sub(r, data + BBQ_HDR);
+		} else if (annibale_platform_is_waffle() && r.service == 0x03u) {
 			if (nas_bind_sub >= 0) {
 				bb_nas_port_bind_failed((uint8_t)nas_bind_sub);
 			}
@@ -1008,7 +1011,7 @@ bb_qrtr_receive(void *context, uint32_t node, uint32_t port, const void *data, s
 		r.action = BBQ_DROP;
 	}
 	if (r.action == BBQ_REPLY) {
-		bb_waffle_dms_patch_imei(&r, bb_out, sizeof(bb_out));
+		bb_waffle_dms_filter_ids(&r, bb_out, sizeof(bb_out));
 		bb_waffle_dms_online_reply(r, sdu, (uint32_t)length);
 		if (r.service == BBQ_SERVICE_WDS && sdu[0] == BBQ_RESPONSE &&
 		    bbq_rd16(sdu + 3) == BBQ_WDS_START_NETWORK) {
@@ -1842,6 +1845,8 @@ annibale_bb_modem_reset(void)
 	bb_act.registered = false;
 	memset(bb_sim_reads, 0, sizeof(bb_sim_reads));
 	memset(bb_pending, 0, sizeof(bb_pending));
+	memset(bb_waffle_primary_cdma, 0, sizeof(bb_waffle_primary_cdma));
+	memset(bb_waffle_dms_sub, 0, sizeof(bb_waffle_dms_sub));
 	memset(bb_serving, 0, sizeof(bb_serving));
 	bb_waffle_ims_ind_mask[0] = 0u;
 	bb_waffle_ims_ind_mask[1] = 0u;

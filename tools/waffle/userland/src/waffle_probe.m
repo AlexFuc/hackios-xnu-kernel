@@ -21,6 +21,7 @@
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <strings.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
@@ -270,6 +271,23 @@ probe_photo(AVCaptureSession *session)
 	return sink.finished && sink.bytes && !sink.failure ? 0 : 1;
 }
 
+/* Print only canonical network brands, never arbitrary SIM strings or service keys. */
+static const char *
+probe_known_carrier_name(const char *reported)
+{
+	if (reported == NULL || *reported == '\0') return "not reported";
+	static const struct { const char *alias, *label; } brands[] = {
+		{"China Mobile", "China Mobile"}, {"CMCC", "China Mobile"}, {"中国移动", "China Mobile"},
+		{"China Telecom", "China Telecom"}, {"CHN-CT", "China Telecom"}, {"中国电信", "China Telecom"},
+		{"China Unicom", "China Unicom"}, {"CHN-UNICOM", "China Unicom"}, {"中国联通", "China Unicom"},
+		{"China Broadnet", "China Broadnet"}, {"中国广电", "China Broadnet"},
+	};
+	for (size_t i = 0; i < sizeof(brands) / sizeof(brands[0]); i++) {
+		if (strcasecmp(reported, brands[i].alias) == 0) return brands[i].label;
+	}
+	return "other";
+}
+
 static int
 cmd_carriers(void)
 {
@@ -287,10 +305,19 @@ cmd_carriers(void)
 		if (![carrier respondsToSelector:country] || ![carrier respondsToSelector:network]) continue;
 		NSString *mcc = ((id (*)(id, SEL))objc_msgSend)(carrier, country);
 		NSString *mnc = ((id (*)(id, SEL))objc_msgSend)(carrier, network);
-		if (mcc.length != 3 || mnc.length < 2 || mnc.length > 3) continue;
+		if (![mcc isKindOfClass:NSString.class] || ![mnc isKindOfClass:NSString.class] ||
+		    mcc.length != 3 || mnc.length < 2 || mnc.length > 3) continue;
 		NSCharacterSet *invalid = [NSCharacterSet characterSetWithCharactersInString:@"0123456789"].invertedSet;
 		if ([[mcc stringByAppendingString:mnc] rangeOfCharacterFromSet:invalid].location != NSNotFound) continue;
-		printf("waffle_probe: carrier MCC=%s MNC=%s\n", mcc.UTF8String, mnc.UTF8String);
+		SEL nameSelector = sel_registerName("carrierName");
+		id name = [carrier respondsToSelector:nameSelector] ?
+		    ((id (*)(id, SEL))objc_msgSend)(carrier, nameSelector) : nil;
+		NSString *reported = [name isKindOfClass:NSString.class] ? name : nil;
+		const char *display = reported.length > 64u ? "other" :
+		    probe_known_carrier_name([reported stringByTrimmingCharactersInSet:
+		    NSCharacterSet.whitespaceAndNewlineCharacterSet].UTF8String);
+		printf("waffle_probe: carrier MCC=%s MNC=%s name=%s (physical slot unknown)\n",
+		    mcc.UTF8String, mnc.UTF8String, display);
 		seen++;
 	}
 	printf("waffle_probe: providers=%lu valid_network_codes=%u\n", (unsigned long)providers.count, seen);

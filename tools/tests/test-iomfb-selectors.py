@@ -91,7 +91,8 @@ typedef struct {
 
 static uint64_t gFBLogged[2];
 static uint8_t gFBCalls[128];
-static uint32_t gFBTrace = 0;
+static uint32_t gFBTrace = 0, gFBMatrixTrace = 0;
+static bool annibale_platform_is_waffle() { return true; }
 static uint32_t gFBIdleProbe = 0;
 static uint32_t gFBPitch = 460;
 static bool gTouchLat = false;
@@ -114,7 +115,8 @@ static void thread_call_cancel(FakeCall *call) { call->pendingDeadline = 0; }
 static void thread_call_enter_delayed(FakeCall *call, uint64_t deadline) { call->pendingDeadline = deadline; }
 static bool flip_resume_probe(const char *) { resumeCalls++; return resumeOK; }
 static void annibale_touch_display_power(bool) {}
-static void proc_selfname(char *b, int n) { snprintf(b, (size_t)n, "test"); }
+static const char *processName = "test";
+static void proc_selfname(char *b, int n) { snprintf(b, (size_t)n, "%s", processName); }
 static int proc_selfpid(void) { return 1; }
 static int proc_pid(void *p) { (void)p; return 1; }
 static void *current_proc(void) { return NULL; }
@@ -130,6 +132,7 @@ static uint32_t swapWord(const uint8_t *, unsigned) { return 0; }
 struct FakeOwner {
     IOLock *fLock;
     uint32_t fLastFrameRefresh;
+    uint32_t fMatrixSamples; uint64_t fMatrixLast[9];
     uint64_t fLastFrame;
     bool fTraceNextPowerLatch;
     bool fPowerOffRequested;
@@ -189,6 +192,27 @@ main(void)
     resumeOK = true;
     assert(uc.externalMethod(kFBMethodRequestPowerChange, &powerArgs, NULL, NULL, NULL) == kIOReturnSuccess);
     assert(resumeCalls == 2);
+
+    /* Selector 86 is observational only. Gate on task, length and opt-in;
+     * never use up the eight-word-set budget on duplicates. */
+    uint64_t colorOut=5; uint8_t unaligned[73]={};
+    IOExternalMethodArguments color={.structureInput=unaligned+1, .structureInputSize=72,
+                                     .scalarOutput=&colorOut, .scalarOutputCount=1};
+    processName="backboardd";
+    assert(!uc.externalMethod(86,&color,NULL,NULL,NULL) && !owner.fMatrixSamples && colorOut==0);
+    gFBMatrixTrace=1; processName="test";
+    assert(!uc.externalMethod(86,&color,NULL,NULL,NULL) && !owner.fMatrixSamples);
+    processName="backboardd"; color.structureInputSize=71;
+    assert(!uc.externalMethod(86,&color,NULL,NULL,NULL) && !owner.fMatrixSamples);
+    color.structureInputSize=72;
+    for (unsigned i=0;i<12;++i) {
+        unaligned[1]=(uint8_t)i;
+        assert(!uc.externalMethod(86,&color,NULL,NULL,NULL));
+        assert(!uc.externalMethod(86,&color,NULL,NULL,NULL));
+        assert(owner.fMatrixSamples==(i<8?i+1:8));
+    }
+    assert(owner.fMatrixLast[0]==7 && !colorOut);
+    gFBMatrixTrace=0; processName="test"; gNotImplLogs=0;
 
     /* Selector 18: IsMainDisplay returns 1, rejects 0 scalarOutputCount. */
     uint64_t out[2] = { 99, 99 };

@@ -8,7 +8,7 @@ permissions:
   contents: read
 jobs:
   air:
-    runs-on: macos-26-intel
+    runs-on: macos-26
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4

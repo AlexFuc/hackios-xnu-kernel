@@ -307,6 +307,7 @@ static dispatch_semaphore_t annibale_queue_semaphore(AnnibaleMetalCommandQueue *
 - (unsigned)fixturePhase;
 - (NSError *)error;
 - (id)device;
+- (void)enqueue;
 @end
 static int rw_run_copy(AnnibaleMetalWork *work, char *why, size_t why_size) {
 #include "rotation-extract.inc"

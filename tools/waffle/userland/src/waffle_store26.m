@@ -887,19 +887,19 @@ ws_match_battery_bundle_name(const char *path, char *name_out, size_t name_cap)
 static int
 ws_compute_battery_health_pct(int explicit_pct, int nominal_mah, int raw_max_mah, int design_mah)
 {
-	if (explicit_pct >= 50 && explicit_pct <= 100) {
+	if (explicit_pct > 0 && explicit_pct <= 100) {
 		return explicit_pct;
 	}
 	if (design_mah > 0) {
 		int cap = nominal_mah > 0 ? nominal_mah : raw_max_mah;
 		if (cap > 0) {
 			long long pct = ((long long)cap * 100LL + (long long)(design_mah / 2)) / (long long)design_mah;
-			if (pct < 50LL) return 50;
+			if (pct < 1LL) return 0; /* below display precision */
 			if (pct > 100LL) return 100;
 			return (int)pct;
 		}
 	}
-	return 100;
+	return 0; /* no usable measurement; never assume a new battery */
 }
 
 /* ============================================================================
@@ -7522,7 +7522,7 @@ typedef struct {
 	int nominal_charge_capacity;
 	int raw_max_capacity;
 	int64_t manufacture_date;
-	bool from_ioreg;
+	int64_t sample_wall_sec;
 } ws_battery_health_t;
 
 static bool
@@ -7575,8 +7575,8 @@ ws_read_live_battery(int *out_level, int *out_charging)
 			fn_desc = (iops_get_desc_fn)dlsym(h, "IOPSGetPowerSourceDescription");
 		}
 	});
-	int level = 100;
-	int charging = 0;
+	int level = -1;
+	int charging = -1;
 	if (fn_info != NULL && fn_list != NULL && fn_desc != NULL) {
 		CFTypeRef info = fn_info();
 		if (info != NULL) {
@@ -7587,7 +7587,7 @@ ws_read_live_battery(int *out_level, int *out_charging)
 					if (d != NULL) {
 						CFTypeRef v = CFDictionaryGetValue(d, CFSTR("Current Capacity"));
 						if (v != NULL && CFGetTypeID(v) == CFNumberGetTypeID()) {
-							int tmp = 100;
+							int tmp = -1;
 							if (CFNumberGetValue((CFNumberRef)v, kCFNumberIntType, &tmp) &&
 							    tmp >= 0 && tmp <= 100) {
 								level = tmp;
@@ -7609,7 +7609,7 @@ ws_read_live_battery(int *out_level, int *out_charging)
 }
 
 static void
-ws_read_live_battery_health(ws_battery_health_t *out)
+ws_read_battery_snapshot_uncached(ws_battery_health_t *out)
 {
 	typedef CFMutableDictionaryRef (*io_svc_matching_fn)(const char *);
 	typedef uint32_t (*io_svc_get_matching_fn)(mach_port_t, CFDictionaryRef);
@@ -7631,66 +7631,120 @@ ws_read_live_battery_health(ws_battery_health_t *out)
 	});
 
 	memset(out, 0, sizeof(*out));
-	ws_read_live_battery(&out->current_capacity, &out->is_charging);
-	out->max_capacity_percent = 100;
-	out->design_capacity = 5400;
+	out->current_capacity = -1;
+	out->is_charging = -1;
+	out->cycle_count = -1; /* a reported zero is meaningful */
 
 	int explicit_pct = 0;
 	if (fn_matching != NULL && fn_get_svc != NULL && fn_create_props != NULL && fn_release != NULL) {
-		CFMutableDictionaryRef match = fn_matching("IOPMPowerSource");
-		if (match != NULL) {
-			uint32_t svc = fn_get_svc(0u, match);
-			if (svc != 0u) {
-				CFMutableDictionaryRef props = NULL;
-				if (fn_create_props(svc, &props, kCFAllocatorDefault, 0u) == KERN_SUCCESS && props != NULL) {
-					out->from_ioreg = true;
-					int tmp = 0;
-					if (ws_cfdict_read_int(props, CFSTR("CurrentCapacity"), &tmp) &&
-					    tmp >= 0 && tmp <= 100) {
-						out->current_capacity = tmp;
-					}
-					CFTypeRef chg = CFDictionaryGetValue(props, CFSTR("IsCharging"));
-					if (chg != NULL && CFGetTypeID(chg) == CFBooleanGetTypeID()) {
-						out->is_charging = CFBooleanGetValue((CFBooleanRef)chg) ? 1 : 0;
-					}
-					(void)ws_cfdict_read_int(props, CFSTR("MaximumCapacityPercent"), &explicit_pct);
-					(void)ws_cfdict_read_int(props, CFSTR("CycleCount"), &out->cycle_count);
-					(void)ws_cfdict_read_int(props, CFSTR("DesignCapacity"), &out->design_capacity);
-					(void)ws_cfdict_read_int(props, CFSTR("NominalChargeCapacity"), &out->nominal_charge_capacity);
-					(void)ws_cfdict_read_int(props, CFSTR("AppleRawMaxCapacity"), &out->raw_max_capacity);
-					(void)ws_cfdict_read_i64(props, CFSTR("ManufactureDate"), &out->manufacture_date);
-
-					CFTypeRef bd = CFDictionaryGetValue(props, CFSTR("BatteryData"));
-					if (bd != NULL && CFGetTypeID(bd) == CFDictionaryGetTypeID()) {
-						CFDictionaryRef bdict = (CFDictionaryRef)bd;
-						if (explicit_pct <= 0) {
-							(void)ws_cfdict_read_int(bdict, CFSTR("MaximumCapacityPercent"), &explicit_pct);
-						}
-						if (out->cycle_count <= 0) {
-							(void)ws_cfdict_read_int(bdict, CFSTR("CycleCount"), &out->cycle_count);
-						}
-						int dcap = 0;
-						if (ws_cfdict_read_int(bdict, CFSTR("DesignCapacity"), &dcap) && dcap > 0) {
-							out->design_capacity = dcap;
-						}
-						if (out->manufacture_date == 0) {
-							(void)ws_cfdict_read_i64(bdict, CFSTR("ManufactureDate"), &out->manufacture_date);
-						}
-						int bmax = 0;
-						if (out->raw_max_capacity <= 0 &&
-						    ws_cfdict_read_int(bdict, CFSTR("MaxCapacity"), &bmax) && bmax > 100) {
-							out->raw_max_capacity = bmax;
-						}
-					}
-					CFRelease(props);
+		/* Prefer the internal battery on systems with multiple power sources. */
+		CFMutableDictionaryRef match = fn_matching("AppleSmartBattery");
+		uint32_t svc = match != NULL ? fn_get_svc(0u, match) : 0u;
+		if (svc == 0u) {
+			match = fn_matching("IOPMPowerSource");
+			if (match != NULL) svc = fn_get_svc(0u, match);
+		}
+		if (svc != 0u) {
+			CFMutableDictionaryRef props = NULL;
+			if (fn_create_props(svc, &props, kCFAllocatorDefault, 0u) == KERN_SUCCESS && props != NULL) {
+				int tmp = 0;
+				if (ws_cfdict_read_int(props, CFSTR("CurrentCapacity"), &tmp) &&
+				    tmp >= 0 && tmp <= 100) {
+					out->current_capacity = tmp;
 				}
-				fn_release(svc);
+				CFTypeRef chg = CFDictionaryGetValue(props, CFSTR("IsCharging"));
+				if (chg != NULL && CFGetTypeID(chg) == CFBooleanGetTypeID()) {
+					out->is_charging = CFBooleanGetValue((CFBooleanRef)chg) ? 1 : 0;
+				}
+				(void)ws_cfdict_read_int(props, CFSTR("MaximumCapacityPercent"), &explicit_pct);
+				(void)ws_cfdict_read_int(props, CFSTR("CycleCount"), &out->cycle_count);
+				(void)ws_cfdict_read_int(props, CFSTR("DesignCapacity"), &out->design_capacity);
+				(void)ws_cfdict_read_int(props, CFSTR("NominalChargeCapacity"), &out->nominal_charge_capacity);
+				(void)ws_cfdict_read_int(props, CFSTR("AppleRawMaxCapacity"), &out->raw_max_capacity);
+				(void)ws_cfdict_read_i64(props, CFSTR("ManufactureDate"), &out->manufacture_date);
+
+				CFTypeRef bd = CFDictionaryGetValue(props, CFSTR("BatteryData"));
+				if (bd != NULL && CFGetTypeID(bd) == CFDictionaryGetTypeID()) {
+					CFDictionaryRef bdict = (CFDictionaryRef)bd;
+					if (explicit_pct <= 0 || explicit_pct > 100) {
+						(void)ws_cfdict_read_int(bdict, CFSTR("MaximumCapacityPercent"), &explicit_pct);
+					}
+					if (out->cycle_count < 0) {
+						(void)ws_cfdict_read_int(bdict, CFSTR("CycleCount"), &out->cycle_count);
+					}
+					int dcap = 0;
+					if (out->design_capacity <= 0 && ws_cfdict_read_int(bdict, CFSTR("DesignCapacity"), &dcap) && dcap > 0) {
+						out->design_capacity = dcap;
+					}
+					if (out->nominal_charge_capacity <= 0) {
+						(void)ws_cfdict_read_int(bdict, CFSTR("NominalChargeCapacity"), &out->nominal_charge_capacity);
+					}
+					if (out->raw_max_capacity <= 0) {
+						(void)ws_cfdict_read_int(bdict, CFSTR("AppleRawMaxCapacity"), &out->raw_max_capacity);
+					}
+					if (out->manufacture_date <= 0) {
+						(void)ws_cfdict_read_i64(bdict, CFSTR("ManufactureDate"), &out->manufacture_date);
+					}
+					int bmax = 0;
+					if (out->raw_max_capacity <= 0 &&
+					    ws_cfdict_read_int(bdict, CFSTR("MaxCapacity"), &bmax) && bmax > 100) {
+						out->raw_max_capacity = bmax;
+					}
+				}
+				CFRelease(props);
 			}
+			fn_release(svc);
 		}
 	}
-	if (out->cycle_count < 0) out->cycle_count = 0;
+	/* IORegistry usually supplies both. Avoid another power-source IPC unless
+	 * it is needed, and don't overwrite an authoritative zero or false. */
+	if (out->current_capacity < 0 || out->is_charging < 0) {
+		int level = -1, charging = -1;
+		ws_read_live_battery(&level, &charging);
+		if (out->current_capacity < 0) out->current_capacity = level;
+		if (out->is_charging < 0) out->is_charging = charging;
+	}
+	if (out->cycle_count < 0) out->cycle_count = -1;
 	out->max_capacity_percent = ws_compute_battery_health_pct(
 	    explicit_pct, out->nominal_charge_capacity, out->raw_max_capacity, out->design_capacity);
+	out->sample_wall_sec = (int64_t)time(NULL);
+}
+
+/* Settings asks for multiple battery fields during a single layout pass.
+ * Keep the last sample for at most 250 ms, including unavailable results.
+ * The mutex protects value copies only: never hold it across IORegistry/IOPS. */
+#define WS_BATTERY_SNAPSHOT_TTL_MS 250LL
+static pthread_mutex_t g_battery_sample_mu = PTHREAD_MUTEX_INITIALIZER;
+static ws_battery_health_t g_battery_sample;
+static int64_t g_battery_sample_started_ms;
+static bool g_battery_sample_valid;
+
+static void
+ws_read_live_battery_health(ws_battery_health_t *out)
+{
+	int64_t started = ws_monotonic_ms();
+	pthread_mutex_lock(&g_battery_sample_mu);
+	if (g_battery_sample_valid && started >= g_battery_sample_started_ms &&
+	    started - g_battery_sample_started_ms < WS_BATTERY_SNAPSHOT_TTL_MS) {
+		*out = g_battery_sample;
+		pthread_mutex_unlock(&g_battery_sample_mu);
+		return;
+	}
+	pthread_mutex_unlock(&g_battery_sample_mu);
+	ws_read_battery_snapshot_uncached(out);
+	int64_t ended = ws_monotonic_ms();
+
+	/* Don't cache a slow read or let an older concurrent query overwrite
+	 * a more recent one. A clock rollback also invalidates the cached age. */
+	if (ended < started || ended - started >= WS_BATTERY_SNAPSHOT_TTL_MS) return;
+	pthread_mutex_lock(&g_battery_sample_mu);
+	if (!g_battery_sample_valid || started >= g_battery_sample_started_ms ||
+	    g_battery_sample_started_ms > ended) {
+		g_battery_sample = *out;
+		g_battery_sample_started_ms = started;
+		g_battery_sample_valid = true;
+	}
+	pthread_mutex_unlock(&g_battery_sample_mu);
 }
 
 static bool
@@ -7731,8 +7785,58 @@ ws_powerlog_helper_available(void)
 static bool
 ws_powerui_should_fallback(void)
 {
-	return g_is_preferences &&
-	       (!ws_powerlog_helper_available() || !ws_mach_service_available("com.apple.powerui.smartCharge"));
+	/* A missing history service does not imply smart charging is offline. */
+	return g_is_preferences && !ws_mach_service_available("com.apple.powerui.smartCharge");
+}
+
+static NSDictionary *
+ws_health_fields(const ws_battery_health_t *bh)
+{
+	NSMutableDictionary *d = [NSMutableDictionary dictionaryWithCapacity:6];
+	if (bh->max_capacity_percent > 0) d[@"MaximumCapacityPercent"] = @(bh->max_capacity_percent);
+	if (bh->cycle_count >= 0) d[@"CycleCount"] = @(bh->cycle_count);
+	if (bh->design_capacity > 0) d[@"DesignCapacity"] = @(bh->design_capacity);
+	if (bh->nominal_charge_capacity > 0) d[@"NominalChargeCapacity"] = @(bh->nominal_charge_capacity);
+	if (bh->raw_max_capacity > 0) d[@"AppleRawMaxCapacity"] = @(bh->raw_max_capacity);
+	if (bh->manufacture_date > 0) d[@"ManufactureDate"] = @(bh->manufacture_date);
+	return [d copy];
+}
+
+static NSDictionary *
+ws_battery_response_for_sample(const ws_battery_health_t *bh)
+{
+	double now = (double)time(NULL);
+	/* Power sources supply a snapshot, not past levels, last charge, or usage. */
+	NSArray *levels = @[];
+	if (bh->current_capacity >= 0 && bh->current_capacity <= 100 && bh->sample_wall_sec > 0) {
+		NSMutableDictionary *sample = [@{@"PLBatteryUITimestampKey": @(bh->sample_wall_sec),
+		    @"PLBatteryUIBatteryLevelsKey": @(bh->current_capacity)} mutableCopy];
+		if (bh->is_charging >= 0) sample[@"PLBatteryUIChargingStateKey"] = @(bh->is_charging);
+		levels = @[sample];
+	}
+	return @{
+		@"PLBatteryUIXPCVersionKey": @1.0,
+		@"PLBatteryUIQueryTime": @(now),
+		@"PLBatteryUIAppArrayKey": @[],
+		@"PLBatteryUISuggestionArrayKey": @[],
+		@"PLBatteryUIBatteryHealthKey": ws_health_fields(bh),
+		@"PLBatteryUIGraph24hrs": @{
+			@"PLBatteryUIAppArrayKey": @[],
+			@"PLBatteryUIGraphKey": @{
+				@"PLBatteryUIBatteryLevelsKey": levels,
+				@"PLBatteryUIQueryTime": @(now),
+				@"PLBatteryUIGraphScreenOnArrayKey": @[],
+				@"PLBatteryUIGraphScreenOffArrayKey": @[],
+			},
+		},
+		@"PLBatteryUIGraphDays": @{
+			@"PLBatteryUIAppArrayKey": @[],
+			@"PLBatteryUIGraphKey": @{
+				@"PLBatteryUIBatteryLevelsKey": @[],
+				@"PLBatteryUIQueryTime": @(now),
+			},
+		},
+	};
 }
 
 static NSDictionary *
@@ -7740,74 +7844,7 @@ ws_make_battery_fallback_response(void)
 {
 	ws_battery_health_t bh;
 	ws_read_live_battery_health(&bh);
-	double nowTs = (double)time(NULL);
-	double hourTop = floor(nowTs / 3600.0) * 3600.0;
-
-	/* Clean 24-bucket hourly time series matching iOS 26 Battery 24h graph schema. */
-	NSMutableArray<NSDictionary *> *hourlyLevels = [NSMutableArray arrayWithCapacity:24];
-	NSMutableArray<NSNumber *> *hourlyScreenOn = [NSMutableArray arrayWithCapacity:24];
-	NSMutableArray<NSNumber *> *hourlyScreenOff = [NSMutableArray arrayWithCapacity:24];
-	for (int i = 0; i < 24; i++) {
-		double bucketTs = hourTop - (double)(23 - i) * 3600.0;
-		[hourlyLevels addObject:@{
-			@"PLBatteryUITimestampKey": @(bucketTs),
-			@"PLBatteryUIBatteryLevelsKey": @(bh.current_capacity),
-			@"PLBatteryUIChargingStateKey": @(i == 23 ? bh.is_charging : 0),
-		}];
-		[hourlyScreenOn addObject:@0];
-		[hourlyScreenOff addObject:@0];
-	}
-
-	NSMutableArray<NSDictionary *> *dailyBuckets = [NSMutableArray arrayWithCapacity:10];
-	double dayTop = floor(nowTs / 86400.0) * 86400.0;
-	for (int d = 0; d < 10; d++) {
-		[dailyBuckets addObject:@{
-			@"PLBatteryUITimestampKey": @(dayTop - (double)(9 - d) * 86400.0),
-			@"PLBatteryUIBatteryLevelsKey": @(bh.current_capacity),
-		}];
-	}
-
-	NSDictionary *lastCharge = @{
-		@"PLBatteryUITimestampKey": @(nowTs),
-		@"PLBatteryUIBatteryLevelsKey": @(bh.current_capacity),
-		@"PLBatteryUIChargingStateKey": @(bh.is_charging),
-	};
-	NSDictionary *healthDict = @{
-		@"MaximumCapacityPercent": @(bh.max_capacity_percent),
-		@"CycleCount": @(bh.cycle_count),
-		@"DesignCapacity": @(bh.design_capacity),
-		@"ManufactureDate": @(bh.manufacture_date),
-		@"BatteryHealthServiceState": @0,
-		@"PeakPerformanceCapability": @0,
-	};
-	return @{
-		@"PLBatteryUIXPCVersionKey": @1.0,
-		@"PLBatteryUIQueryTime": @(nowTs),
-		@"PLBatteryUIAppArrayKey": @[],
-		@"PLBatteryUISuggestionArrayKey": @[],
-		@"PLBatteryUILastChargeKey": lastCharge,
-		@"PLBatteryUIBatteryHealthKey": healthDict,
-		@"PLBatteryUIGraph24hrs": @{
-			@"PLBatteryUIAppArrayKey": @[],
-			@"PLBatteryUIGraphKey": @{
-				@"PLBatteryUIBatteryLevelsKey": hourlyLevels,
-				@"PLBatteryUIQueryTime": @(nowTs),
-				@"PLBatteryUIGraphScreenOnUsageTimeKey": @0,
-				@"PLBatteryUIGraphScreenOffUsageTimeKey": @0,
-				@"PLBatteryUIGraphScreenOnArrayKey": hourlyScreenOn,
-				@"PLBatteryUIGraphScreenOffArrayKey": hourlyScreenOff,
-			},
-		},
-		@"PLBatteryUIGraphDays": @{
-			@"PLBatteryUIAppArrayKey": @[],
-			@"PLBatteryUIGraphKey": @{
-				@"PLBatteryUIBatteryLevelsKey": dailyBuckets,
-				@"PLBatteryUIQueryTime": @(nowTs),
-				@"PLBatteryUIGraphScreenOnUsageTimeKey": @0,
-				@"PLBatteryUIGraphScreenOffUsageTimeKey": @0,
-			},
-		},
-	};
+	return ws_battery_response_for_sample(&bh);
 }
 
 static void (*orig_bui_run_query)(id, SEL);
@@ -7815,18 +7852,33 @@ static void
 hook_bui_run_query(id self, SEL cmd)
 {
 	if (g_is_preferences && !ws_powerlog_helper_available()) {
-		NSDictionary *resp = ws_make_battery_fallback_response();
 		SEL setResSel = sel_registerName("setQueryResult:");
-		if (resp != nil && [self respondsToSelector:setResSel]) {
-			((void (*)(id, SEL, id))objc_msgSend)(self, setResSel, resp);
+		if ([self respondsToSelector:setResSel]) {
+			((void (*)(id, SEL, id))objc_msgSend)(self, setResSel, ws_make_battery_fallback_response());
+			if (__atomic_exchange_n(&g_bui_fallback_logged, 1, __ATOMIC_ACQ_REL) == 0) {
+				ws_log("waffle_store26(Preferences): BatteryUsageUI fallback active (powerlogHelperd absent)\n");
+			}
+			return;
 		}
-		if (__atomic_exchange_n(&g_bui_fallback_logged, 1, __ATOMIC_ACQ_REL) == 0) {
-			ws_log("waffle_store26(Preferences): BatteryUsageUI fallback active (powerlogHelperd absent)\n");
-		}
-		return;
+		/* Unknown controller ABI: do not swallow its original query. */
 	}
 	__typeof__(orig_bui_run_query) orig = WS_LOAD_ORIG(orig_bui_run_query);
 	if (orig != NULL) orig(self, cmd);
+}
+
+/* The original fallback generated the snapshot inside its main-queue
+ * callback. Move blocking power-source reads to a serial worker but preserve
+ * UI completion order and main-thread affinity. */
+static dispatch_queue_t
+ws_battery_query_queue(void)
+{
+	static dispatch_queue_t queue;
+	static dispatch_once_t onceToken;
+	dispatch_once(&onceToken, ^{
+		queue = dispatch_queue_create("org.annibale.battery.snapshot",
+		    dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0));
+	});
+	return queue;
 }
 
 static void (*orig_bui_query_backend)(id, SEL, id, void (^)(id));
@@ -7839,13 +7891,15 @@ hook_bui_query_backend(id self, SEL cmd, id query, void (^completion)(id))
 		}
 		if (completion != nil) {
 			void (^cb)(id) = [completion copy];
-			dispatch_async(dispatch_get_main_queue(), ^{
+			dispatch_async(ws_battery_query_queue(), ^{
 				@autoreleasepool {
-					cb(ws_make_battery_fallback_response());
+					NSDictionary *response = ws_make_battery_fallback_response();
+					dispatch_async(dispatch_get_main_queue(), ^{ cb(response); });
 				}
 			});
+			return;
 		}
-		return;
+		/* A call without a completion should keep its original side effects. */
 	}
 	__typeof__(orig_bui_query_backend) orig = WS_LOAD_ORIG(orig_bui_query_backend);
 	if (orig != NULL) orig(self, cmd, query, completion);
@@ -7859,6 +7913,16 @@ ws_bh_is_int_encoding(const char *enc)
 	if (enc == NULL) return false;
 	char c = enc[0];
 	return c == 'q' || c == 'i' || c == 'l' || c == 'Q' || c == 'I';
+}
+
+/* A scalar cycle count uses -1 for unavailable. Leave unsigned native
+ * accessors alone: encoding that sentinel there would show billions of cycles. */
+static bool
+ws_bh_cycle_scalar_supported(const char *selector, char encoding)
+{
+	if (strcmp(selector, "batteryCycleCount") && strcmp(selector, "cycleCount") &&
+	    strcmp(selector, "getChargeCycles") && strcmp(selector, "chargeCycles")) return true;
+	return encoding == 'q' || encoding == 'i' || encoding == 'l' || encoding == 's';
 }
 
 static void
@@ -7886,7 +7950,7 @@ hook_bh_max_cap_obj(id self, SEL cmd)
 		ws_battery_health_t bh;
 		ws_read_live_battery_health(&bh);
 		ws_log_bh_fallback_once(&bh);
-		return @(bh.max_capacity_percent);
+		return bh.max_capacity_percent > 0 ? @(bh.max_capacity_percent) : nil;
 	}
 	return v;
 }
@@ -7920,7 +7984,7 @@ hook_bh_cycle_count_obj(id self, SEL cmd)
 		ws_battery_health_t bh;
 		ws_read_live_battery_health(&bh);
 		ws_log_bh_fallback_once(&bh);
-		return @(bh.cycle_count);
+		return bh.cycle_count >= 0 ? @(bh.cycle_count) : nil;
 	}
 	return v;
 }
@@ -7941,28 +8005,6 @@ hook_bh_cycle_count(id self, SEL cmd)
 	return v;
 }
 
-static NSInteger (*orig_bh_service_state)(id, SEL);
-static NSInteger
-hook_bh_service_state(id self, SEL cmd)
-{
-	if (g_is_preferences && !ws_powerlog_helper_available()) {
-		return 0; /* Normal */
-	}
-	__typeof__(orig_bh_service_state) orig = WS_LOAD_ORIG(orig_bh_service_state);
-	return orig != NULL ? orig(self, cmd) : 0;
-}
-
-static NSInteger (*orig_bh_peak_perf)(id, SEL);
-static NSInteger
-hook_bh_peak_perf(id self, SEL cmd)
-{
-	if (g_is_preferences && !ws_powerlog_helper_available()) {
-		return 0; /* Normal Peak Performance */
-	}
-	__typeof__(orig_bh_peak_perf) orig = WS_LOAD_ORIG(orig_bh_peak_perf);
-	return orig != NULL ? orig(self, cmd) : 0;
-}
-
 static id (*orig_bh_cycles_obj)(id, SEL);
 static id
 hook_bh_cycles_obj(id self, SEL cmd)
@@ -7976,7 +8018,7 @@ hook_bh_cycles_obj(id self, SEL cmd)
 		ws_battery_health_t bh;
 		ws_read_live_battery_health(&bh);
 		ws_log_bh_fallback_once(&bh);
-		return @(bh.cycle_count);
+		return bh.cycle_count >= 0 ? @(bh.cycle_count) : nil;
 	}
 	return v;
 }
@@ -8002,10 +8044,12 @@ static BOOL
 hook_bh_data_ready(id self, SEL cmd)
 {
 	if (g_is_preferences && !ws_powerlog_helper_available()) {
-		return YES;
+		ws_battery_health_t bh;
+		ws_read_live_battery_health(&bh);
+		return bh.max_capacity_percent > 0 || bh.cycle_count >= 0;
 	}
 	__typeof__(orig_bh_data_ready) orig = WS_LOAD_ORIG(orig_bh_data_ready);
-	return orig != NULL ? orig(self, cmd) : YES;
+	return orig != NULL ? orig(self, cmd) : NO;
 }
 
 static id (*orig_bhds_max_cap_obj)(id, SEL);
@@ -8021,7 +8065,7 @@ hook_bhds_max_cap_obj(id self, SEL cmd)
 		ws_battery_health_t bh;
 		ws_read_live_battery_health(&bh);
 		ws_log_bh_fallback_once(&bh);
-		return @(bh.max_capacity_percent);
+		return bh.max_capacity_percent > 0 ? @(bh.max_capacity_percent) : nil;
 	}
 	return v;
 }
@@ -8055,7 +8099,7 @@ hook_bhds_cycles_obj(id self, SEL cmd)
 		ws_battery_health_t bh;
 		ws_read_live_battery_health(&bh);
 		ws_log_bh_fallback_once(&bh);
-		return @(bh.cycle_count);
+		return bh.cycle_count >= 0 ? @(bh.cycle_count) : nil;
 	}
 	return v;
 }
@@ -8079,7 +8123,6 @@ hook_bhds_cycles(id self, SEL cmd)
 /* ---- PLClientLogger, CoreRepairKit, PowerUISmartChargeClient & Dynamic BatteryHealth Discovery ---- */
 
 static volatile int g_pl_logger_logged = 0;
-static volatile int g_cr_health_logged = 0;
 static volatile int g_pui_fallback_logged = 0;
 
 static NSDictionary *
@@ -8087,18 +8130,9 @@ ws_make_powerlog_query_fallback(void)
 {
 	ws_battery_health_t bh;
 	ws_read_live_battery_health(&bh);
-	NSMutableDictionary *d = [ws_make_battery_fallback_response() mutableCopy];
-	if (d == nil) d = [NSMutableDictionary dictionaryWithCapacity:16];
-	d[@"MaximumCapacityPercent"] = @(bh.max_capacity_percent);
-	d[@"CycleCount"] = @(bh.cycle_count);
-	d[@"DesignCapacity"] = @(bh.design_capacity);
-	d[@"NominalChargeCapacity"] = @(bh.nominal_charge_capacity > 0 ? bh.nominal_charge_capacity : bh.design_capacity);
-	d[@"AppleRawMaxCapacity"] = @(bh.raw_max_capacity > 0 ? bh.raw_max_capacity : bh.design_capacity);
-	d[@"ManufactureDate"] = @(bh.manufacture_date);
-	d[@"BatteryHealthServiceState"] = @0;
-	d[@"PeakPerformanceCapability"] = @0;
-	d[@"BatteryHealthMetric"] = @0;
-	d[@"status"] = @0;
+	NSMutableDictionary *d = [ws_battery_response_for_sample(&bh) mutableCopy];
+	/* Both dictionary shapes must reflect exactly the same IORegistry sample. */
+	[d addEntriesFromDictionary:d[@"PLBatteryUIBatteryHealthKey"]];
 	return [d copy];
 }
 
@@ -8265,71 +8299,6 @@ ws_invoke_validated_reply_block(id replyBlock, NSUInteger uVal, BOOL bVal, id ob
 		}
 	});
 	return true;
-}
-
-static bool
-ws_invoke_cr_health_reply(id replyBlock)
-{
-	NSDictionary *healthyDict = @{
-		@"Battery": @0,
-		@"CRComponentBattery": @0,
-		@"status": @0,
-	};
-	NSUInteger nargs = 0u;
-	char arg1 = '?';
-	if (!ws_invoke_validated_reply_block(replyBlock, 0u, YES, healthyDict, &nargs, &arg1)) {
-		return false;
-	}
-	if (__atomic_exchange_n(&g_cr_health_logged, 1, __ATOMIC_ACQ_REL) == 0) {
-		char lbuf[160];
-		snprintf(lbuf, sizeof(lbuf),
-		    "waffle_store26(Preferences): CoreRepairKit healthy battery reply (nargs=%lu arg1=%c)\n",
-		    (unsigned long)nargs, (arg1 >= 0x20 && arg1 < 0x7f) ? arg1 : '?');
-		ws_log(lbuf);
-	}
-	return true;
-}
-
-static BOOL (*orig_cr_sys_health)(id, SEL, unsigned long long, id);
-static BOOL
-hook_cr_sys_health(id self, SEL cmd, unsigned long long components, id reply)
-{
-	if (g_is_preferences && ws_invoke_cr_health_reply(reply)) {
-		(void)components;
-		return YES;
-	}
-	__typeof__(orig_cr_sys_health) orig = WS_LOAD_ORIG(orig_cr_sys_health);
-	return orig != NULL ? orig(self, cmd, components, reply) : NO;
-}
-
-static id (*orig_cr_is_service_part)(id, SEL, NSError *__autoreleasing *);
-static id
-hook_cr_is_service_part(id self, SEL cmd, NSError *__autoreleasing *error)
-{
-	if (g_is_preferences) {
-		if (error != NULL) *error = nil;
-		return @"0";
-	}
-	__typeof__(orig_cr_is_service_part) orig = WS_LOAD_ORIG(orig_cr_is_service_part);
-	return orig != NULL ? orig(self, cmd, error) : nil;
-}
-
-static BOOL (*orig_cr_veridian_req)(id, SEL);
-static BOOL
-hook_cr_veridian_req(id self, SEL cmd)
-{
-	if (g_is_preferences) return NO;
-	__typeof__(orig_cr_veridian_req) orig = WS_LOAD_ORIG(orig_cr_veridian_req);
-	return orig != NULL ? orig(self, cmd) : NO;
-}
-
-static BOOL (*orig_cr_veridian_lite)(id, SEL);
-static BOOL
-hook_cr_veridian_lite(id self, SEL cmd)
-{
-	if (g_is_preferences) return NO;
-	__typeof__(orig_cr_veridian_lite) orig = WS_LOAD_ORIG(orig_cr_veridian_lite);
-	return orig != NULL ? orig(self, cmd) : NO;
 }
 
 static bool
@@ -8675,7 +8644,7 @@ hook_dyn_bh_max_cap_obj(id self, SEL cmd)
 		ws_battery_health_t bh;
 		ws_read_live_battery_health(&bh);
 		ws_log_bh_fallback_once(&bh);
-		return @(bh.max_capacity_percent);
+		return bh.max_capacity_percent > 0 ? @(bh.max_capacity_percent) : nil;
 	}
 	IMP fn = ws_dyn_bh_lookup_saved(self, cmd);
 	return fn != NULL ? ((id (*)(id, SEL))fn)(self, cmd) : nil;
@@ -8691,7 +8660,7 @@ hook_dyn_bh_max_cap_int(id self, SEL cmd)
 		return (NSInteger)bh.max_capacity_percent;
 	}
 	IMP fn = ws_dyn_bh_lookup_saved(self, cmd);
-	return fn != NULL ? ((NSInteger (*)(id, SEL))fn)(self, cmd) : 100;
+	return fn != NULL ? ((NSInteger (*)(id, SEL))fn)(self, cmd) : 0;
 }
 
 static id
@@ -8701,7 +8670,7 @@ hook_dyn_bh_cycles_obj(id self, SEL cmd)
 		ws_battery_health_t bh;
 		ws_read_live_battery_health(&bh);
 		ws_log_bh_fallback_once(&bh);
-		return @(bh.cycle_count);
+		return bh.cycle_count >= 0 ? @(bh.cycle_count) : nil;
 	}
 	IMP fn = ws_dyn_bh_lookup_saved(self, cmd);
 	return fn != NULL ? ((id (*)(id, SEL))fn)(self, cmd) : nil;
@@ -8717,15 +8686,19 @@ hook_dyn_bh_cycles_int(id self, SEL cmd)
 		return (NSInteger)bh.cycle_count;
 	}
 	IMP fn = ws_dyn_bh_lookup_saved(self, cmd);
-	return fn != NULL ? ((NSInteger (*)(id, SEL))fn)(self, cmd) : 0;
+	return fn != NULL ? ((NSInteger (*)(id, SEL))fn)(self, cmd) : -1;
 }
 
 static BOOL
 hook_dyn_bh_bool_yes(id self, SEL cmd)
 {
-	if (g_is_preferences && !ws_powerlog_helper_available()) return YES;
+	if (g_is_preferences && !ws_powerlog_helper_available()) {
+		ws_battery_health_t bh;
+		ws_read_live_battery_health(&bh);
+		return bh.max_capacity_percent > 0 || bh.cycle_count >= 0;
+	}
 	IMP fn = ws_dyn_bh_lookup_saved(self, cmd);
-	return fn != NULL ? ((BOOL (*)(id, SEL))fn)(self, cmd) : YES;
+	return fn != NULL ? ((BOOL (*)(id, SEL))fn)(self, cmd) : NO;
 }
 
 static BOOL
@@ -8734,14 +8707,6 @@ hook_dyn_bh_bool_no(id self, SEL cmd)
 	if (g_is_preferences && !ws_powerlog_helper_available()) return NO;
 	IMP fn = ws_dyn_bh_lookup_saved(self, cmd);
 	return fn != NULL ? ((BOOL (*)(id, SEL))fn)(self, cmd) : NO;
-}
-
-static NSInteger
-hook_dyn_bh_int_zero(id self, SEL cmd)
-{
-	if (g_is_preferences && !ws_powerlog_helper_available()) return 0;
-	IMP fn = ws_dyn_bh_lookup_saved(self, cmd);
-	return fn != NULL ? ((NSInteger (*)(id, SEL))fn)(self, cmd) : 0;
 }
 
 static void
@@ -8905,7 +8870,8 @@ ws_discover_battery_health_classes(void)
 				    strcmp(sname, "getChargeCycles") == 0 ||
 				    strcmp(sname, "chargeCycles") == 0) {
 					if (enc[0] == '@') rep = (IMP)hook_dyn_bh_cycles_obj;
-					else if (ws_bh_is_int_encoding(enc)) rep = (IMP)hook_dyn_bh_cycles_int;
+					else if (ws_bh_is_int_encoding(enc) && ws_bh_cycle_scalar_supported(sname, enc[0]))
+						rep = (IMP)hook_dyn_bh_cycles_int;
 				} else if (strcmp(sname, "isBatteryHealthDataReady") == 0 ||
 				    strcmp(sname, "batteryHealthDataReady") == 0 ||
 				    strcmp(sname, "hasLoadedBatteryHealth") == 0) {
@@ -8915,10 +8881,6 @@ ws_discover_battery_health_classes(void)
 				     strcmp(sname, "isFetchingBatteryHealth") == 0 ||
 				     strcmp(sname, "isUpdatingBatteryHealth") == 0)) {
 					if (enc[0] == 'B' || enc[0] == 'c') rep = (IMP)hook_dyn_bh_bool_no;
-				} else if (strcmp(sname, "batteryHealthServiceState") == 0 ||
-				    strcmp(sname, "peakPerformanceCapability") == 0 ||
-				    strcmp(sname, "batteryHealthStatus") == 0) {
-					if (ws_bh_is_int_encoding(enc)) rep = (IMP)hook_dyn_bh_int_zero;
 				}
 				if (rep != NULL) {
 					os_unfair_lock_lock(&g_lock);
@@ -10372,10 +10334,6 @@ static struct ws_hook g_hooks[] = {
 	{ "PLBatteryUIBackendModel",   "runQuery",                                                     false, WS_SCOPE_PREFS, (IMP)hook_bui_run_query,           (IMP *)&orig_bui_run_query,             false },
 	{ "PLClientLogger",            "queryForClientID:withKey:withPayload:",                        false, WS_SCOPE_PREFS, (IMP)hook_pl_query_client,         (IMP *)&orig_pl_query_client,           false },
 	{ "PLClientLogger",            "xpcSendMessageWithReply:withClientID:withKey:withPayload:",    false, WS_SCOPE_PREFS, (IMP)hook_pl_xpc_send_reply,       (IMP *)&orig_pl_xpc_send_reply,         false },
-	{ "CRSystemHealthStatus",      "getCurrentSystemHealthStatusForComponents:WithReply:",         false, WS_SCOPE_PREFS, (IMP)hook_cr_sys_health,           (IMP *)&orig_cr_sys_health,             false },
-	{ "CRRepairStatus",            "isServicePartWithError:",                                      true,  WS_SCOPE_PREFS, (IMP)hook_cr_is_service_part,      (IMP *)&orig_cr_is_service_part,        false },
-	{ "CRRepairStatus",            "isVeridianFWUpdateRequired",                                   true,  WS_SCOPE_PREFS, (IMP)hook_cr_veridian_req,         (IMP *)&orig_cr_veridian_req,           false },
-	{ "CRRepairStatus",            "isVeridianFWUpdateRequiredLite",                               true,  WS_SCOPE_PREFS, (IMP)hook_cr_veridian_lite,        (IMP *)&orig_cr_veridian_lite,          false },
 	{ "PowerUISmartChargeClient",  "isSmartChargingCurrentlyEnabledWithHandler:",                  false, WS_SCOPE_PREFS, (IMP)hook_pui_smart_enabled_h,     (IMP *)&orig_pui_smart_enabled_h,       false },
 	{ "PowerUISmartChargeClient",  "isMCLSupportedWithHandler:",                                   false, WS_SCOPE_PREFS, (IMP)hook_pui_mcl_supp_h,          (IMP *)&orig_pui_mcl_supp_h,            false },
 	{ "PowerUISmartChargeClient",  "isMCLCurrentlyEnabledWithHandler:",                            false, WS_SCOPE_PREFS, (IMP)hook_pui_mcl_enabled_h,       (IMP *)&orig_pui_mcl_enabled_h,         false },
@@ -10430,8 +10388,6 @@ static struct ws_typed_hook g_typed_hooks[] = {
 	{ "BatteryHealthUIController", "maximumCapacityPercent",                 2u, WS_SCOPE_PREFS, (IMP)hook_bh_max_cap_obj,          (IMP *)&orig_bh_max_cap_obj,          (IMP)hook_bh_max_cap,        (IMP *)&orig_bh_max_cap,        NULL,                            NULL,                                 false },
 	{ "BatteryHealthUIController", "batteryCycleCount",                      2u, WS_SCOPE_PREFS, (IMP)hook_bh_cycle_count_obj,      (IMP *)&orig_bh_cycle_count_obj,      (IMP)hook_bh_cycle_count,    (IMP *)&orig_bh_cycle_count,    NULL,                            NULL,                                 false },
 	{ "BatteryHealthUIController", "getChargeCycles",                        2u, WS_SCOPE_PREFS, (IMP)hook_bh_cycles_obj,           (IMP *)&orig_bh_cycles_obj,           (IMP)hook_bh_cycles,         (IMP *)&orig_bh_cycles,         NULL,                            NULL,                                 false },
-	{ "BatteryHealthUIController", "batteryHealthServiceState",              2u, WS_SCOPE_PREFS, NULL,                              NULL,                                 (IMP)hook_bh_service_state,  (IMP *)&orig_bh_service_state,  NULL,                            NULL,                                 false },
-	{ "BatteryHealthUIController", "peakPerformanceCapability",              2u, WS_SCOPE_PREFS, NULL,                              NULL,                                 (IMP)hook_bh_peak_perf,      (IMP *)&orig_bh_peak_perf,      NULL,                            NULL,                                 false },
 	{ "BHBatteryHealthDataSource", "maximumCapacityPercent",                 2u, WS_SCOPE_PREFS, (IMP)hook_bhds_max_cap_obj,        (IMP *)&orig_bhds_max_cap_obj,        (IMP)hook_bhds_max_cap,      (IMP *)&orig_bhds_max_cap,      NULL,                            NULL,                                 false },
 	{ "BHBatteryHealthDataSource", "cycleCount",                             2u, WS_SCOPE_PREFS, (IMP)hook_bhds_cycles_obj,         (IMP *)&orig_bhds_cycles_obj,         (IMP)hook_bhds_cycles,       (IMP *)&orig_bhds_cycles,       NULL,                            NULL,                                 false },
 	{ "PowerUISmartChargeClient",  "isSmartChargingCurrentlyEnabled:",       3u, WS_SCOPE_PREFS, (IMP)hook_pui_smart_enabled_obj,   (IMP *)&orig_pui_smart_enabled_obj,   (IMP)hook_pui_smart_enabled, (IMP *)&orig_pui_smart_enabled, (IMP)hook_pui_smart_enabled_byte,(IMP *)&orig_pui_smart_enabled_byte,  false },
@@ -10530,7 +10486,7 @@ ws_install_hooks(void)
 			saved_slot = th->obj_original;
 		} else if ((ret == 'q' || ret == 'i' || ret == 'l' || ret == 'Q' ||
 		            ret == 'I' || ret == 'L' || ret == 's' || ret == 'S') &&
-		           th->int_replacement != NULL) {
+		           th->int_replacement != NULL && ws_bh_cycle_scalar_supported(th->sel_name, ret)) {
 			rep = th->int_replacement;
 			saved_slot = th->int_original;
 		} else if ((ret == 'C' || ret == 'B' || ret == 'c') &&

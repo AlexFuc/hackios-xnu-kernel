@@ -46,6 +46,7 @@ struct annibale_smc_battery_state {
 	int32_t  charge_uah, full_uah, design_uah, cycles;
 	int32_t  usb_type;
 	int32_t  usb_voltage_uv, usb_current_ua;
+	uint32_t cycles_valid;
 };
 
 struct AnnSmcVersion {
@@ -128,10 +129,6 @@ ann_smc_printable(uint8_t c)
 	return (c >= 0x20u && c <= 0x7eu) ? (int)c : '?';
 }
 
-#define ANN_SMC_WAFFLE_MFG_DATE       0x582fu /* SBS 1.1: 2024-01-15 */
-#define ANN_SMC_WAFFLE_FIRST_USE_DATE 0x5841u /* SBS 1.1: 2024-02-01 */
-#define ANN_SMC_WAFFLE_SERIAL         "OP12WAFFLE01"
-#define ANN_SMC_WAFFLE_SERIAL_LEN     12u
 
 static bool
 ann_smc_key_meta(uint32_t key, uint32_t * sizeOut, uint32_t * typeOut)
@@ -139,8 +136,6 @@ ann_smc_key_meta(uint32_t key, uint32_t * sizeOut, uint32_t * typeOut)
 	const uint32_t t_ui16 = ANN_SMC_FOURCC('u', 'i', '1', '6');
 	const uint32_t t_si16 = ANN_SMC_FOURCC('s', 'i', '1', '6');
 	const uint32_t t_hex  = ANN_SMC_FOURCC('h', 'e', 'x', '_');
-	const uint32_t t_flag = ANN_SMC_FOURCC('f', 'l', 'a', 'g');
-	const uint32_t t_ch8s = ANN_SMC_FOURCC('c', 'h', '8', '*');
 
 	switch (key) {
 	case ANN_SMC_FOURCC('B', '0', 'C', 'T'):
@@ -155,10 +150,6 @@ ann_smc_key_meta(uint32_t key, uint32_t * sizeOut, uint32_t * typeOut)
 	case ANN_SMC_FOURCC('B', 'M', 'A', 'X'):
 	case ANN_SMC_FOURCC('B', '0', 'T', 'E'):
 	case ANN_SMC_FOURCC('B', '0', 'T', 'F'):
-	case ANN_SMC_FOURCC('B', '0', 'M', 'D'):
-	case ANN_SMC_FOURCC('B', '0', 'F', 'U'):
-	case ANN_SMC_FOURCC('B', '0', 'H', 'S'):
-	case ANN_SMC_FOURCC('B', '0', 'H', 'D'):
 	case ANN_SMC_FOURCC('B', '0', 'L', 'I'):
 	case ANN_SMC_FOURCC('D', '0', 'I', 'R'):
 		*sizeOut = 2u;
@@ -168,14 +159,6 @@ ann_smc_key_meta(uint32_t key, uint32_t * sizeOut, uint32_t * typeOut)
 	case ANN_SMC_FOURCC('B', '0', 'A', 'm'):
 		*sizeOut = 2u;
 		*typeOut = t_si16;
-		return true;
-	case ANN_SMC_FOURCC('B', '0', 'S', 'N'):
-		*sizeOut = ANN_SMC_WAFFLE_SERIAL_LEN;
-		*typeOut = t_ch8s;
-		return true;
-	case ANN_SMC_FOURCC('B', 'B', 'A', 'D'):
-		*sizeOut = 1u;
-		*typeOut = t_flag;
 		return true;
 	case ANN_SMC_FOURCC('C', 'H', '0', 'C'):
 	case ANN_SMC_FOURCC('C', 'H', '0', 'I'):
@@ -226,14 +209,15 @@ ann_smc_waffle_handle(AnnSmcParamStruct * out)
 
 	struct annibale_smc_battery_state snap = {};
 	bool have = annibale_battery_get_snapshot(&snap, sizeof(snap));
-	int32_t soc = 50;
-	uint16_t designMah = 5400u;
-	uint16_t fullMah = 5400u;
-	uint16_t rmMah = 2700u;
-	uint16_t voltageMv = 3850u;
+	if (!have) return false;
+	int32_t soc = 0;
+	uint16_t designMah = 0;
+	uint16_t fullMah = 0;
+	uint16_t rmMah = 0;
+	uint16_t voltageMv = 0;
 	int16_t currentMa = 0;
-	uint16_t cycles = 1u;
-	uint16_t present = 1u;
+	uint16_t cycles = 0;
+	uint16_t present = 0;
 	uint16_t usbMa = 0u;
 	uint16_t battStatus = 0x00c0u; /* INITIALIZED | DISCHARGING */
 
@@ -249,13 +233,9 @@ ann_smc_waffle_handle(AnnSmcParamStruct * out)
 		}
 		if (snap.full_uah > 0) {
 			fullMah = ann_smc_clamp_u16(snap.full_uah / 1000);
-		} else {
-			fullMah = designMah;
 		}
 		if (snap.charge_uah > 0) {
 			rmMah = ann_smc_clamp_u16(snap.charge_uah / 1000);
-		} else {
-			rmMah = ann_smc_clamp_u16(((int64_t)fullMah * soc) / 100);
 		}
 		if (snap.voltage_uv > 0) {
 			voltageMv = ann_smc_clamp_u16(snap.voltage_uv / 1000);
@@ -277,7 +257,7 @@ ann_smc_waffle_handle(AnnSmcParamStruct * out)
 		}
 	}
 
-	uint16_t healthPct = 100u;
+	uint16_t healthPct = 0;
 	if (designMah > 0u && fullMah > 0u) {
 		uint64_t pct = ((uint64_t)fullMah * 100ULL + (uint64_t)(designMah / 2u)) / (uint64_t)designMah;
 		if (pct < 1ULL) {
@@ -291,20 +271,25 @@ ann_smc_waffle_handle(AnnSmcParamStruct * out)
 	bzero(out->bytes, sizeof(out->bytes));
 	switch (out->key) {
 	case ANN_SMC_FOURCC('B', '0', 'C', 'T'):
+		if (!cycles && !snap.cycles_valid) return false;
 		ann_smc_put_u16_le(out->bytes, cycles);
 		break;
 	case ANN_SMC_FOURCC('B', '0', 'F', 'C'):
 	case ANN_SMC_FOURCC('B', 'N', 'C', 'C'):
 	case ANN_SMC_FOURCC('B', 'M', 'A', 'X'):
+		if (!fullMah) return false;
 		ann_smc_put_u16_le(out->bytes, fullMah);
 		break;
 	case ANN_SMC_FOURCC('B', '0', 'D', 'C'):
+		if (!designMah) return false;
 		ann_smc_put_u16_le(out->bytes, designMah);
 		break;
 	case ANN_SMC_FOURCC('B', '0', 'R', 'M'):
+		if (!rmMah) return false;
 		ann_smc_put_u16_le(out->bytes, rmMah);
 		break;
 	case ANN_SMC_FOURCC('B', '0', 'A', 'V'):
+		if (!voltageMv) return false;
 		ann_smc_put_u16_le(out->bytes, voltageMv);
 		break;
 	case ANN_SMC_FOURCC('B', '0', 'A', 'C'):
@@ -324,23 +309,8 @@ ann_smc_waffle_handle(AnnSmcParamStruct * out)
 	case ANN_SMC_FOURCC('B', '0', 'T', 'F'):
 		ann_smc_put_u16_le(out->bytes, 0xffffu);
 		break;
-	case ANN_SMC_FOURCC('B', '0', 'M', 'D'):
-		ann_smc_put_u16_le(out->bytes, ANN_SMC_WAFFLE_MFG_DATE);
-		break;
-	case ANN_SMC_FOURCC('B', '0', 'F', 'U'):
-		ann_smc_put_u16_le(out->bytes, ANN_SMC_WAFFLE_FIRST_USE_DATE);
-		break;
-	case ANN_SMC_FOURCC('B', '0', 'S', 'N'):
-		memcpy(out->bytes, ANN_SMC_WAFFLE_SERIAL, ANN_SMC_WAFFLE_SERIAL_LEN);
-		break;
-	case ANN_SMC_FOURCC('B', '0', 'H', 'S'):
-	case ANN_SMC_FOURCC('B', '0', 'H', 'D'):
-		ann_smc_put_u16_le(out->bytes, 0u);
-		break;
-	case ANN_SMC_FOURCC('B', 'B', 'A', 'D'):
-		out->bytes[0] = 0u;
-		break;
 	case ANN_SMC_FOURCC('B', '0', 'L', 'I'):
+		if (!healthPct) return false;
 		ann_smc_put_u16_le(out->bytes, healthPct);
 		break;
 	case ANN_SMC_FOURCC('D', '0', 'I', 'R'):

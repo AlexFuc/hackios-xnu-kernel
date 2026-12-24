@@ -111,16 +111,7 @@ struct waffle_fusion6_state {
 	bool     has_accel;
 };
 
-struct waffle_accel_snapshot_v1 {
-	uint64_t received_at;
-	uint64_t ssc_status;
-	uint32_t sequence;
-	int32_t  sensor_xyz_milli[3];
-};
-_Static_assert(sizeof(struct waffle_accel_snapshot_v1) == 32, "annibale accel snapshot v1 ABI");
-#define ANNIBALE_SENSORS_GET_ACCEL_V1           _IOR('S', 4, struct waffle_accel_snapshot_v1)
-#define ANNIBALE_SENSORS_GET_GYRO_V1            _IOR('S', 5, struct waffle_accel_snapshot_v1)
-#define ANNIBALE_SENSORS_GET_MAG_V1             _IOR('S', 7, struct waffle_accel_snapshot_v1)
+#include "waffle_motion_fifo.h"
 
 struct waffle_accel_service {
 	const char *name;
@@ -137,6 +128,7 @@ static IOHIDEventRef (*fn_hid_vendor_create)(CFAllocatorRef, uint64_t, uint32_t,
 
 static pthread_mutex_t property_lock = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic unsigned poll_us[4] = {25000, 25000, 20000, 25000};
+static _Atomic unsigned batch_us[4];
 static pthread_mutex_t accel_state_lock = PTHREAD_MUTEX_INITIALIZER;
 static IOHIDServiceClientRef g_accel_service;
 static IOHIDServiceClientRef g_gyro_service;
@@ -394,24 +386,25 @@ accel_set_property(__unused void *target, void *refcon, IOHIDServiceClientRef se
 	unsigned index = !strcmp(srv->name, "accel") ? 0 :
 	    !strcmp(srv->name, "gyro") ? 1 :
 	    !strcmp(srv->name, "compass") ? 2 : 3;
+	bool rate = CFEqual(key, CFSTR("ReportInterval")) || CFEqual(key, CFSTR("ReportIntervalUS")) ||
+	    CFEqual(key, CFSTR("SensorPropertyReportInterval"));
+	bool batch = CFEqual(key, CFSTR("BatchInterval"));
+	long long us = 0;
+	if ((rate || batch) && value && (CFGetTypeID(value) != CFNumberGetTypeID() ||
+	    !CFNumberGetValue(value, kCFNumberLongLongType, &us))) return false;
+	unsigned applied = 0;
+	unsigned floor = batch || index != 2 ? 5000u : 20000u; /* 200 Hz IMU; 50 Hz magnetic field. */
+	if (us > 0 && us < 10000000LL) applied = (unsigned)us < floor ? floor : (unsigned)us;
+	CFNumberRef actual = applied && (long long)applied != us ? accel_cfnum((int)applied) : NULL;
 	pthread_mutex_lock(&property_lock);
-	if (value) CFDictionarySetValue(srv->properties, key, value);
+	if (value) CFDictionarySetValue(srv->properties, key, actual ? (CFTypeRef)actual : value);
 	else CFDictionaryRemoveValue(srv->properties, key);
 	bool log_property = prop_logs[index] < 16;
 	if (log_property) prop_logs[index]++;
-	if (CFEqual(key, CFSTR("ReportInterval")) ||
-	    CFEqual(key, CFSTR("ReportIntervalUS")) ||
-	    CFEqual(key, CFSTR("SensorPropertyReportInterval"))) {
-		long long us = 0;
-		if (value && CFGetTypeID(value) == CFNumberGetTypeID() &&
-		    !CFNumberGetValue(value, kCFNumberLongLongType, &us)) {
-			us = 0;
-		}
-		/* Treat <=0 or huge disable sentinels (INT32_MAX / UINT32_MAX) as idle default rate. */
-		unsigned clamped = (us > 0 && us < 10000000LL) ? (unsigned)us : (index == 2 ? 50000u : 25000u);
-		atomic_store(&poll_us[index], clamped);
-	}
+	if (rate) atomic_store(&poll_us[index], applied ? applied : (index == 2 ? 20000u : 25000u));
+	if (batch) atomic_store(&batch_us[index], applied);
 	pthread_mutex_unlock(&property_lock);
+	if (actual) CFRelease(actual);
 	if (log_property) {
 		char kbuf[96] = "?";
 		const char *sname = (srv && srv->name) ? srv->name : "sensor";
@@ -722,7 +715,7 @@ lift_step(struct lift_state *s, uint64_t now, double x, double y, double z, bool
 		s->armed = s->held = 0;
 		return false;
 	}
-	if (!stable || y < 0.76 || z < 0 || z > 0.66 || fabs(x) > 0.38) {
+	if (!stable || y < 0.50 || z < 0 || z > 0.87 || fabs(x) > 0.38) {
 		s->held = 0;
 		return false;
 	}
@@ -737,11 +730,13 @@ lift_step(struct lift_state *s, uint64_t now, double x, double y, double z, bool
 extern bool waffle_proximity_clear(void);
 static int lift_token = -1;
 static void
-lift_poll(double x, double y, double z)
+lift_poll(uint64_t ts, double x, double y, double z)
 {
 	static struct lift_state lift;
 	if (lift_token < 0) return;
-	uint64_t now = (uint64_t)((double)mach_absolute_time() * g_timebase.numer / g_timebase.denom / 1e6);
+	uint64_t clock = mach_absolute_time();
+	if (!ts || ts > clock || (double)(clock-ts) * g_timebase.numer/g_timebase.denom > 150e6) return;
+	uint64_t now = (uint64_t)((double)ts * g_timebase.numer / g_timebase.denom / 1e6);
 	if (now - lift.last < 32u) return;
 	if (!lift_step(&lift, now, x, y, z, waffle_proximity_clear())) return;
 	uint64_t blanked = 0;
@@ -755,7 +750,14 @@ lift_poll(double x, double y, double z)
 	if (!declare_activity || !release_activity) return;
 	uint32_t assertion = 0;
 	int result = declare_activity(CFSTR("Waffle lift"), 0, &assertion);
-	if (result == 0 && assertion) (void)release_activity(assertion);
+	if (result == 0 && assertion) {
+		/* Give powerd time to consume the local activity before releasing it.
+		 * Finite hold; proximity and blanked gates remain mandatory. */
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1500LL * NSEC_PER_MSEC),
+		    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+			(void)release_activity(assertion);
+		});
+	}
 	accel_say("input26: lift activity status=%d\n", result);
 }
 
@@ -788,40 +790,37 @@ parse_accel_bootargs(void)
 	}
 }
 
-static void
-poll_accel(IOHIDEventSystemClientRef client)
+/* HID ReportInterval controls the public event cadence. Always integrate
+ * individual FIFO samples internally. Carry fractional-period remainder
+ * across ticks (e.g. 16667 us from a 200 Hz source). Single sensor queue. */
+struct waffle_gate { uint64_t due; unsigned request; };
+static bool
+waffle_gate_due(struct waffle_gate *gate, uint64_t now, unsigned period)
 {
-	static int fd = -1;
-	static bool disabled;
-	static uint32_t last_seq;
-	static unsigned log_count;
-	static unsigned accel_dispatches;
+	if (!now || !period) return false;
+	if (gate->request != period || !gate->due || now >= gate->due) {
+		uint64_t next = now + period;
+		if (gate->request == period && gate->due && now >= gate->due)
+			next = now + period - (now - gate->due) % period;
+		gate->due = next;
+		gate->request = period;
+		return true;
+	}
+	return false;
+}
+static bool
+hid_due(unsigned sensor, uint64_t ts)
+{
+	static struct waffle_gate gate[4];
+	uint64_t us = (uint64_t)((double)ts * g_timebase.numer / g_timebase.denom / 1000.0);
+	return waffle_gate_due(&gate[sensor], us, atomic_load(&poll_us[sensor]));
+}
 
-	if (disabled) {
-		return;
-	}
-	if (fd < 0) {
-		fd = open(ANNIBALE_SENSORS_DEVICE, O_RDONLY | O_NONBLOCK);
-		if (fd < 0) {
-			return;
-		}
-	}
-	struct waffle_accel_snapshot_v1 snap;
-	memset(&snap, 0, sizeof(snap));
-	if (ioctl(fd, ANNIBALE_SENSORS_GET_ACCEL_V1, &snap) != 0) {
-		if (errno == ENOTTY) {
-			accel_say("input26: waffle_accel: GET_ACCEL_V1 returned ENOTTY; disabled\n");
-			disabled = true;
-		} else if (errno == ENXIO || errno == EBADF) {
-			close(fd);
-			fd = -1;
-		}
-		return;
-	}
-	if (snap.received_at == 0 || snap.sequence == last_seq) {
-		return;
-	}
-	last_seq = snap.sequence;
+static void
+publish_accel(IOHIDEventSystemClientRef client, const struct waffle_motion_snapshot_v1 *sample)
+{
+	static unsigned log_count, accel_dispatches;
+	const struct waffle_motion_snapshot_v1 snap = *sample;
 
 	if (!g_accel_service) {
 		g_accel_service = register_accel_service(client);
@@ -842,7 +841,7 @@ poll_accel(IOHIDEventSystemClientRef client)
 	double gy = ry * opt_sign_y;
 	double gz = rz * opt_sign_z;
 
-	lift_poll(gx, gy, gz);
+	lift_poll(snap.received_at, gx, gy, gz);
 	/* Apple accelerometer events report gravity direction (opposite of Android specific force). */
 	double ax = -gx, ay = -gy, az = -gz;
 	uint64_t ts = snap.received_at;
@@ -857,10 +856,10 @@ poll_accel(IOHIDEventSystemClientRef client)
 	pthread_mutex_unlock(&accel_state_lock);
 
 	/* Dispatch each fresh accelerometer sample. */
-	IOHIDEventRef aev = make_accel_event(ts, ax, ay, az);
+	IOHIDEventRef aev = hid_due(0, ts) ? make_accel_event(ts, ax, ay, az) : NULL;
 	if (aev) {
 		Boolean ok = IOHIDVirtualServiceClientDispatchEvent(g_accel_service, aev);
-		if (accel_dispatches < 3 || !ok) {
+		if (accel_dispatches < 3 || (!ok && (accel_dispatches & 1023u) == 0)) {
 			accel_say("input26: waffle_accel: accel dispatch #%u ok=%u g=(%.2f,%.2f,%.2f)\n",
 			    accel_dispatches + 1, ok, ax, ay, az);
 		}
@@ -915,39 +914,10 @@ poll_accel(IOHIDEventSystemClientRef client)
 }
 
 static void
-poll_gyro(IOHIDEventSystemClientRef client)
+publish_gyro(IOHIDEventSystemClientRef client, const struct waffle_motion_snapshot_v1 *sample)
 {
-	static int fd = -1;
-	static bool disabled;
-	static uint32_t last_seq;
-	static unsigned gyro_dispatches;
-	static unsigned fusion_dispatches;
-
-	if (disabled) {
-		return;
-	}
-	if (fd < 0) {
-		fd = open(ANNIBALE_SENSORS_DEVICE, O_RDONLY | O_NONBLOCK);
-		if (fd < 0) {
-			return;
-		}
-	}
-	struct waffle_accel_snapshot_v1 snap;
-	memset(&snap, 0, sizeof(snap));
-	if (ioctl(fd, ANNIBALE_SENSORS_GET_GYRO_V1, &snap) != 0) {
-		if (errno == ENOTTY) {
-			accel_say("input26: waffle_gyro: GET_GYRO_V1 returned ENOTTY; disabled\n");
-			disabled = true;
-		} else if (errno == ENXIO || errno == EBADF) {
-			close(fd);
-			fd = -1;
-		}
-		return;
-	}
-	if (snap.received_at == 0 || snap.sequence == last_seq) {
-		return;
-	}
-	last_seq = snap.sequence;
+	static unsigned gyro_dispatches, fusion_dispatches;
+	const struct waffle_motion_snapshot_v1 snap = *sample;
 
 	if (!g_gyro_service) {
 		g_gyro_service = register_simple_sensor_service(client, "gyro", CFSTR("Annibale gyroscope"),
@@ -981,34 +951,36 @@ poll_gyro(IOHIDEventSystemClientRef client)
 	last_gy = gy;
 	last_gz = gz;
 	if (g_fusion_service && fn_hid_vendor_create) {
-		float dt_s = 0.025f;
+		float dt_s = 0.0f;
 		if (g_fusion6.last_ts_abs != 0 && ts > g_fusion6.last_ts_abs && g_timebase.denom != 0) {
 			uint64_t dt_ns = ((ts - g_fusion6.last_ts_abs) * g_timebase.numer) / g_timebase.denom;
 			dt_s = (float)((double)dt_ns * 1e-9);
 		}
 		g_fusion6.last_ts_abs = ts;
-		waffle_fusion6_step_gyro(&g_fusion6, (float)gx, (float)gy, (float)gz, dt_s, &frep);
-		emit_fusion = true;
+		if (dt_s > 0 && dt_s <= 0.10f) {
+			waffle_fusion6_step_gyro(&g_fusion6, (float)gx, (float)gy, (float)gz, dt_s, &frep);
+			emit_fusion = true;
+		}
 	}
 	pthread_mutex_unlock(&accel_state_lock);
 
-	IOHIDEventRef gev = make_gyro_event(ts, gx, gy, gz);
+	IOHIDEventRef gev = hid_due(1, ts) ? make_gyro_event(ts, gx, gy, gz) : NULL;
 	if (gev) {
 		Boolean ok = IOHIDVirtualServiceClientDispatchEvent(g_gyro_service, gev);
-		if (gyro_dispatches < 3 || !ok) {
+		if (gyro_dispatches < 3 || (!ok && (gyro_dispatches & 1023u) == 0)) {
 			accel_say("input26: waffle_gyro: gyro dispatch #%u ok=%u rps=(%.4f,%.4f,%.4f)\n",
 			    gyro_dispatches + 1, ok, gx, gy, gz);
 		}
 		gyro_dispatches++;
 		CFRelease(gev);
 	}
-	if (emit_fusion) {
+	if (emit_fusion && hid_due(3, ts)) {
 		IOHIDEventRef fev = fn_hid_vendor_create(NULL, ts, HID_PAGE_APPLE_SENSOR, HID_USAGE_APPLE_FUSION,
 		    0u, (const uint8_t *)&frep, (CFIndex)sizeof(frep), 0u);
 		if (fev) {
 			IOHIDEventSetIntegerValue(fev, FIELD_IS_BUILT_IN, 1);
 			Boolean ok = IOHIDVirtualServiceClientDispatchEvent(g_fusion_service, fev);
-			if (fusion_dispatches < 3 || !ok) {
+			if (fusion_dispatches < 3 || (!ok && (fusion_dispatches & 1023u) == 0)) {
 				accel_say("input26: waffle_fusion: fusion6 dispatch #%u ok=%u q=(%.3f,%.3f,%.3f,%.3f)\n",
 				    fusion_dispatches + 1, ok, frep.qx, frep.qy, frep.qz, frep.qw);
 			}
@@ -1019,38 +991,10 @@ poll_gyro(IOHIDEventSystemClientRef client)
 }
 
 static void
-poll_mag(IOHIDEventSystemClientRef client)
+publish_mag(IOHIDEventSystemClientRef client, const struct waffle_motion_snapshot_v1 *sample)
 {
-	static int fd = -1;
-	static bool disabled;
-	static uint32_t last_seq;
 	static unsigned mag_dispatches;
-
-	if (disabled) {
-		return;
-	}
-	if (fd < 0) {
-		fd = open(ANNIBALE_SENSORS_DEVICE, O_RDONLY | O_NONBLOCK);
-		if (fd < 0) {
-			return;
-		}
-	}
-	struct waffle_accel_snapshot_v1 snap;
-	memset(&snap, 0, sizeof(snap));
-	if (ioctl(fd, ANNIBALE_SENSORS_GET_MAG_V1, &snap) != 0) {
-		if (errno == ENOTTY) {
-			accel_say("input26: waffle_compass: GET_MAG_V1 returned ENOTTY; disabled\n");
-			disabled = true;
-		} else if (errno == ENXIO || errno == EBADF) {
-			close(fd);
-			fd = -1;
-		}
-		return;
-	}
-	if (snap.received_at == 0 || snap.sequence == last_seq) {
-		return;
-	}
-	last_seq = snap.sequence;
+	const struct waffle_motion_snapshot_v1 snap = *sample;
 
 	if (!g_mag_service) {
 		g_mag_service = register_simple_sensor_service(client, "compass", CFSTR("Annibale compass"),
@@ -1082,15 +1026,48 @@ poll_mag(IOHIDEventSystemClientRef client)
 	last_mz = mz;
 	pthread_mutex_unlock(&accel_state_lock);
 
-	IOHIDEventRef mev = make_compass_event(ts, mx, my, mz);
+	IOHIDEventRef mev = hid_due(2, ts) ? make_compass_event(ts, mx, my, mz) : NULL;
 	if (mev) {
 		Boolean ok = IOHIDVirtualServiceClientDispatchEvent(g_mag_service, mev);
-		if (mag_dispatches < 3 || !ok) {
+		if (mag_dispatches < 3 || (!ok && (mag_dispatches & 1023u) == 0)) {
 			accel_say("input26: waffle_compass: compass dispatch #%u ok=%u uT=(%.2f,%.2f,%.2f)\n",
 			    mag_dispatches + 1, ok, mx, my, mz);
 		}
 		mag_dispatches++;
 		CFRelease(mev);
+	}
+}
+
+/* The serial sensor queue is the sole owner of this descriptor and the three
+ * independent FIFO cursors. Dispatch complete batches even when HID clients
+ * request a slower timer; latest-only snapshots lose turns during VIO. */
+static void
+poll_motion(IOHIDEventSystemClientRef client)
+{
+	static int fd = -1;
+	static bool legacy;
+	static uint32_t cursor[3];
+	static uint64_t seen[3];
+	if (fd < 0) fd = open(ANNIBALE_SENSORS_DEVICE, O_RDONLY | O_NONBLOCK);
+	if (fd < 0) return;
+	struct wc_window rows[3];
+	unsigned idx[3] = {0};
+	bool reopen = false;
+	for (unsigned k = 0; k < 3; ++k)
+		if (wc_read_window(fd, k, cursor[k], &legacy, &rows[k]) < 0 &&
+		    (errno == ENXIO || errno == EBADF)) reopen = true;
+	if (reopen) { close(fd); fd = -1; legacy = false; }
+	if (rows[1].dropped) {
+		pthread_mutex_lock(&accel_state_lock);
+		g_fusion6.last_ts_abs = 0;
+		pthread_mutex_unlock(&accel_state_lock);
+	}
+	const struct waffle_motion_snapshot_v1 *sample;
+	int k;
+	while ((k = wc_next_sample(rows, idx, cursor, seen, &sample)) >= 0) {
+		if (k == 0) publish_accel(client, sample);
+		else if (k == 1) publish_gyro(client, sample);
+		else publish_mag(client, sample);
 	}
 }
 
@@ -1129,14 +1106,14 @@ waffle_accel_start(IOHIDEventSystemClientRef client, dispatch_queue_t sensor_que
 	    25 * NSEC_PER_MSEC, 5 * NSEC_PER_MSEC);
 	__block unsigned period = 25000;
 	dispatch_source_set_event_handler(timer, ^{
-		poll_accel(client);
-		poll_gyro(client);
-		poll_mag(client);
+		poll_motion(client);
 		/* Keep orientation responsive, honor faster HID clients down to 5 ms. */
 		unsigned next = 25000;
 		for (unsigned i = 0; i < 4; i++) {
 			unsigned requested = atomic_load(&poll_us[i]);
 			if (requested < next) next = requested;
+			unsigned latency = atomic_load(&batch_us[i]);
+			if (latency && latency < next) next = latency;
 		}
 		if (next < 5000) next = 5000;
 		if (period != next) {

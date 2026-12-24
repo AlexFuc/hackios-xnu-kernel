@@ -47,7 +47,8 @@ main(void)
 	CHECK(s.size == sizeof(s) && s.percent_hundredths == 6300 && s.voltage_uv == 3950000);
 	CHECK(s.current_ua == -420000 && s.temperature_hundredths == 3100);
 	CHECK(s.present == 1 && s.external == 0 && s.status == BATTERY_STATUS_DISCHARGING);
-	CHECK(s.design_uah == 5400000 && s.charge_uah == 3402000 && s.usb_type == 0);
+	CHECK(s.design_uah == 5400000 && !s.charge_uah && !s.full_uah && !s.cycles && s.usb_type == 0);
+	CHECK(battery_loader_convert(&b, 1, 0, &s) && !s.design_uah && !s.full_uah && !s.charge_uah);
 	CHECK(battery_loader_convert(&b, -1, 5400, &s) && s.current_ua == 420000);
 
 	b = page(LOADER_BATTERY_VALID | LOADER_BATTERY_PRESENT | LOADER_BATTERY_CHARGER_PRESENT |

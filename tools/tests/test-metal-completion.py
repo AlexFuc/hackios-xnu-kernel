@@ -86,7 +86,7 @@ def prepare(folder):
     blocks = ['#include "fixture-prefix.h"', enum,
               extract(SOURCE / 'annibalemetal_commandbuffer.inc', '@implementation AnnibaleMetalCommandBuffer')]
     for marker in ['- (instancetype)initWithAnnibaleQueue:', '- (void)annibaleReturnSlot', '- (void)dealloc',
-                   '- (void)recordWork:', '- (void)failWith:', '- (NSUInteger)status', '- (NSError *)error', '- (id)device']:
+                   '- (void)recordWork:', '- (void)enqueue', '- (void)failWith:', '- (NSUInteger)status', '- (NSError *)error', '- (id)device']:
         blocks.append(extract(SOURCE / 'annibalemetal_commandbuffer.inc', marker))
     blocks.append('''
 - (unsigned)fixturePhase { return __atomic_load_n(&_phase, __ATOMIC_ACQUIRE); }

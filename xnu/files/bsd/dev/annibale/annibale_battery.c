@@ -1176,26 +1176,23 @@ annibale_waffle_battmgr_build_state(int32_t chgr_hw_state, int32_t curr_sign, ui
 		status = 3; /* POWER_SUPPLY_STATUS_NOT_CHARGING */
 	}
 
-	int32_t design_uah = BATTMGR_W_DESIGN_UAH;
+	int32_t design_uah = 0; /* unknown until queried */
 	if (waffle_battmgr_fresh(bat[BATTMGR_W_DESIGN], now, slow_stale_ticks) &&
 	    bval[BATTMGR_W_DESIGN] >= 1000000 && bval[BATTMGR_W_DESIGN] <= 15000000) {
 		design_uah = bval[BATTMGR_W_DESIGN];
 	}
-	int32_t full_uah = design_uah;
+	int32_t full_uah = 0;
 	if (waffle_battmgr_fresh(bat[BATTMGR_W_FULL], now, slow_stale_ticks) &&
 	    bval[BATTMGR_W_FULL] >= 1000000 && bval[BATTMGR_W_FULL] <= 15000000) {
 		full_uah = bval[BATTMGR_W_FULL];
 	}
-	int32_t charge_uah = (int32_t)(((int64_t)full_uah * (int64_t)cap) / 10000LL);
+	int32_t charge_uah = 0; /* raw gauge reading only */
 	if (waffle_battmgr_fresh(bat[BATTMGR_W_CHG_CNTR], now, slow_stale_ticks) &&
 	    bval[BATTMGR_W_CHG_CNTR] >= 0 && bval[BATTMGR_W_CHG_CNTR] <= 15000000) {
 		charge_uah = bval[BATTMGR_W_CHG_CNTR];
 	}
-	int32_t cycles = 1;
-	if (waffle_battmgr_fresh(bat[BATTMGR_W_CYCLES], now, slow_stale_ticks) &&
-	    bval[BATTMGR_W_CYCLES] > 0 && bval[BATTMGR_W_CYCLES] <= 10000) {
-		cycles = bval[BATTMGR_W_CYCLES];
-	}
+	bool cycles_valid = waffle_battmgr_fresh(bat[BATTMGR_W_CYCLES], now, slow_stale_ticks) &&
+	    bval[BATTMGR_W_CYCLES] >= 0 && bval[BATTMGR_W_CYCLES] <= 10000;
 
 	memset(out, 0, sizeof(*out));
 	out->size = sizeof(*out);
@@ -1209,7 +1206,8 @@ annibale_waffle_battmgr_build_state(int32_t chgr_hw_state, int32_t curr_sign, ui
 	out->charge_uah = charge_uah;
 	out->full_uah = full_uah;
 	out->design_uah = design_uah;
-	out->cycles = cycles;
+	out->cycles = cycles_valid ? bval[BATTMGR_W_CYCLES] : 0;
+	out->cycles_valid = cycles_valid;
 	out->usb_type = waffle_battmgr_map_usb_type(raw_usb_type, external, usb_volt_uv);
 	out->usb_voltage_uv = usb_volt_uv;
 	out->usb_current_ua = usb_curr_ua;

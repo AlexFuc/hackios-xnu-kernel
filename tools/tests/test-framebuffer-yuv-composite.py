@@ -11,6 +11,7 @@ YUV_INC = os.path.join(ROOT, "xnu", "files", "iokit", "Kernel", "MiniFramebuffer
 
 HARNESS = r'''
 #include <assert.h>
+#include <array>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -189,7 +190,15 @@ static void test_multilayer_safari_composite(void) {
     assert(!memcmp(got, panel, pH * pBPR));
     assert(fbReuseVideoBand(2, 0, 100, 50100));
     assert(!fbReuseVideoBand(2, 4, 100, 50100));
-    assert(!fbReuseVideoBand(2, 0, 100, 100101));
+    assert(fbReuseVideoBand(2, 0, 100, 230100));
+    assert(fbReuseVideoBand(2, 0, 100, 300100));
+    assert(!fbReuseVideoBand(2, 0, 100, 300101));
+    assert(fbVideoStoragePixels(1440, 3168, 811) == 1440 * 1024);
+    assert(fbVideoStoragePixels(1440, 3168, 1025) == 1440 * 3168);
+    assert(fbVideoStoragePixels(1440, 3168, 3168) == 1440 * 3168);
+    assert(!fbVideoStoragePixels(1440, 3168, 3169));
+    assert(!fbVideoStoragePixels(1440, UINT32_MAX, UINT32_MAX));
+    assert(!fbVideoStoragePixels(0, 3168, 811));
     assert(!fbReuseVideoBand(1, 0, 100, 150));
     assert(!fbReuseVideoBand(2, 0, 0, 150));
     assert(!fbReuseVideoBand(2, 0, 150, 100));
@@ -202,6 +211,17 @@ static void test_multilayer_safari_composite(void) {
         assert(fbCompositeOverRect(panel,pW,pH,pBPR,(uint8_t *)small,5,3,20,fmt,0,0,5,3,0,0,pW,pH));
         fbComposeVideoBand(got,pW,pH,pBPR,(uint8_t *)small,5,3,20,ten,band,4,16,cols);
         assert(!memcmp(got,panel,pH*pBPR));
+        /* Fractional mask edges must be applied exactly once, using cached memory
+         * for the composited row even when the island overlaps the video. */
+        uint8_t cover[3] = {127, 255, 63};
+        uint16_t span[4] = {0, 3, 1, 2};
+        struct fb_island_mask island = {pW,pH,2,6,3,1,cover,span};
+        uint32_t *scratch = (uint32_t *)calloc(pW, sizeof(uint32_t));
+        fb_island_row(&island, 6, (uint32_t *)(panel + 6*pBPR), false);
+        fbComposeVideoBand(got,pW,pH,pBPR,(uint8_t *)small,5,3,20,ten,band,4,16,cols,&island,scratch);
+        assert(!memcmp(got,panel,pH*pBPR));
+        assert(!memcmp(scratch,panel+6*pBPR,pW*4u));
+        free(scratch);
     }
     free(band); free(cols); free(got);
     free(ui);
@@ -210,7 +230,48 @@ static void test_multilayer_safari_composite(void) {
     free(uvBuf);
 }
 
+/* Actual cached-RAM conversion must match the scanout-safe reference, including
+ * padding, clips, odd-height chroma and 1:1/downscale (not only repeated rows). */
+static void test_repeated_rows(void) {
+    const uint32_t yw=13, yh=9, yb=17, uvw=7, uvh=5, uvb=16;
+    uint8_t yy[yb*yh], uv[uvb*uvh];
+    uint32_t rng=1;
+    auto next=[&]() -> uint8_t { rng=1664525u*rng+1013904223u; return (uint8_t)(rng>>24); };
+    for (uint8_t &c : yy) c=next();
+    for (uint8_t &c : uv) c=next();
+    const uint32_t w=23,h=39,pitch=(w+3)*4;
+    uint8_t reference[pitch*h], cached[pitch*h];
+    uint32_t cols[w];
+    for (unsigned full=0; full<2; ++full) {
+        for (uint32_t matrix : {0u,1u,6u,9u,10u}) {
+            const fb_yuv420_plane_view v={yy,uv,yw,yh,yb,uvw,uvh,uvb,(bool)full,matrix};
+            for (const auto &r : {
+                /* x, y, width, height of source; destination corners (not extent) */
+                std::array<int32_t,8>{0,0,13,9,0,0,23,39},
+                std::array<int32_t,8>{0,0,13,9,2,5,18,37},
+                std::array<int32_t,8>{1,1,9,7,-3,-4,24,42},
+                std::array<int32_t,8>{2,1,9,5,2,3,11,8},
+                std::array<int32_t,8>{1,2,11,5,3,0,7,3},
+                std::array<int32_t,8>{3,3,8,1,5,7,15,35}}) {
+                memset(reference,0x5e,sizeof(reference));
+                memset(cached,0x5e,sizeof(cached));
+                assert(fbDrawYuv420Rect(reference,w,h,pitch,&v,r[0],r[1],r[2],r[3],r[4],r[5],r[6],r[7],cols));
+                assert(fbDrawYuv420Rect(cached,w,h,pitch,&v,r[0],r[1],r[2],r[3],r[4],r[5],r[6],r[7],cols,true));
+                assert(!memcmp(reference,cached,sizeof(reference)));
+            }
+        }
+    }
+    puts("cached video row reuse: 60 full-range/limited, matrix, crop, clipping and scaling comparisons");
+}
+
 int main(void) {
+    for (uint32_t v=0; v<1024u; ++v) {
+        uint32_t b = (v*255u+511u)/1023u, gr = ((1023u-v)*255u+511u)/1023u;
+        for (uint32_t al=0; al<4; ++al) {
+            uint32_t p = v | ((1023u-v)<<10) | (v<<20) | (al<<30);
+            assert(fbVideoL10rToBgra(p)==(b | (gr<<8) | (b<<16) | ((al*85u)<<24)));
+        }
+    }
     uint32_t dst = 0xff112233u, src = 0xffffffffu;
     for (int axis = 0; axis < 2; axis++) {
         int x = axis ? 0 : -3, y = axis ? -3 : 0;
@@ -222,6 +283,7 @@ int main(void) {
     assert(fbIsBiplanarYuv8(FOURCC('4','2','0','f'), 2));
     assert(!fbIsBiplanarYuv8(FOURCC('B','G','R','A'), 0));
     assert(!fbIsBiplanarYuv8(FOURCC('4','2','0','v'), 0));
+    test_repeated_rows();
     test_yuv_color_accuracy();
     test_scaling_and_bounds();
     test_multilayer_safari_composite();
@@ -255,6 +317,13 @@ def main():
             sys.stderr.write(res.stdout + res.stderr)
             return 1
         print(res.stdout.strip())
+
+        exe = os.path.join(tmp, "video_present")
+        subprocess.run(["clang++", "-std=c++17", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+                        "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+                        f"-I{os.path.dirname(YUV_INC)}",
+                        os.path.join(ROOT, "tools/tests/waffle-video-present.fixture.cpp"), "-o", exe], check=True)
+        subprocess.run([exe], check=True)
 
         for mut in ("MUTATE_SKIP_YUV", "MUTATE_REVERSE_ORDER"):
             mres = build_and_run(tmp, f"yuv_{mut.lower()}", extra_defines=(mut,))

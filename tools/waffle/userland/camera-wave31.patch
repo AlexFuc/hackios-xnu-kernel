@@ -1,0 +1,728 @@
+diff --git a/userland/src/services/camera_device.c b/userland/src/services/camera_device.c
+index c58e221..8f66b79 100644
+--- a/userland/src/services/camera_device.c
++++ b/userland/src/services/camera_device.c
+@@ -144,7 +144,7 @@ static CFStringRef port_back_tele;      /* kFigCapturePortType_BackFacingTelepho
+  * statistics of.
+  */
+ enum { MD_PORT, MD_PTS, MD_EXPOSURE, MD_AGC, MD_ISP_DGAIN, MD_FRAME_RATE, MD_ZOOM, MD_AFSTATUS, MD_AFLOCKED,
+-    MD_FOCUSPOS, MD_FOCUSCMDID, MD_AFSTABLE, MD_FOCUSPEAKS, MD_DETECTED_OBJECTS, MD_KEYS };
++    MD_FOCUSPOS, MD_FOCUSCMDID, MD_AFSTABLE, MD_FOCUSPEAKS, MD_DETECTED_OBJECTS, MD_DETECTED_FACES, MD_KEYS };
+ static const char *const md_names[MD_KEYS] = {
+ 	"kFigCaptureStreamMetadata_PortType", "kFigCaptureSampleBufferAttachmentKey_OriginalPresentationTimeStamp",
+ 	"kFigCaptureStreamMetadata_ExposureTime", "kFigCaptureStreamMetadata_AGC", "kFigCaptureStreamMetadata_ispDGain",
+@@ -152,7 +152,7 @@ static const char *const md_names[MD_KEYS] = {
+ 	"kFigCaptureStreamMetadata_AFStatus", "kFigCaptureStreamMetadata_AFLocked",
+ 	"kFigCaptureStreamMetadata_CurrentFocusPosition", "kFigCaptureStreamMetadata_FocusNowCommandID",
+ 	"kFigCaptureStreamMetadata_AFStable", "kFigCaptureStreamMetadata_FocusPeakSumArray",
+-	"kFigCaptureStreamMetadata_DetectedObjectsInfo",
++	"kFigCaptureStreamMetadata_DetectedObjectsInfo", "kFigCaptureStreamMetadata_DetectedFacesArray",
+ };
+ static CFStringRef md_key[MD_KEYS];
+ static CFStringRef md_attachment;       /* kFigCaptureSampleBufferAttachmentKey_MetadataDictionary */
+@@ -566,6 +566,7 @@ struct stream {
+ 	unsigned        face_count;
+ 	struct detected_face faces[MAX_DETECTED_FACES];
+ 	int             face_orient;
++	uint64_t        capture_epoch;  /* guarded by lock: asynchronous jobs belong to one graph */
+ 	volatile int    state;
+ 	bool            worker_started;
+ 	int             torch;
+@@ -598,6 +599,59 @@ static CFDictionaryRef stream_module_info(const struct stream *s);
+ static CFDictionaryRef stream_raw_pool_requirements(const struct stream *s);
+ static CFDictionaryRef stream_gdc_rects(const struct stream *s);
+ 
++static uint32_t
++config_number(CFDictionaryRef cfg, CFStringRef key)
++{
++	CFTypeRef v = cfg ? CFDictionaryGetValue(cfg, key) : NULL;
++	int64_t n;
++	return v && CFGetTypeID(v) == CFNumberGetTypeID() &&
++	    CFNumberGetValue((CFNumberRef)v, kCFNumberSInt64Type, &n) ? (uint32_t)n : 0;
++}
++
++static CFDictionaryRef
++output_pool_attrs(CFDictionaryRef cfg)
++{
++	CFTypeRef pool = cfg ? CFDictionaryGetValue(cfg, CFSTR("BufferPool")) : NULL;
++	return pool && CFGetTypeID(pool) == CVPixelBufferPoolGetTypeID() ?
++	    CVPixelBufferPoolGetPixelBufferAttributes((CVPixelBufferPoolRef)pool) : NULL;
++}
++
++static uint32_t
++configured_format(CFDictionaryRef cfg)
++{
++	uint32_t pf = config_number(cfg, CFSTR("PixelFormat"));
++	return pf ? pf : config_number(cfg, CFSTR("PixelFormatType"));
++}
++
++/* While the graph owns a valid pool, report the format handed to the renderer. */
++static uint32_t
++output_pixel_format(CFDictionaryRef cfg)
++{
++	uint32_t pf = config_number(output_pool_attrs(cfg), kCVPixelBufferPixelFormatTypeKey);
++	return pf ? pf : configured_format(cfg);
++}
++
++/* A partial request for a different format/size can precede the corresponding pool.
++ * Do not emit old-size images or report the previous pool's colours in that gap. */
++static void
++discard_stale_pool(CFMutableDictionaryRef merged, CFDictionaryRef patch)
++{
++	CFDictionaryRef attrs = output_pool_attrs(merged);
++	if (attrs != NULL && CFDictionaryGetValue(patch, CFSTR("BufferPool")) == NULL) {
++		uint32_t w = config_number(patch, CFSTR("Width")), h = config_number(patch, CFSTR("Height"));
++		uint32_t pw = config_number(attrs, kCVPixelBufferWidthKey), ph = config_number(attrs, kCVPixelBufferHeightKey);
++		uint32_t f = configured_format(patch), pf = config_number(attrs, kCVPixelBufferPixelFormatTypeKey);
++		if ((w && pw && w != pw) || (h && ph && h != ph) || (f && pf && f != pf))
++			CFDictionaryRemoveValue(merged, CFSTR("BufferPool"));
++	}
++	/* The graph uses both spellings across negotiation phases; an older alias
++	 * must not override the single spelling explicitly present in the new patch. */
++	if (config_number(patch, CFSTR("PixelFormat")) && !config_number(patch, CFSTR("PixelFormatType")))
++		CFDictionaryRemoveValue(merged, CFSTR("PixelFormatType"));
++	else if (config_number(patch, CFSTR("PixelFormatType")) && !config_number(patch, CFSTR("PixelFormat")))
++		CFDictionaryRemoveValue(merged, CFSTR("PixelFormat"));
++}
++
+ static OSStatus
+ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocator, void *out)
+ {
+@@ -738,18 +792,7 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
+ 		pthread_mutex_lock(&s->lock);
+ 		int cs = s->color_space;
+ 		for (int i = 0; i < PICTURE_OUTPUTS; i++) {
+-			CFDictionaryRef oc = s->out[i].config;
+-			if (oc != NULL) {
+-				CFTypeRef pf_v = CFDictionaryGetValue(oc, CFSTR("PixelFormat"));
+-				if (pf_v == NULL) {
+-					pf_v = CFDictionaryGetValue(oc, CFSTR("PixelFormatType"));
+-				}
+-				int64_t pf_i = 0;
+-				if (pf_v != NULL && CFGetTypeID(pf_v) == CFNumberGetTypeID() &&
+-				    CFNumberGetValue((CFNumberRef)pf_v, kCFNumberSInt64Type, &pf_i)) {
+-					out_pf[i] = (uint32_t)pf_i;
+-				}
+-			}
++			out_pf[i] = output_pixel_format(s->out[i].config);
+ 		}
+ 		pthread_mutex_unlock(&s->lock);
+ 
+@@ -949,6 +992,45 @@ parse_control_roi(struct stream *s, CFTypeRef value)
+ 	}
+ }
+ 
++/* The graph sets these per output, just like configurations and enablement.
++ * An explicitly empty top-level set or NULL tears down all registrations. */
++static void
++replace_output_handler(struct output *out, const void *block)
++{
++	void *next = block != NULL ? (void *)Block_copy(block) : NULL;
++	if (out->handler != NULL) Block_release(out->handler);
++	out->handler = next;
++}
++
++static void
++update_output_handler(const void *key, const void *value, void *context)
++{
++	struct stream *s = context;
++	int index = CFGetTypeID(key) == CFStringGetTypeID() ? output_index(key) : -1;
++	if (index < 0) return;
++	if (value == kCFNull) {
++		replace_output_handler(&s->out[index], NULL);
++	} else if (CFGetTypeID(value) == CFDictionaryGetTypeID()) {
++		CFTypeRef h = CFDictionaryGetValue(value, CFSTR("PixelBufferHandler"));
++		replace_output_handler(&s->out[index], h == kCFNull ? NULL : h);
++	}
++}
++
++static OSStatus
++set_output_handlers(struct stream *s, CFTypeRef value)
++{
++	if (value != NULL && value != kCFNull && CFGetTypeID(value) != CFDictionaryGetTypeID())
++		return ERR_PARAM;
++	pthread_mutex_lock(&s->lock);
++	if (value == NULL || value == kCFNull || CFDictionaryGetCount(value) == 0) {
++		for (int i = 0; i < OUTPUTS; ++i) replace_output_handler(&s->out[i], NULL);
++	} else {
++		CFDictionaryApplyFunction(value, update_output_handler, s);
++	}
++	pthread_mutex_unlock(&s->lock);
++	return 0;
++}
++
+ static OSStatus
+ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
+ {
+@@ -971,6 +1053,7 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
+ 		}
+ 		pthread_mutex_lock(&s->lock);
+ 		bool changed = s->format_index != (int)i;
++		if (changed) ++s->capture_epoch;
+ 		s->format_index = (int)i;
+ 		pthread_mutex_unlock(&s->lock);
+ 		if (changed) say("stream: sensor %u format %lld", s->profile.sensor, (long long)i);
+@@ -1076,26 +1159,15 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
+ 		pthread_mutex_unlock(&s->lock);
+ 		return 0;
+ 	}
+-	if (key_is(key, "VideoOutputConfigurations") || key_is(key, "VideoOutputsEnabled") || key_is(key, "VideoOutputHandlers")) {
+-		bool configs = key_is(key, "VideoOutputConfigurations"), enabled = key_is(key, "VideoOutputsEnabled");
+-		bool handlers = !configs && !enabled;
+-
++	if (key_is(key, "VideoOutputHandlers")) {
+ 		say_once("stream: set", key, value);
+-		if (value == NULL || CFGetTypeID(value) != CFDictionaryGetTypeID()) {
+-			if (handlers) {
+-				pthread_mutex_lock(&s->lock);
+-				for (int k = 0; k < OUTPUTS; k++) {
+-					if (s->out[k].handler != NULL) {
+-						Block_release(s->out[k].handler);
+-						s->out[k].handler = NULL;
+-					}
+-				}
+-				pthread_mutex_unlock(&s->lock);
+-			}
+-			return 0;
+-		}
++		return set_output_handlers(s, value);
++	}
++	if (key_is(key, "VideoOutputConfigurations") || key_is(key, "VideoOutputsEnabled")) {
++		bool configs = key_is(key, "VideoOutputConfigurations");
++		say_once("stream: set", key, value);
++		if (value == NULL || CFGetTypeID(value) != CFDictionaryGetTypeID()) return 0;
+ 		pthread_mutex_lock(&s->lock);
+-		bool seen[OUTPUTS] = { false };
+ 		CFIndex n = CFDictionaryGetCount(value);
+ 		const void **keys = calloc((size_t)n + 1, sizeof(void *)), **values = calloc((size_t)n + 1, sizeof(void *));
+ 
+@@ -1131,7 +1203,6 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
+ 				}
+ 				continue;
+ 			}
+-			seen[k] = true;
+ 			out = &s->out[k];
+ 			if (configs) {
+ 				let_go(out);
+@@ -1139,6 +1210,7 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
+ 					CFMutableDictionaryRef merged = out->config != NULL ?
+ 					    CFDictionaryCreateMutableCopy(NULL, 0, out->config) :
+ 					    (CFMutableDictionaryRef)new_dict();
++					discard_stale_pool(merged, values[i]);
+ 					CFIndex cn = CFDictionaryGetCount(values[i]);
+ 					const void **ckeys = calloc((size_t)cn + 1, sizeof(void *));
+ 					const void **cvals = calloc((size_t)cn + 1, sizeof(void *));
+@@ -1157,7 +1229,7 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
+ 					CFRelease(out->config);
+ 					out->config = NULL;
+ 				}
+-			} else if (enabled) {
++			} else {
+ 				int64_t on = 1;
+ 
+ 				if (CFGetTypeID(values[i]) == CFBooleanGetTypeID()) {
+@@ -1166,22 +1238,6 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
+ 					CFNumberGetValue(values[i], kCFNumberSInt64Type, &on);
+ 				}
+ 				out->enabled = on != 0;
+-			} else {
+-				CFTypeRef h = CFGetTypeID(values[i]) == CFDictionaryGetTypeID() ?
+-				    CFDictionaryGetValue(values[i], CFSTR("PixelBufferHandler")) : NULL;
+-
+-				if (out->handler != NULL) {
+-					Block_release(out->handler);
+-				}
+-				out->handler = h != NULL ? (void *)Block_copy(h) : NULL;
+-			}
+-		}
+-		if (handlers) {
+-			for (int k = 0; k < OUTPUTS; k++) {
+-				if (!seen[k] && s->out[k].handler != NULL) {
+-					Block_release(s->out[k].handler);
+-					s->out[k].handler = NULL;
+-				}
+ 			}
+ 		}
+ 		free(keys);
+diff --git a/userland/src/services/camera_device_stream.inc b/userland/src/services/camera_device_stream.inc
+index 4dc8bc2..048fde9 100644
+--- a/userland/src/services/camera_device_stream.inc
++++ b/userland/src/services/camera_device_stream.inc
+@@ -667,7 +667,14 @@ frame_metadata(struct stream *s, const struct isp *isp, const struct annibale_ca
+ 	/* wanted on every frame, a motor or not: the photograph's reference-frame choice reads it too */
+ 	md_put(m, MD_FOCUSPEAKS, md_focus_peaks != NULL ? CFRetain(md_focus_peaks) : NULL);
+ 	if (include_objects && s != NULL) {
+-		md_put(m, MD_DETECTED_OBJECTS, build_detected_objects_info(s, f->time));
++		CFDictionaryRef info = build_detected_objects_info(s, f->time);
++		if (info != NULL) {
++			CFDictionaryRef face = CFDictionaryGetValue(info, CFSTR("Face"));
++			CFArrayRef detected = face ? CFDictionaryGetValue(face, CFSTR("ObjectsArray")) : NULL;
++			if (md_key[MD_DETECTED_FACES] != NULL && detected != NULL)
++				CFDictionarySetValue(m, md_key[MD_DETECTED_FACES], detected);
++			md_put(m, MD_DETECTED_OBJECTS, info);
++		}
+ 	}
+ 	return m;
+ }
+@@ -817,6 +824,25 @@ render_picture(struct output *out, CVPixelBufferRef pb, uint32_t pf, uint32_t wi
+ 	CVPixelBufferUnlockBaseAddress(pb, 0);
+ }
+ 
++/* Nominal pinhole approximation, not an optical calibration. The same
++ * centered crop and pixel aspect as the ISP are required for square outputs. */
++static void
++attach_frame_intrinsics(CVPixelBufferRef image, const struct stream *s, const struct isp *isp,
++    const struct annibale_camera_frame *f)
++{
++	float mat[12];
++	uint32_t iw = (uint32_t)CVPixelBufferGetWidth(image), ih = (uint32_t)CVPixelBufferGetHeight(image);
++	CVBufferRemoveAttachment(image, kCMSampleBufferAttachmentKey_CameraIntrinsicMatrix);
++	if (s->camera != NULL && isp_frame_intrinsics(isp, f, iw, ih, s->camera->field_of_view, mat)) {
++		CFDataRef data = CFDataCreate(NULL, (const UInt8 *)mat, sizeof(mat));
++		if (data != NULL) {
++			CVBufferSetAttachment(image, kCMSampleBufferAttachmentKey_CameraIntrinsicMatrix,
++			    data, kCVAttachmentMode_ShouldPropagate);
++			CFRelease(data);
++		}
++	}
++}
++
+ static void
+ attach_metadata(struct stream *s, struct output *out, CVPixelBufferRef pb, CFDictionaryRef metadata,
+     const struct isp *isp, const struct shot_env *env)
+@@ -951,6 +977,7 @@ deliver_unlocked(struct stream *s, struct output *out, CVPixelBufferPoolRef pool
+ 	}
+ 	bool vr = (pf == PF_420V || pf == PF_X420 || pf == PF_X422);
+ 	CVBufferSetAttachments(pb, colour_attachments(isp->color_space, vr), kCVAttachmentMode_ShouldPropagate);
++	attach_frame_intrinsics(pb, s, isp, f);
+ 	attach_metadata(s, out, pb, metadata, isp, env);
+ 
+ 	CMTime pts = CMClockMakeHostTimeFromSystemUnits(f->time);
+@@ -1161,6 +1188,7 @@ deliver(struct stream *s, struct output *out, const struct isp *isp, const struc
+ 	CVBufferSetAttachments(pb, colour_attachments(isp->color_space, vr), kCVAttachmentMode_ShouldPropagate);
+ 	env = (struct shot_env){ s->last_lux, s->last_cct, s->still_redeye_wanted, s->flash_lit, s->torch >= 0,
+ 	    still_exif_orientation(s), s->device_orientation };
++	attach_frame_intrinsics(pb, s, isp, f);
+ 	attach_metadata(s, out, pb, metadata, isp, &env);
+ 
+ 	CMTime pts = CMClockMakeHostTimeFromSystemUnits(f->time);
+@@ -1213,6 +1241,7 @@ struct still_job {
+ 	struct shot_env env;            /* the frame's, for the photograph's own metadata */
+ 	uint32_t        pf, width, height;
+ 	uint32_t        frame_bytes;
++	uint64_t        capture_epoch;
+ 	int             slot_idx;       /* index into s->still_pool, or -1 once released */
+ 	int             zsl_slots[ZSL_RING_SLOTS]; /* pinned s->zsl_ring indices for HDR+, -1 unused */
+ 	int             zsl_count;      /* >= 2 activates 4-frame RAW10 ZSL HDR+ merge */
+@@ -1284,7 +1313,7 @@ still_deliver(void *context)
+ 		mach_timebase_info(&tb);
+ 	}
+ 	pthread_mutex_lock(&s->lock);
+-	live = s->state == CAM_STREAM_ACTIVE;
++	live = s->state == CAM_STREAM_ACTIVE && s->capture_epoch == j->capture_epoch;
+ 	pthread_mutex_unlock(&s->lock);
+ 	if (live && j->handler != NULL) {
+ 		uint64_t hand = mach_absolute_time();
+@@ -1292,14 +1321,16 @@ still_deliver(void *context)
+ 		((pixel_buffer_handler)j->handler)(j->pb, j->pts);
+ 		double handler_ms = (double)(mach_absolute_time() - hand) * tb.numer / tb.denom / 1e6;
+ 
+-		if (j->out->delivered++ == 0) {
++		pthread_mutex_lock(&s->lock);
++		bool first = j->out->delivered++ == 0;
++		unsigned long long given = ++s->stills_given;
++		pthread_mutex_unlock(&s->lock);
++		if (first) {
+ 			say("%s: the first picture given (%ux%u %c%c%c%c)", j->out->name, j->width, j->height,
+ 			    j->pf >> 24, j->pf >> 16 & 255, j->pf >> 8 & 255, j->pf & 255);
+ 		}
+-		pthread_mutex_lock(&s->lock);
+ 		say("the photograph is given (%llu so far): %.0f ms in the graph's handler",
+-		    (unsigned long long)++s->stills_given, handler_ms);
+-		pthread_mutex_unlock(&s->lock);
++		    given, handler_ms);
+ 	}
+ 	still_free(j);
+ }
+@@ -1319,7 +1350,7 @@ still_run(void *context)
+ 		mach_timebase_info(&tb);
+ 	}
+ 	pthread_mutex_lock(&s->lock);
+-	live = s->state == CAM_STREAM_ACTIVE;
++	live = s->state == CAM_STREAM_ACTIVE && s->capture_epoch == j->capture_epoch;
+ 	pthread_mutex_unlock(&s->lock);
+ 	if (live && j->zsl_count >= 2 && j->zsl_base_idx >= 0 && j->zsl_base_idx < j->zsl_count) {
+ 		int bslot = j->zsl_slots[j->zsl_base_idx];
+@@ -1358,18 +1389,18 @@ still_run(void *context)
+ 	 * as demosaic finishes so bursts reuse it while CMCapture encodes the previous photograph.
+ 	 */
+ 	if (live) {
+-		j->pts = CMClockMakeHostTimeFromSystemUnits(f->time);
+ 		say("the %s's photograph of frame %llu begins rendering after %.0f ms in the queue", j->out->name, f->sequence,
+ 		    (double)(mach_absolute_time() - j->enqueued) * tb.numer / tb.denom / 1e6);
+ 		render_picture(j->out, j->pb, j->pf, j->width, j->height, &j->isp, f, raw, true, hdr_merged);
+ 		bool vr = (j->pf == PF_420V || j->pf == PF_X420 || j->pf == PF_X422);
+ 		CVBufferSetAttachments(j->pb, colour_attachments(j->isp.color_space, vr), kCVAttachmentMode_ShouldPropagate);
++		attach_frame_intrinsics(j->pb, s, &j->isp, f);
+ 		attach_metadata(s, j->out, j->pb, j->metadata, &j->isp, &j->env);
+ 	}
+ 	still_release_slot(s, &j->slot_idx);
+ 	if (live) {
+ 		pthread_mutex_lock(&s->lock);
+-		live = s->state == CAM_STREAM_ACTIVE;
++		live = s->state == CAM_STREAM_ACTIVE && s->capture_epoch == j->capture_epoch;
+ 		pthread_mutex_unlock(&s->lock);
+ 	}
+ 	if (live && s->still_deliver_queue != NULL) {
+@@ -1383,12 +1414,30 @@ still_run(void *context)
+ 	still_free(j);
+ }
+ 
++/* Equal byte counts alone do not imply equal geometry or a frame from this
++ * shutter interval (e.g. after switching from movie back to still). */
++static bool
++zsl_matches(const struct zsl_frame *z, const struct annibale_camera_frame *sh, uint32_t bytes)
++{
++	if (!z->valid || z->pinned || z->buf == NULL || z->bytes != bytes || bytes < sizeof(*sh)) return false;
++	const struct annibale_camera_frame *f = (const void *)z->buf;
++	if (f->header_bytes != sh->header_bytes || f->header_bytes < sizeof(*f) || f->header_bytes > bytes ||
++	    f->sensor != sh->sensor || f->format != sh->format || f->width != sh->width ||
++	    f->height != sh->height || f->stride != sh->stride || f->bayer != sh->bayer ||
++	    f->black != sh->black || f->line_ns != sh->line_ns || f->gain_unity != sh->gain_unity ||
++	    f->sequence > sh->sequence || sh->sequence - f->sequence >= ZSL_RING_SLOTS || f->time > sh->time)
++		return false;
++	return (uint64_t)f->stride * f->height <= bytes - f->header_bytes &&
++	    (uint64_t)f->exposure_lines * 2 >= sh->exposure_lines && (uint64_t)sh->exposure_lines * 2 >= f->exposure_lines &&
++	    (uint64_t)f->gain * 2 >= sh->gain && (uint64_t)sh->gain * 2 >= f->gain;
++}
++
+ /*
+  * Reserve a RAW ring-pool slot and snapshot metadata under s->lock; the ~6 MB RAW copy and queue
+  * dispatch happen after s->lock is released so preview/control callers never stall on memcpy.
+  */
+ static struct still_job *
+-still_prepare(struct stream *s, struct output *out, const struct isp *isp, uint32_t frame_bytes,
++still_prepare(struct stream *s, struct output *out, const struct isp *isp, const struct annibale_camera_frame *shutter, uint32_t frame_bytes,
+     CFDictionaryRef metadata)
+ {
+ 	uint32_t pf, width, height;
+@@ -1424,6 +1473,7 @@ still_prepare(struct stream *s, struct output *out, const struct isp *isp, uint3
+ 		return NULL;
+ 	}
+ 	s->still_pool[slot_idx].busy = true;
++	j->capture_epoch = s->capture_epoch;
+ 	j->s = s;
+ 	j->out = out;
+ 	j->handler = out->handler != NULL ? Block_copy(out->handler) : NULL;
+@@ -1444,30 +1494,14 @@ still_prepare(struct stream *s, struct output *out, const struct isp *isp, uint3
+ 	j->zsl_count = 0;
+ 	j->zsl_base_idx = -1;
+ 	/* Pin up to 4 matching ZSL frames for HDR+ when ISO >= 160 or high DR (drc > 1.15), never on flash shots. */
+-	int newest_idx = -1;
+-	uint64_t newest_seq = 0;
+ 	if (!s->flash_lit) {
+-		for (int k = 0; k < ZSL_RING_SLOTS; k++) {
+-			if (s->zsl_ring[k].valid && !s->zsl_ring[k].pinned && s->zsl_ring[k].buf != NULL &&
+-			    s->zsl_ring[k].bytes == frame_bytes && s->zsl_ring[k].sequence >= newest_seq) {
+-				newest_seq = s->zsl_ring[k].sequence;
+-				newest_idx = k;
+-			}
+-		}
+-	}
+-	if (newest_idx >= 0) {
+-		const struct annibale_camera_frame *nf = (const void *)s->zsl_ring[newest_idx].buf;
+-		float gain_x = (nf->gain_unity > 0u && nf->gain > 0u) ?
+-		    ((float)nf->gain / (float)nf->gain_unity) * (isp->digital > 1.0f ? isp->digital : 1.0f) : 1.0f;
+-		float est_iso = gain_x * 100.0f;
+-		if (est_iso >= 160.0f || isp->drc > 1.15f) {
++		float gain_x = (shutter->gain_unity > 0u && shutter->gain > 0u) ?
++		    ((float)shutter->gain / shutter->gain_unity) * fmaxf(isp->digital, 1.0f) : 1.0f;
++		if (gain_x * 100.0f >= 160.0f || isp->drc > 1.15f) {
+ 			float best_sharp = -1.0f;
+ 			for (int k = 0; k < ZSL_RING_SLOTS; k++) {
+ 				struct zsl_frame *zf = &s->zsl_ring[k];
+-				if (!zf->valid || zf->pinned || zf->buf == NULL || zf->bytes != frame_bytes) continue;
+-				if (zf->width != nf->width || zf->height != nf->height || zf->stride != nf->stride) continue;
+-				if (zf->exposure_lines * 2u < nf->exposure_lines || nf->exposure_lines * 2u < zf->exposure_lines) continue;
+-				if (zf->gain * 2u < nf->gain || nf->gain * 2u < zf->gain) continue;
++				if (!zsl_matches(zf, shutter, frame_bytes)) continue;
+ 				j->zsl_slots[j->zsl_count] = k;
+ 				if (zf->sharpness > best_sharp) {
+ 					best_sharp = zf->sharpness;
+@@ -1491,6 +1525,10 @@ still_prepare(struct stream *s, struct output *out, const struct isp *isp, uint3
+ static void
+ still_dispatch(struct stream *s, struct still_job *j, const uint8_t *frame)
+ {
++	/* Use the shutter frame for PTS and OriginalPresentationTimeStamp alike;
++	 * the render may later select a different RAW frame as its HDR base. */
++	const struct annibale_camera_frame *shutter = (const void *)frame;
++	j->pts = CMClockMakeHostTimeFromSystemUnits(shutter->time);
+ 	memcpy(s->still_pool[j->slot_idx].buf, frame, j->frame_bytes);
+ 	j->enqueued = mach_absolute_time();
+ 	if (s->still_queue != NULL) {
+@@ -1559,6 +1597,7 @@ stream_stop_locked(CMBaseObjectRef o)
+ 	 * Do not discard pending configuration for the next capture. */
+ 	if (!s->worker_started && s->state == CAM_STREAM_STOPPED) return 0;
+ 	pthread_mutex_lock(&s->lock);
++	++s->capture_epoch;
+ 	__atomic_store_n(&s->state, CAM_STREAM_STOPPED, __ATOMIC_RELEASE);
+ 	for (int i = 0; i < OUTPUTS; i++) {
+ 		let_go(&s->out[i]);
+@@ -1653,6 +1692,13 @@ stream_add_attachments(CMBaseObjectRef o, CMSampleBufferRef sbuf, CFDictionaryRe
+ 		say("stream: AddAttachmentsToSampleBuffer (options %s): the frames' metadata %s", options ? "given" : "none",
+ 		    md_attachment != NULL ? "attached" : "NOT THERE");
+ 	}
++	if (image != NULL && CMGetAttachment(sbuf, kCMSampleBufferAttachmentKey_CameraIntrinsicMatrix, NULL) == NULL) {
++		CFTypeRef mat = CVBufferCopyAttachment(image, kCMSampleBufferAttachmentKey_CameraIntrinsicMatrix, NULL);
++		if (mat != NULL) {
++			CMSetAttachment(sbuf, kCMSampleBufferAttachmentKey_CameraIntrinsicMatrix, mat, kCMAttachmentMode_ShouldPropagate);
++			CFRelease(mat);
++		}
++	}
+ 	if (md_attachment == NULL || sbuf == NULL) {
+ 		if (ours != NULL) {
+ 			CFRelease(ours);
+@@ -1682,28 +1728,7 @@ stream_add_attachments(CMBaseObjectRef o, CMSampleBufferRef sbuf, CFDictionaryRe
+ 		m = (CFMutableDictionaryRef)CFRetain(ours);
+ 	}
+ 	CMSetAttachment(sbuf, md_attachment, m, kCMAttachmentMode_ShouldPropagate);
+-	if (image != NULL && s != NULL && s->camera != NULL &&
+-	    CMGetAttachment(sbuf, kCMSampleBufferAttachmentKey_CameraIntrinsicMatrix, NULL) == NULL) {
+-		size_t iw = CVPixelBufferGetWidth(image);
+-		size_t ih = CVPixelBufferGetHeight(image);
+-		if (iw > 0 && ih > 0) {
+-			double fov = s->camera->field_of_view > 1.0 ? s->camera->field_of_view : 69.4;
+-			double zoom = s->zoom >= 1.0f ? (double)s->zoom : 1.0;
+-			float f = (float)(((double)iw * 0.5 / tan(fov * 0.5 * (M_PI / 180.0))) * zoom);
+-			/* Column-major 3x3 simd_float3x3 (3 x vector_float4 = 48 bytes) */
+-			float mat[12] = {
+-				f, 0.0f, 0.0f, 0.0f,
+-				0.0f, f, 0.0f, 0.0f,
+-				(float)iw * 0.5f, (float)ih * 0.5f, 1.0f, 0.0f,
+-			};
+-			CFDataRef idata = CFDataCreate(NULL, (const UInt8 *)mat, sizeof(mat));
+-			if (idata != NULL) {
+-				CMSetAttachment(sbuf, kCMSampleBufferAttachmentKey_CameraIntrinsicMatrix,
+-				    idata, kCMAttachmentMode_ShouldPropagate);
+-				CFRelease(idata);
+-			}
+-		}
+-	}
++
+ 	CFRelease(m);
+ 	CFRelease(ours);
+ 	return 0;
+@@ -1713,6 +1738,7 @@ static OSStatus
+ stream_invalidate(CMBaseObjectRef o)
+ {
+ 	(void)stream_stop(o);
++	(void)set_output_handlers(stream_of(o), NULL);
+ 	return 0;
+ }
+ 
+diff --git a/userland/src/services/camera_device_worker.inc b/userland/src/services/camera_device_worker.inc
+index 062cde8..96418ee 100644
+--- a/userland/src/services/camera_device_worker.inc
++++ b/userland/src/services/camera_device_worker.inc
+@@ -656,9 +656,8 @@ zsl_invalidate_all(struct stream *s)
+ {
+ 	pthread_mutex_lock(&s->lock);
+ 	for (int i = 0; i < ZSL_RING_SLOTS; i++) {
+-		if (!s->zsl_ring[i].pinned) {
+-			s->zsl_ring[i].valid = false;
+-		}
++		/* A pinned reader owns its storage, not eligibility for a future shot. */
++		s->zsl_ring[i].valid = false;
+ 	}
+ 	pthread_mutex_unlock(&s->lock);
+ }
+@@ -1108,7 +1107,7 @@ worker(void *context)
+ 				continue;
+ 			}
+ 			if (still) {
+-				struct still_job *j = still_prepare(s, out, &isp, (uint32_t)main_bytes, metadata);
++				struct still_job *j = still_prepare(s, out, &isp, f, (uint32_t)main_bytes, metadata);
+ 				if (j != NULL) {
+ 					j->isp.turned = j->isp.turned || turn_still;
+ 					pending_stills[pending_still_count++] = j;
+diff --git a/userland/src/services/camera_isp.c b/userland/src/services/camera_isp.c
+index 635073f..79c0d1c 100644
+--- a/userland/src/services/camera_isp.c
++++ b/userland/src/services/camera_isp.c
+@@ -526,6 +526,22 @@ crop(const struct isp *isp, const struct annibale_camera_frame *f, uint32_t widt
+ 	*y0 = (h - *ch) / 2;
+ }
+ 
++bool
++isp_frame_intrinsics(const struct isp *isp, const struct annibale_camera_frame *f, uint32_t w, uint32_t h,
++    double hfov_deg, float out[12])
++{
++	if (w == 0 || h == 0 || f->width < 4 || f->height < 4 ||
++	    !isfinite(isp->zoom) || !isfinite(hfov_deg) || hfov_deg <= 0 || hfov_deg >= 180) return false;
++	uint32_t x, y, cw, ch;
++	crop(isp, f, w, h, &x, &y, &cw, &ch);
++	double focal = 0.5 * f->width / tan(hfov_deg * (3.14159265358979323846 / 360.0));
++	double sx = (double)w / (2.0 * cw), sy = (double)h / (2.0 * ch);
++	float mat[12] = { (float)(focal*sx), 0, 0, 0, 0, (float)(focal*sy), 0, 0,
++	    (float)((0.5*f->width-2.0*x)*sx), (float)((0.5*f->height-2.0*y)*sy), 1, 0 };
++	memcpy(out, mat, sizeof(mat));
++	return true;
++}
++
+ void
+ isp_set_ccm(struct isp *isp, const float m[9])
+ {
+@@ -1138,24 +1154,18 @@ isp_render_full_nv12(const struct isp *isp, const struct annibale_camera_frame *
+ 	uint32_t width = f->width;
+ 	int colour[4];
+ 	struct pipe p;
+-	static __thread int *lines[6];
+-	static __thread uint8_t *rgb[2];
+-	static __thread uint32_t have;
+-
+-	if (width > have) {
+-		for (int i = 0; i < 6; i++) {
+-			free(lines[i]);
+-			lines[i] = malloc(sizeof(int) * width);
+-		}
+-		for (int i = 0; i < 2; i++) {
+-			free(rgb[i]);
+-			rgb[i] = malloc(3 * (size_t)width);
+-		}
+-		have = width;
+-	}
+-	if (lines[5] == NULL || rgb[1] == NULL) {
++	if (width == 0 || width > 8192 || f->height == 0) return;
++	/* One allocation per slice, never a half-initialised list of rows. Unlike the
++	 * short-lived dispatch worker's previous TLS pointers this has an owner. */
++	int *slab = malloc((6 * sizeof(int) + 6) * (size_t)width);
++	if (slab == NULL) {
++		isp_render_nv12(isp, f, raw, y, y_stride, uv, uv_stride, width, f->height, first_row, end_row, video_range);
+ 		return;
+ 	}
++	int *lines[6];
++	for (int k = 0; k < 6; ++k) lines[k] = slab + k * (size_t)width;
++	uint8_t *r = (uint8_t *)(slab + 6 * (size_t)width);
++	uint8_t *rgb[2] = { r, r + 3 * (size_t)width };
+ 	cfa(f->bayer, colour);
+ 	pipe_init(isp, &p, f->black);
+ 	for (uint32_t row = first_row & ~1u; row < end_row && row < f->height; row += 2) {
+@@ -1174,6 +1184,7 @@ isp_render_full_nv12(const struct isp *isp, const struct annibale_camera_frame *
+ 		    uv_row, video_range, video_range);
+ 		smooth_uv_row(uv_row, width);
+ 	}
++	free(slab);
+ }
+ 
+ /* one line (y) of the sensor demosaiced, as 8-bit R, G, B (the 5 unpacked lines around it in this thread's l) */
+@@ -1194,32 +1205,22 @@ isp_render_still_nv12(const struct isp *isp, const struct annibale_camera_frame
+ 	uint32_t x0, y0, cw, ch, fw = f->width;
+ 	int colour[4];
+ 	struct pipe p;
+-	static __thread int *lines[5];
+-	static __thread uint8_t *rows[2], *out[2];
+-	static __thread uint32_t have_fw, have_width;
+ 	int32_t cached[2] = { -1, -1 };
+-
+-	if (fw > have_fw) {
+-		for (int i = 0; i < 5; i++) {
+-			free(lines[i]);
+-			lines[i] = malloc(sizeof(int) * fw);
+-		}
+-		for (int i = 0; i < 2; i++) {
+-			free(rows[i]);
+-			rows[i] = malloc(3 * (size_t)fw);
+-		}
+-		have_fw = fw;
+-	}
+-	if (width > have_width) {
+-		for (int i = 0; i < 2; i++) {
+-			free(out[i]);
+-			out[i] = malloc(3 * (size_t)width);
+-		}
+-		have_width = width;
+-	}
+-	if (lines[4] == NULL || rows[1] == NULL || out[1] == NULL) {
++	if (fw == 0 || fw > 8192 || width == 0 || width > 8192 || height == 0 || f->height == 0)
++		return;
++	int *slab = malloc((5 * sizeof(int) + 6) * (size_t)fw + 6 * (size_t)width);
++	if (slab == NULL) {
++		/* Still fill the client's planes on memory pressure; do not deliver untouched
++		 * pool memory or poison later captures by recording a failed capacity. */
++		isp_render_nv12(isp, f, raw, y, y_stride, uv, uv_stride, width, height, first_row, end_row, video_range);
+ 		return;
+ 	}
++	int *lines[5];
++	for (int k = 0; k < 5; ++k) lines[k] = slab + k * (size_t)fw;
++	uint8_t *r = (uint8_t *)(slab + 5 * (size_t)fw);
++	uint8_t *rows[2] = { r, r + 3 * (size_t)fw };
++	uint8_t *o = r + 6 * (size_t)fw;
++	uint8_t *out[2] = { o, o + 3 * (size_t)width };
+ 	crop(isp, f, width, height, &x0, &y0, &cw, &ch);
+ 	cfa(f->bayer, colour);
+ 	pipe_init(isp, &p, f->black);
+@@ -1274,6 +1275,7 @@ isp_render_still_nv12(const struct isp *isp, const struct annibale_camera_frame
+ 		    uv_row, video_range, video_range);
+ 		smooth_uv_row(uv_row, width);
+ 	}
++	free(slab);
+ }
+ 
+ /* Unpack one 10-bit pixel from MIPI RAW10 (4 pixels per 5 bytes) at (x, y). */
+@@ -1361,7 +1363,7 @@ isp_hdr_merge_raw10(const struct annibale_camera_frame *f, const uint8_t *base_r
+ 						}
+ 						if (cnt > 0u) {
+ 							uint32_t mad = sad / cnt;
+-							if (mad < best_sad) {
++							if (mad < best_sad || (mad == best_sad && dx*dx + dy*dy < cdx*cdx + cdy*cdy)) {
+ 								best_sad = mad;
+ 								cdx = dx;
+ 								cdy = dy;
+@@ -1389,7 +1391,7 @@ isp_hdr_merge_raw10(const struct annibale_camera_frame *f, const uint8_t *base_r
+ 						}
+ 						if (cnt > 0u) {
+ 							uint32_t mad = sad / cnt;
+-							if (mad < best_sad) {
++							if (mad < best_sad || (mad == best_sad && dx*dx + dy*dy < fdx*fdx + fdy*fdy)) {
+ 								best_sad = mad;
+ 								fdx = dx;
+ 								fdy = dy;
+@@ -1404,6 +1406,16 @@ isp_hdr_merge_raw10(const struct annibale_camera_frame *f, const uint8_t *base_r
+ 				}
+ 			}
+ 
++			if (!alt_ok[0] && !alt_ok[1] && !alt_ok[2]) {
++				/* No aligned alternate: the biweight reduces to exactly the base.
++				 * Copy just this tile, preserving row padding and the Bayer phase. */
++				for (uint32_t y = ty; y < y_end; ++y) {
++					size_t off = (size_t)y * stride + (size_t)(tx / 4) * 5;
++					if (out_raw != base_raw) memcpy(out_raw + off, base_raw + off, (size_t)(tw / 4) * 5);
++				}
++				continue;
++			}
++
+ 			/* Shot-noise-calibrated Tukey-biweight pixel merge, packed back to MIPI RAW10. */
+ 			for (uint32_t y = ty; y < y_end; y++) {
+ 				uint8_t *dst_row = out_raw + (size_t)y * stride;
+@@ -1412,7 +1424,7 @@ isp_hdr_merge_raw10(const struct annibale_camera_frame *f, const uint8_t *base_r
+ 					for (uint32_t lane = 0; lane < 4u; lane++) {
+ 						uint32_t px = x + lane;
+ 						uint16_t b = raw10_px(base_raw, stride, px, y);
+-						float sig = (float)(b > (uint16_t)black ? b - (uint16_t)black : 0u);
++						float sig = (float)(b > (uint16_t)black ? b - (uint16_t)black : 0);
+ 						float c2 = 9.0f * (read_var + shot_k * sig);
+ 						if (c2 < 256.0f) c2 = 256.0f;
+ 						float inv_c2 = 1.0f / c2;
+diff --git a/userland/src/services/camera_isp.h b/userland/src/services/camera_isp.h
+index ff6eb09..a8c9814 100644
+--- a/userland/src/services/camera_isp.h
++++ b/userland/src/services/camera_isp.h
+@@ -158,6 +158,8 @@ void isp_still_usm_y(const struct isp *isp, const struct annibale_camera_frame *
+  * the frame is too dark or clipped for it. min_ratio: the darkest point's level over the brightest's.
+  */
+ bool isp_lsc_from_flat(struct isp *isp, const struct annibale_camera_frame *f, const uint8_t *raw, float *min_ratio);
++bool isp_frame_intrinsics(const struct isp *, const struct annibale_camera_frame *, uint32_t, uint32_t,
++    double, float [12]);
+ void isp_set_ccm(struct isp *isp, const float m[9]);
+ /* the tuning in PATH (tools/camtuning.py's) in place of the one there was: false, and none, if it is not one */
+ bool isp_load_tuning(struct isp *isp, const char *path);

@@ -7,8 +7,8 @@ name: waffle-input26
 
 on:
   push:
-    branches: [waffle-gate, codex/waffle-r36-integration, codex/waffle-wave30]
-    paths: ['tools/waffle/userland/**', 'tools/waffle/android/**', 'tools/userland-driver/**', '.github/workflows/waffle-input26.yml']
+    branches: [waffle-gate, codex/waffle-r36-integration, codex/waffle-wave30, codex/waffle-wave31-video-motion]
+    paths: ['tools/waffle/userland/**', 'tools/waffle/android/**', 'tools/userland-driver/**', 'tools/waffle/tests/test_wave31_motion.py', 'tools/tests/test-metal-matched-sync.py', '.github/workflows/waffle-input26.yml']
   workflow_dispatch:
 
 permissions:
@@ -24,10 +24,18 @@ env:
 
 jobs:
   input26:
-    runs-on: macos-26-intel
+    runs-on: macos-26
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+
+      - name: Host motion, lift and graphics regression fixtures
+        run: |
+          python3 tools/waffle/tests/test_wave31_motion.py
+          python3 tools/waffle/tests/test_r36.py WaffleTests.test_compass_filter WaffleTests.test_lift
+          python3 tools/tests/test-metal-matched-sync.py
+          python3 tools/tests/test-metal-rotation-resolve.py
+          python3 tools/tests/test-metal-g31-trace.py
 
       - name: K90 userland and the waffle patches
         run: |
@@ -44,7 +52,7 @@ jobs:
         working-directory: userland/userland
         run: |
           set -x
-          cp ../../tools/waffle/userland/src/waffle_accel.c src/services/
+          cp ../../tools/waffle/userland/src/{waffle_accel.c,waffle_motion_fifo.h} src/services/
           xcrun -sdk iphoneos clang --version
           xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 \
             -Isrc/boot -Isrc/inject -Isrc/gfx -Isrc/services -Isrc/apps -Isrc/tests \
@@ -134,6 +142,7 @@ jobs:
         run: |
           set -x
           python3 ../../tools/waffle/tests/test_camera_exposure.py src/services/camera_isp.c
+          python3 ../../tools/waffle/tests/test_camera_capture.py src/services
           xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 \
             -Isrc/boot -Isrc/inject -Isrc/gfx -Isrc/services -Isrc/apps -Isrc/tests \
             -dynamiclib -install_name /annibale/lib/libannibale-media.dylib -O2 \

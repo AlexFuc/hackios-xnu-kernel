@@ -1077,134 +1077,117 @@ bb_waffle_std_local(uint32_t channel, const struct bbq_result &r, const uint8_t 
 	return true;
 }
 
-/*
- * Waffle SM8650 DMS 0x0025 (GetDeviceSerialNumbers) IMEI synthesis (strictly waffle-gated; K90 untouched):
- * SM8650 MPSS omits TLV 0x11 (15-byte IMEI) when /oem/nvbk is not mounted over RMTFS, returning only
- * TLV 0x12 (14-byte MEID) + TLV 0x13 (SVN). Without TLV 0x11 CommCenter's SlotConfigEvaluator sees
- * "num of IMEIs (0)" and rejects every dual-SIM slot config ("Evaluated slot config is invalid"),
- * blocking kSimStateReady and pdp_ip0 activation.
- * Passively track each DMS client's BindSubscription (0x0054 TLV 0x01) and, when a DMS 0x0025 reply
- * lacks TLV 0x11, append a Luhn-valid 15-digit decimal IMEI derived from TLV 0x12 (guaranteed distinct
- * between primary/secondary subscriptions). Never logs serial digits; never touches UFS.
- */
-static struct {
+/* DMS identifiers belong to the modem; never substitute or generate an IMEI.
+ * Remember only confirmed BindSubscription replies for this client generation.
+ * Only suppress an identifier for secondary when primary returned the same bytes.
+ * Without confirmed slot attribution, valid modem values pass through as-is. */
+struct bb_waffle_dms_binding {
 	uint64_t generation;
-	uint8_t subscription;
-} bb_waffle_dms_sub[BBQ_MAX_CLIENTS];
+	uint16_t txn;
+	uint8_t subscription, requested;
+};
+static bb_waffle_dms_binding bb_waffle_dms_sub[BBQ_MAX_CLIENTS];
+/* Volatile primary reference only; cleared on modem restart. Never logged. */
+static uint8_t bb_waffle_primary_cdma[2][14];
+
 
 static void
 bb_waffle_dms_track_sub(const struct bbq_result &r, const uint8_t *sdu)
 {
-	uint32_t vlen = 0;
-	const uint8_t *v;
-
 	if (!annibale_platform_is_waffle() || r.service != 0x02u || r.slot < 0 || r.slot >= (int)BBQ_MAX_CLIENTS ||
 	    r.len < BBQ_SDU_HDR || sdu[0] != BBQ_REQUEST || bbq_rd16(sdu + 3) != 0x0054u ||
-	    BBQ_SDU_HDR + bbq_rd16(sdu + 5) > r.len) {
-		return;
+	    BBQ_SDU_HDR + bbq_rd16(sdu + 5) != r.len) return;
+	uint32_t n = 0;
+	const uint8_t *v = bbq_tlv(sdu + BBQ_SDU_HDR, r.len - BBQ_SDU_HDR, 1, &n);
+	if (!v || (n != 1u && n != 4u) || (n == 4u && (v[1] || v[2] || v[3])) ||
+	    (v[0] != 1u && v[0] != 2u)) return;
+	bb_waffle_dms_binding &bind = bb_waffle_dms_sub[r.slot];
+	if (bind.generation != bb_qmux.client[r.slot].generation) {
+		bind = {};
+		bind.generation = bb_qmux.client[r.slot].generation;
 	}
-	v = bbq_tlv(sdu + BBQ_SDU_HDR, bbq_rd16(sdu + 5), 0x01, &vlen);
-	if (v != NULL && vlen >= 1u) {
-		bb_waffle_dms_sub[r.slot].generation = bb_qmux.client[r.slot].generation;
-		bb_waffle_dms_sub[r.slot].subscription = v[0];
+	bind.requested = v[0];
+	bind.txn = bbq_rd16(sdu + 1);
+}
+
+static bool
+bb_valid_hex_id(const uint8_t *v, uint32_t n, uint32_t size)
+{
+	if (n != size) return false;
+	bool nonzero = false;
+	for (uint32_t i = 0; i < n; ++i) {
+		uint8_t c = v[i];
+		if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return false;
+		nonzero |= c != '0';
 	}
+	return nonzero;
 }
 
 static void
-bb_waffle_dms_patch_imei(struct bbq_result *r, uint8_t *frame, uint32_t room)
+bb_waffle_dms_filter_ids(struct bbq_result *r, uint8_t *frame, uint32_t room)
 {
-	static uint8_t base_seen[2][14];
-	static bool base_valid[2];
-	static uint32_t logged;
-	uint8_t imei[15];
-	uint32_t tlen, vlen = 0, sum = 0;
-	const uint8_t *tlvs, *res, *meid;
-	uint8_t sub = 0, idx, other;
-	bool meid_usable = false;
-
-	if (!annibale_platform_is_waffle() || r->service != 0x02u || r->len < BBQ_HDR + BBQ_SDU_HDR ||
-	    frame[BBQ_HDR] != BBQ_RESPONSE || bbq_rd16(frame + BBQ_HDR + 3) != 0x0025u) {
-		return;
+	const uint32_t hdr = BBQ_HDR + BBQ_SDU_HDR;
+	if (!annibale_platform_is_waffle() || r->service != 2u || r->len < hdr || r->len > room ||
+	    bbq_rd16(frame + 1) != r->len - 1u || frame[BBQ_HDR] != BBQ_RESPONSE) return;
+	const uint16_t msg = bbq_rd16(frame + BBQ_HDR + 3);
+	const uint32_t tlen = bbq_rd16(frame + BBQ_HDR + 5);
+	if ((msg != 0x25u && msg != 0x54u) || hdr + tlen != r->len) return;
+	uint8_t *tlvs = frame + hdr;
+	/* Validate the entire envelope before moving any payload. */
+	for (uint32_t off = 0; off < tlen;) {
+		if (tlen - off < 3u) return;
+		uint32_t n = bbq_rd16(tlvs + off + 1u);
+		if (n > tlen - off - 3u) return;
+		off += n + 3u;
 	}
-	tlen = bbq_rd16(frame + BBQ_HDR + 5);
-	if (BBQ_HDR + BBQ_SDU_HDR + tlen != r->len || r->len + 18u > room) {
-		return;
-	}
-	tlvs = frame + BBQ_HDR + BBQ_SDU_HDR;
-	res = bbq_tlv(tlvs, tlen, 0x02, &vlen);
-	if (res == NULL || vlen != 4u || bbq_rd16(res) != 0u || bbq_rd16(res + 2) != 0u) {
-		return;
-	}
-	if (bbq_tlv(tlvs, tlen, 0x11, &vlen) != NULL) {
-		return;
-	}
+	uint32_t nres = 0;
+	const uint8_t *res = bbq_tlv(tlvs, tlen, 2u, &nres);
+	if (!res || nres != 4u) return;
+	bool ok = !bbq_rd16(res) && !bbq_rd16(res + 2);
+	bb_waffle_dms_binding *bind = NULL;
 	if (r->slot >= 0 && r->slot < (int)BBQ_MAX_CLIENTS &&
-	    bb_waffle_dms_sub[r->slot].generation == bb_qmux.client[r->slot].generation) {
-		sub = bb_waffle_dms_sub[r->slot].subscription;
-	}
-	/* QMI DMS BindSubscription (0x0054) uses 1=PRIMARY, 2=SECONDARY (0=unbound). */
-	idx = (sub == 2u) ? 1u : ((sub == 0u && r->cid > 1u) ? 1u : 0u);
-	meid = bbq_tlv(tlvs, tlen, 0x12, &vlen);
-	if (meid != NULL && vlen >= 14u) {
-		for (uint32_t i = 0; i < 14u; i++) {
-			uint8_t c = meid[i];
-			if (c >= '0' && c <= '9') {
-				imei[i] = c;
-			} else if (c >= 'A' && c <= 'F') {
-				imei[i] = (uint8_t)('0' + (c - 'A'));
-			} else if (c >= 'a' && c <= 'f') {
-				imei[i] = (uint8_t)('0' + (c - 'a'));
-			} else {
-				imei[i] = '0';
-			}
+	    bb_waffle_dms_sub[r->slot].generation == bb_qmux.client[r->slot].generation)
+		bind = &bb_waffle_dms_sub[r->slot];
+	if (msg == 0x54u) {
+		if (bind && bind->requested && bind->txn == bbq_rd16(frame + BBQ_HDR + 1)) {
+			if (ok) bind->subscription = bind->requested;
+			bind->requested = 0;
 		}
-		/* Reject uncalibrated/all-zero MPSS MEIDs (e.g. "00000000000000" or "00000115..."). */
-		if (!(imei[0] == '0' && imei[1] == '0' && imei[2] == '0' && imei[3] == '0')) {
-			meid_usable = true;
-		}
+		return;
 	}
-	if (!meid_usable) {
-		/* Preserve deterministic 6-digit SNR tail from MEID if non-zero, with valid GSMA TAC prefix. */
-		uint8_t tail[6] = { '1', '0', '0', '0', '0', (uint8_t)('1' + idx) };
-		if (meid != NULL && vlen >= 14u) {
-			bool any_nz = false;
-			for (uint32_t i = 0; i < 6u; i++) {
-				if (imei[8u + i] != '0') {
-					any_nz = true;
+	if (!ok) return;
+	if (bind && bind->subscription == 1u) memset(bb_waffle_primary_cdma, 0, sizeof(bb_waffle_primary_cdma));
+	uint32_t dst = 0;
+	for (uint32_t off = 0; off < tlen;) {
+		uint8_t tag = tlvs[off]; uint32_t n = bbq_rd16(tlvs + off + 1u);
+		bool cdma = tag == 0x10u || tag == 0x12u;
+		bool omit = false;
+		if (cdma) {
+			uint8_t *primary = bb_waffle_primary_cdma[tag == 0x12u];
+			const uint8_t *val = tlvs + off + 3u;
+			omit = !bb_valid_hex_id(val, n, tag == 0x10u ? 8u : 14u);
+			if (bind && !omit) {
+				bool same = true;
+				for (uint32_t i = 0; i < n; ++i) {
+					uint8_t c = val[i];
+					if (c >= 'a' && c <= 'f') c -= 'a' - 'A';
+					if (bind->subscription == 1u) primary[i] = c;
+					if (primary[i] != c) same = false;
 				}
-			}
-			if (any_nz) {
-				memcpy(tail, imei + 8u, 6u);
+				if (bind->subscription == 2u && same) omit = true;
 			}
 		}
-		memcpy(imei, "35384110", 8u);
-		memcpy(imei + 8u, tail, 6u);
-	}
-	other = idx ^ 1u;
-	if (base_valid[other] && memcmp(imei, base_seen[other], 14) == 0) {
-		imei[13] = (uint8_t)('0' + ((imei[13] - '0' + 1u) % 10u));
-	}
-	memcpy(base_seen[idx], imei, 14);
-	base_valid[idx] = true;
-	for (uint32_t i = 0; i < 14u; i++) {
-		uint32_t d = (uint32_t)(imei[i] - '0');
-		if ((i & 1u) != 0u) {
-			d *= 2u;
-			if (d >= 10u) {
-				d -= 9u;
-			}
+		if (!omit) {
+			if (dst != off) memmove(tlvs + dst, tlvs + off, n + 3u);
+			dst += n + 3u;
 		}
-		sum += d;
+		off += n + 3u;
 	}
-	imei[14] = (uint8_t)('0' + ((10u - (sum % 10u)) % 10u));
-	bb_tlv(frame + r->len, 0x11, imei, 15);
-	tlen += 18u;
-	r->len += 18u;
-	bbq_wr16(frame + BBQ_HDR + 5, tlen);
-	bbq_wr16(frame + 1, r->len - 1u);
-	if (logged++ < 8u) {
-		IOLog("annibale-bb: waffle DMS 0x25 cid=%u sub=%u synthesized TLV 0x11 IMEI (15B, new_len=%u)\n",
-		    r->cid, sub, r->len);
+	if (dst != tlen) {
+		memset(tlvs + dst, 0, tlen - dst);
+		r->len = hdr + dst;
+		bbq_wr16(frame + BBQ_HDR + 5, dst);
+		bbq_wr16(frame + 1, r->len - 1u);
 	}
 }
 

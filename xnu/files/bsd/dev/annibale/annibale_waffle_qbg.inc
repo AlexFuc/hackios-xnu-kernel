@@ -61,6 +61,8 @@ qbg_dump(struct peripheral *p)
  * is not read yet and is given as 25 C.
  */
 #define QBG_FUNCTION            0x4fu
+#define QBG_BLOCK_BASE          0x80u
+#define QBG_BLOCK_SIZE          0x50u
 #define QBG_VOLTAGE             0xb0u
 #define QBG_CURRENT             0xb4u
 #define QBG_NONE                0x8000u
@@ -71,7 +73,6 @@ qbg_dump(struct peripheral *p)
 #define QBG_MV_MAX              4600
 #define QBG_PERIOD_S            5u
 #define QBG_LOGGED              12u
-#define QBG_DESIGN_UAH          5400000         /* the OnePlus 12's 5400 mAh */
 
 static struct peripheral qbg_main = { .name = "the PM8550B's QBG", .ppid = 0x74f, .function = QBG_FUNCTION };
 
@@ -275,11 +276,26 @@ qbg_percent_hundredths(int32_t mv)
 	return 0;
 }
 
+/* SPMI transfers at most eight bytes. The diagnostic dump uses all 80
+ * bytes, but normal voltage/current reads both fit in one aligned burst. */
+static const char *
+qbg_read_sample_block(uint8_t *block, bool diagnostic)
+{
+	if (!diagnostic) {
+		return spmi_read(&qbg_main, QBG_VOLTAGE, block + (QBG_VOLTAGE - QBG_BLOCK_BASE), 8);
+	}
+	for (unsigned off = 0; off < QBG_BLOCK_SIZE; off += 8) {
+		const char *error = spmi_read(&qbg_main, (uint8_t)(QBG_BLOCK_BASE + off), block + off, 8);
+		if (error != NULL) return error;
+	}
+	return NULL;
+}
+
 static void
 qbg_battery_thread(__unused void *parameter, __unused wait_result_t result)
 {
 	struct annibale_battery_state state;
-	uint8_t block[0x50];
+	uint8_t block[QBG_BLOCK_SIZE];
 	unsigned samples = 0, failed = 0, bm_logs = 0;
 	int32_t smooth = -1, shown = -1;        /* hundredths of a percent */
 	int32_t chgr_last = -2;
@@ -353,18 +369,15 @@ qbg_battery_thread(__unused void *parameter, __unused wait_result_t result)
 			}
 		}
 
-		const char *problem = NULL;
-		for (unsigned r = 0; r < sizeof(block) && problem == NULL; r += 8) {
-			problem = spmi_read(&qbg_main, (uint8_t)(0x80 + r), &block[r], 8);
-		}
+		const char *problem = qbg_read_sample_block(block, samples < QBG_LOGGED);
 		if (problem != NULL) {
 			if (failed++ < 5) {
 				printf("qbg: battery: the read failed (%s)\n", problem);
 			}
 			continue;
 		}
-		uint32_t vraw = block[QBG_VOLTAGE - 0x80] | ((uint32_t)block[QBG_VOLTAGE - 0x80 + 1] << 8);
-		uint32_t iraw = block[QBG_CURRENT - 0x80] | ((uint32_t)block[QBG_CURRENT - 0x80 + 1] << 8);
+		uint32_t vraw = block[QBG_VOLTAGE - QBG_BLOCK_BASE] | ((uint32_t)block[QBG_VOLTAGE - QBG_BLOCK_BASE + 1] << 8);
+		uint32_t iraw = block[QBG_CURRENT - QBG_BLOCK_BASE] | ((uint32_t)block[QBG_CURRENT - QBG_BLOCK_BASE + 1] << 8);
 		if (vraw == QBG_NONE || vraw == 0) {
 			if (failed++ < 5) {
 				printf("qbg: battery: no voltage in %#x+%02x (%#x)\n", qbg_main.ppid, QBG_VOLTAGE, vraw);
@@ -410,10 +423,8 @@ qbg_battery_thread(__unused void *parameter, __unused wait_result_t result)
 		state.external = external;
 		state.status = !external ? 2 : charging ? 1 : shown >= 10000 ? 4 : 3;
 		state.usb_type = external ? 1 : 0;
-		state.design_uah = QBG_DESIGN_UAH;
-		state.full_uah = QBG_DESIGN_UAH;
-		state.charge_uah = (int32_t)((int64_t)QBG_DESIGN_UAH * state.percent_hundredths / 10000);
-		state.cycles = 1;
+		/* QBG estimates SoC from terminal voltage; it cannot measure pack
+		 * design capacity, learned full charge, charge counter or cycles. */
 		annibale_battery_report(&state);
 
 		if (samples++ < QBG_LOGGED) {

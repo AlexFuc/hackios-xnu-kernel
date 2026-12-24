@@ -45,7 +45,7 @@
 #define SSC_WAFFLE_MAG_RATE_F32         0x42480000u /* 50 Hz */
 #define SNS_MAG_CAL_MSGID_EVENT         1022u
 #define SSC_MOTION_RATE_F32              0x41a00000u /* 20.0 Hz, sns_std_sensor_config.sample_rate (mag 20 Hz, K90 IMU) */
-#define SSC_IMU_RATE_F32                 0x42c80000u /* 100.0 Hz, waffle accel/gyro for ARKit/Measure VIO */
+#define SSC_IMU_RATE_F32                 0x43480000u /* 200.0 Hz, waffle accel/gyro for ARKit/Measure VIO */
 #define SSC_PRESSURE_RATE_F32            0x3f800000u /* 1.0 Hz, barometer stream rate */
 #define SSC_ALS_FALLBACK_RATE_F32        0x40000000u /* 2.0 Hz, fallback if ALS rejects on-change */
 #define SNS_PROXIMITY_MSGID_EVENT       769u
@@ -66,6 +66,8 @@ static uint64_t ssc_service_generation;
 static uint16_t ssc_txn_id;
 static struct ssc_suid ssc_als_suid, ssc_prox_suid;
 static struct ssc_suid ssc_als_rear_suid, ssc_wise_light_suid, ssc_mag_cal_suid;
+static struct ssc_suid ssc_color_suids[6];
+static uint32_t ssc_color_logs;
 static uint32_t ssc_resp_logs, ssc_als_logs, ssc_prox_logs, ssc_ind_count, ssc_rx_diag_logs;
 static uint32_t ssc_cfg_logs, ssc_als_rear_logs, ssc_wise_logs, ssc_mag_cal_logs;
 static bool ssc_front_als_seen, ssc_als_smooth_init, ssc_mag_cal_seen;
@@ -73,9 +75,13 @@ static int32_t ssc_mag_bias_milli[3];
 static int64_t ssc_qtimer_offset;
 static bool ssc_qtimer_offset_init;
 static uint32_t ssc_als_smooth_lux;
+#define SSC_MOTION_HISTORY 64u
+static struct annibale_color_snapshot_v1 ssc_color;
 static struct ssc_motion_stream {
 	struct ssc_suid suid;
 	annibale_motion_snapshot_v1 sample;
+	annibale_motion_snapshot_v1 history[SSC_MOTION_HISTORY];
+	uint32_t head, used;
 	uint64_t ssc_ticks;
 	bool has_ssc_ticks;
 } ssc_accel, ssc_gyro, ssc_mag;
@@ -102,6 +108,7 @@ enum ssc_sensor_id {
 	SSC_MAG_CAL,
 	SSC_OIS,
 	SSC_OIS_SYSTEM,
+	SSC_CCT, SSC_REAR_CCT, SSC_O_CCT, SSC_ALS_CCT, SSC_RGB, SSC_COLOR,
 	SSC_SENSOR_COUNT
 };
 
@@ -123,6 +130,13 @@ static const struct {
 	[SSC_MAG_CAL] = { "mag_cal", &ssc_mag_cal_suid },
 	[SSC_OIS] = { "ois", NULL },
 	[SSC_OIS_SYSTEM] = { "ois_system", NULL },
+	[SSC_CCT] = { "cct", &ssc_color_suids[0] },
+	[SSC_REAR_CCT] = { "rear_cct", &ssc_color_suids[1] },
+	[SSC_O_CCT] = { "o_cct", &ssc_color_suids[2] },
+	[SSC_ALS_CCT] = { "als_cct", &ssc_color_suids[3] },
+	[SSC_RGB] = { "rgb", &ssc_color_suids[4] },
+	[SSC_COLOR] = { "color", &ssc_color_suids[5] },
+
 };
 
 static bool
@@ -704,6 +718,13 @@ ssc_handle_motion_sample(struct ssc_motion_stream *stream, const struct ssc_suid
 	stream->sample.received_at = ts_abs;
 	stream->sample.ssc_status = status;
 	uint32_t count = ++stream->sample.sequence;
+	if (waffle) {
+		/* 0 is the start-at-tip cursor, not an assignable Waffle sequence. */
+		if (!count) count = ++stream->sample.sequence;
+		stream->history[stream->head] = stream->sample;
+		stream->head = (stream->head + 1u) % SSC_MOTION_HISTORY;
+		if (stream->used < SSC_MOTION_HISTORY) stream->used++;
+	}
 	int32_t xyz[3];
 	memcpy(xyz, stream->sample.sensor_xyz_milli, sizeof(xyz));
 	lck_mtx_unlock(&sensors_lck);
@@ -747,24 +768,68 @@ ssc_handle_pressure_sample(const struct ssc_suid *uid, const uint32_t *f32,
 	}
 }
 
+/* Sequence zero is reserved; account for the skipped zero on rollover. */
+static uint32_t
+ssc_motion_distance(uint32_t to, uint32_t from)
+{
+	return to - from - (to < from ? 1u : 0u);
+}
+
+static int
+ssc_drain_motion(struct annibale_motion_drain_v1 *out)
+{
+	const uint32_t sensor = out->sensor, cursor = out->since_sequence;
+	struct ssc_motion_stream *st;
+	if (!waffle) return ENOTTY;
+	switch (sensor) {
+	case ANNIBALE_MOTION_SENSOR_ACCEL: st = &ssc_accel; break;
+	case ANNIBALE_MOTION_SENSOR_GYRO: st = &ssc_gyro; break;
+	case ANNIBALE_MOTION_SENSOR_MAG: st = &ssc_mag; break;
+	default: return EINVAL;
+	}
+	out->count = out->dropped = 0;
+	lck_mtx_lock(&sensors_lck);
+	if (!ssc_srv_up || !st->suid.valid || !st->used) {
+		lck_mtx_unlock(&sensors_lck);
+		return EAGAIN;
+	}
+	if (!cursor) {
+		out->samples[out->count++] = st->sample;
+	} else {
+		uint32_t oldest = (st->head + SSC_MOTION_HISTORY - st->used) % SSC_MOTION_HISTORY;
+		uint32_t dist = ssc_motion_distance(st->sample.sequence, cursor);
+		if (dist <= 0x7fffffffu) {
+			out->dropped = dist > st->used ? dist - st->used : 0;
+			uint32_t available = dist > st->used ? st->used : dist;
+			uint32_t pos = (oldest + st->used - available) % SSC_MOTION_HISTORY;
+			while (available-- && out->count < ANNIBALE_MOTION_DRAIN_MAX) {
+				out->samples[out->count++] = st->history[pos];
+				pos = (pos + 1u) % SSC_MOTION_HISTORY;
+			}
+		}
+	}
+	lck_mtx_unlock(&sensors_lck);
+	return 0;
+}
+
 static void
 ssc_handle_std_sensor_event(const struct ssc_suid *uid, const uint8_t *buf, size_t len, const uint64_t *ssc_ticks)
 {
 	struct pb_reader r = { buf, len, 0 };
 	uint32_t f32[4] = { 0 };
 	uint32_t n = 0;
-	uint64_t status = 0;
+	uint64_t status = 0, cal_status = 0;
 
 	while (r.pos < r.len) {
 		uint64_t tag = 0, plen = 0;
-		if (!pb_get_varint(&r, &tag)) break;
+		if (!pb_get_varint(&r, &tag)) return;
 		uint32_t field = (uint32_t)(tag >> 3), wire = (uint32_t)(tag & 7u);
 		if (field == 1u && wire == 5u) {
 			uint32_t v = 0;
-			if (!pb_get_fixed32(&r, &v)) break;
+			if (!pb_get_fixed32(&r, &v)) return;
 			if (n < 4u) f32[n++] = v;
 		} else if (field == 1u && wire == 2u) {
-			if (!pb_get_varint(&r, &plen) || plen > r.len - r.pos) break;
+			if (!pb_get_varint(&r, &plen) || plen > r.len - r.pos || (plen & 3u)) return;
 			size_t end = r.pos + (size_t)plen;
 			while (r.pos + 4u <= end) {
 				uint32_t v = 0;
@@ -772,15 +837,15 @@ ssc_handle_std_sensor_event(const struct ssc_suid *uid, const uint8_t *buf, size
 				if (n < 4u) f32[n++] = v;
 			}
 			r.pos = end;
+		} else if (field == 4u && wire == 0u) {
+			if (!pb_get_varint(&r, &cal_status)) return;
 		} else if (field == 2u && wire == 0u) {
-			if (!pb_get_varint(&r, &status)) break;
+			if (!pb_get_varint(&r, &status)) return;
 		} else if (!pb_skip_field(&r, wire)) {
-			break;
+			return;
 		}
 	}
-	if (n == 0) {
-		return;
-	}
+	if (n == 0) return;
 	if (ssc_suid_is(uid, &ssc_accel.suid)) {
 		ssc_handle_motion_sample(&ssc_accel, uid, f32, n, status, ssc_ticks);
 	} else if (ssc_suid_is(uid, &ssc_gyro.suid)) {
@@ -798,7 +863,10 @@ ssc_handle_std_sensor_event(const struct ssc_suid *uid, const uint8_t *buf, size
 			b[i] = ssc_f32_bits_to_milli(f32[i]);
 			if (b[i] < -500000 || b[i] > 500000) valid = false;
 		}
-		if (valid) {
+		/* Uncalibrated zero data must not erase the last measured bias. Older
+		 * firmware can omit the status for a real nonzero calibrated vector. */
+		if (valid && (cal_status <= 3u) &&
+		    (cal_status != 0 || b[0] || b[1] || b[2])) {
 			lck_mtx_lock(&sensors_lck);
 			if (ssc_srv_up && ssc_suid_is(uid, &ssc_mag_cal_suid)) {
 				memcpy(ssc_mag_bias_milli, b, sizeof(b));
@@ -808,7 +876,7 @@ ssc_handle_std_sensor_event(const struct ssc_suid *uid, const uint8_t *buf, size
 			if (ssc_mag_cal_logs < 8u) {
 				ssc_mag_cal_logs++;
 				say("sensors-ssc: mag_cal #%u bias=(%d,%d,%d) mUT status=%llu\n",
-				    ssc_mag_cal_logs, b[0], b[1], b[2], (unsigned long long)status);
+				    ssc_mag_cal_logs, b[0], b[1], b[2], (unsigned long long)cal_status);
 			}
 		}
 	} else if (ssc_suid_is(uid, &ssc_pressure.suid)) {
@@ -876,9 +944,35 @@ ssc_handle_std_sensor_event(const struct ssc_suid *uid, const uint8_t *buf, size
 		lck_mtx_unlock(&sensors_lck);
 		if (ssc_als_rear_logs < 8u) {
 			ssc_als_rear_logs++;
+			if (ssc_als_rear_logs <= 3u)
+				say("sensors-ssc: ambient_light_rear n=%u f32=%08x/%08x/%08x/%08x\n",
+				    n, f32[0], f32[1], f32[2], f32[3]);
 			say("sensors-ssc: ambient_light_rear lux=%u pub=%u raw=%u primary=%u status=%llu (n=%u)\n",
 			    lux, pub_lux, raw, used_as_primary ? 1u : 0u, (unsigned long long)status, n);
 		}
+	} else if (waffle) {
+		/* Only a scalar correlated-colour-temperature channel has an
+		 * interpretable unit (Kelvin). A lux vector's undocumented third
+		 * component, generic RGB channel order and white point are unknown. */
+		lck_mtx_lock(&sensors_lck);
+		for (unsigned i = SSC_CCT; i <= SSC_COLOR; ++i) {
+			if (!ssc_srv_up || !ssc_suid_is(uid, ssc_sensors[i].suid)) continue;
+			uint32_t k = ssc_f32_bits_to_u32(f32[0], 25001u);
+			if (i <= SSC_ALS_CCT && n == 1u && status >= 1u && status <= 3u &&
+			    k >= 1000u && k <= 25000u) {
+				ssc_color.received_at = mach_absolute_time();
+				ssc_color.sequence++;
+				ssc_color.cct_kelvin = k;
+				ssc_color.flags = ANNIBALE_COLOR_HAS_CCT;
+			}
+			bool log = ssc_color_logs < 3u;
+			if (log) ++ssc_color_logs;
+			lck_mtx_unlock(&sensors_lck);
+			if (log) say("sensors-ssc: %s n=%u f32=%08x/%08x/%08x/%08x status=%llu\n",
+			    ssc_sensors[i].name, n, f32[0], f32[1], f32[2], f32[3], (unsigned long long)status);
+			return;
+		}
+		lck_mtx_unlock(&sensors_lck);
 	}
 }
 
@@ -1114,6 +1208,9 @@ ssc_qrtr_server(void *context __unused, bool arrived, uint32_t service, uint32_t
 	if (ssc_channels & ENV_BACK) back_received_at = 0;
 	ssc_channels = 0;
 	ssc_accel.sample.received_at = ssc_gyro.sample.received_at = ssc_mag.sample.received_at = 0;
+	ssc_accel.used = ssc_gyro.used = ssc_mag.used = 0;
+	ssc_color.received_at = 0;
+	bzero(ssc_color_suids, sizeof(ssc_color_suids));
 	ssc_pressure.received_at = 0;
 	ssc_als_suid.valid = ssc_prox_suid.valid = false;
 	ssc_als_rear_suid.valid = ssc_wise_light_suid.valid = ssc_mag_cal_suid.valid = false;
@@ -1162,7 +1259,7 @@ ssc_send_config(uint32_t node, uint32_t port, unsigned sensor, const struct ssc_
 		rate_f32 = ssc_motion_rate(sensor);
 	} else if (sensor == SSC_PRESSURE) {
 		rate_f32 = SSC_PRESSURE_RATE_F32;
-	} else if (stream_fallback && ssc_is_als_sensor(sensor)) {
+	} else if (sensor >= SSC_CCT || (stream_fallback && ssc_is_als_sensor(sensor))) {
 		rate_f32 = SSC_ALS_FALLBACK_RATE_F32;
 	}
 	if (rate_f32 != 0) {
@@ -1224,7 +1321,7 @@ ssc_run_request(unsigned sensor, bool lookup, uint64_t generation)
 	} else if (sensor == SSC_PRESSURE) {
 		say("sensors-ssc: subscribed %s (stream %u Hz) err=%d\n", name,
 		    ssc_f32_bits_to_u32(SSC_PRESSURE_RATE_F32, 1000u), err);
-	} else if (stream_fb) {
+	} else if (stream_fb || sensor >= SSC_CCT) {
 		say("sensors-ssc: subscribed %s (stream %u Hz fallback) err=%d\n", name,
 		    ssc_f32_bits_to_u32(SSC_ALS_FALLBACK_RATE_F32, 1000u), err);
 	} else {

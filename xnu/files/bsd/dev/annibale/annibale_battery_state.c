@@ -44,7 +44,7 @@ SYSCTL_INT(_kern_annibale, OID_AUTO, battery_charger_action, CTLFLAG_RD | CTLFLA
     &battery_charger_action, 0, "last Qualcomm charger action, for diagnostics");
 
 /* Optional gauge words retain their last measured values across a partial read. */
-static int battery_full_uah, battery_design_uah, battery_cycles;
+static int battery_full_uah, battery_design_uah, battery_cycles, battery_cycles_known;
 static struct annibale_battery_state battery_snapshot;
 static uint32_t battery_snapshot_seq;
 static int battery_snapshot_valid;
@@ -108,7 +108,8 @@ annibale_battery_report(const struct annibale_battery_state *b)
 	if (b->design_uah > 0) {
 		battery_design_uah = b->design_uah;
 	}
-	if (b->cycles > 0) {
+	if (b->cycles > 0 || (b->cycles == 0 && b->cycles_valid)) {
+		battery_cycles_known = 1;
 		battery_cycles = b->cycles;
 	}
 	{
@@ -122,8 +123,9 @@ annibale_battery_report(const struct annibale_battery_state *b)
 		if (battery_snapshot.design_uah <= 0 && battery_design_uah > 0) {
 			battery_snapshot.design_uah = battery_design_uah;
 		}
-		if (battery_snapshot.cycles <= 0 && battery_cycles > 0) {
+		if (battery_cycles_known) {
 			battery_snapshot.cycles = battery_cycles;
+			battery_snapshot.cycles_valid = 1;
 		}
 		__atomic_store_n(&battery_snapshot_seq, seq + 2u, __ATOMIC_RELEASE);
 		__atomic_store_n(&battery_snapshot_valid, 1u, __ATOMIC_RELEASE);

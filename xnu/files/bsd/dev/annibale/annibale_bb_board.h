@@ -148,6 +148,14 @@ bbb_control_init(struct bbb_control *s)
 	s->powered = 1;
 }
 
+/* Match the unsigned scalar counts without comparing an unsigned expression
+ * to a literal zero at each macro expansion (GCC -Wtype-limits). */
+static inline int
+bbb_has_scalar_room(uint32_t nin, uint32_t room, uint32_t required_in, uint32_t required_out)
+{
+	return nin >= required_in && room >= required_out;
+}
+
 /* One call: `nin` scalars in, up to `*nout` scalars out (set to the count written). */
 static inline int
 bbb_control_call(struct bbb_control *s, uint32_t selector, const uint64_t *in, uint32_t nin, uint64_t *out, uint32_t *nout)
@@ -156,7 +164,7 @@ bbb_control_call(struct bbb_control *s, uint32_t selector, const uint64_t *in, u
 
 	*nout = 0;
 	s->calls++;
-#define BBB_NEED(i, o) do { if (nin < (i) || room < (o)) return BBB_BAD_ARGUMENT; } while (0)
+#define BBB_NEED(i, o) do { if (!bbb_has_scalar_room(nin, room, (i), (o))) return BBB_BAD_ARGUMENT; } while (0)
 #define BBB_OUT(v) (out[(*nout)++] = (uint64_t)(v))
 	switch (selector) {
 	case BBB_SEL_RESET:

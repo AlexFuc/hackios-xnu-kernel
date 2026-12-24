@@ -236,6 +236,31 @@ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMetho
 		    args->structureInputSize, args->structureOutputSize);
 	}
 
+	/* Opt-in ABI diagnostic. The 23G90 trace gives the size, not the
+	 * encoding. Capture only changes from backboardd on Waffle, separately
+	 * from the general selector logging budget (first calls can be equal).
+	 * Do not program either half of the panel from an unverified layout. */
+	if (gFBMatrixTrace && selector == 86 && annibale_platform_is_waffle() &&
+	    args->scalarInputCount == 0 && args->scalarOutputCount == 1 &&
+	    args->structureInput && args->structureInputSize == 9u * sizeof(uint64_t)) {
+		char who[32] = "";
+		proc_selfname(who, sizeof(who));
+		if (!strcmp(who, "backboardd")) {
+			uint64_t word[9];
+			memcpy(word, args->structureInput, sizeof(word));
+			IOLockLock(fOwner->fLock);
+			bool log = fOwner->fMatrixSamples < 8 && (fOwner->fMatrixSamples == 0 ||
+			    memcmp(fOwner->fMatrixLast, word, sizeof(word)) != 0);
+			if (log) {
+				memcpy(fOwner->fMatrixLast, word, sizeof(word));
+				++fOwner->fMatrixSamples;
+			}
+			IOLockUnlock(fOwner->fLock);
+			if (log) IOLog("MiniIOMobileFramebuffer: selector 86 payload [%llx %llx %llx; %llx %llx %llx; %llx %llx %llx]\n",
+			    word[0], word[1], word[2], word[3], word[4], word[5], word[6], word[7], word[8]);
+		}
+	}
+
 	switch (selector) {
 	case kFBMethodGetDisplaySize:                   /* out: width, height */
 		if (args->scalarOutputCount < 2) {
