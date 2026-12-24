@@ -231,12 +231,24 @@ bb_pds_request(uint32_t channel, const struct bbq_result &r, const uint8_t *sdu,
 	return BB_PDS_ACCEPT;
 }
 
+static int bb_pds_last_active = -1;
+static uint32_t bb_pds_last_interval_ms = 0;
+
+/* Caller holds bb_lock. Forces next bb_pds_reconcile_modem() to re-sync LOC demand. */
+static void
+bb_pds_reconcile_reset(void)
+{
+	bb_pds_last_active = -1;
+	bb_pds_last_interval_ms = 0;
+}
+
 /* Called after annibale_bb_poll releases bb_lock; the modem worker is the only caller. */
 static void
 bb_pds_reconcile_modem(void)
 {
-	uint32_t interval = 0;
+	uint32_t interval = 0, eff_interval;
 	int active = 0;
+	bool changed;
 
 	IOLockLock(bb_lock);
 	for (unsigned i = 0; i < BBQ_MAX_CLIENTS; i++) {
@@ -248,8 +260,16 @@ bb_pds_reconcile_modem(void)
 			}
 		}
 	}
+	eff_interval = interval ? interval : 1000u;
+	changed = (active != bb_pds_last_active || eff_interval != bb_pds_last_interval_ms);
+	if (changed) {
+		bb_pds_last_active = active;
+		bb_pds_last_interval_ms = eff_interval;
+	}
 	IOLockUnlock(bb_lock);
-	annibale_pds_set_wanted(active, interval ? interval : 1000u);
+	if (changed) {
+		annibale_pds_set_wanted(active, eff_interval);
+	}
 }
 
 /*

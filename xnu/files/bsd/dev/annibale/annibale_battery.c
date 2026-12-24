@@ -153,6 +153,8 @@ static vm_offset_t arb_core, arb_cnfg, arb_obsrvr;
 #define BATTMGR_W_USB_ICL       5u
 #define BATTMGR_W_USB_COUNT     6u
 #define BATTMGR_W_STALE_NS      (45ULL * NSEC_PER_SEC)
+#define BATTMGR_W_SLOW_STALE_NS (180ULL * NSEC_PER_SEC)
+#define BATTMGR_W_SLOW_ROUNDS   6u
 #define BATTMGR_W_POLL_NS       (4ULL * NSEC_PER_SEC)
 #define BATTMGR_W_RX_QUIET_NS   (2ULL * NSEC_PER_SEC)
 #define BATTMGR_W_CHG_FAST_NS   (10ULL * NSEC_PER_SEC)
@@ -1054,7 +1056,7 @@ annibale_waffle_battmgr_poll(bool force)
 			break;
 		}
 	}
-	if (ok && (round == 0 || (round % 12u) == 0)) {
+	if (ok && (round == 0 || (round % BATTMGR_W_SLOW_ROUNDS) == 0)) {
 		for (unsigned i = 0; i < sizeof(slow_queries) / sizeof(slow_queries[0]); i++) {
 			const uint32_t msg[6] = {
 				BATTMGR_OWNER, BATTMGR_TYPE_REQ, slow_queries[i][0], 0, slow_queries[i][1], 0
@@ -1086,12 +1088,13 @@ annibale_waffle_battmgr_build_state(int32_t chgr_hw_state, int32_t curr_sign, ui
 {
 	int32_t bval[BATTMGR_W_BATT_COUNT], uval[BATTMGR_W_USB_COUNT];
 	uint64_t bat[BATTMGR_W_BATT_COUNT], uat[BATTMGR_W_USB_COUNT];
-	uint64_t now = mach_absolute_time(), stale_ticks = 0;
+	uint64_t now = mach_absolute_time(), stale_ticks = 0, slow_stale_ticks = 0;
 
 	if (out == NULL) {
 		return false;
 	}
 	nanoseconds_to_absolutetime(BATTMGR_W_STALE_NS, &stale_ticks);
+	nanoseconds_to_absolutetime(BATTMGR_W_SLOW_STALE_NS, &slow_stale_ticks);
 
 	lck_mtx_lock(&pmic_glink_lock);
 	memcpy(bval, pmic_glink_state.waffle_batt_val, sizeof(bval));
@@ -1128,14 +1131,14 @@ annibale_waffle_battmgr_build_state(int32_t chgr_hw_state, int32_t curr_sign, ui
 	}
 
 	bool present = true;
-	if (waffle_battmgr_fresh(bat[BATTMGR_W_PRESENT], now, stale_ticks)) {
+	if (waffle_battmgr_fresh(bat[BATTMGR_W_PRESENT], now, slow_stale_ticks)) {
 		present = bval[BATTMGR_W_PRESENT] != 0;
 	}
 
 	bool usb_online_ok = waffle_battmgr_fresh(uat[BATTMGR_W_USB_ONLINE], now, stale_ticks);
 	bool usb_volt_ok = waffle_battmgr_fresh(uat[BATTMGR_W_USB_VOLT], now, stale_ticks);
 	bool usb_curr_ok = waffle_battmgr_fresh(uat[BATTMGR_W_USB_CURR], now, stale_ticks);
-	bool usb_type_ok = waffle_battmgr_fresh(uat[BATTMGR_W_USB_TYPE], now, stale_ticks);
+	bool usb_type_ok = waffle_battmgr_fresh(uat[BATTMGR_W_USB_TYPE], now, slow_stale_ticks);
 	bool usb_real_ok = waffle_battmgr_fresh(uat[BATTMGR_W_USB_REAL_TYPE], now, stale_ticks);
 
 	int32_t usb_volt_uv = (usb_volt_ok && uval[BATTMGR_W_USB_VOLT] >= 0 && uval[BATTMGR_W_USB_VOLT] <= 25000000) ?
@@ -1174,22 +1177,22 @@ annibale_waffle_battmgr_build_state(int32_t chgr_hw_state, int32_t curr_sign, ui
 	}
 
 	int32_t design_uah = BATTMGR_W_DESIGN_UAH;
-	if (waffle_battmgr_fresh(bat[BATTMGR_W_DESIGN], now, stale_ticks) &&
+	if (waffle_battmgr_fresh(bat[BATTMGR_W_DESIGN], now, slow_stale_ticks) &&
 	    bval[BATTMGR_W_DESIGN] >= 1000000 && bval[BATTMGR_W_DESIGN] <= 15000000) {
 		design_uah = bval[BATTMGR_W_DESIGN];
 	}
 	int32_t full_uah = design_uah;
-	if (waffle_battmgr_fresh(bat[BATTMGR_W_FULL], now, stale_ticks) &&
+	if (waffle_battmgr_fresh(bat[BATTMGR_W_FULL], now, slow_stale_ticks) &&
 	    bval[BATTMGR_W_FULL] >= 1000000 && bval[BATTMGR_W_FULL] <= 15000000) {
 		full_uah = bval[BATTMGR_W_FULL];
 	}
 	int32_t charge_uah = (int32_t)(((int64_t)full_uah * (int64_t)cap) / 10000LL);
-	if (waffle_battmgr_fresh(bat[BATTMGR_W_CHG_CNTR], now, stale_ticks) &&
+	if (waffle_battmgr_fresh(bat[BATTMGR_W_CHG_CNTR], now, slow_stale_ticks) &&
 	    bval[BATTMGR_W_CHG_CNTR] >= 0 && bval[BATTMGR_W_CHG_CNTR] <= 15000000) {
 		charge_uah = bval[BATTMGR_W_CHG_CNTR];
 	}
 	int32_t cycles = 1;
-	if (waffle_battmgr_fresh(bat[BATTMGR_W_CYCLES], now, stale_ticks) &&
+	if (waffle_battmgr_fresh(bat[BATTMGR_W_CYCLES], now, slow_stale_ticks) &&
 	    bval[BATTMGR_W_CYCLES] > 0 && bval[BATTMGR_W_CYCLES] <= 10000) {
 		cycles = bval[BATTMGR_W_CYCLES];
 	}
@@ -1469,11 +1472,12 @@ void annibale_waffle_usb_glink_snapshot(bool *valid, bool *online, int32_t *vbus
 void
 annibale_waffle_usb_glink_snapshot(bool *valid, bool *online, int32_t *vbus_uv, int32_t *curr_ua, int32_t *usb_type)
 {
-	uint64_t now = mach_absolute_time(), stale_ticks = 0;
+	uint64_t now = mach_absolute_time(), stale_ticks = 0, slow_stale_ticks = 0;
 	int32_t uval[BATTMGR_W_USB_COUNT];
 	uint64_t uat[BATTMGR_W_USB_COUNT];
 
 	nanoseconds_to_absolutetime(BATTMGR_W_STALE_NS, &stale_ticks);
+	nanoseconds_to_absolutetime(BATTMGR_W_SLOW_STALE_NS, &slow_stale_ticks);
 	lck_mtx_lock(&pmic_glink_lock);
 	memcpy(uval, pmic_glink_state.waffle_usb_val, sizeof(uval));
 	memcpy(uat, pmic_glink_state.waffle_usb_at, sizeof(uat));
@@ -1483,7 +1487,7 @@ annibale_waffle_usb_glink_snapshot(bool *valid, bool *online, int32_t *vbus_uv, 
 	bool volt_ok = waffle_battmgr_fresh(uat[BATTMGR_W_USB_VOLT], now, stale_ticks);
 	bool curr_ok = waffle_battmgr_fresh(uat[BATTMGR_W_USB_CURR], now, stale_ticks);
 	bool real_ok = waffle_battmgr_fresh(uat[BATTMGR_W_USB_REAL_TYPE], now, stale_ticks);
-	bool type_ok = waffle_battmgr_fresh(uat[BATTMGR_W_USB_TYPE], now, stale_ticks);
+	bool type_ok = waffle_battmgr_fresh(uat[BATTMGR_W_USB_TYPE], now, slow_stale_ticks);
 
 	if (valid != NULL) *valid = online_ok || volt_ok || real_ok || type_ok;
 	if (online != NULL) *online = online_ok && uval[BATTMGR_W_USB_ONLINE] != 0;

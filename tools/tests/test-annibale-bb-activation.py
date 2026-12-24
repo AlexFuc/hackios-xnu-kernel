@@ -118,6 +118,63 @@ int main(void) {
     answer[10] = 10; answer[3] = 1; answer[5] = 0x10;
     n = sdu(m, BBQ_RESPONSE, 7, BBA_UIM_READ_TRANSPARENT, answer, sizeof(answer));
     assert(bba_uim_read_content(m, n, ef, sizeof(ef)) == 0);
+
+    /* Dual-SIM UIM Read Transparent session types (42c4e94): 0/1/4/6/8 -> slot 0, 2/3/5/7/9 -> slot 1 */
+    {
+        uint8_t slot = 99u;
+        const uint8_t s0[] = { 0, 1, 4, 6, 8 };
+        const uint8_t s1[] = { 2, 3, 5, 7, 9 };
+        uint8_t req[sizeof(read_iccid)];
+        memcpy(req, read_iccid, sizeof(req));
+        for (unsigned i = 0; i < sizeof(s0); i++) {
+            req[3] = s0[i];
+            n = sdu(m, BBQ_REQUEST, 8, BBA_UIM_READ_TRANSPARENT, req, sizeof(req));
+            slot = 99u;
+            assert(bba_uim_read_file_slot(m, n, &slot) == BBA_EF_ICCID && slot == 0u);
+        }
+        for (unsigned i = 0; i < sizeof(s1); i++) {
+            req[3] = s1[i];
+            n = sdu(m, BBQ_REQUEST, 9, BBA_UIM_READ_TRANSPARENT, req, sizeof(req));
+            slot = 99u;
+            assert(bba_uim_read_file_slot(m, n, &slot) == BBA_EF_ICCID && slot == 1u);
+        }
+        req[3] = 10u;
+        n = sdu(m, BBQ_REQUEST, 10, BBA_UIM_READ_TRANSPARENT, req, sizeof(req));
+        assert(bba_uim_read_file_slot(m, n, &slot) == 0u);
+    }
+
+    /* UIM STATUS_CHANGE_IND (0x0032): TLV 0x10 standard & TLV 0x11 extended absent-slot detection */
+    {
+        /* Standard TLV 0x10: 8B header + ncards=2 + 2 * 6B card entries (slot 0 present=1, slot 1 absent=0) */
+        uint8_t t10[3 + 9 + 12] = { 0x10, 21, 0,  0,0,0,0,0,0,0,0, 2,
+            1, 0, 0, 0, 0, 0,   /* slot 0: present, 0 apps */
+            0, 0, 0, 0, 0, 0 }; /* slot 1: absent, 0 apps */
+        n = sdu(m, BBQ_INDICATION, 0, BBA_UIM_STATUS_CHANGE_IND, t10, sizeof(t10));
+        assert(bba_uim_absent_slots(m, n) == 2u);
+        t10[3 + 9] = 0u; /* both absent */
+        n = sdu(m, BBQ_INDICATION, 0, BBA_UIM_STATUS_CHANGE_IND, t10, sizeof(t10));
+        assert(bba_uim_absent_slots(m, n) == 3u);
+        t10[3 + 9] = 1u; t10[3 + 9 + 6] = 1u; /* both present */
+        n = sdu(m, BBQ_INDICATION, 0, BBA_UIM_STATUS_CHANGE_IND, t10, sizeof(t10));
+        assert(bba_uim_absent_slots(m, n) == 0u);
+        /* Truncated TLV fails closed to 0 */
+        t10[3 + 9] = 0u;
+        n = sdu(m, BBQ_INDICATION, 0, BBA_UIM_STATUS_CHANGE_IND, t10, sizeof(t10) - 1u);
+        assert(bba_uim_absent_slots(m, n) == 0u);
+
+        /* Extended TLV 0x11: ngw=1 (2B), n1x=0, ncards=2 (slot 0 absent, slot 1 present with 1 app aid_len=2) */
+        uint8_t t11[3 + 1 + 2 + 1 + 1 + 6 + 6 + 16] = {
+            0x11, 33, 0,
+            1, 0, 0,            /* ngw=1, idx */
+            0,                  /* n1x=0 */
+            2,                  /* ncards=2 */
+            0, 0, 0, 0, 0, 0,   /* slot 0: absent, 0 apps */
+            1, 0, 0, 0, 0, 1,   /* slot 1: present, 1 app */
+            0, 0, 0, 0, 0, 0, 2, 0xaa, 0xbb, 0, 0, 0, 0, 0, 0, 0, /* 14 + 2 bytes */
+        };
+        n = sdu(m, BBQ_INDICATION, 0, BBA_UIM_STATUS_CHANGE_IND, t11, sizeof(t11));
+        assert(bba_uim_absent_slots(m, n) == 1u);
+    }
     puts("bb activation answers: PASS");
     return 0;
 }

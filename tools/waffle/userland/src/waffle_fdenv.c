@@ -12,6 +12,20 @@
 #include <string.h>
 #include <unistd.h>
 #include <sys/sysctl.h>
+#include <CoreFoundation/CoreFoundation.h>
+
+__attribute__((constructor)) static void
+wf_disable_surface_compression(void)
+{
+	CFPreferencesSetAppValue(CFSTR("CAEnableIOSurfaceCompression"), kCFBooleanFalse,
+	    kCFPreferencesCurrentApplication);
+	CFPreferencesSetAppValue(CFSTR("CAEnableIOSurfaceCompression"), kCFBooleanFalse,
+	    kCFPreferencesAnyApplication);
+	(void)CFPreferencesSynchronize(kCFPreferencesCurrentApplication,
+	    kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+	(void)CFPreferencesSynchronize(kCFPreferencesAnyApplication,
+	    kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+}
 
 __attribute__((constructor)) static void
 wf_fdenv(void)

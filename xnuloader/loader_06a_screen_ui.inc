@@ -731,7 +731,11 @@ ui_draw_menu(int choice, int countdown, int user_interacted)
 		ui_draw_menu_card(i, i == choice);
 		usb_poll_command();
 	}
+#ifdef PLAT_WAFFLE
+	ui_draw_menu_footer(countdown, countdown > 0 ? 100 : 0, user_interacted, 1);
+#else
 	ui_draw_menu_footer(countdown, countdown * 20, user_interacted, 1);
+#endif
 
 	/* below the countdown: the loader's version and the kernel the iOS entry boots */
 	char line[48] = "Loader ";
@@ -849,7 +853,13 @@ static int
 ui_boot_menu(void)
 {
 	efi_simple_text_input *cin = (efi_simple_text_input *)ST->con_in;
+#ifdef PLAT_WAFFLE
+	int choice = MENU_CHOICE_IOS, countdown = 3, last_pct = 100, user_interacted = 0;
+	uint64_t last_conin_tick[3] = {0, 0, 0}; /* 0=UP, 1=DOWN, 2=CONFIRM */
+	uint64_t last_spmi_tick[3] = {0, 0, 0};
+#else
 	int choice = MENU_CHOICE_IOS, countdown = 5, last_pct = 100, user_interacted = 0;
+#endif
 	uint64_t start_time, last_spmi_poll, freq, poll_ticks;
 	struct spmi_btn_ctx spmi_btns;
 
@@ -870,10 +880,12 @@ ui_boot_menu(void)
 	poll_ticks = freq / 100;
 	if (poll_ticks == 0) poll_ticks = 1;
 	start_time = ui_now();
+#ifndef PLAT_WAFFLE
 	while (!usb_connected && boot_menu_active && ui_now() - start_time < (freq * 3) / 2) {
 		usb_poll_command();
 	}
 	start_time = ui_now();
+#endif
 	last_spmi_poll = start_time;
 
 	while (1) {
@@ -890,14 +902,46 @@ ui_boot_menu(void)
 			efi_input_key key;
 			efi_status status = cin->read_key_stroke(cin, &key);
 			if (!EFI_ERROR(status)) {
+#ifdef PLAT_WAFFLE
+				uint64_t kn = ui_now();
+				uint64_t dedup = (freq * 35) / 100;
+#endif
 				if (key.scan_code == 0x0001 || key.unicode_char == '+' || key.unicode_char == 'k' || key.unicode_char == '1') {
+#ifdef PLAT_WAFFLE
+					if (last_spmi_tick[0] == 0 || (kn - last_spmi_tick[0]) >= dedup) {
+						last_conin_tick[0] = kn;
+						ui_menu_select(&choice, (choice + 2) % 3, countdown, &user_interacted);
+					}
+#else
 					ui_menu_select(&choice, (choice + 2) % 3, countdown, &user_interacted);
+#endif
 				} else if (key.scan_code == 0x0002 || key.unicode_char == '-' || key.unicode_char == 'j' || key.unicode_char == '2') {
+#ifdef PLAT_WAFFLE
+					if (last_spmi_tick[1] == 0 || (kn - last_spmi_tick[1]) >= dedup) {
+						last_conin_tick[1] = kn;
+						ui_menu_select(&choice, (choice + 1) % 3, countdown, &user_interacted);
+					}
+#else
 					ui_menu_select(&choice, (choice + 1) % 3, countdown, &user_interacted);
+#endif
 				} else if (key.unicode_char == '3') {
+#ifdef PLAT_WAFFLE
+					if (last_spmi_tick[1] == 0 || (kn - last_spmi_tick[1]) >= dedup) {
+						last_conin_tick[1] = kn;
+						ui_menu_select(&choice, MENU_CHOICE_FASTBOOT, countdown, &user_interacted);
+					}
+#else
 					ui_menu_select(&choice, MENU_CHOICE_FASTBOOT, countdown, &user_interacted);
+#endif
 				} else if (key.scan_code == 0x0017 || key.scan_code == 0x0003 || key.unicode_char == '\r' || key.unicode_char == '\n' || key.unicode_char == ' ') {
+#ifdef PLAT_WAFFLE
+					if (last_spmi_tick[2] == 0 || (kn - last_spmi_tick[2]) >= dedup) {
+						last_conin_tick[2] = kn;
+						break;
+					}
+#else
 					break;
+#endif
 				}
 			}
 		}
@@ -916,6 +960,29 @@ ui_boot_menu(void)
 			    spmi_obsrv_read(spmi_btns.pin_ch, 0x10, &rt, 1)) {
 				up_edge = spmi_btn_edge(&spmi_btns.vol_up, (rt & 0x01u) == 0);
 			}
+#ifdef PLAT_WAFFLE
+			{
+				uint64_t dedup = (freq * 35) / 100;
+				if (up_edge) {
+					if (last_conin_tick[0] != 0 && (now - last_conin_tick[0]) < dedup)
+						up_edge = 0;
+					else
+						last_spmi_tick[0] = now;
+				}
+				if (down_edge) {
+					if (last_conin_tick[1] != 0 && (now - last_conin_tick[1]) < dedup)
+						down_edge = 0;
+					else
+						last_spmi_tick[1] = now;
+				}
+				if (pwr_edge) {
+					if (last_conin_tick[2] != 0 && (now - last_conin_tick[2]) < dedup)
+						pwr_edge = 0;
+					else
+						last_spmi_tick[2] = now;
+				}
+			}
+#endif
 			if (up_edge) {
 				ui_menu_select(&choice, (choice + 2) % 3, countdown, &user_interacted);
 			} else if (down_edge) {
@@ -926,7 +993,11 @@ ui_boot_menu(void)
 		}
 
 		if (!user_interacted) {
+#ifdef PLAT_WAFFLE
+			int menu_secs = 3;
+#else
 			int menu_secs = usb_connected ? 15 : 5;
+#endif
 			uint64_t elapsed = now - start_time;
 			uint64_t total_ticks = (uint64_t)menu_secs * freq;
 			if (elapsed >= total_ticks) {
@@ -950,10 +1021,12 @@ ui_boot_menu(void)
 	if (choice == MENU_CHOICE_IOS) {
 		UI.usb_chrome_drawn = 0;
 		ui_draw_ios_boot_splash();
+#ifndef PLAT_WAFFLE
 		uint64_t splash_t0 = ui_now();
 		while (usb_connected && boot_menu_active && ui_now() - splash_t0 < freq / 2) {
 			usb_poll_command();
 		}
+#endif
 		if (!boot_menu_active) {
 			choice = MENU_CHOICE_FASTBOOT;
 			UI_BOOT.active = 0;

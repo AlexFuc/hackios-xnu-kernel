@@ -1104,6 +1104,9 @@ efi_main(efi_handle image, efi_system_table *st)
 	BS = st->bs;
 	IMAGE = image;
 	BS->set_watchdog_timer(0, 0, 0, NULL);
+#ifdef PLAT_WAFFLE
+	screen_quiet = 1;
+#endif
 	print("== XNULOADER v3 ==\n");
 	print("loader version %s, build-id %s\n", loader_version(), LOADER_BUILD_ID);
 	print("CurrentEL=%x MIDR=%x MMFR0=%x CNTFRQ=%d image=%x\n", READ_SYSREG(CurrentEL) >> 2, READ_SYSREG(MIDR_EL1),
@@ -1186,6 +1189,17 @@ efi_main(efi_handle image, efi_system_table *st)
 			status = psci_call(PSCI_SYSTEM_OFF, 0, 0, 0);
 			print("PSCI SYSTEM_OFF returned %d\n", (uint64_t)status);
 			set_result("poweroff-failed", (uint64_t)status, 0);
+		} else if (kernel_return_intent == 4 /* LOADER_INTENT_ANDROID */) {
+			if (!kernel_resources_held) {
+				const char *err = slot_set_active_other();
+				if (!err) {
+					reboot();
+				}
+				print("slot: Android switch failed: %s\n", err);
+				set_result("android-slot-failed", 0, 0);
+			} else {
+				print("slot: Android switch skipped: kernel resources held\n");
+			}
 		}
 		/* The Fastboot fallback is there for a computer to read the staged kernel log. Only a
 		 * cable that was in before the kernel started gives a working link: one plugged in while

@@ -1,27 +1,71 @@
---- a/userland/src/services/camera_formats_ios26.inc
-+++ b/userland/src/services/camera_formats_ios26.inc
-@@ -84,14 +84,12 @@
- output_info(int width, int height, double max_fps)
- {
- 	CFMutableDictionaryRef o = (CFMutableDictionaryRef)new_dict();
--	CFNumberRef pf[6] = {
--		number_i(PF_420F), number_i(PF_420V),
--		number_i(PF_X420), number_i(PF_X422),
--		number_i(PF_XF20), number_i(PF_BGRA)
-+	CFNumberRef pf[3] = {
-+		number_i(PF_420F), number_i(PF_420V), number_i(PF_BGRA)
- 	};
--	CFArrayRef pfs = CFArrayCreate(NULL, (const void **)pf, 6, &kCFTypeArrayCallBacks);
-+	CFArrayRef pfs = CFArrayCreate(NULL, (const void **)pf, 3, &kCFTypeArrayCallBacks);
+diff --git a/userland/src/inject/inject_media.c b/userland/src/inject/inject_media.c
+index e7963e8..99bcc0a 100644
+--- a/userland/src/inject/inject_media.c
++++ b/userland/src/inject/inject_media.c
+@@ -824,6 +824,40 @@ flashlight_classes(void)
+ 	stream_class = make_class("AnnibaleFlashlightStream", stream, sizeof(stream) / sizeof(stream[0]));
+ }
  
--	for (int i = 0; i < 6; i++) {
-+	for (int i = 0; i < 3; i++) {
- 		CFRelease(pf[i]);
- 	}
- 	put(o, "SupportedPixelFormats", pfs);
++/*
++ * Waffle iOS 26 Video mode: AudioRemixSubscriber activates SoundAnalysis, which fails synchronously
++ * on the same dispatch queue and triggers a dispatch_sync-on-owned-queue SIGTRAP in
++ * -[AudioRemixSubscriber handleReceiveCompletion:]. Bypass activation cleanly.
++ */
++static uintptr_t
++audio_remix_activate(id self, SEL selector)
++{
++	static bool logged;
++	Method m = class_getInstanceMethod(object_getClass(self), selector);
++	const char *enc = m ? method_getTypeEncoding(m) : NULL;
++
++	if (!logged) {
++		logged = true;
++		say("annibale: media: -[AudioRemixSubscriber activate] bypassed (enc=%s)\n", enc ? enc : "?");
++	}
++	return (enc != NULL && (enc[0] == 'B' || enc[0] == 'c')) ? 1UL : 0UL;
++}
++
++/*
++ * Waffle iOS 26 V57 Front Video hardening: disable E5/ANE-only Center Stage / SmartFraming /
++ * CinematicFraming / DeskCam / GazeSelection and SensorHDR on FigCaptureSourceConfiguration
++ * (verified iOS 26 CMCapture selectors plus safe existence-checked fallbacks) so Front SuperWide
++ * Video never stalls on unavailable Apple Silicon framing/HDR nodes while keeping all 6 pixel
++ * formats intact in camera_formats_ios26.inc (preventing pixel format 0 crash).
++ */
++static BOOL
++v57_feature_disabled(id self, SEL selector)
++{
++	(void)self;
++	(void)selector;
++	return false;
++}
++
+ /*
+  * The class methods replaced, each as soon as its class exists. `expected` is the unslid address
+  * of the code in iOS 16.5 (20F66); on iOS 26 (arm64e), methods are matched by selector via the
+@@ -859,6 +893,17 @@ static struct replacement {
+ 	  &original_ms_allocate_pools, true, false },
+ 	{ "BWMultiStreamCameraSourceNode", "prepareForCurrentConfigurationToBecomeLive", 0UL, (IMP)ms_prepare, &original_ms_prepare, true, false },
+ 	{ "BWMultiStreamCameraSourceNode", "start:", 0UL, (IMP)ms_start, &original_ms_start, true, false },
++	{ "AudioRemixSubscriber", "activate", 0UL, (IMP)audio_remix_activate, NULL, true, false },
++	{ "FigCaptureSourceConfiguration", "cinematicFramingEnabled", 0UL, (IMP)v57_feature_disabled, NULL, true, false },
++	{ "FigCaptureSourceConfiguration", "manualCinematicFramingEnabled", 0UL, (IMP)v57_feature_disabled, NULL, true, false },
++	{ "FigCaptureSourceConfiguration", "deskCamEnabled", 0UL, (IMP)v57_feature_disabled, NULL, true, false },
++	{ "FigCaptureSourceConfiguration", "isSmartFramingEnabled", 0UL, (IMP)v57_feature_disabled, NULL, true, false },
++	{ "FigCaptureSourceConfiguration", "gazeSelectionEnabled", 0UL, (IMP)v57_feature_disabled, NULL, true, false },
++	{ "FigCaptureSourceConfiguration", "sensorHDREnabled", 0UL, (IMP)v57_feature_disabled, NULL, true, false },
++	{ "FigCaptureSourceConfiguration", "autoFramingEnabled", 0UL, (IMP)v57_feature_disabled, NULL, true, false },
++	{ "FigCaptureSourceConfiguration", "centerStageEnabled", 0UL, (IMP)v57_feature_disabled, NULL, true, false },
++	{ "FigCaptureSourceConfiguration", "gazeCorrectionEnabled", 0UL, (IMP)v57_feature_disabled, NULL, true, false },
++	{ "FigCaptureSourceConfiguration", "videoHDREnabled", 0UL, (IMP)v57_feature_disabled, NULL, true, false },
+ };
+ 
+ /* ---- the Metal device leaves this process on iOS 16.5 when cvadepth-iOS.metallib is absent -------- */
+diff --git a/userland/src/services/camera_device_stream.inc b/userland/src/services/camera_device_stream.inc
+index a34940e..7085c71 100644
 --- a/userland/src/services/camera_device_stream.inc
 +++ b/userland/src/services/camera_device_stream.inc
-@@ -858,6 +858,28 @@
+@@ -1673,6 +1673,28 @@ stream_add_attachments(CMBaseObjectRef o, CMSampleBufferRef sbuf, CFDictionaryRe
  		m = (CFMutableDictionaryRef)CFRetain(ours);
  	}
  	CMSetAttachment(sbuf, md_attachment, m, kCMAttachmentMode_ShouldPropagate);
@@ -50,40 +94,95 @@
  	CFRelease(m);
  	CFRelease(ours);
  	return 0;
---- a/userland/src/inject/inject_media.c
-+++ b/userland/src/inject/inject_media.c
-@@ -824,6 +824,25 @@
- 	stream_class = make_class("AnnibaleFlashlightStream", stream, sizeof(stream) / sizeof(stream[0]));
- }
+diff --git a/userland/src/services/camera_device_worker.inc b/userland/src/services/camera_device_worker.inc
+index 157bce1..ae17c06 100644
+--- a/userland/src/services/camera_device_worker.inc
++++ b/userland/src/services/camera_device_worker.inc
+@@ -955,19 +955,23 @@ worker(void *context)
+ 		bool gave_still = false;
+ 		struct still_job *pending_stills[OUTPUTS];
+ 		unsigned pending_still_count = 0;
++		struct {
++			struct output *out;
++			CVPixelBufferPoolRef pool;
++			void *handler;
++			bool is_depth;
++			bool is_primary;
++		} plans[OUTPUTS];
++		unsigned plan_count = 0;
++		struct shot_env snap_env = { s->last_lux, s->last_cct, s->still_redeye_wanted,
++		    s->flash_lit, s->torch >= 0, still_exif_orientation(s), s->device_orientation };
++		bool want_face_run = s->face_detect_enabled ||
++		    (s->out[DEPTH_OUTPUT_INDEX].enabled && s->out[DEPTH_OUTPUT_INDEX].handler != NULL);
+ 		uint64_t render_from = mach_absolute_time();
  
-+/*
-+ * Waffle iOS 26 Video mode: AudioRemixSubscriber activates SoundAnalysis, which fails synchronously
-+ * on the same dispatch queue and triggers a dispatch_sync-on-owned-queue SIGTRAP in
-+ * -[AudioRemixSubscriber handleReceiveCompletion:]. Bypass activation cleanly.
-+ */
-+static uintptr_t
-+audio_remix_activate(id self, SEL selector)
-+{
-+	static bool logged;
-+	Method m = class_getInstanceMethod(object_getClass(self), selector);
-+	const char *enc = m ? method_getTypeEncoding(m) : NULL;
-+
-+	if (!logged) {
-+		logged = true;
-+		say("annibale: media: -[AudioRemixSubscriber activate] bypassed (enc=%s)\n", enc ? enc : "?");
-+	}
-+	return (enc != NULL && (enc[0] == 'B' || enc[0] == 'c')) ? 1UL : 0UL;
-+}
-+
- /*
-  * The class methods replaced, each as soon as its class exists. `expected` is the unslid address
-  * of the code in iOS 16.5 (20F66); on iOS 26 (arm64e), methods are matched by selector via the
-@@ -859,6 +878,7 @@
- 	  &original_ms_allocate_pools, true, false },
- 	{ "BWMultiStreamCameraSourceNode", "prepareForCurrentConfigurationToBecomeLive", 0UL, (IMP)ms_prepare, &original_ms_prepare, true, false },
- 	{ "BWMultiStreamCameraSourceNode", "start:", 0UL, (IMP)ms_start, &original_ms_start, true, false },
-+	{ "AudioRemixSubscriber", "activate", 0UL, (IMP)audio_remix_activate, NULL, true, false },
- };
+ 		for (int i = 0; s->state == CAM_STREAM_ACTIVE && i < OUTPUTS; i++) {
+ 			struct output *out = &s->out[i];
+-
+-			if (strcmp(out->name, "Depth") == 0) {
+-				continue;
+-			}
+-			/*
+-			 * The scalers' outputs are the moving picture and are given every frame. The still image
+-			 * outputs are the photograph: a frame goes to them only when the graph has asked for one,
+-			 * which is not something to make thirty times a second.
+-			 */
++			bool is_depth = strcmp(out->name, "Depth") == 0;
+ 			bool still = strncmp(out->name, "StillImage", 10) == 0;
  
- /* ---- the Metal device leaves this process on iOS 16.5 when cvadepth-iOS.metallib is absent -------- */
-
+ 			if (out->handler == NULL || out->config == NULL || !(out->enabled || i == 0)) {
+@@ -984,12 +988,20 @@ worker(void *context)
+ 					gave_still = true;
+ 				}
+ 			} else {
+-				deliver(s, out, &isp, f, raw, metadata,
+-				    timing != NULL && strcmp(out->name, "PrimaryScaler") == 0 ? timing : NULL);
++				CFTypeRef pv = CFDictionaryGetValue(out->config, CFSTR("BufferPool"));
++				if (pv != NULL && CFGetTypeID(pv) == CVPixelBufferPoolGetTypeID()) {
++					plans[plan_count].out = out;
++					plans[plan_count].pool = (CVPixelBufferPoolRef)CFRetain(pv);
++					plans[plan_count].handler = Block_copy(out->handler);
++					plans[plan_count].is_depth = is_depth;
++					plans[plan_count].is_primary = (i == 0);
++					plan_count++;
++				} else if (!out->said_shape) {
++					out->said_shape = true;
++					say("%s: no pool of the graph's in the configuration: no pictures", out->name);
++				}
+ 			}
+ 		}
+-		mark[4] = mach_absolute_time();
+-		rendering += mark[4] - render_from;
+ 		if (gave_still && s->stills_wanted > 0) {
+ 			s->stills_wanted--;
+ 			s->still_redeye_wanted = false;
+@@ -1005,6 +1017,29 @@ worker(void *context)
+ 			}
+ 		}
+ 		pthread_mutex_unlock(&s->lock);
++
++		bool face_dispatched = false;
++		for (unsigned k = 0; k < plan_count; k++) {
++			if (__atomic_load_n(&s->state, __ATOMIC_ACQUIRE) == CAM_STREAM_ACTIVE &&
++			    plans[k].handler != NULL) {
++				if (plans[k].is_depth) {
++					deliver_depth_unlocked(s, plans[k].out, plans[k].pool, plans[k].handler,
++					    &isp, f, metadata, &snap_env);
++				} else {
++					bool do_face = want_face_run && !face_dispatched;
++					if (do_face) face_dispatched = true;
++					deliver_unlocked(s, plans[k].out, plans[k].pool, plans[k].handler,
++					    &isp, f, raw, metadata, &snap_env,
++					    timing != NULL && plans[k].is_primary ? timing : NULL, do_face);
++				}
++			}
++			if (plans[k].handler != NULL) {
++				Block_release(plans[k].handler);
++			}
++			CFRelease(plans[k].pool);
++		}
++		mark[4] = mach_absolute_time();
++		rendering += mark[4] - render_from;
+ 		for (unsigned k = 0; k < pending_still_count; k++) {
+ 			still_dispatch(s, pending_stills[k], buffer);
+ 		}

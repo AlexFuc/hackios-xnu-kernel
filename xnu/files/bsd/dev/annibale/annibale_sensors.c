@@ -48,6 +48,10 @@
 #include <sys/systm.h>
 #include <sys/uio.h>
 
+extern bool AnnibaleSPUStart(void);
+extern int annibale_spu_set_virtual_id(uint64_t value);
+extern int annibale_spu_post_event(uint64_t registry_id, const void *data, uint32_t length);
+
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 extern kern_return_t thread_terminate(thread_t thread);
@@ -111,7 +115,7 @@ static bool waffle;
 static uint32_t waffle_sensors_ext = 1u;
 static uint32_t waffle_periph_mode;
 static int hw_i2c_mode;
-static uint32_t accel_diag_enabled, gyro_diag_enabled;
+static uint32_t accel_diag_enabled, gyro_diag_enabled, mag_diag_enabled;
 static int probe_mode;
 
 /* Bitbang driver state, written once at init and then read-only in the poll loop. */
@@ -121,29 +125,26 @@ static bool hw_refused;         /* SE clock activity seen: another master may ow
 
 enum environment_channel {
 	ENV_ALS = 1,
-	ENV_PROX = 2
+	ENV_PROX = 2,
+	ENV_BACK = 4
 };
 
 static uint64_t als_received_at, prox_received_at;
+static uint64_t back_received_at;
+static uint32_t back_als_raw;
+static bool front_ir_valid;
 static unsigned ssc_channels;
 
-/* Call under sensors_lck after a producer supplies a sample for the named channels. */
-static void
-record_environment_locked(unsigned channels, bool from_ssc)
-{
-	uint64_t now = mach_absolute_time();
-	if (channels & ENV_ALS) {
-		als_received_at = now;
-	}
-	if (channels & ENV_PROX) {
-		prox_received_at = now;
-	}
-	if (from_ssc) {
-		ssc_channels |= channels;
-	} else {
-		ssc_channels &= ~channels;
-	}
-}
+struct prox_edge {
+	uint64_t received_at;
+	uint32_t sequence;
+	uint32_t near;
+};
+
+static struct prox_edge prox_edges[4];
+static uint32_t prox_edge_head, prox_edge_count, prox_edge_sequence;
+static uint8_t prox_edge_last_near;
+static bool prox_edge_have_last;
 
 static struct annibale_sensors_state sensor_state = {
 	.sample = {
@@ -165,6 +166,36 @@ static struct annibale_sensors_state sensor_state = {
 	.back_irq_gpio = 1,
 	.poll_count = 0,
 };
+
+/* Call under sensors_lck after a producer supplies a sample for the named channels. */
+static void
+record_environment_locked(unsigned channels, bool from_ssc)
+{
+	uint64_t now = mach_absolute_time();
+	if (channels & ENV_ALS) {
+		als_received_at = now;
+	}
+	if (channels & ENV_PROX) {
+		prox_received_at = now;
+		if (!prox_edge_have_last || sensor_state.sample.prox_near != prox_edge_last_near) {
+			struct prox_edge *edge = &prox_edges[prox_edge_head];
+			edge->received_at = now;
+			edge->sequence = prox_edge_sequence++;
+			edge->near = sensor_state.sample.prox_near ? 1u : 0u;
+			prox_edge_head = (prox_edge_head + 1u) % 4u;
+			if (prox_edge_count < 4u) {
+				prox_edge_count++;
+			}
+			prox_edge_last_near = sensor_state.sample.prox_near;
+			prox_edge_have_last = true;
+		}
+	}
+	if (from_ssc) {
+		ssc_channels |= channels;
+	} else {
+		ssc_channels &= ~channels;
+	}
+}
 
 static int say(const char *format, ...) __printflike(1, 2);
 
@@ -366,6 +397,7 @@ poll_hardware_sensors(void)
 		lck_mtx_lock(&sensors_lck);
 		sensor_state.sample.clear_raw = clr;
 		sensor_state.sample.ir_raw = ir;
+		front_ir_valid = true;
 		sensor_state.sample.als_lux = lux;
 		update_proximity_from_raw_locked(ps, ANNIBALE_SENSOR_SRC_HW_I2C | ANNIBALE_SENSOR_SRC_FRONT_OK);
 		record_environment_locked(ENV_ALS | ENV_PROX, false);
@@ -377,6 +409,9 @@ poll_hardware_sensors(void)
 
 		lck_mtx_lock(&sensors_lck);
 		sensor_state.back_als_lux = (back_raw * 678) / 1000;
+		back_als_raw = back_raw;
+		back_received_at = mach_absolute_time();
+		ssc_channels &= ~ENV_BACK;
 		sensor_state.sample.source_flags |= ANNIBALE_SENSOR_SRC_BACK_OK;
 		lck_mtx_unlock(&sensors_lck);
 	}
@@ -401,6 +436,40 @@ annibale_sensors_report(uint32_t als_lux, uint32_t clear_raw, uint32_t ir_raw,
 	}
 	record_environment_locked(ENV_ALS | ENV_PROX, (source_flags & ANNIBALE_SENSOR_SRC_ADSP_SSC) != 0);
 	lck_mtx_unlock(&sensors_lck);
+}
+
+int
+annibale_sensors_accel_xyz(int32_t xyz[3], uint64_t * received_at)
+{
+	if (xyz == NULL || received_at == NULL) {
+		return EINVAL;
+	}
+	lck_mtx_lock(&sensors_lck);
+	if (!ssc_srv_up || !ssc_accel.suid.valid || ssc_accel.sample.received_at == 0) {
+		lck_mtx_unlock(&sensors_lck);
+		return EAGAIN;
+	}
+	memcpy(xyz, ssc_accel.sample.sensor_xyz_milli, sizeof(int32_t) * 3);
+	*received_at = ssc_accel.sample.received_at;
+	lck_mtx_unlock(&sensors_lck);
+	return 0;
+}
+
+int
+annibale_sensors_mag_xyz(int32_t xyz[3], uint64_t * received_at)
+{
+	if (xyz == NULL || received_at == NULL) {
+		return EINVAL;
+	}
+	lck_mtx_lock(&sensors_lck);
+	if (!ssc_srv_up || !ssc_mag.suid.valid || ssc_mag.sample.received_at == 0) {
+		lck_mtx_unlock(&sensors_lck);
+		return EAGAIN;
+	}
+	memcpy(xyz, ssc_mag.sample.sensor_xyz_milli, sizeof(int32_t) * 3);
+	*received_at = ssc_mag.sample.received_at;
+	lck_mtx_unlock(&sensors_lck);
+	return 0;
 }
 
 /* ---- sysctl handlers: kern.annibale.als_lux and kern.annibale.prox_near ---------------------- */
@@ -615,7 +684,8 @@ sensors_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, _
 		return ssc_motion_snapshot(&ssc_gyro, data, cmd == ANNIBALE_SENSORS_GET_GYRO_V2);
 	case ANNIBALE_SENSORS_GET_MAG_V1:
 	case ANNIBALE_SENSORS_GET_MAG_V2:
-		if (!waffle || waffle_sensors_ext == 0) return ENOTTY;
+		if (mag_diag_enabled != 1 && (!waffle || waffle_sensors_ext == 0)) return ENOTTY;
+		if (!waffle && suser(kauth_cred_get(), NULL) != 0) return EPERM;
 		return ssc_motion_snapshot(&ssc_mag, data, cmd == ANNIBALE_SENSORS_GET_MAG_V2);
 	case ANNIBALE_SENSORS_GET_ENVIRONMENT_V1: {
 		struct annibale_environment_snapshot_v1 *out = (struct annibale_environment_snapshot_v1 *)data;
@@ -623,6 +693,39 @@ sensors_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, _
 		out->sample = sensor_state.sample;
 		out->als_received_at = als_received_at;
 		out->prox_received_at = prox_received_at;
+		lck_mtx_unlock(&sensors_lck);
+		return 0;
+	}
+	case ANNIBALE_SENSORS_GET_ENVIRONMENT_V2: {
+		struct annibale_environment_snapshot_v2 *out = (struct annibale_environment_snapshot_v2 *)data;
+		lck_mtx_lock(&sensors_lck);
+		memset(out, 0, sizeof(*out));
+		out->front.sample = sensor_state.sample;
+		out->front.als_received_at = als_received_at;
+		out->front.prox_received_at = prox_received_at;
+		out->generation = ssc_service_generation;
+		out->back_received_at = back_received_at;
+		out->back_als_lux = back_received_at ? sensor_state.back_als_lux : 0;
+		out->back_raw = back_received_at ? back_als_raw : 0;
+		if (als_received_at &&
+		    (sensor_state.sample.source_flags &
+		    (ANNIBALE_SENSOR_SRC_FRONT_OK | ANNIBALE_SENSOR_SRC_ADSP_SSC |
+		    ANNIBALE_SENSOR_SRC_HW_I2C | ANNIBALE_SENSOR_SRC_INJECTED))) {
+			out->valid |= ANNIBALE_ENV_VALID_FRONT_ALS;
+		}
+		if (front_ir_valid) {
+			out->valid |= ANNIBALE_ENV_VALID_FRONT_IR;
+		}
+		if (back_received_at) {
+			out->valid |= ANNIBALE_ENV_VALID_BACK_RAW;
+		}
+		out->edge_count = prox_edge_count;
+		for (uint32_t i = 0; i < prox_edge_count; i++) {
+			uint32_t slot = (prox_edge_head + 4u - prox_edge_count + i) % 4u;
+			out->edges[i].received_at = prox_edges[slot].received_at;
+			out->edges[i].sequence = prox_edges[slot].sequence;
+			out->edges[i].near = prox_edges[slot].near;
+		}
 		lck_mtx_unlock(&sensors_lck);
 		return 0;
 	}
@@ -664,6 +767,15 @@ sensors_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, _
 		*cal = sensor_state;
 		lck_mtx_unlock(&sensors_lck);
 		return 0;
+	}
+	case ANNIBALE_SENSORS_SET_SPU_ID:
+		if (suser(kauth_cred_get(), NULL) != 0) return EPERM;
+		return annibale_spu_set_virtual_id(*(const uint64_t *)data);
+	case ANNIBALE_SENSORS_SPU_EVENT: {
+		const struct annibale_spu_event *event = (const struct annibale_spu_event *)data;
+		if (suser(kauth_cred_get(), NULL) != 0) return EPERM;
+		if (event->length == 0 || event->length > sizeof(event->data)) return EINVAL;
+		return annibale_spu_post_event(event->registry_id, event->data, event->length);
 	}
 	default:
 		return ENOTTY;
@@ -814,8 +926,18 @@ annibale_sensors_init(void)
 	}
 	PE_parse_boot_argn("sensors_gyro_diag", &gyro_diag_enabled, sizeof(gyro_diag_enabled));
 	PE_parse_boot_argn("sensors_accel_diag", &accel_diag_enabled, sizeof(accel_diag_enabled));
+	PE_parse_boot_argn("sensors_mag_diag", &mag_diag_enabled, sizeof(mag_diag_enabled));
 	PE_parse_boot_argn("sensors_hw_i2c", &hw_i2c_mode, sizeof(hw_i2c_mode));
 	PE_parse_boot_argn("sensors_probe", &probe_mode, sizeof(probe_mode));
+	{
+		uint32_t spu_enabled = waffle ? 1u : 0u;
+		PE_parse_boot_argn("sensors_spu", &spu_enabled, sizeof(spu_enabled));
+		if (spu_enabled != 0) {
+			if (!AnnibaleSPUStart()) {
+				say("sensors: AppleSPUHIDDevice provider failed to register\n");
+			}
+		}
+	}
 	if (waffle) {
 		uint32_t adsp = 0, audio = 0;
 

@@ -116,8 +116,13 @@ static void
 ba_action_received(struct lx_radio *radio, const uint8_t *f, unsigned length)
 {
 	unsigned tid;
+	bool queued = false;
 
 	lx_os_lock();
+	if (radio->leaving || radio->reached < IEEE80211_STA_ASSOC) {
+		lx_os_unlock();
+		return;
+	}
 	if (f[25] == 0 && length >= 33) {
 		unsigned params = f[27] | f[28] << 8;
 
@@ -133,6 +138,8 @@ ba_action_received(struct lx_radio *radio, const uint8_t *f, unsigned length)
 		radio->ba[tid].timeout = (uint16_t)(f[29] | f[30] << 8);
 		radio->ba[tid].ssn = (uint16_t)((f[31] | f[32] << 8) >> 4);
 		radio->ba_asked |= (uint8_t)(1u << tid);
+		radio->eap_set_key_inflight++;
+		queued = true;
 	} else if (f[25] == 2) {
 		tid = f[27] >> 4;
 		if (!(f[27] & 8) || tid >= nitems(radio->ba)) { /* Only the originator can stop our RX session. */
@@ -141,7 +148,16 @@ ba_action_received(struct lx_radio *radio, const uint8_t *f, unsigned length)
 		}
 		radio->ba[tid].start = false;
 		radio->ba_asked |= (uint8_t)(1u << tid);
+		radio->eap_set_key_inflight++;
+		queued = true;
 	}
 	lx_os_unlock();
-	queue_work(radio->work, &radio->ba_work);
+	if (queued) {
+		queue_work(radio->work, &radio->ba_work);
+		lx_os_lock();
+		if (--radio->eap_set_key_inflight == 0) {
+			lx_os_wakeup(&radio->eap_set_key_inflight);
+		}
+		lx_os_unlock();
+	}
 }

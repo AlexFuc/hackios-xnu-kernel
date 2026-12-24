@@ -87,6 +87,7 @@ struct bb_channel {
 struct bb_tx {
 	uint32_t slot, node, port, len, tries;
 	uint8_t cid, service;
+	int8_t mux;
 	uint64_t generation;
 	uint8_t *data;
 };
@@ -321,7 +322,24 @@ bb_frame_current(const bb_frame &f)
 static bool
 bb_frame_matches(const bb_frame &f, void *owner)
 {
-	return f.owner == NULL || f.owner == owner;
+	if (f.owner != NULL) {
+		return f.owner == owner;
+	}
+	if (owner == NULL) {
+		return true;
+	}
+	uint64_t tag = (uint64_t)(uintptr_t)owner;
+	bool has_pds = false;
+	for (unsigned i = 0; i < BBQ_MAX_CLIENTS; i++) {
+		const struct bbq_client *c = &bb_qmux.client[i];
+		if (c->state == BBQ_OPEN && c->owner == tag) {
+			if (!c->pds_proxy) {
+				return true;
+			}
+			has_pds = true;
+		}
+	}
+	return !has_pds;
 }
 
 static bool
@@ -418,7 +436,8 @@ bb_queue_tx(const struct bbq_result &r, const uint8_t *sdu)
 	}
 	memcpy(copy, sdu, r.len);
 	bb_txq[(bb_tx_head + bb_tx_count++) % BB_TX] = {
-		(uint32_t)r.slot, r.node, r.port, r.len, 0, r.cid, r.service, bb_qmux.client[r.slot].generation, copy,
+		(uint32_t)r.slot, r.node, r.port, r.len, 0, r.cid, r.service,
+		(int8_t)bbq_client_mux_index(&bb_qmux.client[r.slot]), bb_qmux.client[r.slot].generation, copy,
 	};
 	annibale_modem_kick();
 	return true;
@@ -457,7 +476,7 @@ static struct {
 static struct {
 	uint8_t used, qmux, cid, sim_slot;
 	uint16_t txn, file;
-} bb_sim_reads[8];
+} bb_sim_reads[16];
 static uint32_t bb_sim_next;
 static bool bb_usage_arm_sub1(const char *reason);
 
@@ -512,16 +531,49 @@ bb_sim_request(uint32_t qmux, const struct bbq_result &r, const uint8_t *sdu)
 		}
 	}
 	if (file == BBA_EF_ICCID || file == BBA_EF_IMSI) {
-		bb_sim_reads[bb_sim_next++ % 8u] = { 1, (uint8_t)qmux, (uint8_t)r.cid, sim_slot,
+		bb_sim_reads[bb_sim_next++ % 16u] = { 1, (uint8_t)qmux, (uint8_t)r.cid, sim_slot,
 		    (uint16_t)bbq_rd16(sdu + 1), (uint16_t)file };
 	}
 }
 
-/* An answer from the modem: the content of a remembered read goes into the activation indication, which is sent again if it changed. */
+/* An answer or card-status indication from UIM: update slot ICCID/IMSI (or clear on removal) and re-indicate on change. */
 static void
 bb_sim_answer(const struct bbq_result &r, const uint8_t *sdu, uint32_t n)
 {
-	if (r.service != BBA_SVC_UIM || n < BBQ_SDU_HDR || sdu[0] != BBQ_RESPONSE) {
+	if (r.service != BBA_SVC_UIM || n < BBQ_SDU_HDR) {
+		return;
+	}
+	if (annibale_platform_is_waffle() && sdu[0] == BBQ_INDICATION) {
+		uint32_t absent = bb_act.extended ? bba_uim_absent_slots(sdu, n) : 0u;
+		if (!absent) {
+			return;
+		}
+		for (auto &pending : bb_sim_reads) {
+			if (pending.used && (absent & (1u << pending.sim_slot))) {
+				pending.used = 0;
+			}
+		}
+		bool changed = false;
+		if ((absent & 1u) != 0 && (bb_act.iccid_known || bb_act.imsi_known)) {
+			bb_act.iccid_known = false;
+			bb_act.imsi_known = false;
+			memset(bb_act.iccid, 0, sizeof(bb_act.iccid));
+			memset(bb_act.imsi, 0, sizeof(bb_act.imsi));
+			changed = true;
+		}
+		if ((absent & 2u) != 0 && (bb_act.iccid2_known || bb_act.imsi2_known)) {
+			bb_act.iccid2_known = false;
+			bb_act.imsi2_known = false;
+			memset(bb_act.iccid2, 0, sizeof(bb_act.iccid2));
+			memset(bb_act.imsi2, 0, sizeof(bb_act.imsi2));
+			changed = true;
+		}
+		if (changed) {
+			bb_activation_indicate();
+		}
+		return;
+	}
+	if (sdu[0] != BBQ_RESPONSE) {
 		return;
 	}
 	for (auto &q : bb_sim_reads) {
@@ -588,10 +640,13 @@ bb_bsp(uint32_t channel, const struct bbq_result &r, const uint8_t *sdu)
 		break;
 	case 0xa000u: {
 		uint32_t len = bbq_rd16(sdu + 5), off = BBQ_SDU_HDR;
+		uint8_t subscription = 1;
 		while (off + 3u <= BBQ_SDU_HDR + len && off + 3u <= r.len) {
 			uint32_t size = bbq_rd16(sdu + off + 1);
 			if (sdu[off] == 0x01 && size >= 6u && off + 3u + size <= r.len) {
 				v = sdu + off + 3u;
+			} else if (annibale_platform_is_waffle() && sdu[off] == 0x10 && size == 1u && off + 3u + size <= r.len) {
+				subscription = sdu[off + 3u];
 			}
 			off += 3u + size;
 		}
@@ -601,7 +656,7 @@ bb_bsp(uint32_t channel, const struct bbq_result &r, const uint8_t *sdu)
 		const uint8_t next[2] = { (uint8_t)(bbq_rd16(v + 2) + 1u), (uint8_t)((bbq_rd16(v + 2) + 1u) >> 8) };
 		t = bb_tlv(tlvs, 0x40, next, 2);
 		if (bbq_rd16(v + 2) + 1u == bbq_rd16(v + 4)) {
-			const uint8_t done[2] = { v[0], 0 }, subscription = 1;
+			const uint8_t done[2] = { v[0], 0 };
 			st = bb_tlv(status, 0x01, done, 2);
 			st += bb_tlv(status + st, 0x10, &subscription, 1);
 			indication = 0xa001u;
@@ -635,6 +690,58 @@ bb_bsp(uint32_t channel, const struct bbq_result &r, const uint8_t *sdu)
 
 #include "AnnibaleBasebandPolicy.inc"
 #include "AnnibaleBasebandPds.inc"
+
+/*
+ * Waffle host-side virtual baseband reset (BBB_SEL_RESET / BBB_SEL_POWERCYCLE / BBQ_CTL_SYNC on qmux1):
+ * CommCenter tears down its QMI session without restarting physical SM8650 MPSS. Release all open
+ * QMUX clients across both channels, force both shared NAS QRTR ports closed & reopened on the next
+ * poll, clear per-sub registration/IMS/usage caches, and arm a one-shot DMS SetOperatingMode(0=ONLINE)
+ * recovery on the worker thread if MPSS may be in LPM. Caller holds bb_lock.
+ */
+static void
+bb_waffle_host_reset_locked(bool arm_dms_online, const char *reason)
+{
+	if (!annibale_platform_is_waffle()) {
+		return;
+	}
+	for (unsigned i = 0; i < BBQ_MAX_CLIENTS; i++) {
+		if (bb_qmux.client[i].state == BBQ_OPEN) {
+			bbq_release(&bb_qmux, i);
+		}
+	}
+	for (unsigned m = 0; m < BBQ_MUX_SERVICES; m++) {
+		bb_qmux.mux[m].reopen = 1u;
+		bb_nas_port_state_reset(m);
+	}
+	memset(bb_serving, 0, sizeof(bb_serving));
+	bb_act.registered = false;
+	memset(bb_sim_reads, 0, sizeof(bb_sim_reads));
+	memset(bb_pending, 0, sizeof(bb_pending));
+	memset(bb_nas_cell_trans, 0, sizeof(bb_nas_cell_trans));
+	bb_nas_cell_trans_order = 0u;
+	memset(bb_cell_trans_last, 0, sizeof(bb_cell_trans_last));
+	for (unsigned i = 0; i < 2u; i++) {
+		bb_usage[i].want = false;
+		bb_usage[i].close = true;
+		bb_usage[i].node = 0u;
+		bb_usage[i].port = 0u;
+		bb_usage[i].send_tries = 0u;
+		bb_usage[i].qmi_retries = 0u;
+		bb_usage[i].retry_after = 0u;
+	}
+	bb_usage_sub1_rearm_next = 0u;
+	bb_waffle_dms_online_req = false;
+	bb_pds_reconcile_reset();
+	bool recover = (arm_dms_online && bb_dms_mode != 0) || (!arm_dms_online && bb_dms_mode > 0);
+	if (recover) {
+		bb_waffle_dms_recover.want = true;
+		bb_waffle_dms_recover.tries = 0u;
+		bb_waffle_dms_recover.retry_after = 0u;
+	}
+	annibale_modem_kick();
+	IOLog("annibale-bb: waffle host reset (%s): clients released, dms_mode=%d recover_online=%d\n",
+	    reason, bb_dms_mode, recover ? 1 : 0);
+}
 
 /* Apple's other private messages: each (service, message) is logged once and answered unsupported. */
 static void
@@ -699,9 +806,11 @@ bb_host_qmux(uint32_t channel, const uint8_t *data, uint32_t len, void *owner = 
 	}
 	switch (r.action) {
 	case BBQ_REPLY:
-		if (data[4] == 0 && r.slot >= 0 && r.slot < (int)BBQ_MAX_CLIENTS && bb_qmux.client[r.slot].pds_proxy) {
+		if (data[4] == 0 && r.message == BBQ_CTL_GET_CLIENT_ID && r.slot >= 0 && r.slot < (int)BBQ_MAX_CLIENTS) {
 			bb_qmux.client[r.slot].owner = (uint64_t)(uintptr_t)owner;
-			bb_qmux.client[r.slot].pds_service = 1;
+			if (bb_qmux.client[r.slot].pds_proxy) {
+				bb_qmux.client[r.slot].pds_service = 1;
+			}
 		}
 		if (data[4] == 0 && bb_trace_lines < BB_TRACE_BUDGET) {
 			bb_trace_lines++;
@@ -719,6 +828,9 @@ bb_host_qmux(uint32_t channel, const uint8_t *data, uint32_t len, void *owner = 
 			IOLog("annibale-bb: svc 0x%x msg 0x%x from cid %u answered locally\n", r.service, r.message, r.cid);
 		}
 		bb_push(channel, bb_out, r.len, -1, owner);
+		if (annibale_platform_is_waffle() && data[4] == 0 && r.message == BBQ_CTL_SYNC && qmux == 0u) {
+			bb_waffle_host_reset_locked(false, "BBQ_CTL_SYNC");
+		}
 		break;
 	case BBQ_FORWARD: {
 		int8_t nas_bind_sub = -1;
@@ -862,6 +974,7 @@ bb_qrtr_receive(void *context, uint32_t node, uint32_t port, const void *data, s
 	if (r.action == BBQ_REPLY) {
 		bb_waffle_dms_patch_imei(&r, bb_out, sizeof(bb_out));
 		bb_waffle_dms_online_reply(r, sdu, (uint32_t)length);
+		bb_waffle_wds_patch_reply(&r, bb_out, sizeof(bb_out));
 		if (r.service == BBQ_SERVICE_WDS && sdu[0] == BBQ_RESPONSE &&
 		    bbq_rd16(sdu + 3) == BBQ_WDS_START_NETWORK) {
 			uint32_t result = 0, error = 0;
@@ -1340,7 +1453,9 @@ annibale_bb_pending(void)
 	}
 	IOLockLock(bb_lock);
 	pending = bb_tx_count != 0 || bbq_next_closing(&bb_qmux) >= 0 ||
-	    (annibale_platform_is_waffle() && (bb_nas_port_rebind_want[0] || bb_nas_port_rebind_want[1]));
+	    (annibale_platform_is_waffle() && (bb_nas_port_rebind_want[0] || bb_nas_port_rebind_want[1] ||
+	     bb_qmux.mux[0].reopen != 0u || bb_qmux.mux[1].reopen != 0u ||
+	     (bb_waffle_dms_recover.want && bb_waffle_dms_recover.retry_after == 0u)));
 	IOLockUnlock(bb_lock);
 	return pending;
 }
@@ -1466,7 +1581,7 @@ annibale_bb_poll(void)
 		}
 		tx = bb_txq[bb_tx_head];
 		live = bbq_queued_client_current(&bb_qmux, tx.slot, tx.generation);
-		mux = live ? bbq_client_mux_index(&bb_qmux.client[tx.slot]) : bbq_mux_index(tx.service);
+		mux = tx.mux;
 		port = !live ? NULL : mux >= 0 ? bb_mux_port[mux] : bb_port[tx.slot];
 		IOLockUnlock(bb_lock);
 		if (live && port == NULL) {
@@ -1600,6 +1715,7 @@ annibale_bb_poll(void)
 	bb_pending_expire();
 	IOLockUnlock(bb_lock);
 	bb_nas_rebind_poll();
+	bb_waffle_dms_recover_poll();
 	bb_wds_format_step();
 	bb_pds_reconcile_modem();
 }
@@ -1631,6 +1747,11 @@ annibale_bb_modem_reset(void)
 		bb_nas_port_state_reset(sub);
 	}
 	bb_waffle_dms_online_req = false;
+	bb_waffle_dms_recover.want = false;
+	bb_waffle_dms_recover.close = true;
+	bb_waffle_dms_recover.tries = 0u;
+	bb_waffle_dms_recover.retry_after = 0u;
+	bb_pds_reconcile_reset();
 	memset(bb_nas_cell_trans, 0, sizeof(bb_nas_cell_trans));
 	bb_nas_cell_trans_order = 0u;
 	memset(&bb_cell_trans_last, 0, sizeof(bb_cell_trans_last));
@@ -1687,6 +1808,12 @@ annibale_bb_report(void)
 			    "given up %u\n", bbq_mux_service(m), m, bb_mux_port[m] != NULL ? "open" : "closed", clients, x->waiting, x->answered,
 			    x->indications, x->dropped, x->evicted);
 		}
+	}
+	if (annibale_platform_is_waffle()) {
+		IOLog("annibale-bb: radio nas_reg=%d nas2_reg=%d nas2_bound=%u dms_mode=%d resets=%u mpss_stops=%u\n",
+		    bb_serving[0].known ? (int)bb_serving[0].reg : -1,
+		    bb_serving[1].known ? (int)bb_serving[1].reg : -1,
+		    bb_nas_port_bound[1], bb_dms_mode, bb_board.resets, bb_mpss_stops);
 	}
 	IOLockUnlock(bb_lock);
 }

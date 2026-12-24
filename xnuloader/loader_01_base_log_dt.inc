@@ -393,6 +393,7 @@ static int firmware_fault;              /* UEFI exception handler ran (set in ex
 #define LOADER_INTENT_POWEROFF  1
 #define LOADER_INTENT_RESTART   2
 #define LOADER_INTENT_GESTURE   3
+#define LOADER_INTENT_ANDROID   4
 
 /* PSCI return codes as the SMC Calling Convention spells them out, the way TF-A defines
  * them in include/lib/psci/psci.h (PSCI_RET_*). tools/test-loader-lifecycle.py asserts

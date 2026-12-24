@@ -135,6 +135,9 @@ ssc_sensor_enabled(unsigned sensor)
 	if (sensor == SSC_GYRO) {
 		return gyro_diag_enabled == 1;
 	}
+	if (sensor == SSC_MAG) {
+		return mag_diag_enabled == 1 || (waffle && waffle_sensors_ext != 0);
+	}
 	if (sensor == SSC_OIS || sensor == SSC_OIS_SYSTEM) {
 		return waffle;
 	}
@@ -860,6 +863,9 @@ ssc_handle_std_sensor_event(const struct ssc_suid *uid, const uint8_t *buf, size
 		bool used_as_primary = false;
 		lck_mtx_lock(&sensors_lck);
 		sensor_state.back_als_lux = lux;
+		back_als_raw = raw;
+		back_received_at = mach_absolute_time();
+		ssc_channels |= ENV_BACK;
 		sensor_state.sample.source_flags |= ANNIBALE_SENSOR_SRC_BACK_OK;
 		if (!ssc_front_als_seen) {
 			pub_lux = ssc_waffle_filter_als_locked(lux);
@@ -903,10 +909,11 @@ ssc_handle_prox_event(const struct ssc_suid *uid, const uint8_t *buf, size_t len
 			return;
 		}
 	}
-	/* Proto3 omits default-zero fields (FAR=0, raw_adc=0, status=0); never drop FAR transitions. */
-	(void)has_type;
-	(void)has_adc;
-	(void)has_status;
+	/* On K90 require explicit type/adc/status fields; on waffle (QSH proto3) default-zero
+	 * fields (FAR=0, raw_adc=0, status=0) are omitted on the wire and must not drop FAR edges. */
+	if (!waffle && (!has_type || !has_adc || !has_status)) {
+		return;
+	}
 	if (ptype > 1u || raw_adc > UINT32_MAX) {
 		return;
 	}
@@ -1105,6 +1112,7 @@ ssc_qrtr_server(void *context __unused, bool arrived, uint32_t service, uint32_t
 	/* A replacement service owns a new set of SUIDs even if its predecessor has not left yet. */
 	if (ssc_channels & ENV_ALS) als_received_at = 0;
 	if (ssc_channels & ENV_PROX) prox_received_at = 0;
+	if (ssc_channels & ENV_BACK) back_received_at = 0;
 	ssc_channels = 0;
 	ssc_accel.sample.received_at = ssc_gyro.sample.received_at = ssc_mag.sample.received_at = 0;
 	ssc_pressure.received_at = 0;

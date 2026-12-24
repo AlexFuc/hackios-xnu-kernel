@@ -1039,7 +1039,7 @@ static void modem_worker_thread(__unused void *arg, __unused wait_result_t wres)
 	modem_bringup_sequence();
 	bool smp2p_seen = false, waffle = modem_is_waffle();
 	uint32_t smp2p_last_val = 0, smp2p_last_flags = 0;
-	uint64_t rest_ns = 0;
+	uint64_t rest_ns = 0, last_tick_abs = mach_absolute_time();
 	modem_rings = ipcc_base != 0 &&
 	    annibale_ipcc_listen(IPCC_CLIENT_MPSS, IPCC_SIG_GLINK, &modem_rung) &&
 	    annibale_ipcc_listen(IPCC_CLIENT_MPSS, IPCC_SIG_SMP2P, &modem_rung);
@@ -1106,38 +1106,35 @@ static void modem_worker_thread(__unused void *arg, __unused wait_result_t wres)
 				annibale_bb_report();
 			}
 		}
+		bool wall_tick = false;
 		if (annibale_bb_pending()) {
 			modem_sleep_ms(2);
-			passed = 1;
+			wall_tick = waffle && is_open;
 		} else if (waffle && annibale_ipa_busy()) {
-			uint64_t began = mach_absolute_time(), slept = 0;
 			modem_sleep_ms(1);
-			absolutetime_to_nanoseconds(mach_absolute_time() - began, &slept);
-			slept += rest_ns;
-			rest_ns = slept % (MODEM_TICK_MS * NSEC_PER_MSEC);
-			passed = (unsigned)(slept / (MODEM_TICK_MS * NSEC_PER_MSEC));
+			wall_tick = true;
 		} else if (is_open && modem_rings) {
-			uint64_t began = mach_absolute_time(), slept = 0;
 			uint32_t wait_ms = (waffle && annibale_display_is_off()) ? 500u : 100u;
 			annibale_ipcc_wait(&modem_rung, rung, wait_ms);
-			absolutetime_to_nanoseconds(mach_absolute_time() - began, &slept);
-			slept += rest_ns;
-			rest_ns = slept % (MODEM_TICK_MS * NSEC_PER_MSEC);
-			passed = (unsigned)(slept / (MODEM_TICK_MS * NSEC_PER_MSEC));
+			wall_tick = true;
 		} else {
 			uint32_t wait_ms = is_open ? (waffle ? (annibale_display_is_off() ? 45u : 8u) : MODEM_TICK_MS) : 200u;
-			if (waffle && is_open) {
-				uint64_t began = mach_absolute_time(), slept = 0;
-				modem_sleep_ms(wait_ms);
-				absolutetime_to_nanoseconds(mach_absolute_time() - began, &slept);
-				slept += rest_ns;
-				rest_ns = slept % (MODEM_TICK_MS * NSEC_PER_MSEC);
-				passed = (unsigned)(slept / (MODEM_TICK_MS * NSEC_PER_MSEC));
-			} else {
-				modem_sleep_ms(wait_ms);
-				passed = 1;
-			}
+			modem_sleep_ms(wait_ms);
+			wall_tick = waffle && is_open;
 		}
+		uint64_t now_abs = mach_absolute_time();
+		if (wall_tick) {
+			uint64_t delta_abs = now_abs >= last_tick_abs ? now_abs - last_tick_abs : 0u;
+			uint64_t elapsed_ns = 0u;
+			absolutetime_to_nanoseconds(delta_abs, &elapsed_ns);
+			elapsed_ns += rest_ns;
+			rest_ns = elapsed_ns % (MODEM_TICK_MS * NSEC_PER_MSEC);
+			passed = (unsigned)(elapsed_ns / (MODEM_TICK_MS * NSEC_PER_MSEC));
+		} else {
+			rest_ns = 0u;
+			passed = 1;
+		}
+		last_tick_abs = now_abs;
 	}
 	modem_nas_subscription_close(true);
 	modem_pdc_close(true);

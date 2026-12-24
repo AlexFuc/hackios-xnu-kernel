@@ -32,16 +32,18 @@ lx_sae_igtk_set_ok(int ret)
 
 /* Parsed AP RSN policy used by lx_join.c to choose AKM / PMF / H2E and build our Assoc Req RSN IE. */
 struct lx_rsn_policy {
-	uint8_t  group_cipher;		/* 4 = CCMP */
-	uint8_t  akm;			/* 0 = open, 2 = PSK, 6 = PSK-SHA256, 8 = SAE */
+	uint8_t  group_cipher;		/* 2 = TKIP, 4 = CCMP */
+	uint8_t  akm;			/* 0 = open, 1 = EAP, 2 = PSK, 5 = EAP-SHA256, 6 = PSK-SHA256, 8 = SAE */
 	bool     mfpc;			/* AP supports PMF (RSN cap bit 7) */
 	bool     mfpr;			/* AP requires PMF (RSN cap bit 6) */
-	bool     use_pmf;		/* we negotiate PMF (true for AKM 8, MFPR=1, or AKM 6+MFPC) */
+	bool     use_pmf;		/* we negotiate PMF (true for AKM 8, MFPR=1, or AKM 5/6+MFPC) */
 	bool     use_h2e;		/* AP RSNXE advertises SAE H2E (bit 5 of first RSNXE octet) */
 	bool     has_psk;		/* AP offers AKM 2 */
 	bool     has_psk256;		/* AP offers AKM 6 */
 	bool     has_sae;		/* AP offers AKM 8 */
-	bool     has_eap;		/* AP offers 802.1X */
+	bool     has_eap1;		/* AP offers AKM 1 (802.1X EAP) */
+	bool     has_eap256;		/* AP offers AKM 5 (802.1X EAP-SHA256) */
+	bool     has_eap;		/* has_eap1 || has_eap256 */
 };
 
 /* One SAE authentication session (Group 19 NIST P-256). */
@@ -70,7 +72,7 @@ struct lx_sae {
 };
 
 /* Parse AP Beacon/ProbeResp elements (RSN EID 48 + RSNXE EID 244) for requested security mode.
- * `security` matches ANNIBALE_STA_{OPEN,WPA2_PSK,WPA3_SAE} (0, 1, 2).
+ * `security` matches ANNIBALE_STA_{OPEN,WPA2_PSK,WPA3_SAE,8021X} (0, 1, 2, 3).
  * Returns NULL if joinable, or a human-readable obstacle string (no PII). */
 const char *lx_rsn_select(const uint8_t *elements, unsigned elements_len, uint16_t capability,
     int security, struct lx_rsn_policy *policy);

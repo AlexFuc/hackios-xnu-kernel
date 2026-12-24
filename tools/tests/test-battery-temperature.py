@@ -4,13 +4,15 @@ import argparse
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 BATTERY = "xnu/files/bsd/dev/annibale/annibale_battery.c"
 STATE = "xnu/files/bsd/dev/annibale/annibale_battery_state.c"
 IOKIT = "xnu/files/iokit/Kernel/AnnibaleBattery.cpp"
-CASES = 40
+SMC = "xnu/files/iokit/Kernel/AnnibaleSMC.cpp"
+CASES = 43
 
 
 def function(source, name):
@@ -34,11 +36,13 @@ def build(revision):
     battery = source(BATTERY, revision)
     state = source(STATE, revision)
     iokit = source(IOKIT, revision)
+    smc = source(SMC, revision)
     header = (ROOT / "xnu/files/bsd/sys/annibale_input.h").read_text()
     struct = re.search(r"struct annibale_battery_state \{.*?\n\};", header, re.S).group()
-    globals_ = re.findall(r"^static (?:int|uint64_t) battery_.*?;", state, re.M)
+    globals_ = re.findall(r"^static (?:int|uint64_t|uint32_t|struct annibale_battery_state) battery_.*?;", state, re.M)
     defines = re.findall(r"^#define (?:MCA_PROP_|BATTMGR_|MCA_RECENT_NS|MCA_POLLED|VBUS_PRESENT_UV|SHOWN_|CHARGE_|"
                          r"GAUGE_MAH_MAX)\w*.*$", battery, re.M)
+    iokit_defines = re.findall(r"^#define WAFFLE_BATT_\w+.*$", iokit, re.M)
     mca = [re.search(pattern, battery, re.S | re.M).group() for pattern in (
         r"^struct pmic_mca_request \{.*?\};", r"^enum \{\n\tMCA_VBUS.*?\};",
         r"^static const uint32_t mca_kept\[MCA_KEPT\] = \{.*?\};", r"^enum chgr_state \{.*?\};",
@@ -49,6 +53,7 @@ def build(revision):
         r"^static const struct charge_input charge_inputs\[XM_TYPES\] = \{.*?\n\};", r"^struct charge_latch \{.*?\};")]
     code = r'''
 #include <cassert>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -56,21 +61,49 @@ def build(revision):
 #include <string>
 #include <map>
 #include <vector>
+#ifdef __APPLE__
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include <IOKit/IOCFUnserialize.h>
+#endif
+#ifndef NSEC_PER_SEC
+#define NSEC_PER_SEC 1000000000ULL
+#endif
+typedef unsigned long clock_sec_t;
+typedef uint32_t clock_usec_t;
+static clock_sec_t fake_calendar_sec = 1766534400UL;
+static void clock_get_calendar_microtime(clock_sec_t *s, clock_usec_t *us) { *s = fake_calendar_sec; *us = 0; }
+static bool fake_is_waffle = false;
+extern "C" bool annibale_platform_is_waffle(void) { return fake_is_waffle; }
+static unsigned smc_iolog_count = 0;
+static inline void test_smc_iolog(const char *, ...) { smc_iolog_count++; }
+#define IOLog(...) test_smc_iolog(__VA_ARGS__)
 ''' + struct + r'''
-static std::map<std::string, uint32_t> properties;
+static std::map<std::string, uint64_t> properties;
 static std::map<std::string, bool> flags;
+static std::map<std::string, std::string> string_properties;
 struct OSObject { virtual ~OSObject() {} void release() const { delete this; } };
 struct OSSymbol : OSObject {
     std::string value;
     static OSSymbol *withCString(const char *s) { auto p = new OSSymbol; p->value = s; return p; }
 };
 struct OSNumber : OSObject {
-    uint32_t value;
+    uint64_t value;
     static OSNumber *withNumber(unsigned long long n, unsigned bits) {
-        assert(bits == 32); auto p = new OSNumber; p->value = (uint32_t)n; return p;
+        assert(bits == 32 || bits == 64); auto p = new OSNumber; p->value = bits == 32 ? (uint32_t)n : (uint64_t)n; return p;
+    }
+};
+struct OSString : OSObject {
+    std::string value;
+    static OSString *withCString(const char *s) { auto p = new OSString; p->value = s; return p; }
+};
+struct OSArray : OSObject {
+    std::vector<uint64_t> numbers;
+    static OSArray *withCapacity(unsigned) { return new OSArray; }
+    void setObject(OSObject *v) {
+        if (auto *n = dynamic_cast<OSNumber *>(v)) {
+            numbers.push_back(n->value);
+        }
     }
 };
 struct OSData : OSObject {
@@ -86,19 +119,25 @@ struct OSData : OSObject {
 };
 struct OSDictionary : OSObject {
     std::map<std::string, uint32_t> numbers;
+    std::map<std::string, std::string> strings;
+    std::map<std::string, std::vector<uint64_t>> arrays;
     std::map<std::string, std::vector<uint8_t>> datas;
     std::map<std::string, OSDictionary> children;
     static OSDictionary *withCapacity(unsigned) { return new OSDictionary; }
     void setObject(const char *k, OSObject *v) {
         if (auto *n = dynamic_cast<OSNumber *>(v)) {
-            numbers[k] = n->value;
+            numbers[k] = (uint32_t)n->value;
+        } else if (auto *s = dynamic_cast<OSString *>(v)) {
+            strings[k] = s->value;
+        } else if (auto *a = dynamic_cast<OSArray *>(v)) {
+            arrays[k] = a->numbers;
         } else if (auto *data = dynamic_cast<OSData *>(v)) {
             datas[k] = data->bytes;
         } else if (auto *d = dynamic_cast<OSDictionary *>(v)) {
             children[k] = *d;
         }
     }
-    size_t count() const { return numbers.size() + datas.size() + children.size(); }
+    size_t count() const { return numbers.size() + strings.size() + arrays.size() + datas.size() + children.size(); }
 };
 static std::map<std::string, OSDictionary> dict_properties;
 static OSObject false_object, true_object;
@@ -112,8 +151,14 @@ static OSObject false_object, true_object;
 #define kIOPMPSAdapterDetailsKey "AdapterDetails"
 class AnnibaleBattery {
 public:
+    uint32_t lastFullMah = 0;
+    uint32_t lastDesignMah = 0;
+    uint32_t lastCycles = 0;
     void number(const char *, long long);
+    void number64(const char *, uint64_t);
+    void string(const char *, const char *);
     void dicts(int32_t);
+    void dictsWaffle(const annibale_battery_state *, int);
     void placeholders(void);
     void report(const annibale_battery_state *);
     void flag(const char *key, bool value) { flags[key] = value; }
@@ -123,18 +168,32 @@ public:
         }
     }
     void setPSProperty(const OSSymbol *key, OSNumber *n) { properties[key->value] = n->value; }
+    void setPSProperty(const OSSymbol *key, OSString *s) { string_properties[key->value] = s->value; }
     void setBatteryInstalled(bool) {} void setExternalConnected(bool v) { flags["ExternalConnected"] = v; }
     void setExternalChargeCapable(bool) {} void setIsCharging(bool v) { flags["IsCharging"] = v; }
     void setCurrentCapacity(unsigned) {} void setMaxCapacity(unsigned) {}
     void setVoltage(unsigned) {} void setAmperage(int) {} void setCycleCount(unsigned) {}
     void updateStatus() {}
 };
-''' + "\nvoid\n" + function(iokit, "AnnibaleBattery::number")
+''' + "\n".join(iokit_defines)
+    code += "\nvoid\n" + function(iokit, "AnnibaleBattery::number")
+    if "AnnibaleBattery::number64(" in iokit:
+        code += "\nvoid\n" + function(iokit, "AnnibaleBattery::number64")
+    if "AnnibaleBattery::string(" in iokit:
+        code += "\nvoid\n" + function(iokit, "AnnibaleBattery::string")
     code += "\nstatic unsigned\n" + function(iokit, "family_code")
     if "set_u32(" in iokit:
         code += "\nstatic void\n" + function(iokit, "set_u32")
     if "set_data(" in iokit:
         code += "\nstatic void\n" + function(iokit, "set_data")
+    if "set_str(" in iokit:
+        code += "\nstatic void\n" + function(iokit, "set_str")
+    if "set_u32_array1(" in iokit:
+        code += "\nstatic void\n" + function(iokit, "set_u32_array1")
+    if "waffle_max_capacity_percent(" in iokit:
+        code += "\nstatic uint32_t\n" + function(iokit, "waffle_max_capacity_percent")
+    if "AnnibaleBattery::dictsWaffle(" in iokit:
+        code += "\nvoid\n" + function(iokit, "AnnibaleBattery::dictsWaffle")
     if "AnnibaleBattery::dicts(" in iokit:
         code += "\nvoid\n" + function(iokit, "AnnibaleBattery::dicts")
         code += "\nvoid\n" + function(iokit, "AnnibaleBattery::placeholders")
@@ -150,6 +209,8 @@ static void AnnibaleBatteryReport(const void *p, unsigned size) {
 }
 ''' + "\n".join(globals_)
     code += "\nint\n" + function(state, "annibale_battery_temperature")
+    if "annibale_battery_get_snapshot(" in state:
+        code += '\nextern "C" bool\n' + function(state, "annibale_battery_get_snapshot")
     code += "\nvoid\n" + function(state, "annibale_battery_report")
     if '#include "annibale_battery_power.inc"' in battery:
         code += "\n#define HAS_POWER_CAPTURE 1\n"
@@ -166,6 +227,7 @@ static void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *abs) { *abs = ns;
 static void lck_mtx_lock(int *) {}
 static void lck_mtx_unlock(int *) {}
 static int pmic_glink_lock;
+static int waffle_battmgr_tx_lock;
 typedef void *event_t;
 static unsigned wakeups;
 static void thread_wakeup(event_t) { wakeups++; }
@@ -244,6 +306,15 @@ static int record_tx(const void *data, uint32_t len) {
     sent_log.push_back({request->opcode, request->property, value});
     return 0;
 }
+struct waffle_msg { uint32_t op, prop; };
+static std::vector<waffle_msg> waffle_tx_log;
+static int record_waffle_tx(const void *data, uint32_t len) {
+    const uint32_t *w = (const uint32_t *)data;
+    if (len == 24u) {
+        waffle_tx_log.push_back({w[2], w[4]});
+    }
+    return 0;
+}
 '''
     code += "\nvoid\n" + function(battery, "annibale_pmic_glink_set_tx")
     code += "\nstatic void\n" + function(battery, "pmic_glink_mca_send_buf")
@@ -255,6 +326,10 @@ static int record_tx(const void *data, uint32_t len) {
     code += "\nvoid\n" + function(battery, "annibale_pmic_glink_rx")
     code += "\nstatic bool\n" + function(battery, "mca_since")
     code += "\nstatic bool\n" + function(battery, "mca_recent")
+    code += "\nstatic inline bool\n" + function(battery, "waffle_battmgr_fresh")
+    code += "\nstatic int32_t\n" + function(battery, "waffle_battmgr_map_usb_type")
+    code += "\nbool\n" + function(battery, "annibale_waffle_battmgr_poll")
+    code += "\nbool\n" + function(battery, "annibale_waffle_battmgr_build_state")
     code += "\nstatic bool\n" + function(battery, "qbg_read_fallback")
     code += "\nstatic int\n" + function(battery, "shown_percent")
     code += "\nstatic bool\n" + function(battery, "usb_host_link")
@@ -263,6 +338,27 @@ static int record_tx(const void *data, uint32_t len) {
     code += "\nstatic bool\n" + function(battery, "gauge_word")
     code += "\nstatic bool\n" + function(battery, "sample").replace("pmic_glink_poll_and_control(",
                                                                     "stub_poll_and_control(")
+    if "ann_smc_waffle_handle(" in smc:
+        smc_body = smc[smc.index("#define ANN_SMC_STRUCT_SIZE"):smc.index("class AppleSMCUserClient")]
+        smc_method = function(smc, "AppleSMCUserClient::externalMethod")
+        code += r'''
+typedef int IOReturn;
+enum { kIOReturnSuccess = 0, kIOReturnBadArgument = -1, kIOReturnUnsupported = -2 };
+struct IOExternalMethodArguments {
+    const void *structureInput;
+    uint32_t structureInputSize;
+    void *structureOutput;
+    uint32_t structureOutputSize;
+};
+struct IOExternalMethodDispatch {};
+''' + smc_body + r'''
+class AppleSMCUserClient {
+public:
+    IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments * args,
+        IOExternalMethodDispatch * dispatch, OSObject * target, void * reference);
+};
+IOReturn
+''' + smc_method
     torch = (ROOT / "xnu/files/bsd/dev/annibale/annibale_torch.c").read_text()
     code += r'''
 #define FLASH_INT_RT_STS 0
@@ -277,14 +373,18 @@ static void dark_locked() { lit = false; }
     code += r'''
 static int32_t iokit_temperature() {
     assert(properties.count("Temperature") == 1);
+#ifdef __APPLE__
     char xml[100];
-    snprintf(xml, sizeof(xml), "<integer size=\"32\">0x%x</integer>", properties["Temperature"]);
+    snprintf(xml, sizeof(xml), "<integer size=\"32\">0x%x</integer>", (uint32_t)properties["Temperature"]);
     CFStringRef error = nullptr;
     CFTypeRef number = IOCFUnserialize(xml, kCFAllocatorDefault, 0, &error);
     assert(number && !error && CFGetTypeID(number) == CFNumberGetTypeID());
     int result = 0;
     assert(CFNumberGetValue((CFNumberRef)number, kCFNumberIntType, &result));
     CFRelease(number); return result;
+#else
+    return (int32_t)(uint32_t)properties["Temperature"];
+#endif
 }
 static void check_sample(int32_t expected, int degrees) {
     reads = restores = 0;
@@ -749,6 +849,169 @@ int main(int argc, char **argv) {
         check_charger(0, 2, 62, false, 2500, 3000);
         fake_now += NSEC_PER_SEC; replies = {};                              /* nothing answered: the last VBUS */
         check_charger(1, 3, 62, false);
+    } else if (which == 40) {
+        /* Waffle Battery Health IORegistry keys + dicts() refresh even when cycles == 0 */
+        fake_is_waffle = true;
+        AnnibaleBattery wb;
+        wb.placeholders();
+        assert(string_properties["Serial"] == "OP12-WAFFLE-BATT01");
+        assert(flags["BuiltIn"] == true && flags["AtCriticalLevel"] == false);
+        assert(properties["PermanentFailureStatus"] == 0 && properties["PostChargeWaitSeconds"] == 120);
+        assert(properties["PostDischargeWaitSeconds"] == 120 && properties["BatteryInvalidWakeSeconds"] == 30);
+        assert(properties["AvgTimeToEmpty"] == 65535 && properties["AvgTimeToFull"] == 65535);
+        assert(properties["UpdateTime"] == fake_calendar_sec);
+        assert(dict_properties["BatteryData"].strings["Serial"] == "OP12-WAFFLE-BATT01");
+        assert(dict_properties["BatteryData"].numbers["DesignCapacity"] == 5400);
+        assert(dict_properties["BatteryData"].numbers["ManufactureDate"] == 0x582fu);
+        assert(dict_properties["BatteryData"].numbers["MaximumCapacityPercent"] == 100);
+
+        annibale_battery_state st = {};
+        st.size = sizeof(st);
+        st.present = 1;
+        st.external = 1;
+        st.status = 1;
+        st.percent_hundredths = 8240;
+        st.voltage_uv = 4210000;
+        st.current_ua = 1450000;
+        st.temperature_hundredths = 3120;
+        st.design_uah = 5400000;
+        st.full_uah = 5130000; /* 95% */
+        st.charge_uah = 4200000;
+        st.cycles = 0; /* dictsWaffle must STILL refresh! */
+        wb.report(&st);
+        assert(properties["AppleRawBatteryVoltage"] == 4210);
+        auto &bd = dict_properties["BatteryData"];
+        assert(bd.numbers["DesignCapacity"] == 5400);
+        assert(bd.numbers["MaximumCapacityPercent"] == 95);
+        assert(bd.numbers["StateOfCharge"] == 82);
+        assert(bd.numbers["ChemID"] == 0x3251u);
+        assert(bd.arrays["Qmax"].size() == 1 && bd.arrays["Qmax"][0] == 5130);
+        assert(bd.arrays["CellVoltage"].size() == 1 && bd.arrays["CellVoltage"][0] == 4210);
+        assert(bd.children["LifetimeData"].datas["TimeAtHighSoc"].size() >= 4);
+        /* clamping of MaximumCapacityPercent: 1..100 */
+        assert(waffle_max_capacity_percent(6000, 5400) == 100);
+        assert(waffle_max_capacity_percent(1, 5400) == 1);
+        assert(waffle_max_capacity_percent(4860, 5400) == 90);
+        fake_is_waffle = false;
+    } else if (which == 41) {
+        /* Waffle battmgr slow_queries polling cadence (every 6 rounds) and 180s stale window (zero flapping) */
+        annibale_pmic_glink_set_tx(record_waffle_tx);
+        fake_now = 10 * NSEC_PER_SEC;
+        waffle_tx_log.clear();
+        assert(annibale_waffle_battmgr_poll(true)); /* round 0: core + slow */
+        unsigned slow_r0 = 0;
+        for (const auto &m : waffle_tx_log) if (m.op == BATTMGR_OP_BATT_GET && m.prop == BATTMGR_BATT_DESIGN) slow_r0++;
+        assert(slow_r0 == 1);
+        /* rounds 1..5: core only; round 6: slow polled again (30s < 45s) */
+        for (unsigned r = 1; r <= 6; r++) {
+            fake_now += 5 * NSEC_PER_SEC;
+            waffle_tx_log.clear();
+            assert(annibale_waffle_battmgr_poll(false));
+            unsigned slow_hits = 0;
+            for (const auto &m : waffle_tx_log) if (m.op == BATTMGR_OP_BATT_GET && m.prop == BATTMGR_BATT_DESIGN) slow_hits++;
+            assert(slow_hits == (r == 6 ? 1u : 0u));
+        }
+        /* Feed slow telemetry at t0, advance 120s (> 45s old stale, < 180s slow stale), feed core telemetry */
+        uint64_t t0 = 100 * NSEC_PER_SEC;
+        fake_now = t0;
+        auto feed = [](uint32_t op, uint32_t prop, int32_t val) {
+            uint32_t msg[6] = { BATTMGR_OWNER, BATTMGR_TYPE_REQ, op, prop, (uint32_t)val, 0 };
+            annibale_pmic_glink_rx(msg, sizeof(msg));
+        };
+        feed(BATTMGR_OP_BATT_GET, BATTMGR_BATT_DESIGN, 5400000);
+        feed(BATTMGR_OP_BATT_GET, BATTMGR_BATT_FULL, 5180000);
+        feed(BATTMGR_OP_BATT_GET, BATTMGR_BATT_CYCLES, 142);
+        feed(BATTMGR_OP_BATT_GET, BATTMGR_BATT_CHG_CNTR, 4000000);
+        feed(BATTMGR_OP_BATT_GET, BATTMGR_BATT_PRESENT, 1);
+
+        fake_now = t0 + 120 * NSEC_PER_SEC; /* 120s later: slow fields MUST NOT flap! */
+        feed(BATTMGR_OP_BATT_GET, BATTMGR_BATT_CAPACITY, 7700);
+        feed(BATTMGR_OP_BATT_GET, BATTMGR_BATT_VOLT_NOW, 4120000);
+        feed(BATTMGR_OP_BATT_GET, BATTMGR_BATT_CURR_NOW, -500000);
+        feed(BATTMGR_OP_BATT_GET, BATTMGR_BATT_TEMP, 2950);
+        feed(BATTMGR_OP_BATT_GET, BATTMGR_BATT_STATUS, 2);
+
+        annibale_battery_state out = {};
+        int32_t raw_t = 0;
+        assert(annibale_waffle_battmgr_build_state(CHGR_DISABLE, -1, 0, &out, &raw_t));
+        assert(out.design_uah == 5400000 && out.full_uah == 5180000 && out.cycles == 142 && out.charge_uah == 4000000);
+    } else if (which == 42) {
+        /* AnnibaleSMC Waffle live battery keys vs K90 0x84 stub + rate-limited unknown B0/CH0 log */
+        annibale_battery_state st = {};
+        st.size = sizeof(st);
+        st.present = 1;
+        st.external = 1;
+        st.status = 1; /* charging */
+        st.percent_hundredths = 8400;
+        st.voltage_uv = 4235000;
+        st.current_ua = 1850000;
+        st.temperature_hundredths = 3100;
+        st.design_uah = 5400000;
+        st.full_uah = 5210000;
+        st.charge_uah = 4376000;
+        st.cycles = 97;
+        st.usb_current_ua = 1900000;
+        annibale_battery_report(&st);
+
+        AppleSMCUserClient uc;
+        auto smc_call = [&](uint32_t key, uint8_t op, AnnSmcParamStruct &out) {
+            AnnSmcParamStruct in = {};
+            in.key = key;
+            in.data8 = op;
+            IOExternalMethodArguments args = { &in, sizeof(in), &out, sizeof(out) };
+            assert(uc.externalMethod(2, &args, nullptr, nullptr, nullptr) == kIOReturnSuccess);
+            assert(args.structureOutputSize == ANN_SMC_STRUCT_SIZE);
+        };
+        auto u16le = [](const uint8_t *b) -> uint16_t { return (uint16_t)(b[0] | ((uint16_t)b[1] << 8)); };
+
+        /* K90 must keep exact 0x84 stub */
+        fake_is_waffle = false;
+        AnnSmcParamStruct out = {};
+        smc_call(ANN_SMC_FOURCC('B','0','C','T'), ANN_SMC_OP_READ_KEY, out);
+        assert(out.result == ANN_SMC_KEY_NOTFOUND);
+
+        /* Waffle must answer key-info (op 9) and key-read (op 5) for all standard battery/BMU keys */
+        fake_is_waffle = true;
+        struct KeyCheck { uint32_t key; uint32_t sz; uint16_t expected; };
+        const KeyCheck checks[] = {
+            { ANN_SMC_FOURCC('B','0','C','T'), 2, 97 },
+            { ANN_SMC_FOURCC('B','0','F','C'), 2, 5210 },
+            { ANN_SMC_FOURCC('B','0','D','C'), 2, 5400 },
+            { ANN_SMC_FOURCC('B','0','R','M'), 2, 4376 },
+            { ANN_SMC_FOURCC('B','0','A','V'), 2, 4235 },
+            { ANN_SMC_FOURCC('B','0','A','C'), 2, 1850 },
+            { ANN_SMC_FOURCC('B','0','A','m'), 2, 1850 },
+            { ANN_SMC_FOURCC('B','0','S','t'), 2, 0x0080 },
+            { ANN_SMC_FOURCC('B','0','P','S'), 2, 1 },
+            { ANN_SMC_FOURCC('B','R','S','C'), 2, 84 },
+            { ANN_SMC_FOURCC('B','N','C','C'), 2, 5210 },
+            { ANN_SMC_FOURCC('B','M','A','X'), 2, 5210 },
+            { ANN_SMC_FOURCC('B','0','T','E'), 2, 0xffff },
+            { ANN_SMC_FOURCC('B','0','T','F'), 2, 0xffff },
+            { ANN_SMC_FOURCC('D','0','I','R'), 2, 1900 },
+            { ANN_SMC_FOURCC('C','H','0','C'), 1, 0 },
+            { ANN_SMC_FOURCC('C','H','0','I'), 1, 0 },
+            { ANN_SMC_FOURCC('C','H','0','B'), 1, 0 },
+        };
+        for (const auto &c : checks) {
+            smc_call(c.key, ANN_SMC_OP_GET_KEY_INFO, out);
+            assert(out.result == ANN_SMC_SUCCESS && out.keyInfo.dataSize == c.sz);
+            smc_call(c.key, ANN_SMC_OP_READ_KEY, out);
+            assert(out.result == ANN_SMC_SUCCESS);
+            if (c.sz == 2) {
+                assert(u16le(out.bytes) == c.expected);
+            } else {
+                assert(out.bytes[0] == (uint8_t)c.expected);
+            }
+        }
+        /* Unknown B0* / CH0* keys return 0x84 and rate-limit log at 16 */
+        smc_iolog_count = 0;
+        for (unsigned i = 0; i < 25; i++) {
+            smc_call(ANN_SMC_FOURCC('B','0','Z','Z'), ANN_SMC_OP_READ_KEY, out);
+            assert(out.result == ANN_SMC_KEY_NOTFOUND);
+        }
+        assert(smc_iolog_count == 16);
+        fake_is_waffle = false;
     } else {
         /* the raw charge at the edges of the shown 99% and 100%, and what is published with it */
         assert(shown_percent(6092, 6397, 96) == 99 && shown_percent(6205, 6397, 97) == 99);
@@ -773,8 +1036,12 @@ def main():
         path = Path(directory)
         cpp, exe = path / "check.cpp", path / "check"
         cpp.write_text(build(args.revision))
-        subprocess.run(["c++", "-std=c++20", "-Wall", "-Wextra", "-Werror", "-Wno-missing-field-initializers", str(cpp),
-                        "-framework", "CoreFoundation", "-framework", "IOKit", "-o", str(exe)], check=True)
+        compiler = "c++" if sys.platform == "darwin" else "clang++"
+        cmd = [compiler, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-Wno-missing-field-initializers", str(cpp)]
+        if sys.platform == "darwin":
+            cmd += ["-framework", "CoreFoundation", "-framework", "IOKit"]
+        cmd += ["-o", str(exe)]
+        subprocess.run(cmd, check=True)
         for case in range(CASES):
             result = subprocess.run([str(exe), str(case)], capture_output=True, text=True)
             if result.returncode:

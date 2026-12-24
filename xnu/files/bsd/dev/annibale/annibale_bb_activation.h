@@ -35,8 +35,10 @@
 #define BBA_CHIP_INFO                   0xb001u
 #define BBA_ACTIVATION_REGISTER         0xb00cu
 #define BBA_UIM_READ_TRANSPARENT        0x0020u
+#define BBA_UIM_STATUS_CHANGE_IND       0x0032u
 #define BBA_EF_ICCID                    0x2fe2u
 #define BBA_EF_IMSI                     0x6f07u
+#define BBA_SLOTS                       2u
 #define BBA_ICCID_BYTES                 10u
 #define BBA_IMSI_BYTES                  8u
 #define BBA_ACTIVATION_MAX              (6u * 4u + 3u + BBA_ICCID_BYTES + 3u + BBA_IMSI_BYTES)
@@ -197,11 +199,14 @@ bba_uim_read_file_slot(const uint8_t *sdu, uint32_t n, uint8_t *slot_out)
 	}
 	sess = bbq_tlv(sdu + BBQ_SDU_HDR, bbq_rd16(sdu + 5), 0x01, &slen);
 	if (sess != BBQ_NULL && slen >= 1u) {
-		if (sess[0] == 0u || sess[0] == 6u) {
+		switch (sess[0]) {
+		case 0u: case 1u: case 4u: case 6u: case 8u:
 			slot = 0u;
-		} else if (sess[0] == 2u || sess[0] == 7u) {
+			break;
+		case 2u: case 3u: case 5u: case 7u: case 9u:
 			slot = 1u;
-		} else {
+			break;
+		default:
 			return 0u;
 		}
 	}
@@ -213,6 +218,77 @@ bba_uim_read_file_slot(const uint8_t *sdu, uint32_t n, uint8_t *slot_out)
 		*slot_out = slot;
 	}
 	return bbq_rd16(file);
+}
+
+/* Bitmask of logical slots (bit 0 = slot 1, bit 1 = slot 2) reported ABSENT (card_state == 0) in UIM STATUS_CHANGE_IND (0x0032). */
+static inline uint32_t
+bba_uim_absent_slots(const uint8_t *sdu, uint32_t n)
+{
+	uint32_t len = 0, off = 0, absent = 0;
+	const uint8_t *v;
+	int extended = 0;
+
+	if (n < BBQ_SDU_HDR || BBQ_SDU_HDR + bbq_rd16(sdu + 5) > n || sdu[0] != BBQ_INDICATION ||
+	    bbq_rd16(sdu + 3) != BBA_UIM_STATUS_CHANGE_IND) {
+		return 0u;
+	}
+	v = bbq_tlv(sdu + BBQ_SDU_HDR, bbq_rd16(sdu + 5), 0x10, &len);
+	if (v == BBQ_NULL) {
+		v = bbq_tlv(sdu + BBQ_SDU_HDR, bbq_rd16(sdu + 5), 0x11, &len);
+		extended = 1;
+	}
+	if (v == BBQ_NULL) {
+		return 0u;
+	}
+	if (extended) {
+		if (len < 3u) {
+			return 0u;
+		}
+		uint32_t ngw = v[off++];
+		if (ngw > 5u || 2u * ngw >= len - off) {
+			return 0u;
+		}
+		off += 2u * ngw;
+		uint32_t n1x = v[off++];
+		if (n1x > 5u || 2u * n1x >= len - off) {
+			return 0u;
+		}
+		off += 2u * n1x;
+	} else {
+		if (len < 9u) {
+			return 0u;
+		}
+		off = 8u;
+	}
+	uint32_t ncards = v[off++];
+	if (ncards > (extended ? 5u : 2u)) {
+		return 0u;
+	}
+	for (uint32_t s = 0; s < ncards; s++) {
+		if (len - off < 6u) {
+			return 0u;
+		}
+		uint8_t card_state = v[off];
+		uint32_t apps = v[off + 5u];
+		if (apps > (extended ? 20u : 8u)) {
+			return 0u;
+		}
+		off += 6u;
+		for (uint32_t a = 0; a < apps; a++) {
+			if (len - off < 14u) {
+				return 0u;
+			}
+			uint32_t aid_len = v[off + 6u];
+			if (aid_len > 32u || len - off < 14u + aid_len) {
+				return 0u;
+			}
+			off += 14u + aid_len;
+		}
+		if (s < BBA_SLOTS && card_state == 0u) {
+			absent |= 1u << s;
+		}
+	}
+	return off == len ? absent : 0u;
 }
 
 /* The content of a successful read answer, at most `room` bytes: its length, or 0. */

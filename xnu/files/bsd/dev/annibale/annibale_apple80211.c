@@ -161,6 +161,8 @@ give(const struct apple80211req *request, const void *data, size_t length)
 	       request->req_len);
 }
 
+#include "annibale_apple80211_8021x.inc"
+
 /* Scalar getter: sets req_val; 4B buffer gets uint32_t, >=8B buffer gets {version=1, value} (iOS 26 STATE). */
 static int
 answer_value(struct apple80211req *request, uint32_t value)
@@ -555,12 +557,18 @@ get(struct apple80211req *request)
 			post_lqm(state->bss.rssi);
 		}
 		break;
-	case 2: {                               /* AUTH_TYPE: open system + WPA2-PSK / WPA3-SAE or none */
+	case 2: {                               /* AUTH_TYPE: open system + WPA2-PSK / WPA3-SAE / 802.1X or none */
 		struct { uint32_t version, lower, upper, extended; }
 		    answer = { .version = 1, .lower = 1, .upper = auth_type_upper(state) };
 		error = state->phase != ANNIBALE_STA_JOINED ? ENXIO : give(request, &answer, sizeof(answer));
 		break;
 	}
+	case 46:                                /* RSN_IE (waffle 802.1X) */
+		error = get_rsn_ie_8021x(request, state);
+		break;
+	case 48:                                /* AP_IE_LIST (waffle 802.1X) */
+		error = get_ap_ie_list_8021x(request, state);
+		break;
 	default:
 		error = EOPNOTSUPP;
 		break;
@@ -701,32 +709,12 @@ out:
 	return error;
 }
 
-/* iOS 26's association request, into the fields of iOS 16.5's that set_join() reads */
-static int
-assoc_26(const struct apple80211req *request, struct apple80211_assoc *asked)
-{
-	struct apple80211_assoc_26 *sent = kalloc_data(sizeof(*sent), Z_WAITOK | Z_ZERO);
-	if (sent == NULL) return ENOMEM;
-	int error = copyin(request->req_data, sent, offsetof(struct apple80211_assoc_26, rest));
-	if (error == 0) {
-		asked->version = sent->version; asked->mode = sent->mode;
-		asked->auth_lower = (uint16_t)sent->auth_lower; asked->auth_upper = (uint16_t)sent->auth_upper;
-		asked->ssid_length = sent->ssid_length;
-		memcpy(asked->ssid, sent->ssid, sizeof(asked->ssid));
-		memcpy(asked->bssid, sent->bssid, sizeof(asked->bssid));
-		asked->key_length = sent->key_length; asked->key_cipher = sent->key_cipher;
-		memcpy(asked->key, sent->key, sizeof(asked->key));
-	}
-	memset_s(sent, sizeof(*sent), 0, sizeof(*sent));
-	kfree_data(sent, sizeof(*sent));
-	return error;
-}
-
 static int
 set_join(const struct apple80211req *request, char *said, size_t said_size)
 {
 	struct apple80211_assoc *asked;
 	struct annibale_sta_join *what;
+	uint32_t auth_lower = 0, auth_upper = 0;
 	int error;
 
 	if (request->req_len < offsetof(struct apple80211_assoc, rest)) {
@@ -739,9 +727,11 @@ set_join(const struct apple80211req *request, char *said, size_t said_size)
 		goto out;
 	}
 	if (request->req_len == sizeof(struct apple80211_assoc_26)) {
-		error = assoc_26(request, asked);
+		error = assoc_26(request, asked, &auth_lower, &auth_upper);
 	} else {
 		error = copyin(request->req_data, asked, offsetof(struct apple80211_assoc, rest));
+		auth_lower = asked->auth_lower;
+		auth_upper = asked->auth_upper;
 	}
 	if (error != 0) {
 		goto out;
@@ -749,7 +739,7 @@ set_join(const struct apple80211req *request, char *said, size_t said_size)
 	/* (lengths and kinds only: the name, the access point and the key stay out of the log) */
 	snprintf(said, said_size, " (a join: a name of %u bytes, %s access point, authentication %#x/%#x, a key of %u bytes of kind %u)",
 	    asked->ssid_length, asked->bssid[0] | asked->bssid[1] | asked->bssid[2] | asked->bssid[3] | asked->bssid[4] |
-	    asked->bssid[5] ? "a given" : "any", asked->auth_lower, asked->auth_upper, asked->key_length, asked->key_cipher);
+	    asked->bssid[5] ? "a given" : "any", auth_lower, auth_upper, asked->key_length, asked->key_cipher);
 	if (asked->ssid_length == 0 || asked->ssid_length > sizeof(what->ssid)) {
 		error = EINVAL;
 		goto out;
@@ -758,12 +748,9 @@ set_join(const struct apple80211req *request, char *said, size_t said_size)
 	memcpy(what->ssid, asked->ssid, asked->ssid_length);
 	memcpy(what->bssid, asked->bssid, sizeof(what->bssid));
 	if (asked->key_length == 0) {
-		if ((asked->auth_upper & 0xcd85u) != 0) {
-			printf("apple80211: join refused: 802.1X enterprise (auth_upper %#x) is not built\n", asked->auth_upper);
-			error = ENOTSUP;
+		if ((error = apple80211_join_no_key(auth_upper, what)) != 0) {
 			goto out;
 		}
-		what->security = ANNIBALE_STA_OPEN;
 	} else if (asked->key_cipher == CIPHER_PASSPHRASE && asked->key_length >= 8 && asked->key_length <= 63) {
 		what->security = ANNIBALE_STA_WPA2_PSK;
 		what->passphrase_length = (uint8_t)asked->key_length;
@@ -852,20 +839,11 @@ set(const struct apple80211req *request, char *said, size_t said_size)
 		snprintf(said, said_size, " (cleanup=%u active=%u)", cid, live_id);
 		return 0;
 	}
-	case 3: {                               /* CIPHER_KEY (802.1X eapolclient key install hook) */
-		uint8_t key_hdr[16];
-		if (request->req_len < sizeof(key_hdr) || request->req_data == USER_ADDR_NULL) {
-			return EINVAL;
-		}
-		int error = copyin(request->req_data, key_hdr, sizeof(key_hdr));
-		if (error != 0) {
-			return error;
-		}
-		snprintf(said, said_size, " (802.1X cipher key %uB)", request->req_len);
-		return 0;
-	}
+	case 3:                                 /* CIPHER_KEY (802.1X eapolclient key install) */
+		return set_cipher_key_8021x(request, said, said_size);
 	case 46: {                              /* RSN_IE (802.1X / custom RSN IE hook) */
-		if (request->req_len > 256u) {
+		size_t max_rsn = annibale_platform_is_waffle() ? sizeof(struct apple80211_rsn_ie_data) : 256u;
+		if (request->req_len > max_rsn) {
 			return EINVAL;
 		}
 		snprintf(said, said_size, " (RSN IE %uB)", request->req_len);
@@ -1179,11 +1157,14 @@ annibale_apple80211_ioctl(u_long command, void *data, bool awdl)
 		error = is_set ? set(request, what, sizeof(what)) : get(request);
 		note(request, is_set, error);
 	}
-	/* Preserve configd transitions after scans exhaust the general quota. */
-	static unsigned transitions;
+	/* Preserve configd transitions and waffle 802.1X/eapolclient IOCTLs after scans exhaust the general quota. */
+	static unsigned transitions, eap_logs;
 	bool transition = request->req_type == 560 || request->req_type == 563 ||
 	    strcmp(who, "captiveagent") == 0 || strcmp(who, "configd") == 0;
-	if ((transition && transitions++ < 96) || said < 800 || (said < 1200 && ((error != 0 && error != ENXIO) || strcmp(who, "wifid") != 0))) {
+	bool eap_exempt = annibale_platform_is_waffle() &&
+	    (request->req_type == 3 || request->req_type == 20 || request->req_type == 46 ||
+	     strcmp(who, "eapolclient") == 0);
+	if ((eap_exempt && eap_logs++ < 256) || (transition && transitions++ < 96) || said < 800 || (said < 1200 && ((error != 0 && error != ENXIO) || strcmp(who, "wifid") != 0))) {
 		said++;
 		printf("apple80211: %s %s %d (%s), value %d, %u bytes%s: %s", who, is_set ? "sets" : "gets", request->req_type,
 		    type_name(request->req_type), request->req_val, request->req_len, what, error == 0 ? "answered\n" : error ==

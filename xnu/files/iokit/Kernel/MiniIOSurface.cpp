@@ -525,10 +525,39 @@ surfaceCreate(OSDictionary * props, IOReturn * error, MiniIOSurface * parent = N
 		format = 'BGRA';
 		onePlane = true;
 	}
-	ew = dictNumber(props, "IOSurfaceElementWidth", 1);
-	eh = dictNumber(props, "IOSurfaceElementHeight", 1);
-	bpe = dictNumber(props, "IOSurfaceBytesPerElement", 0);
-	offset = dictNumber(props, "IOSurfaceOffset", 0);
+	/*
+	 * Apple lossless/lossy compressed 32-bit BGRA/RGBA surfaces (WebKit/Safari/WebSheet
+	 * captive portal tiles): Adreno imports linear uncompressed buffers only. On Waffle,
+	 * normalize owned root surfaces to linear 1-plane BGRA/RGBA and discard caller-supplied
+	 * compressed plane/stride/alloc metadata so linear row alignment and exact size are used.
+	 */
+	bool normalizedCompressed = false;
+	uint32_t origFormat = format;
+	if (annibale_platform_is_waffle() && parent == NULL && props->getObject("IOSurfaceAddress") == NULL) {
+		switch (format) {
+		case FOURCC('&', 'B', 'G', 'A'): /* 0x26424741 */
+		case FOURCC('&', 'B', 'G', 'X'): /* 0x26424758 */
+		case FOURCC('-', 'B', 'G', 'A'): /* 0x2d424741 */
+			format = FOURCC('B', 'G', 'R', 'A');
+			normalizedCompressed = true;
+			break;
+		case FOURCC('&', 'R', 'G', 'A'): /* 0x26524741 */
+		case FOURCC('&', 'R', 'G', 'X'): /* 0x26524758 */
+		case FOURCC('-', 'R', 'G', 'A'): /* 0x2d524741 */
+			format = FOURCC('R', 'G', 'B', 'A');
+			normalizedCompressed = true;
+			break;
+		default:
+			break;
+		}
+		if (normalizedCompressed) {
+			onePlane = true;
+		}
+	}
+	ew = normalizedCompressed ? 1u : dictNumber(props, "IOSurfaceElementWidth", 1);
+	eh = normalizedCompressed ? 1u : dictNumber(props, "IOSurfaceElementHeight", 1);
+	bpe = normalizedCompressed ? 4u : dictNumber(props, "IOSurfaceBytesPerElement", 0);
+	offset = normalizedCompressed ? 0u : dictNumber(props, "IOSurfaceOffset", 0);
 	/*
 	 * No small cap on width or height: Vision's neural network passes flat tensors as one-row
 	 * surfaces millions of pixels wide ('L008', mediaanalysisd), which iOS accepts -- a surface
@@ -652,7 +681,7 @@ surfaceCreate(OSDictionary * props, IOReturn * error, MiniIOSurface * parent = N
 	if (bpe == 0) {
 		bpe = planeCount ? s->planes[0].bytesPerElement : defaultBytesPerElement(format);
 	}
-	bpr = dictNumber(props, "IOSurfaceBytesPerRow", 0);
+	bpr = normalizedCompressed ? 0u : dictNumber(props, "IOSurfaceBytesPerRow", 0);
 	if (bpr == 0) {
 		if (planeCount) {
 			bpr = s->planes[0].bytesPerRow;
@@ -699,7 +728,7 @@ surfaceCreate(OSDictionary * props, IOReturn * error, MiniIOSurface * parent = N
 	}
 	bool geometry = needed != 0;
 	needed += offset;
-	alloc = dictNumber(props, "IOSurfaceAllocSize", 0);
+	alloc = normalizedCompressed ? 0u : dictNumber(props, "IOSurfaceAllocSize", 0);
 	if (parent != NULL) {
 		/*
 		 * In a child the offsets are in the parent's backing coordinate space. Width, height
@@ -854,6 +883,17 @@ surfaceCreate(OSDictionary * props, IOReturn * error, MiniIOSurface * parent = N
 	sh->displayable = 1;
 	sh->sysMemOnly = (uint8_t) dictNumber(props, "IOSurfaceSysMemOnly", 0);
 	IOLockUnlock(gSurfaceLock);
+
+	if (normalizedCompressed) {
+		static uint32_t normSaid;
+		if (__atomic_fetch_add(&normSaid, 1u, __ATOMIC_RELAXED) < 8u) {
+			IOLog("MiniIOSurface: waffle normalized '%c%c%c%c' (%#x) -> '%c%c%c%c' %ux%u bpr=%u\n",
+			    (int)((origFormat >> 24) & 0xffu), (int)((origFormat >> 16) & 0xffu),
+			    (int)((origFormat >> 8) & 0xffu), (int)(origFormat & 0xffu), origFormat,
+			    (int)((format >> 24) & 0xffu), (int)((format >> 16) & 0xffu),
+			    (int)((format >> 8) & 0xffu), (int)(format & 0xffu), width, height, bpr);
+		}
+	}
 
 	*error = kIOReturnSuccess;
 	return s;

@@ -286,7 +286,87 @@ static void test_rsn_policy_and_build(void) {
     assert(!lx_sae_igtk_set_ok(-1));
     assert(!lx_sae_igtk_set_ok(-95));
 
-    printf("[OK] Dynamic RSN + H2E RSNXE (0xf4 0x01 0x20) + IGTK ret==+1 checks passed\n");
+    /* 6. 802.1X Enterprise (security == 3): AKM 1 non-PMF */
+    const uint8_t ap_eap1[] = {
+        48, 20, 1, 0,
+        0x00, 0x0f, 0xac, 4,
+        1, 0, 0x00, 0x0f, 0xac, 4,
+        1, 0, 0x00, 0x0f, 0xac, 1,
+        0x00, 0x00
+    };
+    assert(lx_rsn_select(ap_eap1, sizeof(ap_eap1), 0x11, 3, &pol) == NULL);
+    assert(pol.akm == 1 && !pol.use_pmf && pol.has_eap1 && !pol.has_eap256 && pol.has_eap);
+    len = lx_rsn_build(rsn, sizeof(rsn), &pol, NULL);
+    assert(len == 22u && rsn[0] == 48 && rsn[1] == 20 && rsn[7] == 4 && rsn[19] == 1 && rsn[20] == 0x00);
+    assert(lx_rsn_select(ap_eap1, sizeof(ap_eap1), 0x11, 1, &pol) != NULL);
+
+    /* 7. 802.1X Campus AP with mixed CCMP pairwise + TKIP group cipher (group_cipher == 2) */
+    const uint8_t ap_eap1_tkip[] = {
+        48, 20, 1, 0,
+        0x00, 0x0f, 0xac, 2,
+        1, 0, 0x00, 0x0f, 0xac, 4,
+        1, 0, 0x00, 0x0f, 0xac, 1,
+        0x00, 0x00
+    };
+    assert(lx_rsn_select(ap_eap1_tkip, sizeof(ap_eap1_tkip), 0x11, 3, &pol) == NULL);
+    assert(pol.group_cipher == 2 && pol.akm == 1 && !pol.use_pmf);
+    len = lx_rsn_build(rsn, sizeof(rsn), &pol, NULL);
+    assert(len == 22u && rsn[7] == 2 && rsn[19] == 1);
+    assert(lx_rsn_select(ap_eap1_tkip, sizeof(ap_eap1_tkip), 0x11, 1, &pol) != NULL);
+
+    /* 8. 802.1X Enterprise AP with AKM 1 + AKM 5: !mfpr picks AKM 1, mfpr picks AKM 5 + PMF */
+    const uint8_t ap_eap_mix_opt[] = {
+        48, 24, 1, 0,
+        0x00, 0x0f, 0xac, 4,
+        1, 0, 0x00, 0x0f, 0xac, 4,
+        2, 0, 0x00, 0x0f, 0xac, 1, 0x00, 0x0f, 0xac, 5,
+        0x80, 0x00
+    };
+    assert(lx_rsn_select(ap_eap_mix_opt, sizeof(ap_eap_mix_opt), 0x11, 3, &pol) == NULL);
+    assert(pol.akm == 1 && !pol.use_pmf && pol.has_eap1 && pol.has_eap256 && pol.has_eap);
+
+    const uint8_t ap_eap_mix_req[] = {
+        48, 24, 1, 0,
+        0x00, 0x0f, 0xac, 4,
+        1, 0, 0x00, 0x0f, 0xac, 4,
+        2, 0, 0x00, 0x0f, 0xac, 1, 0x00, 0x0f, 0xac, 5,
+        0xc0, 0x00
+    };
+    assert(lx_rsn_select(ap_eap_mix_req, sizeof(ap_eap_mix_req), 0x11, 3, &pol) == NULL);
+    assert(pol.akm == 5 && pol.use_pmf && pol.mfpr && pol.has_eap1 && pol.has_eap256);
+    len = lx_rsn_build(rsn, sizeof(rsn), &pol, NULL);
+    assert(len == 28u && rsn[19] == 5 && rsn[20] == 0xc0 && rsn[27] == 0x06);
+
+    /* 9. 802.1X AKM 5 only (WPA3-Enterprise / 802.1X-SHA256) with MFPC=1 MFPR=0 */
+    const uint8_t ap_eap5[] = {
+        48, 20, 1, 0,
+        0x00, 0x0f, 0xac, 4,
+        1, 0, 0x00, 0x0f, 0xac, 4,
+        1, 0, 0x00, 0x0f, 0xac, 5,
+        0x80, 0x00
+    };
+    assert(lx_rsn_select(ap_eap5, sizeof(ap_eap5), 0x11, 3, &pol) == NULL);
+    assert(pol.akm == 5 && pol.use_pmf && pol.mfpc && !pol.mfpr && !pol.has_eap1 && pol.has_eap256);
+    len = lx_rsn_build(rsn, sizeof(rsn), &pol, NULL);
+    assert(len == 28u && rsn[19] == 5 && rsn[20] == 0x80 && rsn[27] == 0x06);
+
+    /* 10. 802.1X AKM 1 only with MFPR=1 -> AKM 1 + PMF */
+    const uint8_t ap_eap1_pmf[] = {
+        48, 20, 1, 0,
+        0x00, 0x0f, 0xac, 4,
+        1, 0, 0x00, 0x0f, 0xac, 4,
+        1, 0, 0x00, 0x0f, 0xac, 1,
+        0xc0, 0x00
+    };
+    assert(lx_rsn_select(ap_eap1_pmf, sizeof(ap_eap1_pmf), 0x11, 3, &pol) == NULL);
+    assert(pol.akm == 1 && pol.use_pmf && pol.mfpr);
+    len = lx_rsn_build(rsn, sizeof(rsn), &pol, NULL);
+    assert(len == 28u && rsn[19] == 1 && rsn[20] == 0xc0 && rsn[27] == 0x06);
+
+    /* 11. PSK-only AP rejected for 802.1X */
+    assert(lx_rsn_select(ap_wpa2, sizeof(ap_wpa2), 0x11, 3, &pol) != NULL);
+
+    printf("[OK] Dynamic RSN (PSK/SAE/802.1X AKM 1 & 5 + TKIP GTK) + H2E RSNXE + IGTK checks passed\n");
 }
 
 /* Back-to-back AP Commit + Confirm mailbox test (models dedicated sae_commit_* / sae_confirm_* slots). */
@@ -419,6 +499,38 @@ static void test_m3_igtk_parsing(void) {
     assert(memcmp(wpa.igtk_ipn, VEC_IPN, 6) == 0);
     assert(memcmp(wpa.igtk, VEC_IGTK, 16) == 0);
     printf("[OK] EAPOL-Key M2 (RSN+RSNXE) & M3 (desc_ver=0 SAE) GTK + IGTK KDE parsing passed\n");
+
+    /* AKM 1 (802.1X, desc_ver=2 HMAC-SHA1/PRF-384) with 32-byte TKIP GTK */
+    memset(&wpa, 0, sizeof(wpa));
+    memcpy(wpa.pmk, VEC_PMK, 32);
+    memcpy(wpa.own, VEC_STA_MAC, 6);
+    memcpy(wpa.peer, VEC_AP_MAC, 6);
+    memcpy(wpa.own_nonce, VEC_SNONCE, 32);
+    wpa.rsn = VEC_EAP1_RSN;
+    wpa.rsn_length = sizeof(VEC_EAP1_RSN);
+    assert(lx_wpa_message(&wpa, VEC_EAP1_M1, sizeof(VEC_EAP1_M1), reply, &reply_len, &why) == LX_WPA_ANSWER);
+    assert(reply_len == 99u + sizeof(VEC_EAP1_RSN));
+    assert(lx_wpa_message(&wpa, VEC_EAP1_M3, sizeof(VEC_EAP1_M3), reply, &reply_len, &why) == LX_WPA_KEYS);
+    assert(wpa.group_index == 2u && wpa.group_length == 32u);
+    assert(memcmp(wpa.group, VEC_TKIP_GTK, 32) == 0);
+    assert(wpa.have_igtk == 0);
+
+    /* AKM 5 (802.1X-SHA256, desc_ver=3 AES-CMAC/KDF-SHA256-384) with CCMP GTK + BIP-CMAC-128 IGTK */
+    memset(&wpa, 0, sizeof(wpa));
+    memcpy(wpa.pmk, VEC_PMK, 32);
+    memcpy(wpa.own, VEC_STA_MAC, 6);
+    memcpy(wpa.peer, VEC_AP_MAC, 6);
+    memcpy(wpa.own_nonce, VEC_SNONCE, 32);
+    wpa.rsn = VEC_EAP5_RSN;
+    wpa.rsn_length = sizeof(VEC_EAP5_RSN);
+    assert(lx_wpa_message(&wpa, VEC_EAP5_M1, sizeof(VEC_EAP5_M1), reply, &reply_len, &why) == LX_WPA_ANSWER);
+    assert(reply_len == 99u + sizeof(VEC_EAP5_RSN));
+    assert(lx_wpa_message(&wpa, VEC_EAP5_M3, sizeof(VEC_EAP5_M3), reply, &reply_len, &why) == LX_WPA_KEYS);
+    assert(wpa.group_index == 1u && wpa.group_length == 16u);
+    assert(memcmp(wpa.group, VEC_GTK, 16) == 0);
+    assert(wpa.have_igtk == 1 && wpa.igtk_index == 4u && wpa.igtk_length == 16u);
+    assert(memcmp(wpa.igtk, VEC_IGTK, 16) == 0);
+    printf("[OK] EAPOL-Key 802.1X AKM 1 (desc_ver=2 + 32B TKIP GTK) & AKM 5 (desc_ver=3 + IGTK) passed\n");
 }
 
 int main(void) {
@@ -536,6 +648,57 @@ def generate_m3_igtk_vector() -> str:
     m3[99:] = wrapped
     m3[81:97] = aes_cmac(kck, bytes(m3))
 
+    # AKM 1 (802.1X, desc_ver=2 HMAC-SHA1/PRF-384) with 32-byte TKIP GTK
+    def prf_sha1(key: bytes, label: bytes, context: bytes, out_len: int) -> bytes:
+        out = bytearray()
+        ctr = 0
+        while len(out) < out_len:
+            out.extend(hmac.new(key, label + b"\x00" + context + bytes([ctr]), hashlib.sha1).digest())
+            ctr += 1
+        return bytes(out[:out_len])
+
+    eap1_rsn = bytes([
+        48, 20, 1, 0,
+        0x00, 0x0f, 0xac, 2,
+        1, 0, 0x00, 0x0f, 0xac, 4,
+        1, 0, 0x00, 0x0f, 0xac, 1,
+        0x00, 0x00,
+    ])
+    tkip_gtk = bytes(range(0x50, 0x70))
+    ptk1 = prf_sha1(pmk, b"Pairwise key expansion", ctx, 48)
+    kck1, kek1 = ptk1[:16], ptk1[16:32]
+    eap1_m1 = bytearray(99)
+    eap1_m1[0] = 2; eap1_m1[1] = 3; eap1_m1[2] = 0; eap1_m1[3] = 95
+    eap1_m1[4] = 2
+    struct.pack_into(">H", eap1_m1, 5, 0x008a)  # desc_ver=2 | Pairwise | Ack
+    eap1_m1[8] = 16; eap1_m1[16] = 1; eap1_m1[17:49] = anonce
+    tkip_kde = bytes([0xdd, 38, 0x00, 0x0f, 0xac, 1, 2, 0]) + tkip_gtk
+    wrapped1 = aes_key_wrap(kek1, tkip_kde)
+    eap1_m3 = bytearray(99 + len(wrapped1))
+    eap1_m3[0] = 2; eap1_m3[1] = 3
+    struct.pack_into(">H", eap1_m3, 2, len(eap1_m3) - 4)
+    eap1_m3[4] = 2
+    struct.pack_into(">H", eap1_m3, 5, 0x13ca)  # desc_ver=2 | Pairwise|Install|Ack|MIC|Secure|Encrypted
+    eap1_m3[8] = 16; eap1_m3[16] = 2; eap1_m3[17:49] = anonce
+    struct.pack_into(">H", eap1_m3, 97, len(wrapped1))
+    eap1_m3[99:] = wrapped1
+    eap1_m3[81:97] = hmac.new(kck1, bytes(eap1_m3), hashlib.sha1).digest()[:16]
+
+    # AKM 5 (802.1X-SHA256, desc_ver=3 AES-CMAC/KDF-SHA256-384) with CCMP GTK + IGTK
+    eap5_rsn = bytes([
+        48, 26, 1, 0,
+        0x00, 0x0f, 0xac, 4,
+        1, 0, 0x00, 0x0f, 0xac, 4,
+        1, 0, 0x00, 0x0f, 0xac, 5,
+        0xc0, 0x00, 0, 0, 0x00, 0x0f, 0xac, 6,
+    ])
+    eap5_m1 = bytearray(m1)
+    struct.pack_into(">H", eap5_m1, 5, 0x008b)  # desc_ver=3 | Pairwise | Ack
+    eap5_m3 = bytearray(m3)
+    struct.pack_into(">H", eap5_m3, 5, 0x13cb)  # desc_ver=3 | Pairwise|Install|Ack|MIC|Secure|Encrypted
+    eap5_m3[81:97] = b"\x00" * 16
+    eap5_m3[81:97] = aes_cmac(kck, bytes(eap5_m3))
+
     def fmt(name: str, b: bytes) -> str:
         vals = ", ".join(f"0x{x:02x}" for x in b)
         return f"static const uint8_t {name}[{len(b)}] = {{ {vals} }};\n"
@@ -551,6 +714,13 @@ def generate_m3_igtk_vector() -> str:
         fmt("VEC_IPN", ipn),
         fmt("VEC_M1", bytes(m1)),
         fmt("VEC_M3", bytes(m3)),
+        fmt("VEC_EAP1_RSN", eap1_rsn),
+        fmt("VEC_TKIP_GTK", tkip_gtk),
+        fmt("VEC_EAP1_M1", bytes(eap1_m1)),
+        fmt("VEC_EAP1_M3", bytes(eap1_m3)),
+        fmt("VEC_EAP5_RSN", eap5_rsn),
+        fmt("VEC_EAP5_M1", bytes(eap5_m1)),
+        fmt("VEC_EAP5_M3", bytes(eap5_m3)),
     ])
 
 
@@ -596,6 +766,341 @@ def main() -> None:
         assert nm.returncode == 0
         assert "udivti3" not in nm.stdout and "umodti3" not in nm.stdout, f"Forbidden 128-bit div:\n{nm.stdout}"
         print("[OK] lx_sae.c compiles cleanly with zero FP and zero ___udivti3")
+
+        # Verify lx_join_8021x.inc + lx_80211.c ethernet_received() + lx_join.c lx_station_send() under ASan/UBSan
+        test_8021x_runtime(cc, td)
+
+
+def test_8021x_runtime(cc: str, td: Path) -> None:
+    """Compile and execute production lx_join_8021x.inc + ethernet_received() + lx_station_send()."""
+    lx_80211_text = (LX_SRC / "lx_80211.c").read_text()
+    lx_join_text = (LX_SRC / "lx_join.c").read_text()
+
+    def extract_fn(src: str, sig: str) -> str:
+        pos = src.index(sig)
+        return src[pos : src.index("\n}", pos) + 2] + "\n"
+
+    eth_rx_fn = extract_fn(lx_80211_text, "static void\nethernet_received(")
+    sta_send_fn = extract_fn(lx_join_text, "int\nlx_station_send(")
+
+    sim_c = r"""
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "lx_wpa.h"
+#include "lx_sae.h"
+#include "annibale_sta.h"
+
+#define nitems(a) (sizeof(a) / sizeof((a)[0]))
+#define __containerof(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
+#define explicit_bzero(p, n) memset((p), 0, (n))
+static void __attribute__((format(printf, 1, 2))) lx_tell(const char *fmt, ...) { (void)fmt; }
+#define WLAN_CIPHER_SUITE_CCMP 0x000FAC04U
+#define WLAN_CIPHER_SUITE_AES_CMAC 0x000FAC06U
+
+enum ieee80211_sta_state {
+    IEEE80211_STA_NOTEXIST = 0,
+    IEEE80211_STA_NONE = 1,
+    IEEE80211_STA_AUTH = 2,
+    IEEE80211_STA_ASSOC = 3,
+    IEEE80211_STA_AUTHORIZED = 4,
+};
+
+struct work_struct { int queued; };
+struct workqueue_struct { int id; };
+struct sk_buff { uint8_t *data; unsigned len; };
+struct ieee80211_key_conf {
+    uint32_t cipher;
+    uint8_t keyidx, keylen;
+    uint8_t key[64];
+};
+struct lx_radio {
+    void *sta;
+    struct workqueue_struct *work;
+    struct lx_rsn_policy rsn_policy;
+    struct lx_wpa wpa;
+    unsigned pending_eapol_len;
+    uint8_t pending_eapol[512];
+    bool eap_mode, eap_pmk_ready, eap_pmk_pending, eap_userland_4way;
+    volatile bool port_authorized, joined;
+    bool leaving;
+    unsigned eap_set_key_inflight, tx_inflight;
+    uint8_t eap_pmk_staged[32];
+    uint8_t eap_eapol_queue[4][512];
+    unsigned eap_eapol_len[4], eap_eapol_head, eap_eapol_count;
+    struct work_struct eap_pmk_work, eap_keys_work, eap_key_work;
+    struct annibale_sta_key direct_key;
+    struct annibale_sta_key direct_key_queue[8];
+    unsigned direct_key_head, direct_key_count;
+    struct ieee80211_key_conf *pairwise_key, *group_key, *igtk_key;
+    int reached;
+    unsigned received, received_group;
+};
+
+static struct lx_radio g_radio, *the_radio = &g_radio;
+static bool power_save = true, ps_enabled, leave_during_pause, leave_during_auth;
+static int lock_depth, force_non_igtk_ret;
+static unsigned net_in_calls, eth_tx_calls, hs_calls, auth_transitions, keys_installed, keys_dropped;
+static uint8_t last_net_in[512];
+static unsigned last_net_in_len;
+static uint32_t last_cipher;
+static unsigned last_keylen;
+static char key_ops[32];
+static unsigned key_ops_len;
+
+static void lx_os_lock(void) { assert(lock_depth == 0); lock_depth++; }
+static void lx_os_unlock(void) { assert(lock_depth == 1); lock_depth--; }
+static int lx_os_sleep(const void *addr, unsigned long long ns) {
+    (void)addr; (void)ns;
+    assert(lock_depth == 1);
+    return 0;
+}
+static void lx_os_wakeup(const void *addr) { (void)addr; assert(lock_depth == 1); }
+static void lx_pause_ms(unsigned ms) {
+    (void)ms;
+    if (leave_during_pause) {
+        g_radio.joined = false;
+        g_radio.eap_mode = false;
+    }
+}
+static void queue_work(struct workqueue_struct *wq, struct work_struct *w) {
+    (void)wq;
+    assert(lock_depth == 0);
+    w->queued++;
+}
+static bool lx_tx_ready(const volatile bool *joined) { return *joined; }
+static void lx_os_net_input(const unsigned char *frame, unsigned long len) {
+    net_in_calls++;
+    last_net_in_len = (unsigned)(len < sizeof(last_net_in) ? len : sizeof(last_net_in));
+    memcpy(last_net_in, frame, last_net_in_len);
+}
+static bool lx_ethernet_send(struct lx_radio *r, const uint8_t *frame, unsigned len) {
+    (void)r; (void)frame; (void)len;
+    eth_tx_calls++;
+    return true;
+}
+static void lx_handshake_message(struct lx_radio *r, const uint8_t *frame, unsigned len) {
+    (void)r; (void)frame; (void)len;
+    hs_calls++;
+}
+static void kfree(void *p) { free(p); }
+static struct ieee80211_key_conf *key_set(struct lx_radio *r, const uint8_t *key, unsigned key_len,
+    unsigned index, bool pairwise, uint32_t cipher, int *error) {
+    (void)r; (void)pairwise;
+    struct ieee80211_key_conf *c = calloc(1, sizeof(*c));
+    assert(c != NULL);
+    c->cipher = cipher; c->keyidx = (uint8_t)index; c->keylen = (uint8_t)key_len;
+    memcpy(c->key, key, key_len);
+    last_cipher = cipher; last_keylen = key_len;
+    keys_installed++;
+    if (key_ops_len < sizeof(key_ops) - 1) key_ops[key_ops_len++] = 'S';
+    /* Model ath12k returning +1 (SW BIP-CMAC-128) for IGTK and 0 (or forced error) for PTK/GTK */
+    *error = (cipher == WLAN_CIPHER_SUITE_AES_CMAC) ? 1 : force_non_igtk_ret;
+    return c;
+}
+static void key_drop(struct lx_radio *r, struct ieee80211_key_conf **conf, bool pairwise) {
+    (void)r; (void)pairwise;
+    if (*conf != NULL) {
+        if (pairwise) assert(r->pairwise_key != *conf);
+        if (key_ops_len < sizeof(key_ops) - 1) key_ops[key_ops_len++] = 'D';
+        keys_dropped++;
+        free(*conf);
+        *conf = NULL;
+    }
+}
+static int station_state(struct lx_radio *r, enum ieee80211_sta_state from, enum ieee80211_sta_state to) {
+    (void)r;
+    assert(from == IEEE80211_STA_ASSOC && to == IEEE80211_STA_AUTHORIZED);
+    auth_transitions++;
+    if (leave_during_auth) {
+        r->joined = false;
+        r->eap_mode = false;
+    }
+    return 0;
+}
+static void station_power_save(struct lx_radio *r, bool on) { (void)r; ps_enabled = on; }
+
+#include "lx_join_8021x.inc"
+""" + eth_rx_fn + sta_send_fn + r"""
+static void reset_sim(void) {
+    key_drop(&g_radio, &g_radio.pairwise_key, false);
+    key_drop(&g_radio, &g_radio.group_key, false);
+    key_drop(&g_radio, &g_radio.igtk_key, false);
+    memset(&g_radio, 0, sizeof(g_radio));
+    g_radio.sta = (void *)0x1;
+    g_radio.joined = true;
+    g_radio.eap_mode = true;
+    g_radio.reached = IEEE80211_STA_ASSOC;
+    ps_enabled = leave_during_pause = leave_during_auth = false;
+    force_non_igtk_ret = 0;
+    key_ops_len = 0;
+    memset(key_ops, 0, sizeof(key_ops));
+    net_in_calls = eth_tx_calls = hs_calls = auth_transitions = keys_installed = keys_dropped = 0;
+}
+
+int main(void) {
+    uint8_t ipv4_frame[64] = { 0 };
+    ipv4_frame[12] = 0x08; ipv4_frame[13] = 0x00;
+    uint8_t eap_pkt[32] = { 0 };
+    eap_pkt[12] = 0x88; eap_pkt[13] = 0x8e; eap_pkt[14] = 1; eap_pkt[15] = 0; /* EAP-Packet */
+    uint8_t eapol_m1[113] = { 0 };
+    eapol_m1[12] = 0x88; eapol_m1[13] = 0x8e; eapol_m1[14] = 2; eapol_m1[15] = 3; /* EAPOL-Key */
+
+    /* Path A: PMK offload (eapolclient passes PMK -> serialized on radio->work -> installs PTK+TKIP GTK+IGTK) */
+    reset_sim();
+    g_radio.rsn_policy.group_cipher = 2; /* mixed TKIP GTK */
+    g_radio.wpa.group_length = 32; g_radio.wpa.group_index = 2;
+    g_radio.wpa.have_igtk = 1; g_radio.wpa.igtk_index = 4;
+
+    /* Invalid key index (> 5) is rejected with EINVAL */
+    struct annibale_sta_key bad_idx = { .cipher = LX_EAP_CIPHER_AES_CCM, .flags = LX_EAP_KEY_FLAG_UNICAST, .index = 6, .length = 16 };
+    assert(boundary_set_key(&bad_idx) == EINVAL);
+
+    /* Unauthorized port blocks non-0x888e TX & RX, passes EAP-Packet TX & RX */
+    assert(lx_station_send(ipv4_frame, sizeof(ipv4_frame)) == EACCES && eth_tx_calls == 0);
+    assert(lx_station_send(eap_pkt, sizeof(eap_pkt)) == 0 && eth_tx_calls == 1);
+    struct sk_buff skb_ip = { ipv4_frame, sizeof(ipv4_frame) };
+    ethernet_received(&g_radio, &skb_ip);
+    assert(net_in_calls == 0);
+    struct sk_buff skb_eap = { eap_pkt, sizeof(eap_pkt) };
+    ethernet_received(&g_radio, &skb_eap);
+    assert(net_in_calls == 1);
+
+    /* EAPOL-Key M1 arriving before PMK is buffered AND delivered to eapolclient */
+    struct sk_buff skb_m1 = { eapol_m1, sizeof(eapol_m1) };
+    ethernet_received(&g_radio, &skb_m1);
+    assert(net_in_calls == 2 && g_radio.pending_eapol_len == sizeof(eapol_m1) && hs_calls == 0);
+
+    /* eapolclient installs 32B PMK -> stages PMK (does not touch radio->wpa directly) -> queues eap_pmk_work */
+    struct annibale_sta_key pmk_key;
+    memset(&pmk_key, 0, sizeof(pmk_key));
+    pmk_key.cipher = LX_EAP_CIPHER_PMK;
+    pmk_key.length = 32;
+    memset(pmk_key.key, 0x42, 32);
+    assert(boundary_set_key(&pmk_key) == 0);
+    assert(g_radio.eap_set_key_inflight == 0);
+    assert(g_radio.eap_pmk_ready && g_radio.eap_pmk_pending && g_radio.eap_pmk_work.queued == 1);
+    assert(g_radio.wpa.pmk[0] == 0); /* radio->wpa only mutated on radio->work */
+    eap_pmk_work_fn(&g_radio.eap_pmk_work);
+    assert(!g_radio.eap_pmk_pending && g_radio.wpa.pmk[0] == 0x42);
+    assert(hs_calls == 1 && g_radio.pending_eapol_len == 0);
+
+    /* Subsequent EAPOL-Key (M3) is serialized onto eap_pmk_work (never mutates radio->wpa on RX thread) */
+    ethernet_received(&g_radio, &skb_m1);
+    assert(hs_calls == 1 && net_in_calls == 2 && g_radio.eap_eapol_count == 1 && g_radio.eap_pmk_work.queued == 2);
+    assert(g_radio.eap_set_key_inflight == 0);
+    eap_pmk_work_fn(&g_radio.eap_pmk_work);
+    assert(hs_calls == 2 && g_radio.eap_eapol_count == 0);
+
+    /* PTK/GTK returning +1 MUST fail (only IGTK accepts +1 via lx_sae_igtk_set_ok) */
+    force_non_igtk_ret = 1;
+    eap_keys_work_fn(&g_radio.eap_keys_work);
+    assert(g_radio.pairwise_key == NULL && !g_radio.port_authorized && auth_transitions == 0);
+    force_non_igtk_ret = 0;
+
+    /* eap_keys_work installs PTK + 32B TKIP GTK + IGTK (ret=+1 accepted) and authorizes port */
+    keys_installed = 0;
+    eap_keys_work_fn(&g_radio.eap_keys_work);
+    assert(keys_installed == 3 && auth_transitions == 1 && g_radio.port_authorized && ps_enabled);
+    assert(g_radio.group_key != NULL && g_radio.group_key->cipher == WLAN_CIPHER_SUITE_TKIP && g_radio.group_key->keylen == 32);
+    assert(g_radio.igtk_key != NULL && g_radio.igtk_key->cipher == WLAN_CIPHER_SUITE_AES_CMAC);
+
+    /* Re-auth key_drop ordering: same-index PTK(0->0) & GTK(2->2) & IGTK(4->4) drop BEFORE set! */
+    key_ops_len = 0;
+    memset(key_ops, 0, sizeof(key_ops));
+    eap_keys_work_fn(&g_radio.eap_keys_work);
+    assert(strcmp(key_ops, "DSDSDS") == 0);
+
+    /* Different-index GTK(2->1) & IGTK(4->5) set BEFORE drop, while PTK(0->0) drops BEFORE set! */
+    g_radio.wpa.group_index = 1;
+    g_radio.wpa.igtk_index = 5;
+    key_ops_len = 0;
+    memset(key_ops, 0, sizeof(key_ops));
+    eap_keys_work_fn(&g_radio.eap_keys_work);
+    assert(strcmp(key_ops, "DSSDSD") == 0);
+
+    /* Authorized port allows IPv4 TX & RX */
+    assert(lx_station_send(ipv4_frame, sizeof(ipv4_frame)) == 0 && eth_tx_calls == 2);
+    ethernet_received(&g_radio, &skb_ip);
+    assert(net_in_calls == 3);
+
+    /* Path B: Userland 4-way handshake (eapolclient sends M2, installs PTK + GTK + IGTK directly) */
+    reset_sim();
+    ethernet_received(&g_radio, &skb_m1);
+    assert(g_radio.pending_eapol_len == sizeof(eapol_m1));
+    assert(lx_station_send(eapol_m1, sizeof(eapol_m1)) == 0);
+    assert(g_radio.eap_userland_4way && g_radio.pending_eapol_len == 0);
+    ethernet_received(&g_radio, &skb_m1);
+    assert(hs_calls == 0 && net_in_calls == 2);
+
+    /* Back-to-back direct PTK + TKIP GTK + IGTK installation without overwrite race */
+    struct annibale_sta_key ptk = { .cipher = LX_EAP_CIPHER_AES_CCM, .flags = LX_EAP_KEY_FLAG_UNICAST, .index = 0, .length = 16 };
+    struct annibale_sta_key gtk = { .cipher = LX_EAP_CIPHER_TKIP, .flags = LX_EAP_KEY_FLAG_MULTICAST, .index = 1, .length = 32 };
+    struct annibale_sta_key igtk = { .cipher = LX_EAP_CIPHER_BIP, .flags = LX_EAP_KEY_FLAG_MULTICAST, .index = 4, .length = 16 };
+    assert(boundary_set_key(&ptk) == 0);
+    assert(boundary_set_key(&gtk) == 0);
+    assert(boundary_set_key(&igtk) == 0);
+    assert(g_radio.direct_key_count == 3 && g_radio.eap_set_key_inflight == 0);
+    eap_key_work_fn(&g_radio.eap_key_work);
+    assert(g_radio.direct_key_count == 0 && keys_installed == 3 && auth_transitions == 1 && g_radio.port_authorized);
+
+    /* Direct key rekey ordering: same-index PTK(0->0) drops before set; different-index GTK(1->2) sets before drop */
+    struct annibale_sta_key gtk2 = { .cipher = LX_EAP_CIPHER_AES_CCM, .flags = LX_EAP_KEY_FLAG_MULTICAST, .index = 2, .length = 16 };
+    key_ops_len = 0;
+    memset(key_ops, 0, sizeof(key_ops));
+    assert(boundary_set_key(&ptk) == 0);
+    assert(boundary_set_key(&gtk2) == 0);
+    eap_key_work_fn(&g_radio.eap_key_work);
+    assert(strcmp(key_ops, "DSSD") == 0);
+
+    /* Key clear works cleanly */
+    struct annibale_sta_key clr = { .cipher = 0, .flags = LX_EAP_KEY_FLAG_UNICAST, .index = 0, .length = 0 };
+    assert(boundary_set_key(&clr) == 0);
+    eap_key_work_fn(&g_radio.eap_key_work);
+    assert(g_radio.pairwise_key == NULL);
+
+    /* Leave during lx_pause_ms(20) in eap_key_work_fn skips key installation */
+    reset_sim();
+    leave_during_pause = true;
+    assert(boundary_set_key(&ptk) == 0);
+    eap_key_work_fn(&g_radio.eap_key_work);
+    assert(keys_installed == 0 && g_radio.pairwise_key == NULL);
+
+    /* Leave racing with eap_authorize_port updates reached=AUTHORIZED but does NOT enable power_save */
+    reset_sim();
+    leave_during_auth = true;
+    assert(eap_authorize_port(&g_radio, "race") == 0);
+    assert(g_radio.reached == IEEE80211_STA_AUTHORIZED && !g_radio.port_authorized && !ps_enabled);
+
+    reset_sim();
+    assert(lock_depth == 0);
+    printf("[OK] 802.1X EAPOL pass-through, PMK replay, direct-key queue & port authorization passed\n");
+    return 0;
+}
+"""
+    sim_path = td / "test_8021x.c"
+    sim_bin = td / "test_8021x"
+    sim_path.write_text(sim_c)
+    cmd = [
+        cc, "-std=gnu11", "-O1", "-g", "-Wall", "-Wextra", "-Werror",
+        "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+        f"-I{LX_SRC}", f"-I{ROOT / 'xnu/files/bsd/sys'}",
+        str(sim_path), str(LX_WPA_C), "-o", str(sim_bin),
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    assert res.returncode == 0, f"802.1X runtime test compile failed:\n{res.stderr}"
+    run = subprocess.run([str(sim_bin)], capture_output=True, text=True)
+    print(run.stdout, end="")
+    if run.stderr:
+        print(run.stderr)
+    assert run.returncode == 0, f"802.1X runtime test failed ({run.returncode})"
+    assert "802.1X EAPOL pass-through" in run.stdout
 
 
 if __name__ == "__main__":

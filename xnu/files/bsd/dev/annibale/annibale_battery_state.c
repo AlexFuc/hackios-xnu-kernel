@@ -3,9 +3,12 @@
  * annibale_battery_report(), which keeps the state for the kern.annibale.battery_* sysctls
  * and passes it on to iokit/Kernel/AnnibaleBattery.cpp.
  */
+#include <kern/clock.h>
+#include <kern/thread_call.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
 #include <sys/annibale_input.h>
+#include <sys/errno.h>
 #include <sys/sysctl.h>
 #include <sys/systm.h>
 
@@ -42,6 +45,9 @@ SYSCTL_INT(_kern_annibale, OID_AUTO, battery_charger_action, CTLFLAG_RD | CTLFLA
 
 /* Optional gauge words retain their last measured values across a partial read. */
 static int battery_full_uah, battery_design_uah, battery_cycles;
+static struct annibale_battery_state battery_snapshot;
+static uint32_t battery_snapshot_seq;
+static int battery_snapshot_valid;
 
 SYSCTL_INT(_kern_annibale, OID_AUTO, battery_full_uah, CTLFLAG_RD | CTLFLAG_LOCKED,
     &battery_full_uah, 0, "the battery's full charge as the fuel gauge has learnt it, in uAh (0 if unknown)");
@@ -53,6 +59,34 @@ SYSCTL_INT(_kern_annibale, OID_AUTO, battery_from_dsp, CTLFLAG_RD | CTLFLAG_LOCK
     NULL, 0, "legacy battery source flag; gauge readings are collected on the application processor");
 
 extern void AnnibaleBatteryReport(const void *state, unsigned size);     /* iokit/Kernel/AnnibaleBattery.cpp */
+bool annibale_battery_get_snapshot(void *out, unsigned size);
+
+bool
+annibale_battery_get_snapshot(void *out, unsigned size)
+{
+	struct annibale_battery_state copy;
+
+	if (out == NULL || size != sizeof(struct annibale_battery_state)) {
+		return false;
+	}
+	if (!__atomic_load_n(&battery_snapshot_valid, __ATOMIC_ACQUIRE)) {
+		return false;
+	}
+	for (unsigned attempt = 0; attempt < 8u; attempt++) {
+		uint32_t s1 = __atomic_load_n(&battery_snapshot_seq, __ATOMIC_ACQUIRE);
+		if ((s1 & 1u) != 0) {
+			continue;
+		}
+		copy = battery_snapshot;
+		__atomic_thread_fence(__ATOMIC_ACQUIRE);
+		uint32_t s2 = __atomic_load_n(&battery_snapshot_seq, __ATOMIC_RELAXED);
+		if (s1 == s2) {
+			memcpy(out, &copy, sizeof(copy));
+			return true;
+		}
+	}
+	return false;
+}
 
 void
 annibale_battery_report(const struct annibale_battery_state *b)
@@ -77,5 +111,82 @@ annibale_battery_report(const struct annibale_battery_state *b)
 	if (b->cycles > 0) {
 		battery_cycles = b->cycles;
 	}
+	{
+		uint32_t seq = __atomic_load_n(&battery_snapshot_seq, __ATOMIC_RELAXED);
+		__atomic_store_n(&battery_snapshot_seq, seq + 1u, __ATOMIC_RELAXED);
+		__atomic_thread_fence(__ATOMIC_RELEASE);
+		battery_snapshot = *b;
+		if (battery_snapshot.full_uah <= 0 && battery_full_uah > 0) {
+			battery_snapshot.full_uah = battery_full_uah;
+		}
+		if (battery_snapshot.design_uah <= 0 && battery_design_uah > 0) {
+			battery_snapshot.design_uah = battery_design_uah;
+		}
+		if (battery_snapshot.cycles <= 0 && battery_cycles > 0) {
+			battery_snapshot.cycles = battery_cycles;
+		}
+		__atomic_store_n(&battery_snapshot_seq, seq + 2u, __ATOMIC_RELEASE);
+		__atomic_store_n(&battery_snapshot_valid, 1u, __ATOMIC_RELEASE);
+	}
 	AnnibaleBatteryReport(b, sizeof(*b));
 }
+
+/*
+ * Waffle-only clean switch back to Android/ColorOS on the other A/B slot:
+ * SwitchToColorOS.app (running as mobile uid 501) writes magic 0x434f4c4f ('COLO')
+ * to kern.annibale_switch_android. We save /private/var and stop subsystems cleanly
+ * on a worker thread_call, then return to xnuloader with LOADER_INTENT_ANDROID so
+ * xnuloader switches slots via slot_set_active_other() and reboots straight into ColorOS.
+ */
+extern bool annibale_platform_is_waffle(void);
+extern void loader_prepare_orderly_return(void);
+extern void loader_return_for_android(void);
+
+#define ANNIBALE_SWITCH_ANDROID_MAGIC   0x434f4c4fu     /* 'COLO' */
+
+static uint32_t switch_android_in_progress;
+
+static void
+switch_android_worker(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
+{
+	printf("\n--- kern.annibale_switch_android: saving state and returning to loader for ColorOS ---\n");
+	loader_prepare_orderly_return();
+	loader_return_for_android();
+}
+
+static int
+annibale_switch_android_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	if (!annibale_platform_is_waffle()) {
+		return ENOTSUP;
+	}
+	uint32_t current = __atomic_load_n(&switch_android_in_progress, __ATOMIC_ACQUIRE);
+	uint32_t value = current;
+	int changed = 0;
+	int error = sysctl_io_number(req, (long long)current, sizeof(value), &value, &changed);
+
+	if (error != 0 || !changed) {
+		return error;
+	}
+	if (value != ANNIBALE_SWITCH_ANDROID_MAGIC) {
+		return EINVAL;
+	}
+	if (__atomic_exchange_n(&switch_android_in_progress, 1u, __ATOMIC_ACQ_REL) != 0) {
+		return EBUSY;
+	}
+	thread_call_t call = thread_call_allocate(switch_android_worker, NULL);
+	if (call == NULL) {
+		__atomic_store_n(&switch_android_in_progress, 0u, __ATOMIC_RELEASE);
+		return ENOMEM;
+	}
+	uint64_t deadline = 0;
+	clock_interval_to_deadline(100, NSEC_PER_MSEC, &deadline);
+	thread_call_enter_delayed(call, deadline);
+	return 0;
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, annibale_switch_android,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    NULL, 0, annibale_switch_android_sysctl, "IU",
+    "Waffle only: write 0x434f4c4f ('COLO') to cleanly return to xnuloader and boot ColorOS");

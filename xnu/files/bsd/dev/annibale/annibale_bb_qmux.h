@@ -863,7 +863,7 @@ bbq_mux_track_on(struct bbq_bridge *b, unsigned m, unsigned slot, uint64_t gener
 	struct bbq_mux *x;
 
 	if (m >= BBQ_MUX_SERVICES || !bbq_queued_client_current(b, slot, generation) ||
-	    bbq_mux_index(b->client[slot].service) < 0) {
+	    bbq_mux_service(m) != b->client[slot].service) {
 		return 0;
 	}
 	x = &b->mux[m];
@@ -1012,12 +1012,15 @@ bbq_mux_modem(struct bbq_bridge *b, unsigned m, uint32_t node, uint32_t port, co
 	return r;
 }
 
-/* Whether the shared port of `m` has to be closed: its service has no open client, or the MPSS restarted since it opened. */
+/* Whether the shared port of `m` has to be closed: it has no open client or in-flight request, or the MPSS restarted since it opened. */
 static inline int
 bbq_mux_idle(const struct bbq_bridge *b, unsigned m)
 {
 	if (m >= BBQ_MUX_SERVICES || b->mux[m].reopen) {
 		return 1;
+	}
+	if (b->mux[m].waiting != 0) {
+		return 0;
 	}
 	for (unsigned i = 0; i < BBQ_MAX_CLIENTS; i++) {
 		if (b->client[i].state == BBQ_OPEN && bbq_client_mux_index(&b->client[i]) == (int)m) {

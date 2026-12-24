@@ -489,6 +489,9 @@ AppleBasebandUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 	    (selector == BBB_SEL_POWER && args->scalarInputCount > 0 && args->scalarInput[0] != 0))) {
 		IOLockLock(bb_lock);
 		bb_appender.pdp_blocked_mask = 0;
+		if (annibale_platform_is_waffle() && (selector == BBB_SEL_RESET || selector == BBB_SEL_POWERCYCLE)) {
+			bb_waffle_host_reset_locked(true, selector == BBB_SEL_RESET ? "BBB_SEL_RESET" : "BBB_SEL_POWERCYCLE");
+		}
 		IOLockUnlock(bb_lock);
 	}
 	if (result != BBB_OK) {

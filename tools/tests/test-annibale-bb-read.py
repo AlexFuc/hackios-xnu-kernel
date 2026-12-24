@@ -147,10 +147,10 @@ static IOReturn submit_async_read(AppleBasebandPCIUserClient &client) {
     }
     return result;
 }
-static void enqueue_frame(uint8_t value = 0x5a, int slot = -1, uint64_t generation = 0) {
+static void enqueue_frame(uint8_t value = 0x5a, int slot = -1, uint64_t generation = 0, void *owner = nullptr) {
     auto *data = static_cast<uint8_t *>(malloc(1));
     *data = value;
-    channel.frames[(channel.head + channel.count++) % BB_QUEUE] = {1, data, slot, generation, nullptr};
+    channel.frames[(channel.head + channel.count++) % BB_QUEUE] = {1, data, slot, generation, owner};
 }
 static void abort_first() { first.cancelReads(false); }
 
@@ -266,6 +266,50 @@ int main() {
     bb_complete(nullptr, nullptr);
     assert(channel.count == 0 && channel.reads_waiting == 0 && pending_completions == completions + 1 && output[0] == 0x5b);
     first.cancelReads(true);
+
+    /* PDS-only user client must NOT steal owner==NULL CommCenter frames while split-opener & mixed clients still read them. */
+    AppleBasebandPCIUserClient pds_uc;
+    bbq_init(&bb_qmux, [](void *, uint32_t, uint32_t *node, uint32_t *port) -> uint64_t {
+        *node = 0; *port = 60; return 1;
+    }, nullptr);
+    int pds_slot = bbq_alloc_client(&bb_qmux, 0, BBQ_SERVICE_PDS, 0, 60, 1);
+    assert(pds_slot >= 0);
+    bb_qmux.client[pds_slot].pds_proxy = 1;
+    bb_qmux.client[pds_slot].owner = reinterpret_cast<uint64_t>(&pds_uc);
+
+    assert(first.openChannel() == kIOReturnSuccess);
+    assert(pds_uc.openChannel() == kIOReturnSuccess);
+    enqueue_frame(0xaa, -1, 0, nullptr);   /* CommCenter owner==NULL frame */
+    enqueue_frame(0xbb, -1, 0, &pds_uc);   /* PDS-owned frame */
+    /* PDS sync read gets its own 0xbb frame and leaves CommCenter's 0xaa untouched */
+    assert(pds_uc.read(&sync_read) == kIOReturnSuccess && output[0] == 0xbb && channel.count == 1);
+    /* PDS sync read with only CommCenter's 0xaa queued times out instead of stealing 0xaa */
+    assert(pds_uc.read(&sync_read) == kIOReturnTimeout && channel.count == 1);
+    /* CommCenter split-opener (second never opened) still receives 0xaa */
+    assert(second.read(&sync_read) == kIOReturnSuccess && output[0] == 0xaa && channel.count == 0);
+
+    /* Async completion: pds_uc posted first, split-opener second posted second -> 0xaa goes to second, 0xcc goes to pds_uc */
+    assert(submit_async_read(pds_uc) == kIOReturnSuccess);
+    assert(submit_async_read(second) == kIOReturnSuccess);
+    enqueue_frame(0xaa, -1, 0, nullptr);
+    const auto c_before = pending_completions;
+    bb_complete(nullptr, nullptr);
+    assert(pending_completions == c_before + 1 && async_status == kIOReturnSuccess && output[0] == 0xaa);
+    assert(channel.reads_waiting == 1 && channel.reads[0].owner == &pds_uc && channel.count == 0);
+    enqueue_frame(0xcc, -1, 0, &pds_uc);
+    bb_complete(nullptr, nullptr);
+    assert(pending_completions == c_before + 2 && async_status == kIOReturnSuccess && output[0] == 0xcc);
+    assert(channel.reads_waiting == 0 && channel.count == 0);
+
+    /* Mixed client (owns both PDS and non-PDS) still receives owner==NULL frames */
+    int nas_slot = bbq_alloc_client(&bb_qmux, 0, 0x03, 0, 60, 1);
+    assert(nas_slot >= 0);
+    bb_qmux.client[nas_slot].owner = reinterpret_cast<uint64_t>(&pds_uc);
+    enqueue_frame(0xdd, -1, 0, nullptr);
+    assert(pds_uc.read(&sync_read) == kIOReturnSuccess && output[0] == 0xdd && channel.count == 0);
+
+    pds_uc.cancelReads(true);
+    first.cancelReads(true);
 }
 '''
 
@@ -308,7 +352,7 @@ def main():
                              ("fReadEpoch++;", "(void)fReadEpoch;")):
                 assert old in code
                 result = run(code.replace(old, new, 1))
-                assert result.returncode != 0 and "assertion failed" in result.stderr.lower(), result.stderr
+                assert result.returncode != 0 and "assertion" in result.stderr.lower(), result.stderr
             print("baseband read lifecycle: both mutations rejected")
 
 

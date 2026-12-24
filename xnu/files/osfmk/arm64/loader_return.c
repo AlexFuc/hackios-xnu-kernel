@@ -647,6 +647,7 @@ static_kvtophys(const void *va)
 #define LOADER_INTENT_POWEROFF  1
 #define LOADER_INTENT_RESTART   2
 #define LOADER_INTENT_GESTURE   3
+#define LOADER_INTENT_ANDROID   4
 static uint64_t loader_return_intent;
 
 /*
@@ -883,6 +884,16 @@ void
 loader_return_by_gesture(void)
 {
 	loader_return_intent = LOADER_INTENT_MAGIC | LOADER_INTENT_GESTURE;
+	loader_return();
+}
+
+/* Waffle switcher app asked to reboot into Android/ColorOS on the other slot: orderly return to loader. */
+void loader_return_for_android(void);
+
+void
+loader_return_for_android(void)
+{
+	loader_return_intent = LOADER_INTENT_MAGIC | LOADER_INTENT_ANDROID;
 	loader_return();
 }
 

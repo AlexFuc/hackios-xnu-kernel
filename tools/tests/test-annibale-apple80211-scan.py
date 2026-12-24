@@ -190,6 +190,11 @@ static bool fake_awdl;
 static int active_lock_depth;
 static unsigned ask_scan_calls;
 static struct annibale_sta_scan last_scan;
+static unsigned ask_join_calls;
+static struct annibale_sta_join last_join;
+static unsigned set_key_calls;
+static struct annibale_sta_key last_key;
+static struct annibale_sta_state fake_state;
 static unsigned posted_events;
 static uint32_t last_event_code;
 static struct annibale_sta_bss fake_heard[2];
@@ -201,10 +206,19 @@ bool annibale_sta_powered(void) { return true; }
 bool annibale_sta_is_powersave(void) { return false; }
 int annibale_sta_ask_powersave(bool on) { (void)on; return 0; }
 int annibale_sta_ask_power(bool on) { (void)on; return 0; }
-int annibale_sta_ask_join(const struct annibale_sta_join *what) { (void)what; return 0; }
+int annibale_sta_ask_join(const struct annibale_sta_join *what) {
+    ask_join_calls++;
+    last_join = *what;
+    return 0;
+}
+int annibale_sta_set_key(const struct annibale_sta_key *key) {
+    set_key_calls++;
+    last_key = *key;
+    return 0;
+}
 int annibale_sta_ask_leave(void) { return 0; }
 unsigned annibale_sta_channels(struct annibale_sta_channel *ch, unsigned most) { (void)ch; (void)most; return 0; }
-void annibale_sta_state(struct annibale_sta_state *state) { memset(state, 0, sizeof(*state)); }
+void annibale_sta_state(struct annibale_sta_state *state) { *state = fake_state; }
 const unsigned char *lx_os_awdl_address(void) {
     static const unsigned char mac[6] = { 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee };
     return fake_awdl ? mac : NULL;
@@ -299,6 +313,10 @@ static void wr16(uint8_t *p, uint16_t v) { memcpy(p, &v, sizeof(v)); }
 static void reset_counters(void) {
     ask_scan_calls = 0;
     memset(&last_scan, 0, sizeof(last_scan));
+    ask_join_calls = 0;
+    memset(&last_join, 0, sizeof(last_join));
+    set_key_calls = 0;
+    memset(&last_key, 0, sizeof(last_key));
     posted_events = 0;
     last_event_code = 0;
     assert(active_lock_depth == 0);
@@ -813,6 +831,164 @@ static void test_sae_k90_gating(void) {
     assert(auth_type_upper(&st) == AUTH_UPPER_SAE);
 }
 
+static void test_8021x_ioctls_and_k90_gating(void) {
+    struct apple80211_assoc_26 *a26 = calloc(1, sizeof(*a26));
+    struct apple80211_key k;
+    struct apple80211_rsn_ie_data rsn_out;
+    uint8_t ie_buf[128];
+    struct apple80211req req;
+    assert(a26 != NULL);
+
+    /* Ensure struct annibale_sta_join size stays unchanged for wifi.standing binary compatibility. */
+    _Static_assert(sizeof(struct annibale_sta_join) == 144, "annibale_sta_join ABI size");
+
+    /* 1. SET ASSOCIATE (20) 908B iOS 26 layout: 802.1X enterprise + full 32-bit auth_upper preservation */
+    a26->version = 1;
+    a26->ssid_length = 7;
+    memcpy(a26->ssid, "eduroam", 7);
+    a26->key_length = 0;
+
+    /* K90 refuses 802.1X enterprise with ENOTSUP */
+    fake_waffle = false;
+    reset_counters();
+    a26->auth_upper = 0x4u;
+    req = make_req(20, a26, sizeof(*a26));
+    assert(annibale_apple80211_ioctl(SIOCSA80211, &req, false) == ENOTSUP);
+    assert(ask_join_calls == 0);
+
+    /* K90 open network (auth_upper == 0) still succeeds as ANNIBALE_STA_OPEN */
+    reset_counters();
+    a26->auth_upper = 0u;
+    req = make_req(20, a26, sizeof(*a26));
+    assert(annibale_apple80211_ioctl(SIOCSA80211, &req, false) == 0);
+    assert(ask_join_calls == 1 && last_join.security == ANNIBALE_STA_OPEN);
+
+    /* Waffle: WPA2-Enterprise (0x4), Enterprise-SHA256 (0x80), and 32-bit upper bit (0x20000) -> ANNIBALE_STA_8021X */
+    fake_waffle = true;
+    const uint32_t eap_auths[] = { 0x4u, 0x80u, 0x4000u, 0x20000u };
+    for (unsigned i = 0; i < sizeof(eap_auths) / sizeof(eap_auths[0]); i++) {
+        reset_counters();
+        a26->auth_upper = eap_auths[i];
+        req = make_req(20, a26, sizeof(*a26));
+        assert(annibale_apple80211_ioctl(SIOCSA80211, &req, false) == 0);
+        assert(ask_join_calls == 1 && last_join.security == ANNIBALE_STA_8021X);
+    }
+
+    /* Waffle: auth_upper == 0 stays ANNIBALE_STA_OPEN */
+    reset_counters();
+    a26->auth_upper = 0u;
+    req = make_req(20, a26, sizeof(*a26));
+    assert(annibale_apple80211_ioctl(SIOCSA80211, &req, false) == 0);
+    assert(ask_join_calls == 1 && last_join.security == ANNIBALE_STA_OPEN);
+
+    /* 2. GET AUTH_TYPE (2): waffle returns 4 (AKM 1) or 0x80 (AKM 5); K90 returns 8 */
+    memset(&fake_state, 0, sizeof(fake_state));
+    fake_state.phase = ANNIBALE_STA_JOINED;
+    fake_state.eap = true;
+    fake_state.akm = 1;
+    struct { uint32_t version, lower, upper, extended; } auth_ans;
+
+    fake_waffle = true;
+    memset(&auth_ans, 0, sizeof(auth_ans));
+    req = make_req(2, &auth_ans, sizeof(auth_ans));
+    assert(annibale_apple80211_ioctl(SIOCGA80211, &req, false) == 0);
+    assert(auth_ans.upper == 4u);
+
+    fake_state.akm = 5;
+    memset(&auth_ans, 0, sizeof(auth_ans));
+    req = make_req(2, &auth_ans, sizeof(auth_ans));
+    assert(annibale_apple80211_ioctl(SIOCGA80211, &req, false) == 0);
+    assert(auth_ans.upper == 0x80u);
+
+    fake_waffle = false;
+    memset(&auth_ans, 0, sizeof(auth_ans));
+    req = make_req(2, &auth_ans, sizeof(auth_ans));
+    assert(annibale_apple80211_ioctl(SIOCGA80211, &req, false) == 0);
+    assert(auth_ans.upper == 8u);
+
+    /* 3. SET CIPHER_KEY (3): waffle forwards parsed key to annibale_sta_set_key; K90 keeps stub */
+    memset(&k, 0, sizeof(k));
+    k.version = 1;
+    k.key_cipher_type = CIPHER_PMK;
+    k.key_flags = 0x1u;
+    k.key_index = 0;
+    k.key_len = 32;
+    for (unsigned i = 0; i < 32; i++) k.key[i] = (uint8_t)(0x20u + i);
+
+    fake_waffle = false;
+    reset_counters();
+    req = make_req(3, &k, sizeof(k));
+    assert(annibale_apple80211_ioctl(SIOCSA80211, &req, false) == 0);
+    assert(set_key_calls == 0);
+
+    fake_waffle = true;
+    reset_counters();
+    req = make_req(3, &k, sizeof(k));
+    assert(annibale_apple80211_ioctl(SIOCSA80211, &req, false) == 0);
+    assert(set_key_calls == 1 && last_key.cipher == CIPHER_PMK && last_key.length == 32u);
+    assert(memcmp(last_key.key, k.key, 32) == 0);
+
+    /* Truncated key buffer (declares 32B key in 20B req_len) -> EINVAL */
+    reset_counters();
+    req = make_req(3, &k, 20);
+    assert(annibale_apple80211_ioctl(SIOCSA80211, &req, false) == EINVAL);
+    assert(set_key_calls == 0);
+
+    /* Key clear (cipher=0, len=0) with 16B header succeeds */
+    reset_counters();
+    memset(&k, 0, sizeof(k));
+    req = make_req(3, &k, 16);
+    assert(annibale_apple80211_ioctl(SIOCSA80211, &req, false) == 0);
+    assert(set_key_calls == 1 && last_key.cipher == 0 && last_key.length == 0);
+
+    /* 4. GET RSN_IE (46) & GET AP_IE_LIST (48): waffle-gated when joined */
+    const uint8_t sample_rsn[] = {
+        48, 20, 1, 0, 0x00, 0x0f, 0xac, 4,
+        1, 0, 0x00, 0x0f, 0xac, 4,
+        1, 0, 0x00, 0x0f, 0xac, 1, 0x00, 0x00
+    };
+    const uint8_t sample_ap_ies[] = { 0, 4, 'T', 'E', 'S', 'T', 1, 2, 0x82, 0x84 };
+    memcpy(fake_state.rsn, sample_rsn, sizeof(sample_rsn));
+    fake_state.rsn_length = sizeof(sample_rsn);
+    memcpy(fake_state.bss.elements, sample_ap_ies, sizeof(sample_ap_ies));
+    fake_state.bss.elements_length = sizeof(sample_ap_ies);
+
+    /* K90 returns EOPNOTSUPP for both GET 46 and GET 48 */
+    fake_waffle = false;
+    req = make_req(46, &rsn_out, sizeof(rsn_out));
+    assert(annibale_apple80211_ioctl(SIOCGA80211, &req, false) == EOPNOTSUPP);
+    req = make_req(48, ie_buf, sizeof(ie_buf));
+    assert(annibale_apple80211_ioctl(SIOCGA80211, &req, false) == EOPNOTSUPP);
+
+    /* Waffle when joined: GET 46 returns apple80211_rsn_ie_data; GET 48 returns AP IEs + size probe */
+    fake_waffle = true;
+    memset(&rsn_out, 0, sizeof(rsn_out));
+    req = make_req(46, &rsn_out, sizeof(rsn_out));
+    assert(annibale_apple80211_ioctl(SIOCGA80211, &req, false) == 0);
+    assert(rsn_out.version == 1u && rsn_out.len == sizeof(sample_rsn));
+    assert(memcmp(rsn_out.ie, sample_rsn, sizeof(sample_rsn)) == 0);
+
+    req = make_req(48, NULL, 0);
+    assert(annibale_apple80211_ioctl(SIOCGA80211, &req, false) == 0);
+    assert(req.req_len == sizeof(sample_ap_ies));
+
+    memset(ie_buf, 0, sizeof(ie_buf));
+    req = make_req(48, ie_buf, sizeof(ie_buf));
+    assert(annibale_apple80211_ioctl(SIOCGA80211, &req, false) == 0);
+    assert(req.req_len == sizeof(sample_ap_ies));
+    assert(memcmp(ie_buf, sample_ap_ies, sizeof(sample_ap_ies)) == 0);
+
+    /* Waffle when not joined -> ENXIO */
+    fake_state.phase = ANNIBALE_STA_IDLE;
+    req = make_req(46, &rsn_out, sizeof(rsn_out));
+    assert(annibale_apple80211_ioctl(SIOCGA80211, &req, false) == ENXIO);
+    req = make_req(48, ie_buf, sizeof(ie_buf));
+    assert(annibale_apple80211_ioctl(SIOCGA80211, &req, false) == ENXIO);
+
+    memset(&fake_state, 0, sizeof(fake_state));
+    free(a26);
+}
+
 int main(void) {
     assert(strcmp(type_name(86), "SCAN_REQ_MULTIPLE") == 0);
     assert(strcmp(type_name(47), "BACKGROUND_SCAN") == 0);
@@ -826,7 +1002,8 @@ int main(void) {
     test_caller_tag_preservation();
     test_colocated_network_scope_id();
     test_sae_k90_gating();
-    printf("All Annibale Apple80211 waffle/K90 scan IOCTL tests passed.\n");
+    test_8021x_ioctls_and_k90_gating();
+    printf("All Annibale Apple80211 waffle/K90 scan & 802.1X IOCTL tests passed.\n");
     return 0;
 }
 """

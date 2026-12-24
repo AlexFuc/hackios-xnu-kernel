@@ -570,13 +570,22 @@ annibale_loc_slot_rx(bool current, uint8_t flags, uint16_t txn, uint16_t msg, co
 void
 annibale_pds_set_wanted(int active, uint32_t interval_ms)
 {
+	int want_active = active != 0;
+	bool changed = false;
+
 	lck_mtx_lock(&modem_lock);
-	pds_want_active = active != 0;
-	if (interval_ms != 0) {
+	if (pds_want_active != want_active) {
+		pds_want_active = want_active;
+		changed = true;
+	}
+	if (interval_ms != 0 && pds_want_interval_ms != interval_ms) {
 		pds_want_interval_ms = interval_ms;
+		changed = true;
 	}
 	lck_mtx_unlock(&modem_lock);
-	annibale_modem_kick();
+	if (changed) {
+		annibale_modem_kick();
+	}
 }
 
 /*

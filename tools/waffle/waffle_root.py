@@ -24,11 +24,12 @@ INPUT26_AUDIO_TARGET = "lib/AnnibaleAudio.driver/AnnibaleAudio"
 INPUT26_OPTIONAL_DYLIBS = (
     ("lib/libannibale-audiomxd26.dylib", "/annibale/lib/libannibale-audiomxd26.dylib audiomxd"),
     ("lib/libannibale-compass26.dylib", "/annibale/lib/libannibale-compass26.dylib locationd geod Compass Maps Weather Measure"),
-    ("lib/libannibale-store26.dylib", "/annibale/lib/libannibale-store26.dylib appstored AppStore Games Music Podcasts Books AppleTV Stocks StocksWidget itunesstored amsengagementd amsaccountsd accountsd akd Preferences appleaccountd jetpackassetd storekitd itunescloudd absd cdpd ind familycircled cloudd apsd com.apple.sbd ProtectedCloudKeySyncing dataaccessd calaccessd cloudphotod photolibraryd bookdatastored findmydeviced AccountAuthenticationDialog AuthKitUIService AuthenticationServicesAgent"),
+    ("lib/libannibale-store26.dylib", "/annibale/lib/libannibale-store26.dylib appstored AppStore Games Music Podcasts Books AppleTV Stocks StocksWidget itunesstored amsengagementd amsaccountsd accountsd akd Preferences BatterySettingsExtension BatteryUIExtension appleaccountd jetpackassetd storekitd itunescloudd absd cdpd ind familycircled cloudd apsd com.apple.sbd ProtectedCloudKeySyncing dataaccessd calaccessd cloudphotod photolibraryd bookdatastored findmydeviced AccountAuthenticationDialog AuthKitUIService AuthenticationServicesAgent"),
     ("lib/libannibale-waffle-bb26.dylib", "/annibale/lib/libannibale-waffle-bb26.dylib CommCenter"),
     ("lib/libannibale-oslog.dylib", "/annibale/lib/libannibale-oslog.dylib CommCenter"),
 )
 STATUSBAR_EXTRA_PROCS = ("Games", "AppleTV")
+APP_EXTRA_PROCS = ("WebSheet", "com.apple.WebKit.WebContent.EnhancedSecurity")
 INPUT26_OPTIONAL_BINS = (
     "waffle_probe",
     "waffle_anisetted",
@@ -217,12 +218,19 @@ def install_input26(root, artifacts, scratch):
             for r in retired:
                 lib_dir.children.pop(r, None)
         sb_prefix = "/annibale/lib/libannibale-statusbar.dylib "
+        app_prefix = "/annibale/lib/libannibale-app.dylib "
         sb_lines = inject_text.splitlines()
         sb_updated = []
         for ln in sb_lines:
             if ln.startswith(sb_prefix):
                 tokens = ln.split()
                 missing = [p for p in STATUSBAR_EXTRA_PROCS if p not in tokens[1:]]
+                if missing:
+                    ln = ln + " " + " ".join(missing)
+                    inject_changed = True
+            elif ln.startswith(app_prefix):
+                tokens = ln.split()
+                missing = [p for p in APP_EXTRA_PROCS if p not in tokens[1:]]
                 if missing:
                     ln = ln + " " + " ".join(missing)
                     inject_changed = True
@@ -251,6 +259,33 @@ def install_input26(root, artifacts, scratch):
             staged.write_bytes(data)
             bin_dir.children[bname] = mkapfs.Node(bname, stat.S_IFREG | 0o755, source=staged)
             installed_bins.add(bname)
+
+    # Optional iOS -> ColorOS one-tap dual-boot switcher bundle staged at /annibale/apps/SwitchToColorOS.app
+    switch_bin = artifacts / 'SwitchToColorOS'
+    if switch_bin.exists():
+        switch_files = (
+            ('SwitchToColorOS', 'SwitchToColorOS', 0o755),
+            ('SwitchToColorOS-Info.plist', 'Info.plist', 0o644),
+            ('SwitchToColorOS-AppIcon60x60@2x.png', 'AppIcon60x60@2x.png', 0o644),
+            ('SwitchToColorOS-AppIcon60x60@3x.png', 'AppIcon60x60@3x.png', 0o644),
+        )
+        apps_dir = root.children.get('apps')
+        if apps_dir is None:
+            apps_dir = mkapfs.Node('apps', stat.S_IFDIR | 0o755, children={})
+            root.children['apps'] = apps_dir
+        app_dir = mkapfs.Node('SwitchToColorOS.app', stat.S_IFDIR | 0o755, children={})
+        for src_name, dst_name, mode in switch_files:
+            art = artifacts / src_name
+            if not art.exists():
+                continue
+            data = art.read_bytes()
+            fields = art.with_name(src_name + '.sha256').read_text(encoding='ascii').split()
+            if not data or not fields or hashlib.sha256(data).hexdigest() != fields[0].lower():
+                raise ValueError(f"invalid input26 artifact digest: {art}")
+            staged = scratch / ('input26-' + src_name)
+            staged.write_bytes(data)
+            app_dir.children[dst_name] = mkapfs.Node(dst_name, stat.S_IFREG | mode, source=staged)
+        apps_dir.children['SwitchToColorOS.app'] = app_dir
 
     # Prune lockdownd + dangling powerlogHelperd/PerfPowerServicesExtended (NEVER add PerfPowerServices),
     # set Jetsam limits on sync/push daemons, and register waffle_anisetted LaunchDaemon when staged.

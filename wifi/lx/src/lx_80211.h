@@ -106,7 +106,25 @@ struct lx_radio {
 	volatile int handshake;			/* the last thing lx_wpa_message() said */
 	const char *handshake_why;
 	unsigned pending_eapol_len;
-	uint8_t pending_eapol[256];
+	uint8_t pending_eapol[512];
+	/* 802.1X / Enterprise EAPOL pass-through & async key install */
+	bool eap_mode;
+	bool eap_pmk_ready;
+	bool eap_pmk_pending;
+	bool eap_userland_4way;
+	volatile bool port_authorized;
+	unsigned eap_set_key_inflight;
+	unsigned tx_inflight;
+	uint8_t eap_pmk_staged[32];
+	uint8_t eap_eapol_queue[4][512];
+	unsigned eap_eapol_len[4];
+	unsigned eap_eapol_head, eap_eapol_count;
+	struct work_struct eap_pmk_work;
+	struct work_struct eap_keys_work;
+	struct work_struct eap_key_work;
+	struct annibale_sta_key direct_key;
+	struct annibale_sta_key direct_key_queue[8];
+	unsigned direct_key_head, direct_key_count;
 	struct work_struct group_work;		/* a new group key, later on */
 	/* block ack: the access point's requests to send us frames in aggregates, by traffic class (TID) */
 	struct work_struct ba_work;
@@ -122,6 +140,7 @@ struct lx_radio {
 	struct ieee80211_key_conf *pairwise_key, *group_key, *igtk_key;
 	volatile bool joined;			/* keys set: frames pass */
 	volatile bool joining;
+	bool leaving;				/* station_leave() teardown in progress (protected by lx_os_lock) */
 	bool beacon_missed;			/* ath12k is waiting for the associated AP's beacon */
 	bool loss_pending;			/* the station thread still owns peer teardown */
 	uint8_t rx_nss;				/* negotiated spatial streams (protected by lx_os_lock) */

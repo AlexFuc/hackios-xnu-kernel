@@ -30,6 +30,8 @@ struct lx_radio {
     struct { int mtx; } *wiphy;
     struct vif *vif;
     struct ops *ops;
+    bool eap_mode;
+    volatile bool port_authorized;
     volatile bool joined;
 };
 static struct lx_radio *the_radio;
@@ -72,8 +74,14 @@ int main(void)
     assert(boundary_powersave(true) == 0 && transitions == 1);
     assert(boundary_powersave(false) == 0);
     assert(!saving && transitions == 2);
+    /* 802.1X unauthorized port defers PS until port_authorized */
+    radio.eap_mode = true;
+    radio.port_authorized = false;
+    assert(boundary_powersave(true) == 0 && !saving && transitions == 2 && power_save);
+    radio.port_authorized = true;
+    assert(boundary_powersave(true) == 0 && saving && transitions == 3);
     bss_changed(&radio, BSS_CHANGED_ASSOC | BSS_CHANGED_QOS);
-    assert(associations == 1 && transitions == 2 && !wiphy.mtx);
+    assert(associations == 1 && transitions == 3 && !wiphy.mtx);
 }
 """
 

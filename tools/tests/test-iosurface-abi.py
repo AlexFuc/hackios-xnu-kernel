@@ -345,10 +345,15 @@ enum {
     MINISURF_TABLE_SIZE = 1024
 };
 #define MINISURF_MAX_ALLOC (512u << 20)
+#define SURFACE_WIDEN_FROM (256u << 10)
 #define FOURCC(a,b,c,d) (((uint32_t)(a)<<24)|((uint32_t)(b)<<16)|((uint32_t)(c)<<8)|(uint32_t)(d))
-#define IOLog(...) ((void)0)
+static inline void test_iolog(const char *, ...) {}
+#define IOLog(...) test_iolog(__VA_ARGS__)
 #define OSSafeReleaseNULL(p) do { if (p) { (p)->release(); (p) = NULL; } } while (0)
 #define OSTypeAlloc(type) new (std::nothrow) type
+
+static bool fakeIsWaffle = false;
+extern "C" bool annibale_platform_is_waffle(void) { return fakeIsWaffle; }
 
 static int gSurfaceLock = 0;
 static void IOLockLock(int) {}
@@ -640,7 +645,86 @@ int main(void)
         }
     }
 
-    puts("IOSurface allocation: non-wrapped clamping to alignUp(needed, PAGE_SIZE), size-only requests kept and wrapped pass-through passed");
+    // Case 8: Waffle compressed BGRA/RGBA ('&BGA'/'&BGX'/'-BGA'/'&RGA'/'&RGX'/'-RGA') normalization
+    {
+        struct NormCase { uint32_t in_fmt; uint32_t out_fmt; };
+        const NormCase cases[] = {
+            { FOURCC('&','B','G','A'), FOURCC('B','G','R','A') },
+            { FOURCC('&','B','G','X'), FOURCC('B','G','R','A') },
+            { FOURCC('-','B','G','A'), FOURCC('B','G','R','A') },
+            { FOURCC('&','R','G','A'), FOURCC('R','G','B','A') },
+            { FOURCC('&','R','G','X'), FOURCC('R','G','B','A') },
+            { FOURCC('-','R','G','A'), FOURCC('R','G','B','A') },
+        };
+        fakeIsWaffle = true;
+        for (const NormCase &c : cases) {
+            OSDictionary *props = new OSDictionary();
+            props->setObject("IOSurfaceWidth", new OSNumber(390));
+            props->setObject("IOSurfaceHeight", new OSNumber(844));
+            props->setObject("IOSurfacePixelFormat", new OSNumber(c.in_fmt));
+            props->setObject("IOSurfaceElementWidth", new OSNumber(4));
+            props->setObject("IOSurfaceElementHeight", new OSNumber(4));
+            props->setObject("IOSurfaceBytesPerElement", new OSNumber(16));
+            props->setObject("IOSurfaceBytesPerRow", new OSNumber(9999));
+            props->setObject("IOSurfaceOffset", new OSNumber(256));
+            props->setObject("IOSurfaceAllocSize", new OSNumber(9999999));
+            OSArray *planeArray = new OSArray();
+            OSDictionary *p0 = new OSDictionary();
+            p0->setObject("IOSurfacePlaneWidth", new OSNumber(390));
+            p0->setObject("IOSurfacePlaneHeight", new OSNumber(844));
+            p0->setObject("IOSurfacePlaneBytesPerRow", new OSNumber(9999));
+            p0->setObject("IOSurfacePlaneSize", new OSNumber(4096));
+            planeArray->items.push_back(p0);
+            props->setObject("IOSurfacePlaneInfo", planeArray);
+
+            IOReturn err = 0;
+            MiniIOSurface *s = surfaceCreate(props, &err);
+            assert(s != NULL && err == kIOReturnSuccess);
+            assert(s->info.pixelFormat == c.out_fmt);
+            assert(s->info.planeCount == 0);
+            assert(s->info.elementWidth == 1 && s->info.elementHeight == 1);
+            assert(s->info.bytesPerElement == 4);
+            assert(s->info.offset == 0);
+            // alignUp(390 * 4 = 1560, 64) = 1600; 1600 * 844 = 1350400
+            assert(s->info.bytesPerRow == 1600);
+            assert(s->info.allocSize == 1350400);
+            assert(lastSurfaceMemoryAlloc == PAGE_SIZE + 1359872); // alignUp(1350400, 16384)
+            s->release();
+            props->release();
+        }
+        // Wrapped surface on Waffle must NOT be normalized
+        {
+            OSDictionary *props = new OSDictionary();
+            props->setObject("IOSurfaceWidth", new OSNumber(64));
+            props->setObject("IOSurfaceHeight", new OSNumber(64));
+            props->setObject("IOSurfacePixelFormat", new OSNumber(FOURCC('&','B','G','A')));
+            props->setObject("IOSurfaceAllocSize", new OSNumber(32768));
+            props->setObject("IOSurfaceAddress", new OSNumber(0x200000000ULL));
+            IOReturn err = 0;
+            MiniIOSurface *s = surfaceCreate(props, &err);
+            assert(s != NULL && err == kIOReturnSuccess);
+            assert(s->info.pixelFormat == FOURCC('&','B','G','A'));
+            assert(s->info.allocSize == 32768);
+            s->release();
+            props->release();
+        }
+        // K90 (non-Waffle) must NOT normalize '&BGA'
+        fakeIsWaffle = false;
+        {
+            OSDictionary *props = new OSDictionary();
+            props->setObject("IOSurfaceWidth", new OSNumber(64));
+            props->setObject("IOSurfaceHeight", new OSNumber(64));
+            props->setObject("IOSurfacePixelFormat", new OSNumber(FOURCC('&','B','G','A')));
+            IOReturn err = 0;
+            MiniIOSurface *s = surfaceCreate(props, &err);
+            assert(s != NULL && err == kIOReturnSuccess);
+            assert(s->info.pixelFormat == FOURCC('&','B','G','A'));
+            s->release();
+            props->release();
+        }
+    }
+
+    puts("IOSurface allocation: non-wrapped clamping to alignUp(needed, PAGE_SIZE), size-only requests kept, wrapped pass-through and Waffle compressed normalization passed");
     return 0;
 }
 '''

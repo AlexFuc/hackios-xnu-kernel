@@ -32,11 +32,16 @@
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/IOPMPowerSource.h>
+#include <kern/clock.h>
+#include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
+#include <libkern/c++/OSString.h>
 #include <libkern/c++/OSSymbol.h>
+
+extern "C" bool annibale_platform_is_waffle(void);
 
 /* The same as struct annibale_battery_state in bsd/sys/annibale_input.h, which is not seen from here. */
 struct annibale_battery_state {
@@ -63,10 +68,17 @@ public:
 	void placeholders(void);
 
 private:
+	uint32_t lastFullMah;
+	uint32_t lastDesignMah;
+	uint32_t lastCycles;
+
 	void number(const char * key, long long value);
+	void number64(const char * key, uint64_t value);
 	void flag(const char * key, bool value);
+	void string(const char * key, const char * value);
 	void object(const char * key, OSObject * value);
 	void dicts(int32_t cycles);
+	void dictsWaffle(const struct annibale_battery_state * b, int percent);
 };
 
 OSDefineMetaClassAndStructors(AnnibaleBattery, IOPMPowerSource);
@@ -87,6 +99,19 @@ AnnibaleBattery::number(const char * key, long long value)
 }
 
 void
+AnnibaleBattery::number64(const char * key, uint64_t value)
+{
+	const OSSymbol * symbol = OSSymbol::withCString(key);
+	OSNumber * n = OSNumber::withNumber((unsigned long long) value, 64);
+
+	if (symbol != NULL && n != NULL) {
+		setPSProperty(symbol, n);
+	}
+	OSSafeReleaseNULL(n);
+	OSSafeReleaseNULL(symbol);
+}
+
+void
 AnnibaleBattery::flag(const char * key, bool value)
 {
 	const OSSymbol * symbol = OSSymbol::withCString(key);
@@ -94,6 +119,19 @@ AnnibaleBattery::flag(const char * key, bool value)
 	if (symbol != NULL) {
 		setPSProperty(symbol, value ? kOSBooleanTrue : kOSBooleanFalse);
 	}
+	OSSafeReleaseNULL(symbol);
+}
+
+void
+AnnibaleBattery::string(const char * key, const char * value)
+{
+	const OSSymbol * symbol = OSSymbol::withCString(key);
+	OSString * s = OSString::withCString(value);
+
+	if (symbol != NULL && s != NULL) {
+		setPSProperty(symbol, s);
+	}
+	OSSafeReleaseNULL(s);
 	OSSafeReleaseNULL(symbol);
 }
 
@@ -147,6 +185,125 @@ set_data(OSDictionary * dict, const char * key, const void * bytes, unsigned len
 	}
 }
 
+static void
+set_str(OSDictionary * dict, const char * key, const char * value)
+{
+	OSString * s = OSString::withCString(value);
+
+	if (s != NULL) {
+		dict->setObject(key, s);
+		s->release();
+	}
+}
+
+static void
+set_u32_array1(OSDictionary * dict, const char * key, uint32_t value)
+{
+	OSArray * arr = OSArray::withCapacity(1);
+	OSNumber * n = OSNumber::withNumber((unsigned long long) value, 32);
+
+	if (arr != NULL && n != NULL) {
+		arr->setObject(n);
+		dict->setObject(key, arr);
+	}
+	OSSafeReleaseNULL(n);
+	OSSafeReleaseNULL(arr);
+}
+
+/*
+ * Waffle-only iOS 26 / V57AP BatteryData + ChargerData telemetry.
+ * Packed SMBus dates follow SBS 1.1: ((year - 1980) << 9) | (month << 5) | day.
+ */
+#define WAFFLE_BATT_SERIAL              "OP12-WAFFLE-BATT01"
+#define WAFFLE_BATT_DESIGN_MAH          5400u
+#define WAFFLE_BATT_MFG_DATE            0x582fu /* 2024-01-15 */
+#define WAFFLE_BATT_FIRST_USE_DATE      0x5841u /* 2024-02-01 */
+#define WAFFLE_BATT_CHEM_ID             0x3251u
+#define WAFFLE_BATT_GG_FW_VERSION       0x0100u
+
+static uint32_t
+waffle_max_capacity_percent(uint32_t full_mah, uint32_t design_mah)
+{
+	if (design_mah == 0u || full_mah == 0u) {
+		return 100u;
+	}
+	uint64_t pct = ((uint64_t)full_mah * 100ULL + (uint64_t)(design_mah / 2u)) / (uint64_t)design_mah;
+	if (pct < 1ULL) {
+		return 1u;
+	}
+	if (pct > 100ULL) {
+		return 100u;
+	}
+	return (uint32_t)pct;
+}
+
+void
+AnnibaleBattery::dictsWaffle(const struct annibale_battery_state * b, int percent)
+{
+	uint32_t designMah = lastDesignMah != 0u ? lastDesignMah : WAFFLE_BATT_DESIGN_MAH;
+	uint32_t fullMah = lastFullMah != 0u ? lastFullMah : designMah;
+	uint32_t cycleCount = lastCycles;
+	uint32_t voltageMv = 3850u;
+	uint32_t flags = 0x0008u; /* BAT_DET */
+
+	if (b != NULL) {
+		if (b->design_uah > 0) {
+			designMah = (uint32_t)(b->design_uah / 1000);
+			lastDesignMah = designMah;
+		}
+		if (b->full_uah > 0) {
+			fullMah = (uint32_t)(b->full_uah / 1000);
+			lastFullMah = fullMah;
+		} else if (lastFullMah == 0u) {
+			fullMah = designMah;
+		}
+		if (b->cycles > 0) {
+			cycleCount = (uint32_t)b->cycles;
+			lastCycles = cycleCount;
+		}
+		if (b->voltage_uv > 0) {
+			voltageMv = (uint32_t)(b->voltage_uv / 1000);
+		}
+		if (b->status != 1) {
+			flags |= 0x0001u; /* DSG */
+		}
+		if (b->status == 4) {
+			flags |= 0x0200u; /* FC */
+		}
+	}
+
+	uint32_t soc = percent < 0 ? 0u : percent > 100 ? 100u : (uint32_t)percent;
+	uint32_t maxCapPct = waffle_max_capacity_percent(fullMah, designMah);
+
+	OSDictionary * battData = OSDictionary::withCapacity(16);
+	OSDictionary * lifetime = OSDictionary::withCapacity(4);
+	OSDictionary * chargerData = OSDictionary::withCapacity(2);
+	if (battData != NULL && lifetime != NULL && chargerData != NULL) {
+		uint32_t teqZero = 0u;
+		set_u32(battData, "CycleCount", cycleCount);
+		set_u32(battData, "DesignCapacity", designMah);
+		set_str(battData, "Serial", WAFFLE_BATT_SERIAL);
+		set_u32(battData, "ManufactureDate", WAFFLE_BATT_MFG_DATE);
+		set_u32(battData, "FirstUseDate", WAFFLE_BATT_FIRST_USE_DATE);
+		set_u32_array1(battData, "Qmax", fullMah);
+		set_u32_array1(battData, "CellVoltage", voltageMv);
+		set_u32(battData, "ChemID", WAFFLE_BATT_CHEM_ID);
+		set_u32(battData, "Flags", flags);
+		set_u32(battData, "StateOfCharge", soc);
+		set_u32(battData, "MaximumCapacityPercent", maxCapPct);
+		set_u32(lifetime, "TotalOperatingTime", 0u);
+		set_u32(lifetime, "CycleCountLastQmax", cycleCount);
+		set_data(lifetime, "TimeAtHighSoc", &teqZero, sizeof(teqZero));
+		set_u32(chargerData, "VacVoltageLimit", 4400u);
+		battData->setObject("LifetimeData", lifetime);
+		object("BatteryData", battData);
+		object("ChargerData", chargerData);
+	}
+	OSSafeReleaseNULL(battData);
+	OSSafeReleaseNULL(lifetime);
+	OSSafeReleaseNULL(chargerData);
+}
+
 /*
  * batteryintelligenced pulls BatteryData/ChargerData out of the registry
  * properties (IORegistryEntryCreateCFProperties on the first IOPMPowerSource
@@ -186,6 +343,25 @@ AnnibaleBattery::dicts(int32_t cycles)
 void
 AnnibaleBattery::placeholders(void)
 {
+	if (annibale_platform_is_waffle()) {
+		clock_sec_t secs = 0;
+		clock_usec_t usecs = 0;
+		clock_get_calendar_microtime(&secs, &usecs);
+		string("Serial", WAFFLE_BATT_SERIAL);
+		number64("UpdateTime", (uint64_t)secs);
+		flag("BuiltIn", true);
+		flag("AtCriticalLevel", false);
+		number("PermanentFailureStatus", 0);
+		number("AppleRawBatteryVoltage", 3850);
+		number("GasGaugeFirmwareVersion", WAFFLE_BATT_GG_FW_VERSION);
+		number("PostChargeWaitSeconds", 120);
+		number("PostDischargeWaitSeconds", 120);
+		number("BatteryInvalidWakeSeconds", 30);
+		number("AvgTimeToEmpty", 65535);
+		number("AvgTimeToFull", 65535);
+		dictsWaffle(NULL, 0);
+		return;
+	}
 	dicts(0);
 }
 
@@ -228,6 +404,28 @@ AnnibaleBattery::report(const struct annibale_battery_state * b)
 	}
 	if (b->cycles > 0) {
 		setCycleCount((unsigned) b->cycles);
+	}
+	if (annibale_platform_is_waffle()) {
+		clock_sec_t secs = 0;
+		clock_usec_t usecs = 0;
+		clock_get_calendar_microtime(&secs, &usecs);
+		string("Serial", WAFFLE_BATT_SERIAL);
+		number64("UpdateTime", (uint64_t)secs);
+		flag("BuiltIn", true);
+		flag("AtCriticalLevel", false);
+		number("PermanentFailureStatus", 0);
+		number("AppleRawBatteryVoltage", b->voltage_uv / 1000);
+		number("GasGaugeFirmwareVersion", WAFFLE_BATT_GG_FW_VERSION);
+		number("PostChargeWaitSeconds", 120);
+		number("PostDischargeWaitSeconds", 120);
+		number("BatteryInvalidWakeSeconds", 30);
+		number("AvgTimeToEmpty", 65535);
+		number("AvgTimeToFull", 65535);
+		if (b->cycles <= 0 && lastCycles > 0u) {
+			setCycleCount((unsigned) lastCycles);
+		}
+		dictsWaffle(b, percent);
+	} else if (b->cycles > 0) {
 		dicts(b->cycles);
 	}
 

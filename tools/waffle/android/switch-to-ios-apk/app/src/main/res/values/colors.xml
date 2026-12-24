@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="bg_page">#F2F2F7</color>
+    <color name="bg_card">#FFFFFF</color>
+    <color name="bg_safety">#1A34C759</color>
+    <color name="bg_badge">#1A007AFF</color>
+    <color name="text_primary">#111114</color>
+    <color name="text_secondary">#63636A</color>
+    <color name="divider">#E5E5EA</color>
+    <color name="accent_blue">#007AFF</color>
+    <color name="accent_green">#34C759</color>
+    <color name="accent_orange">#FF9500</color>
+</resources>

@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">切换 iOS</string>
+    <string name="badge_text">OnePlus 12 Dual-Boot</string>
+    <string name="subtitle_text">通过 KernelSU 安全切换活跃启动槽位至 iOS 26</string>
+    <string name="current_slot_label">当前系统槽位</string>
+    <string name="target_slot_label">目标系统槽位</string>
+    <string name="target_slot_value">iOS 26 (Slot A)</string>
+    <string name="safety_note">保留开机5秒菜单作保险，切换前校验 Slot A 可启动状态，绝不修改 ColorOS 分区</string>
+    <string name="action_switch">切换到 iOS 26 (Slot A)</string>
+    <string name="confirm_title">确认切换到 iOS 26？</string>
+    <string name="confirm_message">手机将通过 KernelSU 把活跃启动槽位切换为 Slot A，安全保存数据并重启进入 iOS 26。ColorOS 分区不会被修改。</string>
+    <string name="confirm_ok">立即切换</string>
+    <string name="confirm_cancel">取消</string>
+    <string name="status_switching">正在校验 Slot A 并请求 KernelSU 权限…</string>
+    <string name="status_rebooting">槽位已切换为 Slot A，设备即将重启…</string>
+    <string name="error_title">切换失败（未重启）</string>
+    <string name="error_ok">知道了</string>
+</resources>

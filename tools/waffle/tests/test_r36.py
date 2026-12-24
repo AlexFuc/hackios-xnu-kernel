@@ -426,10 +426,16 @@ int main(void){
             self.assertEqual(inj_lines.count(expected_compass_line), 1)
             expected_sb_line = '/annibale/lib/libannibale-statusbar.dylib SpringBoard Preferences Games AppleTV'
             self.assertEqual(inj_lines.count(expected_sb_line), 1)
+            expected_app_line = (
+                '/annibale/lib/libannibale-app.dylib Preferences '
+                'WebSheet com.apple.WebKit.WebContent.EnhancedSecurity'
+            )
+            self.assertEqual(inj_lines.count(expected_app_line), 1)
             expected_store_line = (
                 '/annibale/lib/libannibale-store26.dylib '
                 'appstored AppStore Games Music Podcasts Books AppleTV Stocks StocksWidget '
-                'itunesstored amsengagementd amsaccountsd accountsd akd Preferences appleaccountd '
+                'itunesstored amsengagementd amsaccountsd accountsd akd Preferences '
+                'BatterySettingsExtension BatteryUIExtension appleaccountd '
                 'jetpackassetd storekitd itunescloudd absd cdpd ind familycircled cloudd apsd '
                 'com.apple.sbd ProtectedCloudKeySyncing dataaccessd calaccessd cloudphotod '
                 'photolibraryd bookdatastored findmydeviced '
@@ -806,6 +812,17 @@ int main() {
             '"PLBatteryUIBackendModel"',
             '"PLBatteryUIXPCVersionKey"',
             '"com.apple.powerlogHelperd.XPCService.xpc"',
+            '"BatteryHealthUIController"',
+            '"BHBatteryHealthDataSource"',
+            '"IOPMPowerSource"',
+            '"MaximumCapacityPercent"',
+            '"PSSpecifier"',
+            '"PSTableCell"',
+            '"PSListController"',
+            '"battery.100percent"',
+            '"UIGraphicsImageRenderer"',
+            'ws_match_battery_bundle_name',
+            'ws_compute_battery_health_pct',
             '"copyAndDecorateRequest:"',
             '"decorateTask:"',
             '"CKPersona"',
@@ -880,6 +897,23 @@ int main(void) {
     assert(ws_parse_appstore_search_path("/v1/catalog/../search", cc, sizeof(cc)) == WS_SEARCH_NONE);
     assert(ws_parse_appstore_search_path("/v1/catalog/12/search", cc, sizeof(cc)) == WS_SEARCH_NONE);
     assert(ws_parse_appstore_search_path("/v1/catalog/cn/search/extra", cc, sizeof(cc)) == WS_SEARCH_NONE);
+
+    char bname[64] = "";
+    assert(ws_match_battery_bundle_name("/System/Library/PreferenceBundles/BatteryUsageUI.bundle/BatteryUsageUI", bname, sizeof(bname)));
+    assert(strcmp(bname, "BatteryUsageUI") == 0);
+    assert(ws_match_battery_bundle_name("/System/Library/PrivateFrameworks/BatteryCenter.framework/BatteryCenter", bname, sizeof(bname)));
+    assert(strcmp(bname, "BatteryCenter") == 0);
+    assert(ws_match_battery_bundle_name("/System/Library/PreferenceBundles/BatteryHealthUI.bundle/BatteryHealthUI", bname, sizeof(bname)));
+    assert(strcmp(bname, "BatteryHealthUI") == 0);
+    assert(ws_match_battery_bundle_name("/System/Library/Settings/BatterySettings.bundle/BatterySettings", bname, sizeof(bname)));
+    assert(ws_match_battery_bundle_name("/System/Library/Frameworks/SettingsUI.framework/SettingsUI", bname, sizeof(bname)));
+    assert(!ws_match_battery_bundle_name("/System/Library/Frameworks/Foundation.framework/Foundation", bname, sizeof(bname)));
+
+    assert(ws_compute_battery_health_pct(96, 5100, 5100, 5400) == 96);
+    assert(ws_compute_battery_health_pct(0, 5130, 0, 5400) == 95);
+    assert(ws_compute_battery_health_pct(0, 0, 5292, 5400) == 98);
+    assert(ws_compute_battery_health_pct(0, 0, 0, 0) == 100);
+    assert(ws_compute_battery_health_pct(0, 1000, 0, 5400) == 50);
     return 0;
 }
 '''
@@ -899,6 +933,130 @@ int main(void) {
                 in_pragma = False
             elif re.search(r'\b(SSL[A-Z][a-zA-Z0-9_]*|kSSL[A-Z][a-zA-Z0-9_]*|errSSL[A-Z][a-zA-Z0-9_]*)\b', line):
                 self.assertTrue(in_pragma, f'unguarded SecureTransport symbol at waffle_anisetted.mm:{idx}: {line}')
+
+    def test_camera_waffle_hardening(self):
+        cam_inc = TOOLS.parents[1] / 'xnu/files/bsd/dev/annibale/annibale_camera_waffle.inc'
+        cam_bytes = cam_inc.read_bytes()
+        self.assertNotIn(b'\r', cam_bytes, 'annibale_camera_waffle.inc must be pure LF')
+        cam_src = cam_bytes.decode('utf-8')
+
+        # Front IMX615 must request high_bw=true in wcam_dev_capture_locked()
+        cap_start = cam_src.index('\nwcam_dev_capture_locked(void)\n')
+        cap_end = cam_src.index('\nstatic int\nwcam_dev_read(', cap_start)
+        cap_body = cam_src[cap_start:cap_end]
+        self.assertIn('wcam_clocks_up_for(true)', cap_body)
+        self.assertLess(cap_body.index('wcam_sensor_powered = true;'), cap_body.index('tab_power_up('))
+
+        # wcam_dev_close() must set atomic wcam_dev_abort BEFORE acquiring wcam_dev_lock
+        cls_start = cam_src.index('\nwcam_dev_close(')
+        cls_end = cam_src.index('\n}\n', cls_start)
+        cls_body = cam_src[cls_start:cls_end]
+        self.assertLess(cls_body.index('__atomic_store_n(&wcam_dev_abort, true'), cls_body.index('lck_mtx_lock(wcam_dev_lock)'))
+
+        # Stream-off NACK in wcam_pipeline_stop() and wcam_rear_end() must force reset low + MCLK off before CSID reset
+        ps_start = cam_src.index('\nwcam_pipeline_stop(')
+        ps_end = cam_src.index('\n}\n', ps_start)
+        ps_body = cam_src[ps_start:ps_end]
+        self.assertLess(ps_body.index('reset_line(false);'), ps_body.index('wcam_csid_reset(true)'))
+        self.assertIn('ms(5);', ps_body)
+
+        re_start = cam_src.index('\nwcam_rear_end(')
+        re_end = cam_src.index('\n}\n', re_start)
+        re_body = cam_src[re_start:re_end]
+        self.assertLess(re_body.index('wcam_pin_reset(s->reset_pin, false);'), re_body.index('wcam_csid_reset(true)'))
+        self.assertIn('ms(5);', re_body)
+
+        # Compile & execute wcam_wait_frame() abort test on host gcc
+        if shutil.which('gcc'):
+            wf_start = cam_src.index('static void\nwcam_wait_frame(')
+            wf_fn = cam_src[wf_start:cam_src.index('\n}', wf_start) + 2]
+            harness = '''
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <strings.h>
+typedef uintptr_t vm_offset_t;
+#define NSEC_PER_USEC 1000
+#define WCAM_CSID_BUF_STATUS 0
+#define WCAM_CSID_TOP_STATUS 1
+#define WCAM_CSID_RX_STATUS 2
+#define WCAM_CSID_PATH_STATUS 3
+#define WCAM_WM0_CONSUMED 4
+#define WCAM_VFE_BUS_OVERFLOW 5
+#define WCAM_VFE_BUS_OOB 6
+#define WCAM_RDI0_DONE 2u
+#define WCAM_RX_FATAL 0x10u
+#define WCAM_PATH_FATAL 0x20u
+static vm_offset_t wcam_csid = 1;
+static bool wcam_dev_abort = false;
+static bool wcam_pd_configured = false;
+static uint32_t wcam_overflow_stale = 0;
+static uint32_t delay_calls = 0;
+struct wcam_wait_result {
+    int error;
+    uint32_t buf_irq, top_irq, rx_irq, path_irq;
+    uint32_t consumed_addr;
+    uint32_t bus_ovf, bus_oob;
+    uint64_t time;
+};
+static uint64_t mach_absolute_time(void) { return 42; }
+static uint32_t wcam_rd(vm_offset_t base, uint32_t off) { (void)base; (void)off; return 0; }
+static void delay_for_interval(unsigned n, unsigned scale) {
+    (void)n; (void)scale;
+    if (++delay_calls == 3u) {
+        __atomic_store_n(&wcam_dev_abort, true, __ATOMIC_RELEASE);
+    }
+}
+''' + wf_fn + '''
+int main(void) {
+    struct wcam_wait_result res;
+    wcam_wait_frame(0x100000ULL, &res);
+    assert(res.error == EINTR);
+    assert(delay_calls == 3u);
+    return 0;
+}
+'''
+            with tempfile.TemporaryDirectory() as tmp:
+                exe = Path(tmp) / ('test_wf.exe' if os.name == 'nt' else 'test_wf')
+                subprocess.run(['gcc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-x', 'c', '-', '-o', str(exe)],
+                               input=harness, text=True, check=True)
+                subprocess.run([str(exe)], check=True)
+
+        # Userland camera patches: pure LF + required Track D fixes
+        exp_patch = (TOOLS / 'userland' / 'camera-exposure-limits.patch').read_bytes()
+        ark_patch = (TOOLS / 'userland' / 'camera-waffle-arkit-nohdr.patch').read_bytes()
+        self.assertNotIn(b'\r', exp_patch, 'camera-exposure-limits.patch must be pure LF')
+        self.assertNotIn(b'\r', ark_patch, 'camera-waffle-arkit-nohdr.patch must be pure LF')
+        exp_txt = exp_patch.decode('utf-8')
+        ark_txt = ark_patch.decode('utf-8')
+        for tok in (
+            '"IntermediateTap"',
+            'STILL_OUTPUT_INDEX',
+            'DEPTH_OUTPUT_INDEX',
+            'stream_lifecycle_lock',
+            'Block_copy(',
+            'Block_release(',
+            'tries < 80',
+            '"FaceDetectionEnabled"',
+            'kFigCaptureStreamMetadata_DetectedObjectsInfo',
+            'CIDetectorTypeFace',
+            'deliver_unlocked(',
+            'deliver_depth_unlocked(',
+            's->out[STILL_OUTPUT_INDEX].enabled;',
+        ):
+            self.assertIn(tok, exp_txt, f'missing expected token in camera-exposure-limits.patch: {tok}')
+        self.assertNotIn('--- a/userland/src/services/camera_formats_ios26.inc', ark_txt,
+                         'must preserve all 6 pixel formats in camera_formats_ios26.inc')
+        for tok in (
+            'deliver_unlocked(',
+            'deliver_depth_unlocked(',
+            'AudioRemixSubscriber',
+            'cinematicFramingEnabled',
+            'autoFramingEnabled',
+            'centerStageEnabled',
+        ):
+            self.assertIn(tok, ark_txt, f'missing expected token in camera-waffle-arkit-nohdr.patch: {tok}')
 
 
 if __name__ == '__main__':

@@ -52,11 +52,30 @@ rw_descriptor_integer(id object, const char *name, NSUInteger fallback)
 	return ((NSUInteger (*)(id, SEL))objc_msgSend)(object, sel);
 }
 
+static void
+rw_disable_iosurface_compression(bool synchronize)
+{
+	/* Adreno imports linear uncompressed IOSurfaces; disable CoreAnimation lossless compression
+	 * in both the current application and global domains so WebKit/WebSheet/Safari and UIKit
+	 * allocate linear surfaces instead of compressed '&BGA'. */
+	CFPreferencesSetAppValue(CFSTR("CAEnableIOSurfaceCompression"), kCFBooleanFalse,
+	                         kCFPreferencesCurrentApplication);
+	CFPreferencesSetAppValue(CFSTR("CAEnableIOSurfaceCompression"), kCFBooleanFalse,
+	                         kCFPreferencesAnyApplication);
+	if (synchronize) {
+		CFPreferencesSynchronize(kCFPreferencesCurrentApplication,
+		                         kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+		CFPreferencesSynchronize(kCFPreferencesAnyApplication,
+		                         kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+	}
+}
+
 @implementation AnnibaleMetalDevice
 
 + (void)load
 {
 	ensure_spi(self);
+	rw_disable_iosurface_compression(false);
 	/*
 	 * Diagnostic only, paired with the kernel's `annibale: <comm> bad access at ... pc ...` line
 	 * (e933479): without this address the pc cannot be attributed to an image, because the dylib is
@@ -86,9 +105,7 @@ rw_descriptor_integer(id object, const char *name, NSUInteger fallback)
 	if (port != IO_OBJECT_NULL) {
 		IOObjectRetain(port);
 	}
-	/* Adreno 830 imports linear uncompressed IOSurfaces; disable CoreAnimation lossless compression in-process. */
-	CFPreferencesSetAppValue(CFSTR("CAEnableIOSurfaceCompression"), kCFBooleanFalse,
-	                         kCFPreferencesCurrentApplication);
+	rw_disable_iosurface_compression(true);
 
 	/* The gpu this driver would actually drive. Not fatal if it is absent: the port
 	 * starts the Adreno only with the boot argument gpu=1, and a device object that

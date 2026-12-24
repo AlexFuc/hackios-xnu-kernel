@@ -649,6 +649,7 @@ lx_ethernet_send(struct lx_radio *radio, const uint8_t *frame, unsigned length)
 	bool ethernet = radio->vif != NULL && (radio->vif->offload_flags & IEEE80211_OFFLOAD_ENCAP_ENABLED);
 	bool qos = radio->sta != NULL && radio->sta->wme;
 	unsigned header = qos ? 26 : 24;
+	struct ieee80211_key_conf *hw_key;
 	struct sk_buff *skb;
 	uint8_t *bytes;
 
@@ -657,13 +658,17 @@ lx_ethernet_send(struct lx_radio *radio, const uint8_t *frame, unsigned length)
 		radio->sent_lost++;
 		return (false);
 	}
+	lx_os_lock();
+	hw_key = radio->pairwise_key;
+	radio->tx_inflight++;
+	lx_os_unlock();
 	if (ethernet) {
 		memcpy(bytes, frame, length);
 		IEEE80211_SKB_CB(skb)->flags |= IEEE80211_TX_CTL_HW_80211_ENCAP;
 	} else {
 		bzero(bytes, header);
 		bytes[0] = qos ? 0x88 : 0x08;
-		bytes[1] = 0x01 | (radio->pairwise_key != NULL ? 0x40 : 0);	/* to the access point; protected */
+		bytes[1] = 0x01 | (hw_key != NULL ? 0x40 : 0);	/* to the access point; protected */
 		memcpy(bytes + 4, radio->target.address, ETH_ALEN);
 		memcpy(bytes + 10, radio->vif->addr, ETH_ALEN);
 		memcpy(bytes + 16, frame, ETH_ALEN);
@@ -674,9 +679,14 @@ lx_ethernet_send(struct lx_radio *radio, const uint8_t *frame, unsigned length)
 		memcpy(bytes + header, llc_snap, sizeof(llc_snap));
 		memcpy(bytes + header + 6, frame + 12, length - 12);
 	}
-	IEEE80211_SKB_CB(skb)->control.hw_key = radio->pairwise_key;
+	IEEE80211_SKB_CB(skb)->control.hw_key = hw_key;
 	radio->sent++;
 	lx_frame_send(radio, skb);
+	lx_os_lock();
+	if (--radio->tx_inflight == 0) {
+		lx_os_wakeup(&radio->tx_inflight);
+	}
+	lx_os_unlock();
 	lx_pci_wake_rings();
 	return (true);
 }
@@ -743,6 +753,8 @@ lx_handshake_message(struct lx_radio *radio, const uint8_t *frame, unsigned leng
 	    said == LX_WPA_BAD ? "NOT GOOD: " : "not one to answer", why);
 	if (said == LX_WPA_GROUP && radio->joined) {
 		queue_work(radio->work, &radio->group_work);
+	} else if (said == LX_WPA_KEYS && radio->eap_mode) {
+		queue_work(radio->work, &radio->eap_keys_work);
 	}
 	if (said != LX_WPA_NOTHING) {
 		lx_os_lock();
@@ -758,18 +770,78 @@ static void
 ethernet_received(struct lx_radio *radio, struct sk_buff *skb)
 {
 	if (skb->len >= 14 && skb->data[12] == 0x88 && skb->data[13] == 0x8e) {
-		if (radio->reached < IEEE80211_STA_ASSOC && skb->len <= sizeof(radio->pending_eapol)) {
-			lx_os_lock();
-			if (radio->reached < IEEE80211_STA_ASSOC) {
+		uint8_t eapol_type = skb->len >= 16 ? skb->data[15] : 0xff;
+		bool active, eap_mode, userland = false, pmk_ready = false, queue_eap = false;
+		bool run_handshake = false;
+
+		lx_os_lock();
+		if (radio->leaving) {
+			lx_os_unlock();
+			return;
+		}
+		eap_mode = radio->eap_mode;
+		if (eap_mode) {
+			if (eapol_type != 3) {
+				lx_os_unlock();
+				lx_os_net_input(skb->data, skb->len);
+				return;
+			}
+			active = true;
+			userland = radio->eap_userland_4way;
+			pmk_ready = radio->eap_pmk_ready;
+			if (!userland && !pmk_ready && skb->len <= sizeof(radio->pending_eapol)) {
 				memcpy(radio->pending_eapol, skb->data, skb->len);
 				radio->pending_eapol_len = skb->len;
+			} else if (!userland && pmk_ready && radio->joined &&
+			    skb->len <= sizeof(radio->eap_eapol_queue[0]) &&
+			    radio->eap_eapol_count < nitems(radio->eap_eapol_queue)) {
+				unsigned tail = (radio->eap_eapol_head + radio->eap_eapol_count) %
+				    nitems(radio->eap_eapol_queue);
+				memcpy(radio->eap_eapol_queue[tail], skb->data, skb->len);
+				radio->eap_eapol_len[tail] = skb->len;
+				radio->eap_eapol_count++;
+				radio->eap_set_key_inflight++;
+				queue_eap = true;
+			}
+		} else {
+			active = false;
+			if (radio->reached < IEEE80211_STA_ASSOC) {
+				if (skb->len <= sizeof(radio->pending_eapol)) {
+					memcpy(radio->pending_eapol, skb->data, skb->len);
+					radio->pending_eapol_len = skb->len;
+				}
 				lx_os_unlock();
 				return;
 			}
+			radio->eap_set_key_inflight++;
+			run_handshake = true;
+		}
+		lx_os_unlock();
+		if (eap_mode) {
+			if (!active) {
+				return;
+			}
+			if (userland || !pmk_ready) {
+				lx_os_net_input(skb->data, skb->len);
+			} else if (queue_eap) {
+				queue_work(radio->work, &radio->eap_pmk_work);
+				lx_os_lock();
+				if (--radio->eap_set_key_inflight == 0) {
+					lx_os_wakeup(&radio->eap_set_key_inflight);
+				}
+				lx_os_unlock();
+			}
+			return;
+		}
+		if (run_handshake) {
+			lx_handshake_message(radio, skb->data, skb->len);
+			lx_os_lock();
+			if (--radio->eap_set_key_inflight == 0) {
+				lx_os_wakeup(&radio->eap_set_key_inflight);
+			}
 			lx_os_unlock();
 		}
-		lx_handshake_message(radio, skb->data, skb->len);
-	} else if (radio->joined && skb->len >= 14) {
+	} else if (radio->joined && (!radio->eap_mode || radio->port_authorized) && skb->len >= 14) {
 		*(skb->data[0] & 1 ? &radio->received_group : &radio->received) += 1;
 		lx_os_net_input(skb->data, skb->len);
 	}

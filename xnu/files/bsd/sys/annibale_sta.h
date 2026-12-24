@@ -44,7 +44,7 @@ struct annibale_sta_scan {
 	uint16_t dwell_ms;                      /* on each channel; 0: the radio's own */
 };
 
-enum { ANNIBALE_STA_OPEN, ANNIBALE_STA_WPA2_PSK, ANNIBALE_STA_WPA3_SAE };
+enum { ANNIBALE_STA_OPEN, ANNIBALE_STA_WPA2_PSK, ANNIBALE_STA_WPA3_SAE, ANNIBALE_STA_8021X };
 
 struct annibale_sta_join {
 	uint8_t ssid[32], ssid_length;
@@ -52,6 +52,14 @@ struct annibale_sta_join {
 	int security;
 	uint8_t pmk[32];                        /* WPA2 with a passphrase: the key made of the passphrase and the name ... */
 	uint8_t passphrase[64], passphrase_length;      /* ... or, if this is not empty, the passphrase itself */
+};
+
+struct annibale_sta_key {
+	uint32_t cipher;
+	uint32_t flags;
+	uint32_t index;
+	uint32_t length;
+	uint8_t key[64];
 };
 
 enum annibale_sta_phase { ANNIBALE_STA_OFF, ANNIBALE_STA_IDLE, ANNIBALE_STA_SCANNING, ANNIBALE_STA_JOINING, ANNIBALE_STA_JOINED };
@@ -62,6 +70,10 @@ struct annibale_sta_state {
 	struct annibale_sta_bss bss;             /* the network joined or being joined */
 	bool open;                              /* ... and it is an open network */
 	bool sae;                               /* ... or WPA3-SAE */
+	bool eap;                               /* ... or 802.1X enterprise */
+	uint8_t akm;                            /* selected RSN AKM suite type (1, 2, 5, 6, 8) */
+	uint16_t rsn_length;                    /* our Assoc Req RSN IE length */
+	uint8_t rsn[64];                        /* our Assoc Req RSN IE */
 	uint8_t rx_nss;                         /* negotiated spatial streams (1..N), 0 if unknown */
 	int last_error;                         /* why the last join failed or the network was lost (an errno); 0: it was not */
 };
@@ -90,6 +102,7 @@ struct annibale_sta_ops {
 	unsigned (*channels)(struct annibale_sta_channel *channels, unsigned most);      /* what the radio may tune to */
 	int (*powersave)(bool on);
 	int (*awdl_listen)(unsigned frequency); /* initial social channel, MHz */
+	int (*set_key)(const struct annibale_sta_key *key);
 	uint8_t address[6];
 };
 
@@ -116,6 +129,7 @@ int      annibale_sta_ask_join(const struct annibale_sta_join *what);
 int      annibale_sta_ask_join_standing(const struct annibale_sta_join *what);
 int      annibale_sta_ask_leave(void);
 int      annibale_sta_ask_powersave(bool on);
+int      annibale_sta_set_key(const struct annibale_sta_key *key);
 bool     annibale_sta_is_powersave(void);
 bool     annibale_sta_busy(void);                                        /* something asked for is not over yet */
 bool     annibale_sta_powered(void);

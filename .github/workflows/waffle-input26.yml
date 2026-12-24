@@ -8,7 +8,7 @@ name: waffle-input26
 on:
   push:
     branches: [waffle-gate, codex/waffle-r36-integration]
-    paths: ['tools/waffle/userland/**', 'tools/userland-driver/**', '.github/workflows/waffle-input26.yml']
+    paths: ['tools/waffle/userland/**', 'tools/waffle/android/**', 'tools/userland-driver/**', '.github/workflows/waffle-input26.yml']
   workflow_dispatch:
 
 permissions:
@@ -71,7 +71,7 @@ jobs:
             -Isrc/boot -Isrc/inject -Isrc/gfx -Isrc/services -Isrc/apps -Isrc/tests \
             -dynamiclib -install_name /annibale/lib/libannibale-sbmetal-experiment.dylib \
             -Os -fno-objc-arc -Wall -Wextra -Werror \
-            -framework Foundation -framework Metal -framework UIKit -framework IOKit -lobjc \
+            -framework Foundation -framework CoreFoundation -framework Metal -framework UIKit -framework IOKit -lobjc \
             src/inject/waffle_fdenv.c src/inject/sb_metal_experiment.m src/inject/waffle_island.m \
             src/inject/waffle_orient.m -o libannibale-sbmetal-experiment.dylib
           codesign --force --sign - libannibale-sbmetal-experiment.dylib
@@ -236,6 +236,55 @@ jobs:
           codesign --verify --strict out/waffle_probe
           shasum -a 256 out/waffle_probe | tee out/waffle_probe.sha256
 
+          # Standalone iOS -> ColorOS one-tap dual-boot switcher app (public UIKit/Foundation only)
+          xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 \
+            -Os -fobjc-arc -Wall -Wextra -Werror \
+            -framework Foundation -framework UIKit -lobjc \
+            "$SRC/waffle_switch_coloros.m" -o out/SwitchToColorOS
+          codesign --force --sign - --entitlements "$SRC/SwitchToColorOS.entitlements" out/SwitchToColorOS
+          codesign --verify --strict out/SwitchToColorOS
+          ! otool -L out/SwitchToColorOS | grep -q PrivateFrameworks
+          cp "$SRC/SwitchToColorOS-Info.plist" out/SwitchToColorOS-Info.plist
+          python3 - <<'PY'
+import math, struct, zlib
+def make_icon(path, size):
+    rows = []
+    cx = cy = (size - 1) * 0.5
+    r_outer = size * 0.34
+    r_inner = size * 0.23
+    for y in range(size):
+        t = y / max(size - 1, 1)
+        row = bytearray([0])
+        for x in range(size):
+            # Emerald-to-teal ColorOS gradient background
+            r = int(18 + 16 * (1 - t))
+            g = int(172 + 34 * (1 - t))
+            b = int(118 + 46 * t)
+            dx, dy = x - cx, y - cy
+            d = math.hypot(dx, dy)
+            # Clean dual-arrow / ring switch glyph in pure white
+            ang = math.atan2(dy, dx)
+            in_ring = (r_inner <= d <= r_outer) and not (-0.35 < ang < 0.35 or ang > 2.79 or ang < -2.79)
+            in_dot = (d <= size * 0.09)
+            if in_ring or in_dot:
+                r, g, b = 255, 255, 255
+            row.extend((r, g, b, 255))
+        rows.append(bytes(row))
+    raw = b"".join(rows)
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff)
+    ihdr = struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0)
+    png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b"")
+    with open(path, "wb") as f:
+        f.write(png)
+make_icon("out/SwitchToColorOS-AppIcon60x60@2x.png", 120)
+make_icon("out/SwitchToColorOS-AppIcon60x60@3x.png", 180)
+PY
+          shasum -a 256 out/SwitchToColorOS | tee out/SwitchToColorOS.sha256
+          shasum -a 256 out/SwitchToColorOS-Info.plist | tee out/SwitchToColorOS-Info.plist.sha256
+          shasum -a 256 out/SwitchToColorOS-AppIcon60x60@2x.png | tee out/SwitchToColorOS-AppIcon60x60@2x.png.sha256
+          shasum -a 256 out/SwitchToColorOS-AppIcon60x60@3x.png | tee out/SwitchToColorOS-AppIcon60x60@3x.png.sha256
+
       - name: waffle_anisetted
         run: |
           set -euo pipefail
@@ -313,3 +362,21 @@ jobs:
         with:
           name: waffle-input26-${{ github.sha }}
           path: out/
+
+  switch-to-ios-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and sign ColorOS KernelSU SwitchToiOS.apk
+        run: |
+          set -euo pipefail
+          bash tools/waffle/android/switch-to-ios-apk/build-apk.sh
+          mkdir -p out-apk
+          cp tools/waffle/android/switch-to-ios-apk/build/SwitchToiOS.apk out-apk/
+          sha256sum out-apk/SwitchToiOS.apk | tee out-apk/SwitchToiOS.apk.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: waffle-switch-to-ios-apk-${{ github.sha }}
+          path: out-apk/
+

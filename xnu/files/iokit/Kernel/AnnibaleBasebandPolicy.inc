@@ -962,10 +962,10 @@ bb_nas_sub_local(uint32_t channel, struct bbq_result &r, const uint8_t *sdu,
 
 /*
  * Waffle SM8650 DSDS & 23G90 QMI hygiene (strictly waffle-gated; K90 untouched):
- *  - DMS (0x02) 0x002e (SetOperatingMode) mode 4 (RESET) / 7 (SHUTDOWN): SM8650 MPSS never
- *    recovers cleanly from DMS RESET without a full SSR, and forwarding mode 4 kills QMI
- *    services and triggers iOS "iPhone not activated" alerts. Acknowledge OK locally while
- *    still forwarding mode 0 (ONLINE) and mode 5 (LPM).
+ *  - DMS (0x02) 0x002e (SetOperatingMode): in QMI DMS, 0=ONLINE and 1=LOW_POWER are reversible,
+ *    whereas 2=FTM, 3=OFFLINE, 4=RESET, 5=SHUTTING_DOWN, 6=PERSISTENT_LOW_POWER and
+ *    7=MODE_ONLY_LOW_POWER kill SM8650 MPSS RF permanently without SSR. Forward ONLY mode 0 and
+ *    mode 1; acknowledge mode >= 2 locally with err=0.
  *  - DMS (0x02) 0x555c: Apple proprietary DMS extension -> NOT_SUPPORTED locally.
  *  - PDC (0x24) 0x0020 (Reset): SM8650 MPSS drops it silently, causing a 20s timeout stall ->
  *    NOT_SUPPORTED locally.
@@ -980,7 +980,7 @@ bb_nas_sub_local(uint32_t channel, struct bbq_result &r, const uint8_t *sdu,
 static bool
 bb_waffle_std_local(uint32_t channel, const struct bbq_result &r, const uint8_t *sdu)
 {
-	static uint32_t logged_uim6e, logged_dms_reset, logged_other;
+	static uint32_t logged_uim6e, logged_dms_reset, logged_dms_fwd, logged_other;
 	uint16_t message, err;
 	uint32_t n;
 
@@ -992,16 +992,24 @@ bb_waffle_std_local(uint32_t channel, const struct bbq_result &r, const uint8_t 
 		if (message == 0x002eu && BBQ_SDU_HDR + bbq_rd16(sdu + 5) <= r.len) {
 			uint32_t vlen = 0;
 			const uint8_t *v = bbq_tlv(sdu + BBQ_SDU_HDR, bbq_rd16(sdu + 5), 0x01, &vlen);
-			if (v != NULL && vlen >= 1u && (v[0] == 4u || v[0] == 7u)) {
-				err = 0u;
-				if (logged_dms_reset++ < 16u) {
-					IOLog("annibale-bb: waffle DMS 0x002e mode=%u cid=%u answered OK locally (MPSS kept alive)\n",
-					    v[0], r.cid);
+			if (v != NULL && vlen >= 1u) {
+				if (v[0] >= 2u) {
+					err = 0u;
+					if (logged_dms_reset++ < 64u) {
+						IOLog("annibale-bb: waffle DMS 0x002e mode=%u cid=%u intercepted locally (err=0, MPSS kept alive)\n",
+						    v[0], r.cid);
+					}
+				} else {
+					if (v[0] == 0u) {
+						bb_waffle_dms_online_req = true;
+					}
+					if (logged_dms_fwd++ < 64u) {
+						IOLog("annibale-bb: waffle DMS 0x002e mode=%u cid=%u forwarded to MPSS\n",
+						    v[0], r.cid);
+					}
+					return false;
 				}
 			} else {
-				if (v != NULL && vlen >= 1u && v[0] == 0u) {
-					bb_waffle_dms_online_req = true;
-				}
 				return false;
 			}
 		} else if (message == 0x555cu) {
@@ -1048,6 +1056,46 @@ bb_waffle_std_local(uint32_t channel, const struct bbq_result &r, const uint8_t 
 		IOLog("annibale-bb: waffle svc 0x%x msg 0x%x cid=%u answered locally (err=0x%x)\n", r.service, message, r.cid, err);
 	}
 	return true;
+}
+
+/*
+ * Waffle SM8650 WDS 0x00c7 (ResetAndModifyProfileSettings) err=0x51 (QMI_ERR_EXTENDED_INTERNAL)
+ * on modem-managed IMS profile 6: rewriting the rejected reply to a clean OK prevents CommCenter
+ * from leaving its 180 s BBReset timer[0] armed while preserving real MPSS replies for normal profiles.
+ */
+static void
+bb_waffle_wds_patch_reply(struct bbq_result *r, uint8_t *frame, uint32_t room)
+{
+	static uint32_t logged;
+	uint32_t tlen, vlen = 0, ext_len = 0, n;
+	const uint8_t *tlvs, *res, *ext;
+	uint16_t txn, ext_err = 0u;
+
+	if (!annibale_platform_is_waffle() || r->service != BBQ_SERVICE_WDS || r->len < BBQ_HDR + BBQ_SDU_HDR ||
+	    frame[BBQ_HDR] != BBQ_RESPONSE || bbq_rd16(frame + BBQ_HDR + 3) != 0x00c7u) {
+		return;
+	}
+	tlen = bbq_rd16(frame + BBQ_HDR + 5);
+	if (BBQ_HDR + BBQ_SDU_HDR + tlen != r->len) {
+		return;
+	}
+	tlvs = frame + BBQ_HDR + BBQ_SDU_HDR;
+	res = bbq_tlv(tlvs, tlen, 0x02u, &vlen);
+	if (res == NULL || vlen != 4u || bbq_rd16(res) == 0u || bbq_rd16(res + 2u) != 0x0051u) {
+		return;
+	}
+	ext = bbq_tlv(tlvs, tlen, 0xe0u, &ext_len);
+	if (ext != NULL && ext_len >= 2u) {
+		ext_err = (uint16_t)bbq_rd16(ext);
+	}
+	txn = (uint16_t)bbq_rd16(frame + BBQ_HDR + 1);
+	n = bbq_service_message(BBQ_RESPONSE, txn, 0x00c7u, BBQ_SERVICE_WDS, r->cid, 0u, NULL, 0, frame, room);
+	if (n != 0u) {
+		r->len = n;
+		if (logged++ < 32u) {
+			IOLog("annibale-bb: waffle WDS 0x00c7 cid=%u err=0x51(ext=0x%x) rewritten to OK\n", r->cid, ext_err);
+		}
+	}
 }
 
 /*
@@ -1451,6 +1499,123 @@ bb_waffle_dms_online_reply(const struct bbq_result &r, const uint8_t *sdu, uint3
 	bb_waffle_dms_online_req = false;
 	bb_serving[1].pre_usage_sent = false;
 	bb_usage_arm_sub1("DMS ONLINE");
+}
+
+/*
+ * Waffle one-shot DMS SetOperatingMode(0=ONLINE) recovery on the worker thread after a host
+ * baseband reset/powercycle when bb_dms_mode != 0, so SM8650 MPSS cannot remain stuck in LPM.
+ */
+#define BB_DMS_RECOVER_MAX_TRIES 8u
+static struct {
+	bool want, close;
+	uint8_t tries;
+	uint16_t txn;
+	uint64_t retry_after;
+} bb_waffle_dms_recover;
+static struct annibale_qrtr_port *bb_waffle_dms_recover_port;   /* worker thread only */
+
+static void
+bb_waffle_dms_recover_receive(void *, uint32_t, uint32_t, const void *data, size_t length)
+{
+	const uint8_t *sdu = static_cast<const uint8_t *>(data);
+	uint32_t vlen = 0;
+	const uint8_t *v;
+	uint16_t err;
+
+	if (!annibale_platform_is_waffle() || length < BBQ_SDU_HDR || sdu[0] != BBQ_RESPONSE ||
+	    bbq_rd16(sdu + 3) != 0x002eu || BBQ_SDU_HDR + bbq_rd16(sdu + 5) > length) {
+		return;
+	}
+	v = bbq_tlv(sdu + BBQ_SDU_HDR, bbq_rd16(sdu + 5), 0x02u, &vlen);
+	err = v != NULL && vlen == 4u ? (uint16_t)bbq_rd16(v + 2u) : 0xffffu;
+	IOLog("annibale-bb: waffle DMS recovery SetOperatingMode(ONLINE) reply err=0x%x\n", err);
+	if (bb_lock == NULL) {
+		return;
+	}
+	IOLockLock(bb_lock);
+	if (err == 0u || err == 0x001au) {
+		bb_dms_mode = 0;
+		bb_waffle_dms_recover.want = false;
+		bb_waffle_dms_recover.close = true;
+		bb_waffle_dms_recover.tries = 0u;
+		bb_waffle_dms_recover.retry_after = 0u;
+		bb_serving[1].pre_usage_sent = false;
+		bb_usage_arm_sub1("DMS recovery ONLINE");
+	} else if (!bb_waffle_dms_recover.close && bb_waffle_dms_recover.tries < BB_DMS_RECOVER_MAX_TRIES) {
+		bb_waffle_dms_recover.want = true;
+		clock_interval_to_deadline(1u, kSecondScale, &bb_waffle_dms_recover.retry_after);
+	} else {
+		bb_waffle_dms_recover.want = false;
+		bb_waffle_dms_recover.close = true;
+	}
+	IOLockUnlock(bb_lock);
+}
+
+static void
+bb_waffle_dms_recover_poll(void)
+{
+	bool want, close;
+	uint32_t node = 0u, to = 0u;
+	uint16_t txn = 0u;
+	uint8_t try_num = 0u;
+
+	if (!annibale_platform_is_waffle()) {
+		return;
+	}
+	IOLockLock(bb_lock);
+	close = bb_waffle_dms_recover.close;
+	want = bb_waffle_dms_recover.want;
+	if (close) {
+		bb_waffle_dms_recover.close = false;
+	}
+	if (want) {
+		if (bb_waffle_dms_recover.retry_after != 0u && mach_absolute_time() < bb_waffle_dms_recover.retry_after) {
+			want = false;
+		} else if (annibale_qrtr_mpss_server_find(0x02u, &node, &to) == 0u || to == 0u) {
+			if (++bb_waffle_dms_recover.tries < BB_DMS_RECOVER_MAX_TRIES) {
+				clock_interval_to_deadline(1u, kSecondScale, &bb_waffle_dms_recover.retry_after);
+			} else {
+				bb_waffle_dms_recover.want = false;
+				bb_waffle_dms_recover.retry_after = 0u;
+			}
+			want = false;
+		} else {
+			bb_waffle_dms_recover.want = false;
+			bb_waffle_dms_recover.retry_after = 0u;
+			try_num = ++bb_waffle_dms_recover.tries;
+			txn = ++bb_waffle_dms_recover.txn;
+			if (txn == 0u) {
+				txn = ++bb_waffle_dms_recover.txn;
+			}
+		}
+	}
+	IOLockUnlock(bb_lock);
+	if (close && bb_waffle_dms_recover_port != NULL) {
+		annibale_qrtr.close(bb_waffle_dms_recover_port);
+		bb_waffle_dms_recover_port = NULL;
+	}
+	if (!want) {
+		return;
+	}
+	if (bb_waffle_dms_recover_port == NULL) {
+		bb_waffle_dms_recover_port = annibale_qrtr.open(bb_waffle_dms_recover_receive, NULL, NULL);
+	}
+	uint8_t sdu[BBQ_SDU_HDR + 4u] = {
+		BBQ_REQUEST, (uint8_t)(txn & 0xffu), (uint8_t)(txn >> 8),
+		0x2eu, 0x00u, 0x04u, 0x00u,
+		0x01u, 0x01u, 0x00u, 0x00u,
+	};
+	int error = bb_waffle_dms_recover_port == NULL ? ENOSPC :
+	    annibale_qrtr.send(bb_waffle_dms_recover_port, node, to, sdu, sizeof(sdu));
+	IOLog("annibale-bb: waffle DMS recovery SetOperatingMode(ONLINE) sent (try %u, err=%d)\n", try_num, error);
+	if (error != 0) {
+		IOLockLock(bb_lock);
+		if (!bb_waffle_dms_recover.close && error != ENOSPC && bb_waffle_dms_recover.tries < BB_DMS_RECOVER_MAX_TRIES) {
+			bb_waffle_dms_recover.want = true;
+			clock_interval_to_deadline(1u, kSecondScale, &bb_waffle_dms_recover.retry_after);
+		}
+		IOLockUnlock(bb_lock);
+	}
 }
 
 static void

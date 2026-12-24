@@ -218,8 +218,27 @@ struct apple80211_assoc_26 {
 };
 
 #define CIPHER_PMK              6
+#define CIPHER_PMKSA            7
+#define CIPHER_BIP              8
 #define CIPHER_PASSPHRASE       10
 #define AUTH_UPPER_SAE          0x1000u
+
+/* CIPHER_KEY (3): header + 64-byte key material (matches embedded key inside apple80211_assoc) */
+struct apple80211_key {
+	uint32_t version;
+	uint32_t key_len;
+	uint32_t key_cipher_type;
+	uint16_t key_flags;
+	uint16_t key_index;
+	uint8_t key[64];
+};
+
+/* RSN_IE (46): Apple80211 apple80211_rsn_ie_data (264 bytes) */
+struct apple80211_rsn_ie_data {
+	uint32_t version;
+	uint16_t len;
+	uint8_t ie[257];
+};
 
 static inline void
 waffle_fill_extra_caps(uint8_t bits[21])
@@ -236,7 +255,15 @@ auth_type_upper(const struct annibale_sta_state *state)
 	if (state->open) {
 		return 0u;
 	}
-	return annibale_platform_is_waffle() && state->sae ? AUTH_UPPER_SAE : 8u;
+	if (annibale_platform_is_waffle()) {
+		if (state->eap) {
+			return state->akm == 5 ? 0x80u : 4u;
+		}
+		if (state->sae) {
+			return AUTH_UPPER_SAE;
+		}
+	}
+	return 8u;
 }
 
 static inline void

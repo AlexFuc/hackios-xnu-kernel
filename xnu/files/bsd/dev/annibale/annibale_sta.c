@@ -141,7 +141,8 @@ heard_one(const struct annibale_sta_bss *bss, __unused void *context)
 static void
 sta_save_standing(const struct annibale_sta_join *what)
 {
-	if (what == NULL || what->ssid_length == 0 || what->ssid_length > sizeof(what->ssid)) {
+	if (what == NULL || what->ssid_length == 0 || what->ssid_length > sizeof(what->ssid) ||
+	    what->security == ANNIBALE_STA_8021X) {
 		return;
 	}
 	vfs_context_t ctx = vfs_context_kernel();
@@ -177,7 +178,8 @@ sta_load_standing(struct annibale_sta_join *out)
 	int err = vn_rdwr(UIO_READ, vp, (caddr_t)out, (int)sizeof(*out), 0,
 	    UIO_SYSSPACE, 0, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
 	(void)vnode_close(vp, 0, ctx);
-	return err == 0 && resid == 0 && out->ssid_length > 0 && out->ssid_length <= sizeof(out->ssid);
+	return err == 0 && resid == 0 && out->ssid_length > 0 && out->ssid_length <= sizeof(out->ssid) &&
+	    out->security != ANNIBALE_STA_8021X;
 }
 
 static bool
@@ -337,11 +339,11 @@ sta_runs(__unused void *parameter, __unused wait_result_t result)
 				error = ops->join(&join);
 			}
 			lck_mtx_lock(&sta_lock);
-			if (error == 0) {
+			if (error == 0 && join.security != ANNIBALE_STA_8021X) {
 				standing = join;
 			}
 			lck_mtx_unlock(&sta_lock);
-			if (error == 0) {
+			if (error == 0 && join.security != ANNIBALE_STA_8021X) {
 				sta_save_standing(&join);
 			}
 			bzero(&join, sizeof(join));
@@ -603,6 +605,34 @@ annibale_sta_ask_powersave(bool on)
 		sta_reads++;
 		lck_mtx_unlock(&sta_lock);
 		error = ops->powersave(on);
+		lck_mtx_lock(&sta_lock);
+		sta_reads--;
+		lck_mtx_unlock(&sta_lock);
+		thread_wakeup((event_t)&sta_calls);
+		return error;
+	}
+	lck_mtx_unlock(&sta_lock);
+	return error;
+}
+
+int
+annibale_sta_set_key(const struct annibale_sta_key *key)
+{
+	const struct annibale_sta_ops *ops;
+	int error = ENXIO;
+
+	if (key == NULL) {
+		return EINVAL;
+	}
+	lck_mtx_lock(&sta_lock);
+	if ((ops = sta_ops) != NULL) {
+		if (ops->set_key == NULL) {
+			lck_mtx_unlock(&sta_lock);
+			return EOPNOTSUPP;
+		}
+		sta_reads++;
+		lck_mtx_unlock(&sta_lock);
+		error = ops->set_key(key);
 		lck_mtx_lock(&sta_lock);
 		sta_reads--;
 		lck_mtx_unlock(&sta_lock);

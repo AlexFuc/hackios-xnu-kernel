@@ -250,10 +250,14 @@ select_heard_target(struct lx_radio *radio, const struct annibale_sta_join *what
 	return (best_exact != NULL || use_fallback);
 }
 
+#ifndef WLAN_CIPHER_SUITE_TKIP
+#define WLAN_CIPHER_SUITE_TKIP		0x000FAC02U
+#endif
+
 static struct ieee80211_key_conf *
-key_set(struct lx_radio *radio, const uint8_t *key, unsigned index, bool pairwise, uint32_t cipher, int *error)
+key_set(struct lx_radio *radio, const uint8_t *key, unsigned key_len, unsigned index, bool pairwise, uint32_t cipher, int *error)
 {
-	struct ieee80211_key_conf *conf = kzalloc(sizeof(*conf) + 16, GFP_KERNEL);
+	struct ieee80211_key_conf *conf = kzalloc(sizeof(*conf) + key_len, GFP_KERNEL);
 
 	if (conf == NULL) {
 		*error = -ENOMEM;
@@ -261,12 +265,12 @@ key_set(struct lx_radio *radio, const uint8_t *key, unsigned index, bool pairwis
 	}
 	conf->cipher = cipher;
 	conf->keyidx = (uint8_t)index;
-	conf->keylen = 16;
+	conf->keylen = (uint8_t)key_len;
 	conf->iv_len = cipher == WLAN_CIPHER_SUITE_AES_CMAC ? 0 : 8;
-	conf->icv_len = 8;
+	conf->icv_len = cipher == WLAN_CIPHER_SUITE_TKIP ? 4 : 8;
 	conf->flags = pairwise ? IEEE80211_KEY_FLAG_PAIRWISE : 0;
 	conf->link_id = -1;
-	memcpy(conf->key, key, 16);
+	memcpy(conf->key, key, key_len);
 	mutex_lock(&radio->wiphy->mtx);
 	*error = radio->ops->set_key(&radio->hw, SET_KEY, radio->vif, pairwise ? radio->sta : NULL, conf);
 	mutex_unlock(&radio->wiphy->mtx);
@@ -276,13 +280,23 @@ key_set(struct lx_radio *radio, const uint8_t *key, unsigned index, bool pairwis
 static void
 key_drop(struct lx_radio *radio, struct ieee80211_key_conf **conf, bool pairwise)
 {
-	if (*conf != NULL) {
+	struct ieee80211_key_conf *old;
+
+	lx_os_lock();
+	old = *conf;
+	*conf = NULL;
+	if (pairwise && old != NULL) {
+		while (radio->tx_inflight != 0) {
+			lx_os_sleep(&radio->tx_inflight, 5 * 1000000ull);
+		}
+	}
+	lx_os_unlock();
+	if (old != NULL) {
 		mutex_lock(&radio->wiphy->mtx);
-		radio->ops->set_key(&radio->hw, DISABLE_KEY, radio->vif, pairwise ? radio->sta : NULL, *conf);
+		radio->ops->set_key(&radio->hw, DISABLE_KEY, radio->vif, pairwise ? radio->sta : NULL, old);
 		mutex_unlock(&radio->wiphy->mtx);
-		explicit_bzero((*conf)->key, 16);
-		kfree(*conf);
-		*conf = NULL;
+		explicit_bzero(old->key, old->keylen);
+		kfree(old);
 	}
 }
 
@@ -292,15 +306,18 @@ group_rekey(struct work_struct *work)
 {
 	struct lx_radio *radio = __containerof(work, struct lx_radio, group_work);
 	struct ieee80211_key_conf *old = radio->group_key;
+	uint32_t gtk_cipher = (radio->rsn_policy.group_cipher == 2 || radio->wpa.group_length == 32) ?
+	    WLAN_CIPHER_SUITE_TKIP : WLAN_CIPHER_SUITE_CCMP;
+	unsigned gtk_len = gtk_cipher == WLAN_CIPHER_SUITE_TKIP ? 32u : 16u;
 	int error = 0;
 
 	radio->rekeys++;
-	radio->group_key = key_set(radio, radio->wpa.group, radio->wpa.group_index, false, WLAN_CIPHER_SUITE_CCMP, &error);
+	radio->group_key = key_set(radio, radio->wpa.group, gtk_len, radio->wpa.group_index, false, gtk_cipher, &error);
 	lx_tell("lx: the group's new key (number %u) is given to the driver: %d\n", radio->wpa.group_index, error);
 	key_drop(radio, &old, false);
 	if (radio->wpa.have_igtk) {
 		struct ieee80211_key_conf *old_igtk = radio->igtk_key;
-		radio->igtk_key = key_set(radio, radio->wpa.igtk, radio->wpa.igtk_index, false, WLAN_CIPHER_SUITE_AES_CMAC, &error);
+		radio->igtk_key = key_set(radio, radio->wpa.igtk, 16u, radio->wpa.igtk_index, false, WLAN_CIPHER_SUITE_AES_CMAC, &error);
 		key_drop(radio, &old_igtk, false);
 	}
 }
@@ -363,20 +380,29 @@ station_leave(struct lx_radio *radio)
 {
 	struct ieee80211_hw *hw = &radio->hw;
 	struct ieee80211_vif *vif = radio->vif;
-	int state = radio->reached;
+	int state;
+	bool send_deauth;
 
 	/* Drop the net link first: annibale_net_link_state(false) drains in-flight net_output TX before peer teardown. */
 	lx_os_lock();
+	radio->leaving = true;
 	radio->joined = false;
 	lx_os_wakeup((const void *)&radio->joined);
-	radio->beacon_missed = false;
-	radio->loss_pending = false;
-	radio->reached = IEEE80211_STA_NOTEXIST;
+	radio->eap_mode = radio->eap_pmk_ready = radio->eap_pmk_pending = radio->eap_userland_4way = false;
+	radio->port_authorized = false;
+	radio->pending_eapol_len = 0;
+	radio->eap_eapol_head = radio->eap_eapol_count = 0;
+	radio->direct_key_head = radio->direct_key_count = 0;
+	radio->beacon_missed = radio->loss_pending = false;
+	send_deauth = radio->sta != NULL && radio->reached >= IEEE80211_STA_AUTH;
+	while (radio->eap_set_key_inflight != 0) {
+		lx_os_sleep(&radio->eap_set_key_inflight, 5 * 1000000ull);
+	}
 	lx_os_unlock();
 	lx_os_net_link(0);
 	kfree(radio->awdl_proto);
 	radio->awdl_proto = NULL;
-	if (radio->sta != NULL && state >= IEEE80211_STA_AUTH) {
+	if (send_deauth) {
 		if (radio->answer != ANSWER_GONE) {
 			struct sk_buff *skb;
 			uint8_t *frame;
@@ -390,13 +416,25 @@ station_leave(struct lx_radio *radio)
 		}
 		lx_pause_ms(50);
 	}
+	cancel_work_sync(&radio->eap_pmk_work);
+	cancel_work_sync(&radio->eap_keys_work);
+	cancel_work_sync(&radio->eap_key_work);
 	cancel_work_sync(&radio->group_work);
 	cancel_work_sync(&radio->ba_work);
+	lx_os_lock();
+	state = radio->reached;
+	radio->reached = IEEE80211_STA_NOTEXIST;
+	lx_os_unlock();
 	radio->ba_asked = 0;
 	bzero(radio->ba, sizeof(radio->ba));		/* (the driver forgets the classes' queues with the station) */
 	key_drop(radio, &radio->igtk_key, false);
 	key_drop(radio, &radio->group_key, false);
 	key_drop(radio, &radio->pairwise_key, true);
+	explicit_bzero(radio->eap_pmk_staged, sizeof(radio->eap_pmk_staged));
+	explicit_bzero(radio->pending_eapol, sizeof(radio->pending_eapol));
+	explicit_bzero(radio->eap_eapol_queue, sizeof(radio->eap_eapol_queue));
+	explicit_bzero(&radio->direct_key, sizeof(radio->direct_key));
+	explicit_bzero(radio->direct_key_queue, sizeof(radio->direct_key_queue));
 	explicit_bzero(&radio->wpa, sizeof(radio->wpa));
 	explicit_bzero(&radio->sae, sizeof(radio->sae));
 	for (; radio->sta != NULL && state > IEEE80211_STA_NOTEXIST; state--) {
@@ -425,9 +463,12 @@ station_leave(struct lx_radio *radio)
 	radio->sta_memory = radio->sta = NULL;
 	lx_os_lock();
 	radio->rx_nss = 0;
-	lx_os_unlock();
 	radio->reached = IEEE80211_STA_NOTEXIST;
+	radio->leaving = false;
+	lx_os_unlock();
 }
+
+#include "lx_join_8021x.inc"
 
 static int
 sae_tx_wait(void *ctx, const uint8_t *body, unsigned body_len, uint8_t *rx_buf, unsigned rx_cap, unsigned *rx_len_out)
@@ -506,18 +547,19 @@ station_join(struct lx_radio *radio, const struct annibale_sta_join *what)
 	const char *obstacle;
 	unsigned long long began;
 	unsigned group_cipher = 0, length;
-	bool open = what->security == ANNIBALE_STA_OPEN, joinable = false, bssid_fallback = false;
+	bool open = what->security == ANNIBALE_STA_OPEN, eap = what->security == ANNIBALE_STA_8021X;
+	bool joinable = false, bssid_fallback = false;
 	int ret, error = 0, answer = ANSWER_NONE;
 
 	if (name_length == 0 || name_length > sizeof(radio->want)) {
 		return (EINVAL);
 	}
-	if (what->security != ANNIBALE_STA_WPA2_PSK && what->security != ANNIBALE_STA_WPA3_SAE && !open) {
-		lx_tell("lx: a network neither open nor of WPA2/WPA3 with a passphrase is asked for: that is not built\n");
+	if (what->security != ANNIBALE_STA_WPA2_PSK && what->security != ANNIBALE_STA_WPA3_SAE && !open && !eap) {
+		lx_tell("lx: unsupported security mode %d asked for\n", what->security);
 		return (ENOTSUP);
 	}
-	if (radio->sta != NULL && radio->joined && radio->want_length == name_length &&
-	    memcmp(radio->want, name, name_length) == 0 &&
+	if (radio->sta != NULL && radio->joined && (!radio->eap_mode || radio->port_authorized) &&
+	    radio->want_length == name_length && memcmp(radio->want, name, name_length) == 0 &&
 	    (is_zero_ether_addr(what->bssid) || memcmp(what->bssid, radio->target.address, ETH_ALEN) == 0)) {
 		lx_tell("lx: already joined to the requested network; keeping active connection\n");
 		lx_os_net_link(1);
@@ -529,6 +571,9 @@ station_join(struct lx_radio *radio, const struct annibale_sta_join *what)
 	}
 	INIT_WORK(&radio->group_work, group_rekey);
 	INIT_WORK(&radio->ba_work, ba_handle);
+	INIT_WORK(&radio->eap_pmk_work, eap_pmk_work_fn);
+	INIT_WORK(&radio->eap_keys_work, eap_keys_work_fn);
+	INIT_WORK(&radio->eap_key_work, eap_key_work_fn);
 	radio->ba_asked = 0;
 	bzero(radio->ba, sizeof(radio->ba));
 	memcpy(radio->want, name, name_length);
@@ -576,8 +621,8 @@ station_join(struct lx_radio *radio, const struct annibale_sta_join *what)
 	began = lx_os_nanoseconds();
 	bzero(&radio->wpa, sizeof(radio->wpa));
 	bzero(&radio->sae, sizeof(radio->sae));
-	if (open || radio->rsn_policy.akm == 8) {
-		/* (open: no key; SAE: PMK derived during Commit/Confirm below) */
+	if (open || eap || radio->rsn_policy.akm == 8) {
+		/* (open: no key; 802.1X: PMK/keys from eapolclient; SAE: PMK derived during Commit/Confirm below) */
 	} else if (what->passphrase_length != 0) {
 		lx_wpa_pmk(what->passphrase, what->passphrase_length, name, name_length, radio->wpa.pmk);
 	} else {
@@ -590,8 +635,15 @@ station_join(struct lx_radio *radio, const struct annibale_sta_join *what)
 	radio->wpa.rsn_length = open ? 0 : lx_rsn_build(radio->rsn, sizeof(radio->rsn), &radio->rsn_policy, NULL);
 	radio->handshake = LX_WPA_NOTHING;
 	radio->eapol = 0;
+	lx_os_lock();
+	radio->eap_mode = eap;
+	radio->eap_pmk_ready = radio->eap_pmk_pending = radio->eap_userland_4way = false;
+	radio->port_authorized = false;
 	radio->pending_eapol_len = 0;
-	if (!open && radio->rsn_policy.akm != 8) {
+	radio->eap_eapol_head = radio->eap_eapol_count = 0;
+	radio->direct_key_head = radio->direct_key_count = 0;
+	lx_os_unlock();
+	if (!open && !eap && radio->rsn_policy.akm != 8) {
 		printf("lx: the key of the name (%u bytes) and the passphrase (%u bytes; 0: the key itself was given) is there: "
 		    "%llu ms; its fingerprint %04x\n", name_length, what->passphrase_length, (lx_os_nanoseconds() - began) /
 		    1000000ull, lx_wpa_fingerprint(radio->wpa.pmk));
@@ -719,6 +771,23 @@ station_join(struct lx_radio *radio, const struct annibale_sta_join *what)
 	    radio->sta->deflink.supp_rates[channel->band], radio->sta->deflink.ht_cap.ht_supported ? "yes" : "no",
 	    radio->sta->deflink.vht_cap.vht_supported ? "yes" : "no", radio->sta->deflink.rx_nss);
 	if (open) goto authorized;
+	if (eap) {
+		lx_os_lock();
+		if (radio->answer == ANSWER_GONE) {
+			lx_os_unlock();
+			error = ECONNRESET;
+			goto out;
+		}
+		radio->sent = radio->sent_lost = radio->received = radio->received_group = radio->rekeys = 0;
+		radio->joined_at = lx_os_nanoseconds();
+		radio->port_authorized = false;
+		radio->joined = true;
+		lx_os_unlock();
+		lx_os_net_link(1);
+		lx_tell("lx: 802.1X ASSOCIATED (akm=%u pmf=%u grp=%u): port unauthorized, EAPOL pass-through active\n",
+		    radio->rsn_policy.akm, radio->rsn_policy.use_pmf, radio->rsn_policy.group_cipher);
+		return (0);
+	}
 	lx_pause_ms(25);	/* (for the firmware's peer and transmit queue configuration to settle before EAPOL M2) */
 	lx_os_lock();
 	if (radio->pending_eapol_len != 0) {
@@ -748,10 +817,10 @@ station_join(struct lx_radio *radio, const struct annibale_sta_join *what)
 		error = EAUTH; goto out;
 	}
 	lx_pause_ms(30);			/* (for message 4 to have left unciphered, before there is a key to cipher with) */
-	radio->pairwise_key = key_set(radio, radio->wpa.pairwise, 0, true, WLAN_CIPHER_SUITE_CCMP, &ret);
-	if (ret == 0) radio->group_key = key_set(radio, radio->wpa.group, radio->wpa.group_index, false, WLAN_CIPHER_SUITE_CCMP, &ret);
+	radio->pairwise_key = key_set(radio, radio->wpa.pairwise, 16u, 0, true, WLAN_CIPHER_SUITE_CCMP, &ret);
+	if (ret == 0) radio->group_key = key_set(radio, radio->wpa.group, 16u, radio->wpa.group_index, false, WLAN_CIPHER_SUITE_CCMP, &ret);
 	if (ret == 0 && radio->wpa.have_igtk) {
-		radio->igtk_key = key_set(radio, radio->wpa.igtk, radio->wpa.igtk_index, false, WLAN_CIPHER_SUITE_AES_CMAC, &ret);
+		radio->igtk_key = key_set(radio, radio->wpa.igtk, 16u, radio->wpa.igtk_index, false, WLAN_CIPHER_SUITE_AES_CMAC, &ret);
 		if (lx_sae_igtk_set_ok(ret)) ret = 0;		/* ath12k returns +1 for host-SW BIP-CMAC-128 */
 	}
 	lx_tell("lx: KEYS SET %llu ms after assoc: GTK idx=%u (%uB) IGTK=%u(idx=%u): %d\n",
@@ -850,6 +919,20 @@ lx_station_send(const unsigned char *frame, unsigned long length)
 
 	if (radio == NULL || !lx_tx_ready(&radio->joined)) {
 		return (ENETDOWN);
+	}
+	if (radio->eap_mode && !radio->port_authorized) {
+		if (length < 14 || frame[12] != 0x88 || frame[13] != 0x8e) {
+			return (EACCES);
+		}
+		if (length >= 16 && frame[15] == 3) {
+			lx_os_lock();
+			radio->eap_userland_4way = true;
+			radio->pending_eapol_len = 0;
+			radio->eap_eapol_head = radio->eap_eapol_count = 0;
+			explicit_bzero(radio->pending_eapol, sizeof(radio->pending_eapol));
+			explicit_bzero(radio->eap_eapol_queue, sizeof(radio->eap_eapol_queue));
+			lx_os_unlock();
+		}
 	}
 	return (lx_ethernet_send(radio, frame, (unsigned)length) ? 0 : ENOBUFS);
 }
@@ -1008,6 +1091,12 @@ boundary_state(struct annibale_sta_state *state)
 		state->bss.ssid_length = radio->want_length;
 		state->open = radio->wpa.rsn_length == 0;
 		state->sae = radio->rsn_policy.akm == 8;
+		state->eap = radio->eap_mode;
+		state->akm = radio->rsn_policy.akm;
+		state->rsn_length = (uint16_t)(radio->wpa.rsn_length <= sizeof(state->rsn) ? radio->wpa.rsn_length : 0);
+		if (state->rsn_length != 0) {
+			memcpy(state->rsn, radio->rsn, state->rsn_length);
+		}
 		state->rx_nss = radio->rx_nss;
 		state->bss.frequency = radio->channel != NULL && radio->channel->def.chan != NULL ?
 		    radio->channel->def.chan->center_freq : radio->target.frequency;
@@ -1055,7 +1144,7 @@ boundary_powersave(bool on)
 		return (ENXIO);
 	}
 	power_save = on;
-	if (radio->joined) {
+	if (radio->joined && (!radio->eap_mode || radio->port_authorized)) {
 		station_power_save(radio, on);
 	}
 	return (0);
@@ -1072,6 +1161,7 @@ static struct annibale_sta_ops boundary = {
 	.channels = boundary_channels,
 	.powersave = boundary_powersave,
 	.awdl_listen = lx_awdl_listen,
+	.set_key = boundary_set_key,
 };
 
 /*

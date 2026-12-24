@@ -422,6 +422,7 @@ static uint16_t wcam_wide_chip_id;
 static uint16_t wcam_uw_chip_id;
 static uint16_t wcam_tele_chip_id;
 static bool wcam_boot_busy;
+static bool wcam_dev_abort;
 
 /* Saved PLL0 (LUCID_OLE: 14 regs) */
 static const uint32_t wcam_pll0_offsets[] = {
@@ -2233,47 +2234,62 @@ wcam_wait_frame(uint64_t expected_pa, struct wcam_wait_result *res)
 {
 	bzero(res, sizeof(*res));
 	uint32_t expected_hi = (uint32_t)(expected_pa >> 8);
-	for (uint32_t elapsed = 0; elapsed < 1500000u; elapsed += 200u) {
-		uint32_t buf = wcam_rd(wcam_csid, WCAM_CSID_BUF_STATUS);
-		uint32_t top = wcam_rd(wcam_csid, WCAM_CSID_TOP_STATUS);
-		uint32_t rx = wcam_rd(wcam_csid, WCAM_CSID_RX_STATUS);
-		uint32_t path = wcam_rd(wcam_csid, WCAM_CSID_PATH_STATUS);
-		res->buf_irq |= buf;
-		res->top_irq |= top;
-		res->rx_irq |= rx;
-		res->path_irq |= path;
-		if (buf == UINT32_MAX || top == UINT32_MAX || rx == UINT32_MAX || path == UINT32_MAX) {
-			res->error = EIO;
-			return;
-		}
-		if ((res->buf_irq & WCAM_RDI0_DONE) != 0u) {
-			res->consumed_addr = wcam_rd(wcam_csid, WCAM_WM0_CONSUMED);
+	/* 30 x 50ms slices = 1500ms total; check wcam_dev_abort per slice & poll so teardown aborts <=50ms. */
+	for (uint32_t slice = 0; slice < 30u; slice++) {
+		if (__atomic_load_n(&wcam_dev_abort, __ATOMIC_ACQUIRE)) {
 			res->bus_ovf = wcam_rd(wcam_csid, WCAM_VFE_BUS_OVERFLOW);
 			res->bus_oob = wcam_rd(wcam_csid, WCAM_VFE_BUS_OOB);
-			res->time = mach_absolute_time();
-			if (res->consumed_addr != expected_hi) {
-				res->error = EIO;
-			} else if ((res->rx_irq & WCAM_RX_FATAL) != 0u ||
-			    (res->path_irq & WCAM_PATH_FATAL) != 0u) {
-				res->error = EIO;
-			} else {
-				res->error = 0;
+			res->error = EINTR;
+			return;
+		}
+		for (uint32_t elapsed = 0; elapsed < 50000u; elapsed += 200u) {
+			if (__atomic_load_n(&wcam_dev_abort, __ATOMIC_ACQUIRE)) {
+				res->bus_ovf = wcam_rd(wcam_csid, WCAM_VFE_BUS_OVERFLOW);
+				res->bus_oob = wcam_rd(wcam_csid, WCAM_VFE_BUS_OOB);
+				res->error = EINTR;
+				return;
 			}
-			return;
+			uint32_t buf = wcam_rd(wcam_csid, WCAM_CSID_BUF_STATUS);
+			uint32_t top = wcam_rd(wcam_csid, WCAM_CSID_TOP_STATUS);
+			uint32_t rx = wcam_rd(wcam_csid, WCAM_CSID_RX_STATUS);
+			uint32_t path = wcam_rd(wcam_csid, WCAM_CSID_PATH_STATUS);
+			res->buf_irq |= buf;
+			res->top_irq |= top;
+			res->rx_irq |= rx;
+			res->path_irq |= path;
+			if (buf == UINT32_MAX || top == UINT32_MAX || rx == UINT32_MAX || path == UINT32_MAX) {
+				res->error = EIO;
+				return;
+			}
+			if ((res->buf_irq & WCAM_RDI0_DONE) != 0u) {
+				res->consumed_addr = wcam_rd(wcam_csid, WCAM_WM0_CONSUMED);
+				res->bus_ovf = wcam_rd(wcam_csid, WCAM_VFE_BUS_OVERFLOW);
+				res->bus_oob = wcam_rd(wcam_csid, WCAM_VFE_BUS_OOB);
+				res->time = mach_absolute_time();
+				if (res->consumed_addr != expected_hi) {
+					res->error = EIO;
+				} else if ((res->rx_irq & WCAM_RX_FATAL) != 0u ||
+				    (res->path_irq & WCAM_PATH_FATAL) != 0u) {
+					res->error = EIO;
+				} else {
+					res->error = 0;
+				}
+				return;
+			}
+			uint32_t ovf = wcam_rd(wcam_csid, WCAM_VFE_BUS_OVERFLOW);
+			uint32_t ovf_mask = ~wcam_overflow_stale;
+			if (wcam_pd_configured) {
+				/* WM1 (bit 1) overflow only invalidates PD; never stall/abort main RDI0 capture. */
+				ovf_mask &= ~(1u << 1);
+			}
+			if (ovf != UINT32_MAX && (ovf & ovf_mask) != 0u) {
+				res->bus_ovf = ovf;
+				res->bus_oob = wcam_rd(wcam_csid, WCAM_VFE_BUS_OOB);
+				res->error = ENOBUFS;
+				return;
+			}
+			delay_for_interval(200, NSEC_PER_USEC);
 		}
-		uint32_t ovf = wcam_rd(wcam_csid, WCAM_VFE_BUS_OVERFLOW);
-		uint32_t ovf_mask = ~wcam_overflow_stale;
-		if (wcam_pd_configured) {
-			/* WM1 (bit 1) overflow only invalidates PD; never stall/abort main RDI0 capture. */
-			ovf_mask &= ~(1u << 1);
-		}
-		if (ovf != UINT32_MAX && (ovf & ovf_mask) != 0u) {
-			res->bus_ovf = ovf;
-			res->bus_oob = wcam_rd(wcam_csid, WCAM_VFE_BUS_OOB);
-			res->error = ENOBUFS;
-			return;
-		}
-		delay_for_interval(200, NSEC_PER_USEC);
 	}
 	res->bus_ovf = wcam_rd(wcam_csid, WCAM_VFE_BUS_OVERFLOW);
 	res->bus_oob = wcam_rd(wcam_csid, WCAM_VFE_BUS_OOB);
@@ -2284,10 +2300,20 @@ static bool
 wcam_pipeline_stop(const struct wcam_tab *t, const struct wcam_reg *off_regs, bool check_fifo)
 {
 	bool ok = true;
-	if (wcam_sensor_streaming && t != NULL && off_regs != NULL) {
-		(void)tab_write(t, off_regs, t->off_count, "stream off");
+	if (wcam_sensor_streaming) {
+		bool stream_off_ok = (t != NULL && off_regs != NULL) &&
+		    tab_write(t, off_regs, t->off_count, "stream off");
 		wcam_sensor_streaming = false;
-		ms(40);
+		if (!stream_off_ok) {
+			/* Stream-off I2C NACK: force reset low + gate MCLK before CSID reset so MIPI
+			 * lanes go idle and CSID reset completes cleanly (matching return_quiesce). */
+			say("front stream-off NACK: forcing reset low + MCLK off before CSID reset\n");
+			reset_line(false);
+			mclk_off();
+			ms(10);
+		} else {
+			ms(40);
+		}
 	}
 	if (wcam_path_configured || wcam_submitted) {
 		if (!wcam_csid_reset(true)) {
@@ -2320,6 +2346,7 @@ wcam_pipeline_stop(const struct wcam_tab *t, const struct wcam_reg *off_regs, bo
 		reset_line(false);
 		mclk_off();
 		(void)supplies(false);
+		ms(5);
 		wcam_sensor_powered = false;
 	}
 	wcam_phy4_down();
@@ -2377,11 +2404,11 @@ wcam_capture_selftest(void)
 		say("capture selftest: CSIPHY4 bring-up failed\n");
 		goto cleanup;
 	}
+	wcam_sensor_powered = true;
 	if (!tab_power_up(pwr, t->pwrup_count)) {
 		say("capture selftest: sensor power-up failed\n");
 		goto cleanup;
 	}
-	wcam_sensor_powered = true;
 	(void)i2c_recover();
 
 	uint16_t id = 0;
@@ -3529,18 +3556,29 @@ wcam_rear_end(const struct wcam_tab *t, const struct wcam_reg *off)
 	const struct wcam_rear_sensor *s = &wcam_rear_sensors[0];
 	bool ok = true;
 	if (wcam_sensor_streaming) {
-		ok = wcam_rear_tab_write(s, wcam_rear_cci, (uint8_t)t->slave, off, t->off_count, "stream off");
+		bool stream_off_ok = (t != NULL && off != NULL) &&
+		    wcam_rear_tab_write(s, wcam_rear_cci, (uint8_t)t->slave, off, t->off_count, "stream off");
 		wcam_sensor_streaming = false;
-		ms(45);
+		if (!stream_off_ok) {
+			/* Stream-off CCI/I2C NACK: force sensor reset low + gate MCLK before CSID reset
+			 * so MIPI C-PHY lanes go idle and teardown completes cleanly without HELD latch. */
+			say("rear stream-off NACK: forcing reset low + MCLK off before CSID reset\n");
+			wcam_pin_reset(s->reset_pin, false);
+			(void)wcam_mclk_set(s->mclk_rcg, s->mclk_cbcr, s->mclk_pin, false);
+			ms(10);
+		} else {
+			ms(45);
+		}
 	}
 	if (wcam_path_configured || wcam_submitted) {
-		ok = wcam_csid_reset(true) && ok;
+		bool path_ok = wcam_csid_reset(true);
 		wcam_wr(wcam_csid, WCAM_CSID_RX_CFG0, 0u);
+		wcam_wr(wcam_csid, WCAM_CSID_RX_CFG1, 0u);
 		wcam_wr(wcam_csid, WCAM_CSID_PATH_CFG0, 0u);
 		wcam_wr(wcam_csid, WCAM_WM0_CFG, 0u);
-		ok = wcam_pd_stop_and_drain(false) && ok;
-		ok = wcam_poll(wcam_csid, WCAM_WM0_FIFO, UINT32_MAX, 0u, 100000u) && ok;
-		if (!ok) {
+		path_ok = wcam_pd_stop_and_drain(false) && path_ok;
+		path_ok = wcam_poll(wcam_csid, WCAM_WM0_FIFO, UINT32_MAX, 0u, 100000u) && path_ok;
+		if (!path_ok) {
 			return false; /* retain mappings until ownership is recovered */
 		}
 		wcam_submitted = wcam_path_configured = false;
@@ -3555,6 +3593,7 @@ wcam_rear_end(const struct wcam_tab *t, const struct wcam_reg *off)
 			unsigned r = --wcam_rear_rails;
 			ok = annibale_rpmh_regulator(s->rails[r].name, s->rails[r].mv, false, ANNIBALE_RPMH_MODE_NONE) && ok;
 		}
+		ms(5);
 		wr(GPIO_CFG(s->sda_pin), wcam_rear_sda);
 		wr(GPIO_CFG(s->scl_pin), wcam_rear_scl);
 		wcam_rear_pins = false;
@@ -3763,6 +3802,7 @@ wcam_dev_open(dev_t dev __unused, int flags __unused, int devtype __unused, stru
 		wcam_tele_tab = NULL;
 	}
 	wcam_dev_open_flag = true;
+	__atomic_store_n(&wcam_dev_abort, false, __ATOMIC_RELEASE);
 	wcam_dev_dma_verified = false;
 	wcam_dev_prof_active = false;
 	wcam_dev_rear_hw_mode = 0u;
@@ -4033,6 +4073,8 @@ wcam_dev_expose(const struct wcam_tab *t)
 static int
 wcam_dev_close(dev_t dev __unused, int flags __unused, int devtype __unused, struct proc *p __unused)
 {
+	/* Signal any in-flight wcam_wait_frame() to abort within <=50ms before waiting on wcam_dev_lock. */
+	__atomic_store_n(&wcam_dev_abort, true, __ATOMIC_RELEASE);
 	lck_mtx_lock(wcam_dev_lock);
 	if (wcam_dev_open_flag) {
 		wcam_dev_open_flag = false;
@@ -4055,6 +4097,7 @@ wcam_dev_close(dev_t dev __unused, int flags __unused, int devtype __unused, str
 			}
 		}
 	}
+	__atomic_store_n(&wcam_dev_abort, false, __ATOMIC_RELEASE);
 	lck_mtx_unlock(wcam_dev_lock);
 	return 0;
 }
@@ -4063,6 +4106,10 @@ static void
 wcam_dev_capture_locked(void)
 {
 	if (wcam_dev_held()) {
+		return;
+	}
+	if (__atomic_load_n(&wcam_dev_abort, __ATOMIC_ACQUIRE)) {
+		wcam_dev_cap.error = EINTR;
 		return;
 	}
 	if (!wcam_dev_open_flag || !wcam_dev_prof_active || wcam_dev_tab == NULL || wcam_dev_regs == NULL) {
@@ -4168,14 +4215,14 @@ wcam_dev_capture_locked(void)
 				err = EIO;
 			}
 		}
-	} else if (!wcam_clocks_up() || !wcam_cpas_setup() || !wcam_phy4_up(wcam_boot_settle)) {
+	} else if (!wcam_clocks_up_for(true) || !wcam_cpas_setup() || !wcam_phy4_up(wcam_boot_settle)) {
 		err = EIO;
 	}
 	if (!rear && err == 0) {
+		wcam_sensor_powered = true;
 		if (!tab_power_up(wcam_dev_pwr, t->pwrup_count)) {
 			err = EIO;
 		} else {
-			wcam_sensor_powered = true;
 			(void)i2c_recover();
 			uint16_t id = 0;
 			if (!sensor_read16((uint8_t)t->slave, (uint16_t)t->id_reg, &id) || id != t->id) {
