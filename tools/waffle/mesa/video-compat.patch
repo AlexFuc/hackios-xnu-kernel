@@ -1,0 +1,163 @@
+Backport of https://github.com/iola1999/hackios-xnu-userland/commit/a8aad6da9c08d0066ecdf65d6de26584b6804463
+Localized sampler PHI and GL SPI primitive support; keep the pinned 344 ABI/Mesa and barriers.
+
+--- a/src/compiler/air/air_cfg.inc
++++ b/src/compiler/air/air_cfg.inc
+@@ -560,8 +560,14 @@ translate_body(struct air_ctx *c)
+                   (phi && phi->kind == AIR_VAL_PTR && phi->ptr.class == AIR_PTR_TEXTURE);
+                bool from_is_tex = choosable_texture(from) ||
+                   (from && from->kind == AIR_VAL_PTR && from->ptr.class == AIR_PTR_TEXTURE && from->ptr.is_null);
++               bool phi_is_samp = choosable_sampler(phi) ||
++                  (phi && phi->kind == AIR_VAL_PTR && phi->ptr.class == AIR_PTR_SAMPLER);
++               bool from_is_samp = choosable_sampler(from) ||
++                  (from && from->kind == AIR_VAL_PTR && from->ptr.class == AIR_PTR_SAMPLER && from->ptr.is_null);
+                if (phi_is_tex && from_is_tex) {
+                   val = texture_slot(c, &from->ptr);   /* resolve_texture_phi */
++               } else if (phi_is_samp && from_is_samp) {
++                  val = sampler_slot(c, &from->ptr);   /* resolve_sampler_phi */
+                } else {
+                   if (!phi || !from || from->kind != AIR_VAL_PTR ||
+                       !same_resource(&phi->ptr, &from->ptr))
+--- a/src/compiler/air/air_instruction.inc
++++ b/src/compiler/air/air_instruction.inc
+@@ -104,15 +104,12 @@ translate_instruction(struct air_ctx *c, const struct air_inst *in)
+             return false;
+          if (pc->num_components != 1)
+             return air_error(c, "instruction: a vector select between pointers");
+-         if (pa->kind == AIR_VAL_PTR && pb->kind == AIR_VAL_PTR &&
+-             pa->ptr.class == AIR_PTR_SAMPLER && pb->ptr.class == AIR_PTR_SAMPLER) {
++         if (choosable_sampler(pa) && choosable_sampler(pb)) {
+             struct air_ptr p = pa->ptr;
+             if (!same_ptr(&pa->ptr, &pb->ptr)) {
+-               nir_def *a = pa->ptr.offset ? pa->ptr.offset : nir_imm_int(&c->b, 0);
+-               nir_def *b = pb->ptr.offset ? pb->ptr.offset : nir_imm_int(&c->b, 0);
+                p.binding = 0;
+-               p.offset = nir_bcsel(&c->b, pc, nir_iadd_imm(&c->b, a, pa->ptr.binding),
+-                                    nir_iadd_imm(&c->b, b, pb->ptr.binding));
++               p.offset = nir_bcsel(&c->b, pc, sampler_slot(c, &pa->ptr),
++                                    sampler_slot(c, &pb->ptr));
+             }
+             air_set(c, &in->base, air_val_ptr(c, p));
+             return true;
+--- a/src/compiler/air/air_metal_reflect_vertex.inc
++++ b/src/compiler/air/air_metal_reflect_vertex.inc
+@@ -81,7 +81,8 @@ quad_vertex_shader(const struct nir_shader_compiler_options *options, unsigned n
+    return b.shader;
+ }
+
+-/* MTLPrimitiveType in Gallium's terms. The names are Metal's own enumeration. */
++/* MTLPrimitiveType in Gallium's terms: public 0..4 plus the two private GL SPI
++ * values emitted by AppleMetalGLRenderer (5 = GL_LINE_LOOP, 6 = GL_TRIANGLE_FAN). */
+ static bool
+ mesa_prim_from_metal(unsigned p, enum mesa_prim *out, char *why, size_t why_size)
+ {
+@@ -91,8 +92,10 @@ mesa_prim_from_metal(unsigned p, enum mesa_prim *out, char *why, size_t why_size
+    case 2: *out = MESA_PRIM_LINE_STRIP;     return true;
+    case 3: *out = MESA_PRIM_TRIANGLES;      return true;
+    case 4: *out = MESA_PRIM_TRIANGLE_STRIP; return true;
++   case 5: *out = MESA_PRIM_LINE_LOOP;      return true;
++   case 6: *out = MESA_PRIM_TRIANGLE_FAN;   return true;
+    default:
+-      say(why, why_size, "primitive type %u is not one of MTLPrimitiveType's five", p);
++      say(why, why_size, "primitive type %u is not a supported MTLPrimitiveType (0..6)", p);
+       return false;
+    }
+ }
+--- a/src/compiler/air/air_ptr_phi.inc
++++ b/src/compiler/air/air_ptr_phi.inc
+@@ -49,6 +49,52 @@ resolve_texture_phi(struct air_ctx *c, const struct air_inst *in, const bool *re
+    return true;
+ }
+
++/* A phi of samplers (choosable_sampler): carry the dynamic sampler slot in a
++ * register so tex_handle receives an AIR_VAL_PTR and emits nir_tex_src_sampler_offset. */
++static bool
++resolve_sampler_phi(struct air_ctx *c, const struct air_inst *in, const bool *reachable)
++{
++   struct air_val *first = NULL;
++   struct air_val *null_samp = NULL;
++   bool differ = false, loop_carried = false;
++   for (unsigned k = 0; k < in->num_operands; k++) {
++      if (!in->targets[k] || !reachable[in->targets[k]->index])
++         continue;
++      struct hash_entry *e = _mesa_hash_table_search(c->values, in->operands[k]);
++      if (!e) {
++         loop_carried = true;
++         continue;
++      }
++      struct air_val *v = e->data;
++      if (v && v->kind == AIR_VAL_PTR && v->ptr.class == AIR_PTR_SAMPLER && v->ptr.is_null) {
++         null_samp = v;
++         continue;
++      }
++      if (!choosable_sampler(v))
++         return false;
++      if (!first)
++         first = v;
++      else
++         differ |= !same_ptr(&first->ptr, &v->ptr);
++   }
++   if (!first)
++      first = null_samp;
++   if (!first)
++      return false;
++   if (!differ && !loop_carried) {
++      air_set(c, &in->base, first);
++      return true;
++   }
++   nir_builder entry = nir_builder_at(nir_before_impl(c->b.impl));
++   nir_def *reg = nir_decl_reg(&entry, 1, 32, 0);
++   struct air_ptr p = first->ptr;
++   p.binding = 0;
++   p.offset = nir_load_reg(&c->b, reg);
++   _mesa_hash_table_insert(c->phi_regs, in, reg);
++   air_set(c, &in->base, air_val_ptr(c, p));
++   return true;
++}
++
+ struct air_ptr_phi_reg {
+    nir_def *reg;
+    nir_def *idx_reg;
+@@ -275,7 +321,8 @@ resolve_guarded_shared_phi(struct air_ctx *c, const struct air_inst *phi)
+ static bool
+ resolve_pointer_phi(struct air_ctx *c, const struct air_inst *in, const bool *reachable)
+ {
+-   if (resolve_guarded_shared_phi(c, in) || resolve_texture_phi(c, in, reachable))
++   if (resolve_guarded_shared_phi(c, in) || resolve_texture_phi(c, in, reachable) ||
++       resolve_sampler_phi(c, in, reachable))
+       return true;
+
+    struct air_val *first = NULL;
+--- a/src/compiler/air/air_to_nir.c
++++ b/src/compiler/air/air_to_nir.c
+@@ -137,6 +137,13 @@ choosable_texture(const struct air_val *v)
+           !v->ptr.is_image && !v->ptr.is_null;
+ }
+
++static bool
++choosable_sampler(const struct air_val *v)
++{
++   return v && v->kind == AIR_VAL_PTR && v->ptr.class == AIR_PTR_SAMPLER &&
++          !v->ptr.is_null;
++}
++
+ /* The slot of one candidate of a run-time choice, which the application may leave unbound
+  * when the choice does not pick it. */
+ static nir_def *
+@@ -150,6 +157,16 @@ texture_slot(struct air_ctx *c, const struct air_ptr *p)
+    return nir_imm_int(&c->b, p->binding);
+ }
+
++static nir_def *
++sampler_slot(struct air_ctx *c, const struct air_ptr *p)
++{
++   if (p->offset)
++      return nir_iadd_imm(&c->b, p->offset, p->binding);
++   if (p->is_null)
++      return nir_imm_int(&c->b, 0);
++   return nir_imm_int(&c->b, p->binding);
++}
++
+ /* A class whose pointers into one resource differ only by a byte offset that can be a
+  * run-time value. Not a texture or a sampler (no offset), and not an argument buffer,
+  * whose offset names a member and has to be known while translating.
