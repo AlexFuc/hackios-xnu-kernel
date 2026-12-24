@@ -635,6 +635,35 @@ wf_ani_next_http_hdr_line(const char *bytes, size_t hdr_block_len, size_t *hpos_
 	*len_out = llen;
 	return true;
 }
+
+/* One HTTP/1.x response per connection. Distinguish absent length from
+ * explicit zero and never publish a timed-out prefix as a complete reply. */
+enum wf_reply_state { WF_INVALID, WF_INTERIM, WF_FIXED, WF_CHUNKED, WF_CLOSE };
+static inline wf_reply_state
+wf_reply_headers(const char *p, size_t end, bool head, size_t *length)
+{
+	long code = 0;
+	*length = 0;
+	if (end < 4 || !wf_ani_parse_http_status_line(p, end - 4, &code)) return WF_INVALID;
+	if (code < 200) return code == 101 ? WF_INVALID : WF_INTERIM;
+	if (head || code == 204 || code == 304) return WF_FIXED;
+	bool cl = false, te = false;
+	size_t pos = wf_ani_skip_http_status_line(p, end - 4), n;
+	const char *line;
+	while (wf_ani_next_http_hdr_line(p, end - 4, &pos, &line, &n)) {
+		if (wf_ani_prefix_ci(line, n, "content-length:", 15)) cl = true;
+		if (wf_ani_prefix_ci(line, n, "transfer-encoding:", 18)) {
+			size_t i = 18;
+			while (i < n && (line[i] == ' ' || line[i] == '\t')) i++;
+			while (n > i && (line[n-1] == ' ' || line[n-1] == '\t')) n--;
+			if (te || n-i != 7 || !wf_ani_prefix_ci(line+i, n-i, "chunked", 7)) return WF_INVALID;
+			te = true;
+		}
+	}
+	if (te) return cl ? WF_INVALID : WF_CHUNKED;
+	if (!cl) return WF_CLOSE;
+	return wf_ani_parse_content_length_limit(p, end, 1048576u, length, NULL) ? WF_FIXED : WF_INVALID;
+}
 /* END WF_ANISETTE_PURE_LOGIC */
 
 static volatile sig_atomic_t g_stop = 0;
@@ -1250,7 +1279,7 @@ https_apple_ipv4_ex(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSDa
 		return nil;
 	}
 
-	NSMutableString *req = [NSMutableString stringWithFormat:@"%@ %@ HTTP/1.1\r\nHost: %@\r\nConnection: close\r\n", method, path, host];
+	NSMutableString *req = [NSMutableString stringWithFormat:@"%@ %@ HTTP/1.1\r\nHost: %@\r\nConnection: close\r\nAccept-Encoding: identity\r\n", method, path, host];
 	for (id kObj in hdrs) {
 		if (![kObj isKindOfClass:[NSString class]]) continue;
 		NSString *k = (NSString *)kObj;
@@ -1260,6 +1289,8 @@ https_apple_ipv4_ex(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSDa
 		if ([k caseInsensitiveCompare:@"Host"] == NSOrderedSame ||
 		    [k caseInsensitiveCompare:@"Content-Length"] == NSOrderedSame ||
 		    [k caseInsensitiveCompare:@"Connection"] == NSOrderedSame ||
+		    [k caseInsensitiveCompare:@"Accept-Encoding"] == NSOrderedSame ||
+		    [k caseInsensitiveCompare:@"Expect"] == NSOrderedSame ||
 		    [k caseInsensitiveCompare:@"Transfer-Encoding"] == NSOrderedSame) {
 			continue;
 		}
@@ -1300,24 +1331,47 @@ https_apple_ipv4_ex(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSDa
 	NSMutableData *raw = [NSMutableData data];
 	uint8_t buf[4096];
 	int64_t read_deadline = wf_ani_monotonic_ms() + 20000LL;
-	for (;;) {
-		if (g_stop || wf_ani_monotonic_ms() >= read_deadline) {
-			break;
-		}
-		size_t n = 0u;
+	size_t end = 0, length = 0;
+	wf_reply_state framing = WF_INVALID;
+	bool complete = false;
+	bool head = [method isEqualToString:@"HEAD"];
+	while (!g_stop && wf_ani_monotonic_ms() < read_deadline) {
+		size_t n = 0;
 		OSStatus r = SSLRead(ssl, buf, sizeof(buf), &n);
-		if (n > 0u) {
-			if (raw.length + n > 1048576u) break;
-			[raw appendBytes:buf length:n];
+		if (raw.length + n > 1048576u) break;
+		if (n) [raw appendBytes:buf length:n];
+		while (!end && wf_ani_find_hdr_end((const char *)raw.bytes, raw.length, &end)) {
+			framing = wf_reply_headers((const char *)raw.bytes, end, head, &length);
+			if (framing != WF_INTERIM) break;
+			[raw replaceBytesInRange:NSMakeRange(0, end) withBytes:NULL length:0];
+			end = 0;
 		}
-		if (r != noErr) {
+		if (end && framing == WF_INVALID) break;
+		if (!end && raw.length > 65536u) break;
+		if (framing == WF_FIXED && raw.length >= end + length) {
+			complete = raw.length == end + length;
 			break;
 		}
+		if (framing == WF_CHUNKED && raw.length >= end + 5 &&
+		    !memcmp((const char *)raw.bytes + raw.length - 4, "\r\n\r\n", 4)) {
+			size_t decoded = 0;
+			std::vector<uint8_t> scratch(raw.length - end);
+			complete = wf_ani_decode_chunked_bounds((const uint8_t *)raw.bytes + end,
+			    raw.length - end, scratch.data(), scratch.size(), &decoded);
+			if (complete) break;
+		}
+		if (r == errSSLClosedGraceful) {
+			complete = framing == WF_CLOSE;
+			break;
+		}
+		if (r != noErr && r != errSSLWouldBlock) break;
+		if (!n) usleep(1000);
 	}
 	SSLClose(ssl);
 	CFRelease(ssl);
 	close(fd);
 
+	if (!complete) return nil;
 	const char *bytes = (const char *)raw.bytes;
 	size_t len = raw.length;
 	size_t hdr_end = 0u;
@@ -1370,7 +1424,7 @@ https_apple_ipv4_ex(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSDa
 	const uint8_t *bptr = (const uint8_t *)(sep + 4);
 	size_t blen = len - hdr_end;
 	NSData *outBody = nil;
-	if (is_chunked) {
+	if (is_chunked && framing == WF_CHUNKED) {
 		std::vector<uint8_t> unchunked(blen > 0u ? blen : 1u);
 		size_t out_len = 0u;
 		if (!wf_ani_decode_chunked_bounds(bptr, blen, unchunked.data(), unchunked.size(), &out_len)) {
@@ -1381,6 +1435,8 @@ https_apple_ipv4_ex(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSDa
 		outBody = [NSData dataWithBytes:bptr length:blen];
 	}
 	if (respHdrsOut != NULL) {
+		if (!head && code != 204 && code != 304)
+			parsedHdrs[@"Content-Length"] = @(outBody.length).stringValue;
 		*respHdrsOut = [parsedHdrs copy];
 	}
 	return outBody;

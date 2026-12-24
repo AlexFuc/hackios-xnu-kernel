@@ -5025,6 +5025,15 @@ hook_ak_add_anisette_hdrs(id self, SEL cmd)
 				if (![k isKindOfClass:[NSString class]] || ws_hdr_is_waffle_internal(k.UTF8String)) {
 					continue;
 				}
+				if ([k caseInsensitiveCompare:@"X-Apple-Locale"] == NSOrderedSame ||
+				    [k caseInsensitiveCompare:@"X-Apple-I-TimeZone"] == NSOrderedSame) {
+					if (![mreq valueForHTTPHeaderField:k].length) {
+						NSString *local = [k caseInsensitiveCompare:@"X-Apple-Locale"] == NSOrderedSame
+						    ? [NSLocale currentLocale].localeIdentifier : [NSTimeZone localTimeZone].name;
+						if (local.length) [mreq setValue:local forHTTPHeaderField:k];
+					}
+					continue;
+				}
 				id v = hdrs[k];
 				if (ws_nonempty_str(v)) {
 					[mreq setValue:(NSString *)v forHTTPHeaderField:k];
@@ -5431,8 +5440,8 @@ ws_gsa_proxy_session(void)
 		cfg.protocolClasses = @[];
 		cfg.waitsForConnectivity = NO;
 		ws_disable_http3_on_config(cfg);
-		cfg.timeoutIntervalForRequest = 15.0;
-		cfg.timeoutIntervalForResource = 20.0;
+		cfg.timeoutIntervalForRequest = 25.0;
+		cfg.timeoutIntervalForResource = 30.0;
 		cfg.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
 		cfg.HTTPShouldSetCookies = NO;
 		cfg.HTTPCookieStorage = nil;
@@ -5663,7 +5672,7 @@ ws_gsa_read_request_body(NSURLRequest *req)
 	NSMutableURLRequest *pReq = [NSMutableURLRequest requestWithURL:proxyURL];
 	pReq.HTTPMethod = @"POST";
 	pReq.HTTPBody = jsonPayload;
-	pReq.timeoutInterval = 15.0;
+	pReq.timeoutInterval = 25.0;
 	[pReq setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
 	[pReq setValue:@"application/json" forHTTPHeaderField:@"Accept"];
 	[NSURLProtocol setProperty:@YES forKey:@"WSGsaProxyHandled" inRequest:pReq];

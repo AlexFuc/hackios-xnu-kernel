@@ -598,6 +598,18 @@ int main() {
     uint32_t wrap = 0x7fffffffu;
     assert(wf_prov_next_sid(&wrap) == 1u && wrap == 2u);
 
+    size_t reply_len = 0;
+    const char *fixed = "HTTP/1.1 200 OK\\r\\nContent-Length: 12\\r\\n\\r\\n";
+    assert(wf_reply_headers(fixed, strlen(fixed), false, &reply_len) == WF_FIXED && reply_len == 12);
+    assert(wf_reply_headers(fixed, strlen(fixed), true, &reply_len) == WF_FIXED && !reply_len);
+    const char *early = "HTTP/1.1 100 Continue\\r\\n\\r\\n";
+    assert(wf_reply_headers(early, strlen(early), false, &reply_len) == WF_INTERIM);
+    const char *no_cl = "HTTP/1.1 200 OK\\r\\n\\r\\n";
+    assert(wf_reply_headers(no_cl, strlen(no_cl), false, &reply_len) == WF_CLOSE);
+    const char *te_reply = "HTTP/1.1 200 OK\\r\\nTransfer-Encoding: Chunked\\r\\n\\r\\n";
+    assert(wf_reply_headers(te_reply, strlen(te_reply), false, &reply_len) == WF_CHUNKED);
+    const char *conflict = "HTTP/1.1 200 OK\\r\\nContent-Length: 0\\r\\nTransfer-Encoding: chunked\\r\\n\\r\\n";
+    assert(wf_reply_headers(conflict, strlen(conflict), false, &reply_len) == WF_INVALID);
     /* 4. Status line, chunked bounds, backoff */
     long code = 0;
     assert(wf_ani_parse_http_status_line("HTTP/1.1 200 OK\\r\\n", 17, &code) && code == 200);

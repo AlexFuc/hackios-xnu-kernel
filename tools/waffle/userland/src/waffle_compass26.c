@@ -217,7 +217,7 @@ static double g_gx = 0.0, g_gy = 0.0, g_gz = 0.0;
 static double g_mx = 0.0, g_my = 40.0, g_mz = 0.0;
 static uint64_t g_accel_ts, g_gyro_ts;
 static double g_smooth_sin = 0.0, g_smooth_cos = 1.0;
-static bool g_heading_init;
+static bool g_heading_init, g_heading_pending;
 static bool g_reader_running;
 
 #define WC_MAX_MGRS 16
@@ -413,16 +413,19 @@ wc_compute_enu_locked(double E[3], double N[3], double U[3], double *heading_deg
 	N[1] = U[2] * E[0] - U[0] * E[2];
 	N[2] = U[0] * E[1] - U[1] * E[0];
 
-	double raw_rad = atan2(E[1], N[1]);
+	/* Use the back camera direction when the top points straight up. */
+	double raw_rad = U[1] > 0.98 ? atan2(-E[2], -N[2]) : atan2(E[1], N[1]);
 	double s = sin(raw_rad), c = cos(raw_rad);
 	if (!g_heading_init) {
 		g_smooth_sin = s;
 		g_smooth_cos = c;
 		g_heading_init = true;
-	} else {
-		g_smooth_sin = g_smooth_sin * 0.72 + s * 0.28;
-		g_smooth_cos = g_smooth_cos * 0.72 + c * 0.28;
+	} else if (g_heading_pending) {
+		/* Apply the filter once per sample, independently of getter frequency. */
+		g_smooth_sin = g_smooth_sin * 0.40 + s * 0.60;
+		g_smooth_cos = g_smooth_cos * 0.40 + c * 0.60;
 	}
+	g_heading_pending = false;
 	double h = atan2(g_smooth_sin, g_smooth_cos) * (180.0 / M_PI);
 	if (h < 0.0) h += 360.0;
 	if (h >= 360.0) h -= 360.0;
@@ -786,6 +789,8 @@ wc_reader_thread(void *arg __unused)
 		unsigned loc_active = wc_loc_active_count_locked();
 		unsigned imu_active = wc_imu_active_count_locked();
 		bool fast = g_fast_poll || imu_active > 0;
+		for (unsigned i = 0; !fast && i < WC_MAX_MGRS; i++)
+			fast = g_cl_mgrs[i].key != 0;
 		if (active == 0) {
 			g_reader_running = false;
 			os_unfair_lock_unlock(&g_lock);
@@ -914,6 +919,7 @@ wc_reader_thread(void *arg __unused)
 				g_my = (double)snap.sensor_xyz_milli[1] * 0.001;
 				g_mz = (double)snap.sensor_xyz_milli[2] * 0.001;
 				g_has_mag = true;
+				g_heading_pending = true;
 				have_h = wc_fill_heading_locked(&ch);
 				if (have_h) {
 					for (unsigned i = 0; i < WC_MAX_MGRS; i++) {
@@ -990,7 +996,7 @@ wc_reader_thread(void *arg __unused)
 			});
 		}
 
-		usleep(fast ? 10000 : 50000); /* 100 Hz for Measure/CoreMotion, 20 Hz otherwise */
+		usleep(fast ? 10000 : 50000); /* 100 Hz for active heading/IMU, 20 Hz otherwise */
 	}
 	if (fd >= 0) close(fd);
 	if (mfd >= 0) close(mfd);
@@ -1411,6 +1417,40 @@ wc_cm_frames(id self, SEL cmd)
 	return (g_dm_abi_ok && access(ANNIBALE_SENSORS_DEVICE, R_OK) == 0) ? (orig | 0xFULL) : orig;
 }
 
+static BOOL
+wc_cm_active(struct wc_cm_entry *table, id self, SEL cmd, IMP orig)
+{
+	if (orig && ((BOOL (*)(id, SEL))orig)(self, cmd)) return YES;
+	bool tracked = false;
+	os_unfair_lock_lock(&g_lock);
+	for (unsigned i = 0; i < WC_MAX_MGRS; i++) {
+		if (table[i].key == (uintptr_t)self && !table[i].native_seen) {
+			tracked = true;
+			break;
+		}
+	}
+	os_unfair_lock_unlock(&g_lock);
+	return tracked && access(ANNIBALE_SENSORS_DEVICE, R_OK) == 0;
+}
+
+static IMP g_orig_cm_active;
+static BOOL wc_cm_active(id self, SEL cmd)
+{
+	return wc_cm_active(g_cm_mgrs, self, cmd, g_orig_cm_active);
+}
+
+static IMP g_orig_cm_acc_active;
+static BOOL wc_cm_acc_active(id self, SEL cmd)
+{
+	return wc_cm_active(g_cm_acc_mgrs, self, cmd, g_orig_cm_acc_active);
+}
+
+static IMP g_orig_cm_gyr_active;
+static BOOL wc_cm_gyr_active(id self, SEL cmd)
+{
+	return wc_cm_active(g_cm_gyr_mgrs, self, cmd, g_orig_cm_gyr_active);
+}
+
 static void wc_cm_start(id self, SEL cmd) { if (g_orig_cm_start) ((void (*)(id, SEL))g_orig_cm_start)(self, cmd); if (g_dm_abi_ok) wc_cm_table_track(g_cm_mgrs, self, nil, NULL); }
 static void wc_cm_start_ref(id self, SEL cmd, uint64_t ref_frame) { if (g_orig_cm_start_ref) ((void (*)(id, SEL, uint64_t))g_orig_cm_start_ref)(self, cmd, ref_frame); if (g_dm_abi_ok) wc_cm_table_track(g_cm_mgrs, self, nil, NULL); }
 static void wc_cm_start_q(id self, SEL cmd, id queue, wc_cm_handler_t handler) { if (g_orig_cm_start_q) ((void (*)(id, SEL, id, wc_cm_handler_t))g_orig_cm_start_q)(self, cmd, queue, handler); if (g_dm_abi_ok) wc_cm_table_track(g_cm_mgrs, self, queue, handler); }
@@ -1567,6 +1607,7 @@ wc_try_hook_all(void)
 			Method gm = gyr_cls ? class_getInstanceMethod(gyr_cls, sel_registerName("initWithRotationRate:andTimestamp:")) : NULL;
 			g_gyr_abi_kind = gm ? wc_verify_vec3_ts_abi(method_getTypeEncoding(gm)) : 0;
 
+			wc_swizzle(mgr, "isDeviceMotionActive", (IMP)wc_cm_active, &g_orig_cm_active, false);
 			wc_swizzle(mgr, "isDeviceMotionAvailable", (IMP)wc_cm_avail, &g_orig_cm_avail, false);
 			wc_swizzle(mgr, "availableAttitudeReferenceFrames", (IMP)wc_cm_frames, &g_orig_cm_frames, true);
 			wc_swizzle(mgr, "startDeviceMotionUpdates", (IMP)wc_cm_start, &g_orig_cm_start, false);
@@ -1576,12 +1617,14 @@ wc_try_hook_all(void)
 			wc_swizzle(mgr, "stopDeviceMotionUpdates", (IMP)wc_cm_stop, &g_orig_cm_stop, false);
 			wc_swizzle(mgr, "deviceMotion", (IMP)wc_cm_dm, &g_orig_cm_dm, false);
 
+			wc_swizzle(mgr, "isAccelerometerActive", (IMP)wc_cm_acc_active, &g_orig_cm_acc_active, false);
 			wc_swizzle(mgr, "isAccelerometerAvailable", (IMP)wc_cm_acc_avail, &g_orig_cm_acc_avail, false);
 			wc_swizzle(mgr, "startAccelerometerUpdates", (IMP)wc_cm_acc_start, &g_orig_cm_acc_start, false);
 			wc_swizzle(mgr, "startAccelerometerUpdatesToQueue:withHandler:", (IMP)wc_cm_acc_start_q, &g_orig_cm_acc_start_q, false);
 			wc_swizzle(mgr, "stopAccelerometerUpdates", (IMP)wc_cm_acc_stop, &g_orig_cm_acc_stop, false);
 			wc_swizzle(mgr, "accelerometerData", (IMP)wc_cm_acc_data, &g_orig_cm_acc_data, false);
 
+			wc_swizzle(mgr, "isGyroActive", (IMP)wc_cm_gyr_active, &g_orig_cm_gyr_active, false);
 			wc_swizzle(mgr, "isGyroAvailable", (IMP)wc_cm_gyr_avail, &g_orig_cm_gyr_avail, false);
 			wc_swizzle(mgr, "startGyroUpdates", (IMP)wc_cm_gyr_start, &g_orig_cm_gyr_start, false);
 			wc_swizzle(mgr, "startGyroUpdatesToQueue:withHandler:", (IMP)wc_cm_gyr_start_q, &g_orig_cm_gyr_start_q, false);
