@@ -793,8 +793,9 @@ wc_reader_thread(void *arg __unused)
 		unsigned loc_active = wc_loc_active_count_locked();
 		unsigned imu_active = wc_imu_active_count_locked();
 		bool fast = g_fast_poll || imu_active > 0;
-		for (unsigned i = 0; !fast && i < WC_MAX_MGRS; i++)
-			fast = g_cl_mgrs[i].key != 0;
+		bool heading_active = false;
+		for (unsigned i = 0; !fast && !heading_active && i < WC_MAX_MGRS; i++)
+			heading_active = g_cl_mgrs[i].key != 0;
 		if (active == 0) {
 			g_reader_running = false;
 			os_unfair_lock_unlock(&g_lock);
@@ -802,7 +803,7 @@ wc_reader_thread(void *arg __unused)
 		}
 		os_unfair_lock_unlock(&g_lock);
 
-		unsigned loc_div = fast ? 50u : 10u; /* ~0.5 s */
+		unsigned loc_div = fast ? 50u : (heading_active ? 25u : 10u); /* ~0.5 s */
 		if (loc_active > 0 && (loc_tick++ % loc_div) == 0u) {
 			if (mfd < 0) {
 				mfd = open(ANNIBALE_MODEM_DEVICE, O_RDONLY | O_NONBLOCK);
@@ -1000,7 +1001,7 @@ wc_reader_thread(void *arg __unused)
 			});
 		}
 
-		usleep(fast ? 10000 : 50000); /* 100 Hz for active heading/IMU, 20 Hz otherwise */
+		usleep(fast ? 10000 : (heading_active ? 20000 : 50000)); /* 100 Hz IMU, 50 Hz heading, 20 Hz idle */
 	}
 	if (fd >= 0) close(fd);
 	if (mfd >= 0) close(mfd);

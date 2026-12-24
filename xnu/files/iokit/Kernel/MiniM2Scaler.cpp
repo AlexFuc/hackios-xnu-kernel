@@ -343,13 +343,13 @@ m2ScalePlane(const uint8_t * srcBase, uint32_t srcW, uint32_t srcH, uint32_t src
 		uint32_t sy0 = (uint32_t) (sy16 >> 16);
 		if (sx0 + denomX <= srcW && sy0 + denomY <= srcH) {
 			uint32_t elemBytes = channels * (srcWide ? 2u : 1u);
-			for (uint32_t y = 0; y < dh; y++) {
-				if (m2Aborted(abortGen, startGen)) {
-					return false;
-				}
-				uint32_t uy = flipV ? (dh - 1 - y) : y;
-				uint8_t * drow = dstBase + (size_t) (dy0 + y) * dstBPR + (size_t) dx0 * elemBytes;
-				if (!rot90) {
+			if (!rot90) {
+				for (uint32_t y = 0; y < dh; y++) {
+					if (m2Aborted(abortGen, startGen)) {
+						return false;
+					}
+					uint32_t uy = flipV ? (dh - 1 - y) : y;
+					uint8_t * drow = dstBase + (size_t) (dy0 + y) * dstBPR + (size_t) dx0 * elemBytes;
 					const uint8_t * srow = srcBase + (size_t) (sy0 + uy) * srcBPR;
 					if (!flipH) {
 						bcopy(srow + (size_t) sx0 * elemBytes, drow, (size_t) dw * elemBytes);
@@ -365,20 +365,78 @@ m2ScalePlane(const uint8_t * srcBase, uint32_t srcW, uint32_t srcH, uint32_t src
 						uint32_t * d = (uint32_t *) drow;
 						for (uint32_t x = 0; x < dw; x++) d[x] = s[-(intptr_t) x];
 					}
+				}
+			} else {
+				/* Cache-blocked tile transpose for CW 90°: both source reads and dst writes stay L1-contiguous. */
+				bool revY = !flipH;
+				if (elemBytes == 1u) {
+					uint8_t tile[32][32];
+					for (uint32_t y0 = 0; y0 < dh; y0 += 32u) {
+						if (m2Aborted(abortGen, startGen)) return false;
+						uint32_t bh = dh - y0 < 32u ? dh - y0 : 32u;
+						for (uint32_t x0 = 0; x0 < dw; x0 += 32u) {
+							uint32_t bw = dw - x0 < 32u ? dw - x0 : 32u;
+							for (uint32_t dx = 0; dx < bw; dx++) {
+								uint32_t sy = sy0 + (revY ? (dw - 1u - (x0 + dx)) : (x0 + dx));
+								const uint8_t * srow = srcBase + (size_t) sy * srcBPR;
+								if (!flipV) {
+									const uint8_t * sp = srow + sx0 + y0;
+									for (uint32_t dy = 0; dy < bh; dy++) tile[dy][dx] = sp[dy];
+								} else {
+									const uint8_t * sp = srow + sx0 + (dh - 1u - y0);
+									for (uint32_t dy = 0; dy < bh; dy++) tile[dy][dx] = sp[-(intptr_t) dy];
+								}
+							}
+							for (uint32_t dy = 0; dy < bh; dy++) {
+								bcopy(tile[dy], dstBase + (size_t) (dy0 + y0 + dy) * dstBPR + (dx0 + x0), bw);
+							}
+						}
+					}
+				} else if (elemBytes == 2u) {
+					uint16_t tile[32][32];
+					for (uint32_t y0 = 0; y0 < dh; y0 += 32u) {
+						if (m2Aborted(abortGen, startGen)) return false;
+						uint32_t bh = dh - y0 < 32u ? dh - y0 : 32u;
+						for (uint32_t x0 = 0; x0 < dw; x0 += 32u) {
+							uint32_t bw = dw - x0 < 32u ? dw - x0 : 32u;
+							for (uint32_t dx = 0; dx < bw; dx++) {
+								uint32_t sy = sy0 + (revY ? (dw - 1u - (x0 + dx)) : (x0 + dx));
+								const uint16_t * srow = (const uint16_t *) (srcBase + (size_t) sy * srcBPR);
+								if (!flipV) {
+									const uint16_t * sp = srow + sx0 + y0;
+									for (uint32_t dy = 0; dy < bh; dy++) tile[dy][dx] = sp[dy];
+								} else {
+									const uint16_t * sp = srow + sx0 + (dh - 1u - y0);
+									for (uint32_t dy = 0; dy < bh; dy++) tile[dy][dx] = sp[-(intptr_t) dy];
+								}
+							}
+							for (uint32_t dy = 0; dy < bh; dy++) {
+								bcopy(tile[dy], dstBase + (size_t) (dy0 + y0 + dy) * dstBPR + (size_t) (dx0 + x0) * 2u, (size_t) bw * 2u);
+							}
+						}
+					}
 				} else {
-					/* CW 90° maps dst(x,y) -> src(uy, dw-1-ux); flipH reverses ux. */
-					const uint8_t * scol = srcBase + (size_t) (sx0 + uy) * elemBytes;
-					bool revY = !flipH;
-					intptr_t step = revY ? -(intptr_t) srcBPR : (intptr_t) srcBPR;
-					const uint8_t * sp = scol + (size_t) (sy0 + (revY ? (dw - 1) : 0)) * srcBPR;
-					if (elemBytes == 1u) {
-						for (uint32_t x = 0; x < dw; x++, sp += step) drow[x] = *sp;
-					} else if (elemBytes == 2u) {
-						uint16_t * d = (uint16_t *) drow;
-						for (uint32_t x = 0; x < dw; x++, sp += step) d[x] = *(const uint16_t *) sp;
-					} else {
-						uint32_t * d = (uint32_t *) drow;
-						for (uint32_t x = 0; x < dw; x++, sp += step) d[x] = *(const uint32_t *) sp;
+					uint32_t tile[16][16];
+					for (uint32_t y0 = 0; y0 < dh; y0 += 16u) {
+						if (m2Aborted(abortGen, startGen)) return false;
+						uint32_t bh = dh - y0 < 16u ? dh - y0 : 16u;
+						for (uint32_t x0 = 0; x0 < dw; x0 += 16u) {
+							uint32_t bw = dw - x0 < 16u ? dw - x0 : 16u;
+							for (uint32_t dx = 0; dx < bw; dx++) {
+								uint32_t sy = sy0 + (revY ? (dw - 1u - (x0 + dx)) : (x0 + dx));
+								const uint32_t * srow = (const uint32_t *) (srcBase + (size_t) sy * srcBPR);
+								if (!flipV) {
+									const uint32_t * sp = srow + sx0 + y0;
+									for (uint32_t dy = 0; dy < bh; dy++) tile[dy][dx] = sp[dy];
+								} else {
+									const uint32_t * sp = srow + sx0 + (dh - 1u - y0);
+									for (uint32_t dy = 0; dy < bh; dy++) tile[dy][dx] = sp[-(intptr_t) dy];
+								}
+							}
+							for (uint32_t dy = 0; dy < bh; dy++) {
+								bcopy(tile[dy], dstBase + (size_t) (dy0 + y0 + dy) * dstBPR + (size_t) (dx0 + x0) * 4u, (size_t) bw * 4u);
+							}
+						}
 					}
 				}
 			}
@@ -645,7 +703,8 @@ m2VideoRange(const uint8_t *src, uint32_t srcPitch, uint8_t *dst, uint32_t dstPi
 		const uint8_t *in = src + (size_t)y * srcPitch;
 		uint8_t *out = dst + (size_t)y * dstPitch;
 		for (uint32_t x = 0; x < width; x++) {
-			out[x] = (uint8_t)(16u + (Span * in[x] + 127u) / 255u);
+			uint32_t t = Span * (uint32_t)in[x] + 128u;
+			out[x] = (uint8_t)(16u + ((t + (t >> 8)) >> 8));
 		}
 	}
 	return true;
@@ -716,20 +775,40 @@ m2ExecuteTransfer(const struct m2scaler_req * req, MiniIOSurface * src, MiniIOSu
 	    !xform && !dx0 && !dy0 && !sx16 && !sy16 && ((dw | dh) & 1u) == 0 &&
 	    sw16 == maxSX && sh16 == maxSY && sbpe0 == 4 && dbpe0 == 1 && dbpe1 == 2 &&
 	    dw1p >= dw / 2 && dh1p >= dh / 2) {
+		uint32_t sx_q = sw0 / dw, sx_r = sw0 % dw;
+		uint32_t sy_q = sh0 / dh, sy_r = sh0 % dh;
+		uint32_t sy_idx = 0, sy_err = 0;
 		for (uint32_t y = 0; y < dh; y++) {
 			if (m2Aborted(abortGen, startGen)) return kIOReturnAborted;
-			const uint8_t *row = sp0 + ((uint64_t)y * sh0 / dh) * sbpr0;
+			const uint8_t *row = sp0 + (size_t)sy_idx * sbpr0;
 			uint8_t *luma = dp0 + (size_t)y * dbpr0;
-			uint8_t *uv = dp1 + (size_t)(y / 2) * dbpr1;
-			for (uint32_t x = 0; x < dw; x++) {
-				const uint8_t *pixel = row + ((uint64_t)x * sw0 / dw) * 4;
-				int b = pixel[0], g = pixel[1], r = pixel[2];
-				luma[x] = (uint8_t)((77 * r + 150 * g + 29 * b + 128) >> 8);
-				if (((x | y) & 1u) == 0) {
-					uv[x] = (uint8_t)clampS32(((-43 * r - 85 * g + 128 * b + 128) >> 8) + 128, 0, 255);
-					uv[x + 1] = (uint8_t)clampS32(((128 * r - 107 * g - 21 * b + 128) >> 8) + 128, 0, 255);
+			uint8_t *uv = dp1 + (size_t)(y >> 1) * dbpr1;
+			uint32_t sx_idx = 0, sx_err = 0;
+			if ((y & 1u) == 0) {
+				for (uint32_t x = 0; x < dw; x++) {
+					const uint8_t *pixel = row + (size_t)sx_idx * 4u;
+					int b = pixel[0], g = pixel[1], r = pixel[2];
+					luma[x] = (uint8_t)((77 * r + 150 * g + 29 * b + 128) >> 8);
+					if ((x & 1u) == 0) {
+						uv[x] = (uint8_t)clampS32(((-43 * r - 85 * g + 128 * b + 128) >> 8) + 128, 0, 255);
+						uv[x + 1] = (uint8_t)clampS32(((128 * r - 107 * g - 21 * b + 128) >> 8) + 128, 0, 255);
+					}
+					sx_idx += sx_q;
+					sx_err += sx_r;
+					if (sx_err >= dw) { sx_err -= dw; sx_idx++; }
+				}
+			} else {
+				for (uint32_t x = 0; x < dw; x++) {
+					const uint8_t *pixel = row + (size_t)sx_idx * 4u;
+					luma[x] = (uint8_t)((77 * pixel[2] + 150 * pixel[1] + 29 * pixel[0] + 128) >> 8);
+					sx_idx += sx_q;
+					sx_err += sx_r;
+					if (sx_err >= dw) { sx_err -= dw; sx_idx++; }
 				}
 			}
+			sy_idx += sy_q;
+			sy_err += sy_r;
+			if (sy_err >= dh) { sy_err -= dh; sy_idx++; }
 		}
 		return kIOReturnSuccess;
 	}
@@ -799,21 +878,35 @@ m2ExecuteTransfer(const struct m2scaler_req * req, MiniIOSurface * src, MiniIOSu
 	uint16_t alphaOv = (uint16_t) ((req->alphaOverride & 0xffu) << 8);
 	bool hasAlphaOv = (req->flags & kM2FlagAlphaOverride) != 0;
 
+	uint32_t denomX = (rot90 ? dh : dw) ? (rot90 ? dh : dw) : 1u;
+	uint32_t denomY = (rot90 ? dw : dh) ? (rot90 ? dw : dh) : 1u;
+	uint64_t qX = sw16 / denomX, rX = sw16 % denomX;
+	uint64_t qY = sh16 / denomY, rY = sh16 % denomY;
 	for (uint32_t y = 0; y < dh; y++) {
 		if (m2Aborted(abortGen, startGen)) {
 			return kIOReturnAborted;
 		}
+		uint32_t uy = flipV ? (dh - 1 - y) : y;
+		uint32_t row_ix = rot90 ? (uint32_t) ((sx16 + (sw16 * uy) / denomX) >> 16) : 0u;
+		uint32_t row_iy = !rot90 ? (uint32_t) ((sy16 + (sh16 * uy) / denomY) >> 16) : 0u;
+		bool step_rev = rot90 ? !flipH : flipH;
+		uint64_t step_q = rot90 ? qY : qX;
+		uint64_t step_r = rot90 ? rY : rX;
+		uint32_t step_d = rot90 ? denomY : denomX;
+		uint64_t cur_f = step_rev ? ((rot90 ? sy16 : sx16) + ((rot90 ? sh16 : sw16) * (dw - 1u)) / step_d) : (rot90 ? sy16 : sx16);
+		uint64_t cur_e = step_rev ? (((rot90 ? sh16 : sw16) * (dw - 1u)) % step_d) : 0u;
 		for (uint32_t x = 0; x < dw; x++) {
-			uint32_t ux = flipH ? (dw - 1 - x) : x;
-			uint32_t uy = flipV ? (dh - 1 - y) : y;
-			uint32_t tx = rot90 ? uy : ux;
-			uint32_t ty = rot90 ? (dw - 1 - ux) : uy;
-			uint32_t denomX = rot90 ? dh : dw;
-			uint32_t denomY = rot90 ? dw : dh;
-			uint64_t fx = sx16 + ((sw16 * tx) / (denomX ? denomX : 1));
-			uint64_t fy = sy16 + ((sh16 * ty) / (denomY ? denomY : 1));
-			uint32_t ix = (uint32_t) (fx >> 16);
-			uint32_t iy = (uint32_t) (fy >> 16);
+			uint32_t ix = rot90 ? row_ix : (uint32_t) (cur_f >> 16);
+			uint32_t iy = rot90 ? (uint32_t) (cur_f >> 16) : row_iy;
+			if (!step_rev) {
+				cur_f += step_q;
+				cur_e += step_r;
+				if (cur_e >= step_d) { cur_e -= step_d; cur_f++; }
+			} else if (x + 1u < dw) {
+				cur_f -= step_q;
+				if (cur_e < step_r) { cur_e += step_d - step_r; cur_f--; }
+				else { cur_e -= step_r; }
+			}
 			uint16_t rgba[4];
 
 			m2SampleRGBA16(sfmt, sp0, sw0, sh0, sbpr0, sp1, sw1p, sh1p, sbpr1, ix, iy, rgba);

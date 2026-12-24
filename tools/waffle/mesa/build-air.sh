@@ -9,9 +9,9 @@ export PATH="$(brew --prefix bison)/bin:$PATH"
 git init -q upstream
 git -C upstream fetch --depth 1 https://github.com/iola1999/hackios-xnu-userland.git 1ce2cd4784ef128bda0524b71a463f0cedf6fefa
 git -C upstream checkout -q FETCH_HEAD
-src=mesa-26.2.5
+src=mesa-26.2.8
 curl -fSL --retry 3 "https://archive.mesa3d.org/$src.tar.xz" -o "$src.tar.xz"
-echo "794b3d1729075dae7ebd47c7283b7ca0cdb5dec668f7f11cc0a5d82f6138a0a5  $src.tar.xz" | shasum -a 256 -c -
+echo "58878dbad3a4bf7ec29639f5db8e2905631a52169729282a2f2614adf3cecbcf  $src.tar.xz" | shasum -a 256 -c -
 tar xf "$src.tar.xz"
 for p in upstream/tools/mesa/*.patch upstream/tools/mesa/rebase-26/*.patch; do
     case "$p" in */0038-a830-*) continue ;; esac
@@ -43,6 +43,7 @@ needs_exe_wrapper = true
 EOF
 meson setup build "$src" --cross-file cross.ini --wrap-mode=nofallback \
     --prefix=/annibale --libdir=lib --buildtype=release -Db_ndebug=true \
+    -Db_lto=true -Db_lto_mode=thin \
     -Dplatforms= -Dgallium-drivers=softpipe,freedreno -Dfreedreno-kmds=msm \
     -Dvulkan-drivers= -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dosmesa=true \
     -Dllvm=disabled -Dshared-glapi=enabled -Dgles1=disabled -Dgles2=enabled -Dopengl=true \

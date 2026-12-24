@@ -786,27 +786,27 @@ adreno8_step_gx_power(void)
  * nobody else can take it back. The next submission asks for it again first.
  */
 #define SPEED_REST_NS           1000000000ull
-#define SPEED_TICK_NS           33000000ull
+#define SPEED_TICK_NS           (adreno8_gen7 ? 16000000ull : 33000000ull)
 #define SPEED_UP_PERMILLE       150
 #define SPEED_TARGET_PERMILLE   600
 #define SPEED_DOWN_PERMILLE     100
 #define SPEED_DOWN_NS           (adreno8_gen7 ? 800000000ull : 600000000ull)
-#define SPEED_HOT_TENTHS        (adreno8_gen7 ? 820 : 900)
-#define SPEED_COOL_TENTHS       (adreno8_gen7 ? 770 : 850)
-#define SPEED_CUT_TENTHS        950
+#define SPEED_HOT_TENTHS        (adreno8_gen7 ? 880 : 900)
+#define SPEED_COOL_TENTHS       (adreno8_gen7 ? 820 : 850)
+#define SPEED_CUT_TENTHS        (adreno8_gen7 ? 980 : 950)
 #define SPEED_BATT_WARM_C       42
 #define SPEED_BATT_WARM_REL_C   40
 #define SPEED_BATT_HOT_C        45
 #define SPEED_BATT_HOT_REL_C    43
-#define SPEED_WAFFLE_BATT_WARM_C      44
-#define SPEED_WAFFLE_BATT_WARM_REL_C  42
-#define SPEED_WAFFLE_BATT_HOT_C       47
-#define SPEED_WAFFLE_BATT_HOT_REL_C   45
-#define SPEED_WAFFLE_BATT_CRIT_C      50
-#define SPEED_WAFFLE_BATT_CRIT_REL_C  48
-#define SPEED_RISE_TICKS        6
+#define SPEED_WAFFLE_BATT_WARM_C      46
+#define SPEED_WAFFLE_BATT_WARM_REL_C  44
+#define SPEED_WAFFLE_BATT_HOT_C       49
+#define SPEED_WAFFLE_BATT_HOT_REL_C   47
+#define SPEED_WAFFLE_BATT_CRIT_C      52
+#define SPEED_WAFFLE_BATT_CRIT_REL_C  50
+#define SPEED_RISE_TICKS        (adreno8_gen7 ? 12 : 6)
 #define SPEED_DRAIN_US          20000
-#define SPEED_HURRY_NS          (adreno8_gen7 ? 1500000000ull : 5000000000ull)
+#define SPEED_HURRY_NS          (adreno8_gen7 ? 2500000000ull : 5000000000ull)
 
 uint32_t adreno8_speed_floor = 1, adreno8_touch_ms = 600;
 uint32_t adreno8_touch_speed = 6, adreno8_target = SPEED_TARGET_PERMILLE;

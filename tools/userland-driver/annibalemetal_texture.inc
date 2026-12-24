@@ -175,6 +175,13 @@ region_words_suspect(const void *texture, const uint64_t *word, const void *byte
 }
 
 - (struct rwa_texture *)mesaTexture { return _texture; }
+/* A rotated display attachment renders in logical transposed space (_texture) and stores
+ * back to the physical IOSurface (_rotationStorage); Apple GPUs sample and read the
+ * physical storage directly when the texture is bound as a shader input or blit copy. */
+- (struct rwa_texture *)mesaShaderTexture
+{
+	return _rotationStorage != NULL ? _rotationStorage : _texture;
+}
 
 - (id)device                       { return _owner; }
 - (NSUInteger)width                { return _shape.width; }
@@ -708,17 +715,23 @@ rw_surface_through_copy(AnnibaleMetalDevice *device, MTLTextureDescriptor *d, vo
 	key = [NSString stringWithFormat:@"%p %lu %lu %lux%lu %u,%u,%u,%u", surface, (unsigned long)plane,
 	       (unsigned long)[d pixelFormat], (unsigned long)[d width], (unsigned long)[d height],
 	       sw.red, sw.green, sw.blue, sw.alpha];
+	static unsigned sweep_counter;
 	pthread_mutex_lock(&shared_lock);
 	if (shared == nil)
 		shared = [[NSMutableDictionary alloc] init];
-	for (NSString *gone in [shared allKeys])
-		if ([[shared objectForKey:gone] retainCount] == 1)
-			[shared removeObjectForKey:gone];
 	before = [shared objectForKey:key];
 	if (before != nil && ([before usage] & usage) == usage) {
 		[before retain];
 		pthread_mutex_unlock(&shared_lock);
 		return before;
+	}
+	/* Sweep dead entries only on cache miss and when the table has grown,
+	 * avoiding an O(N) allKeys allocation on every hot cache hit. */
+	if ([shared count] >= 32 && (++sweep_counter & 31u) == 0u) {
+		for (NSString *gone in [shared allKeys])
+			if ([[shared objectForKey:gone] retainCount] == 1)
+				[shared removeObjectForKey:gone];
+		before = [shared objectForKey:key];
 	}
 	d = [[d copy] autorelease];
 	[d setUsage:usage | (before != nil ? [before usage] :
