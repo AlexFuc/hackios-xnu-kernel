@@ -34,6 +34,7 @@ jobs:
           python3 tools/waffle/tests/test_wave31_motion.py
           python3 tools/waffle/tests/test_r36.py WaffleTests.test_compass_filter WaffleTests.test_lift
           python3 tools/tests/test-metal-matched-sync.py
+          python3 tools/tests/test-metal-harvest-stream.py
           python3 tools/tests/test-metal-rotation-resolve.py
           python3 tools/tests/test-metal-g31-trace.py
 

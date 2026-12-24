@@ -33,6 +33,11 @@ jobs:
           python3 -m unittest discover -v -s tools/waffle/tests
           python3 tools/tests/test-audio-stream-gaps.py
           python3 tools/tests/test-adsp-fastrpc-probe.py
+          python3 tools/tests/test-adsp-ipcrtr-sensors.py
+          python3 tools/tests/test-apfs-extent-seek.py
+          python3 tools/tests/test-apfs-enospc-rollback.py
+          python3 tools/tests/test-fb-shared-gpu-deadline.py
+          python3 tools/waffle/test_frame_stats.py
           python3 tools/tests/test-framebuffer-yuv-composite.py
           python3 tools/tests/test-bt-startup-event.py
       - name: Install EFI linker
