@@ -805,7 +805,12 @@ psci_smp_report(char *buf, size_t size)
 		    "ipi kinds nop %u maint %u xcall %u ast %u debug %u kppet %u imm %u "
 		    "tlocal %u deferred %u\n", cpu, (unsigned long long)cdp->cpu_phys_id, (unsigned)cdp->cpu_signal,
 		    (unsigned)os_atomic_load(&cdp->cpu_flags, relaxed), cdp->cpu_stat.irq_ex_cnt,
-		    cdp->cpu_stat.ipi_cnt, cdp->cpu_stat.timer_cnt, cdp->wfe_count,
+		    cdp->cpu_stat.ipi_cnt, cdp->cpu_stat.timer_cnt,
+#if DEVELOPMENT || DEBUG
+		    cdp->wfe_count,
+#else
+		    0ULL,
+#endif
 		    psci_c4_count[cpu], psci_c4_err_count[cpu], psci_cl5_count[cpu], psci_cl5_denied_count[cpu],
 		    psci_cl5_err_count[cpu], (unsigned long long)(c4_ns / NSEC_PER_USEC), kinds[GIC_SIGNAL_KINDS - 1],
 		    kinds[0], kinds[2], kinds[3], kinds[4], kinds[8], kinds[9], kinds[10], kinds[11]);
