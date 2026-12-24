@@ -29,6 +29,7 @@
 #include <pexpert/pexpert.h>
 #include <sys/annibale_input.h>
 #include <sys/systm.h>
+#include <sys/sysctl.h>
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern bool ml_cpu_idle_time(int cpu_id, uint64_t *idle);
@@ -49,6 +50,10 @@ extern bool adreno8_gpu_gaming_hint(void);
 #define GAMING_DOWN_MS          400
 #define BOOST_MS                600
 #define BOOST_MHZ               2800
+#define WI_HINT_GAP_MS          8u
+#define WI_HINT_MAX_AGE_MS      40u
+#define WI_HINT_MAX_HOLD_MS     18u
+#define WI_HINT_RUN_GAP_MS      50u
 #define DAILY_BUSY_LITTLE       600     /* A520 responsive to UI/background bursts */
 #define DAILY_BUSY_BIG          600     /* A720/X4 ramp smoothly on foreground/app-switch */
 #define GAMING_BUSY_TARGET      550     /* faster ramp-up for frame-pacing stability */
@@ -101,13 +106,47 @@ static const struct {
 static uint32_t mode, profile_override;         /* cpufreq_profile: 0=auto, 1=daily, 2=gaming */
 static bool gaming_mode, epss_governing;
 static uint32_t epss_touch_event;
+static bool epss_events_enabled;       /* boot-arg only; defaults to legacy cadence */
+static struct epss_hint_state epss_hints;
+static uint64_t epss_hint_gap_abs, epss_hint_age_abs, epss_hint_hold_abs, epss_hint_run_gap_abs;
+static uint64_t epss_hints_accepted, epss_early_wakes, epss_early_lifts, epss_hint_thermal_skips;
+
+SYSCTL_DECL(_kern_annibale);
+SYSCTL_QUAD(_kern_annibale, OID_AUTO, epss_hints_accepted, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &epss_hints_accepted, "accepted Waffle deadline hints");
+SYSCTL_QUAD(_kern_annibale, OID_AUTO, epss_early_wakes, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &epss_early_wakes, "Waffle governor wakeups before its periodic sample");
+SYSCTL_QUAD(_kern_annibale, OID_AUTO, epss_early_lifts, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &epss_early_lifts, "deadline/touch domain lifts before the periodic sample");
+SYSCTL_QUAD(_kern_annibale, OID_AUTO, epss_hint_thermal_skips, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &epss_hint_thermal_skips, "early hint lifts withheld for missing or warm thermal readings");
 
 void annibale_epss_touch_wakeup(void);
+void annibale_epss_work_hint(uint32_t kind, uint64_t start, uint64_t deadline);
 
 void
 annibale_epss_touch_wakeup(void)
 {
-	if (epss_governing) {
+	if (__atomic_load_n(&epss_governing, __ATOMIC_ACQUIRE)) {
+		if (epss_events_enabled) epss_hint_signal(&epss_hints);
+		thread_wakeup((event_t)&epss_touch_event);
+	}
+}
+
+/* Only the validated work_interval syscall path calls this. Never write
+ * PERF_STATE or acquire sensor/thermal locks from a producer callback. */
+void
+annibale_epss_work_hint(uint32_t kind, uint64_t start, uint64_t deadline)
+{
+	if (!__atomic_load_n(&epss_governing, __ATOMIC_ACQUIRE) ||
+	    !epss_events_enabled || kind == 2u /* HID already has touch wake */ ||
+	    annibale_display_is_off()) return;
+	uint64_t now = mach_absolute_time();
+	if (epss_hint_frame_run(&epss_hints, kind, now, start, deadline,
+	    epss_hint_age_abs, epss_hint_hold_abs, epss_hint_run_gap_abs) &&
+	    epss_hint_request(&epss_hints, now, start, deadline,
+	    epss_hint_age_abs, epss_hint_hold_abs, epss_hint_gap_abs)) {
+		__atomic_add_fetch(&epss_hints_accepted, 1, __ATOMIC_RELAXED);
 		thread_wakeup((event_t)&epss_touch_event);
 	}
 }
@@ -134,13 +173,15 @@ wr32(vm_offset_t a, uint32_t v)
 
 /* Atomic TSENS reading cache: packs (timestamp_48b << 16) | (uint16_t)(tenths + 2000) to avoid races. */
 static inline bool
-epss_tsens_sample_atomic(uint64_t *slot, vm_offset_t reg_addr, uint64_t now, uint64_t stale, int32_t *out)
+epss_tsens_sample_atomic(uint64_t *slot, vm_offset_t reg_addr, uint64_t now, uint64_t stale, int32_t *out, bool *fresh)
 {
 	int32_t t;
+	if (fresh) *fresh = false;
 	if (epss_tsens_reading(rd32(reg_addr), &t) && t > -400 && t < 1500) {
 		uint64_t packed = ((now & 0xffffffffffffULL) << 16) | (uint64_t)(uint16_t)(t + 2000);
 		__atomic_store_n(slot, packed, __ATOMIC_RELEASE);
 		*out = t;
+		if (fresh) *fresh = true;
 		return true;
 	}
 	uint64_t prev = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
@@ -158,28 +199,33 @@ epss_tsens_sample_atomic(uint64_t *slot, vm_offset_t reg_addr, uint64_t now, uin
 
 /* the hottest CPU sensor in tenths of a degree; false when none has a valid reading */
 static bool
-hottest(int32_t *tenths)
+hottest(int32_t *tenths, bool *all_fresh)
 {
 	static uint64_t cache[SENSOR_GROUPS][16];
 	uint64_t now = mach_absolute_time(), stale;
 	int32_t best = -10000;
-	bool any = false;
+	bool any = false, fresh_all = true;
 
 	nanoseconds_to_absolutetime(TSENS_STALE_MS * NSEC_PER_MSEC, &stale);
 	for (uint32_t g = 0; g < SENSOR_GROUPS; g++) {
 		if (tsens[g] == 0) {
+			fresh_all = false;
 			continue;
 		}
 		for (uint32_t s = cpu_sensors[g].first; s <= cpu_sensors[g].last; s++) {
 			int32_t t;
-			if (!epss_tsens_sample_atomic(&cache[g][s], tsens[g] + 0xa0 + 4 * s, now, stale, &t)) {
+			bool fresh;
+			if (!epss_tsens_sample_atomic(&cache[g][s], tsens[g] + 0xa0 + 4 * s, now, stale, &t, &fresh)) {
+				fresh_all = false;
 				continue;
 			}
+			fresh_all = fresh_all && fresh;
 			any = true;
 			best = t > best ? t : best;
 		}
 	}
 	*tenths = best;
+	if (all_fresh) *all_fresh = any && fresh_all;
 	return any;
 }
 
@@ -200,7 +246,7 @@ annibale_epss_gpu_temperature(int32_t *tenths)
 		nanoseconds_to_absolutetime(TSENS_STALE_MS * NSEC_PER_MSEC, &stale);
 		for (uint32_t s = GPU_TSENS_FIRST; s <= GPU_TSENS_LAST; s++) {
 			int32_t t;
-			if (!epss_tsens_sample_atomic(&cache[s], gpu_tsens + 0xa0 + 4 * s, now, stale, &t)) {
+			if (!epss_tsens_sample_atomic(&cache[s], gpu_tsens + 0xa0 + 4 * s, now, stale, &t, NULL)) {
 				continue;
 			}
 			any = true;
@@ -211,7 +257,7 @@ annibale_epss_gpu_temperature(int32_t *tenths)
 		*tenths = best;
 		return true;
 	}
-	return hottest(tenths);
+	return hottest(tenths, NULL);
 }
 
 static void
@@ -259,6 +305,29 @@ report(int32_t tenths, bool valid)
 	printf("\n");
 }
 
+static bool
+epss_urgent_allowed(bool dark, bool valid, int32_t tenths, int32_t battery_c,
+    bool battery_latched)
+{
+	return !dark && valid && tenths < PRIME_RELEASE_TENTHS &&
+	    batt_temp_valid(battery_c) && battery_c < BATT_WARM_REL_C && !battery_latched;
+}
+
+static void
+epss_urgent_lift(void)
+{
+	for (uint32_t d = 0; d < EPSS_DOMAINS; d++) {
+		if (!dom[d].usable || !dom[d].ours) continue;
+		uint32_t target = epss_hint_lift(dom[d].count, dom[d].now,
+		    dom[d].boost, dom[d].limit, dom[d].ceiling, true);
+		if (target != dom[d].now) {
+			dom[d].low_since = 0;
+			go(d, target);
+			__atomic_add_fetch(&epss_early_lifts, 1, __ATOMIC_RELAXED);
+		}
+	}
+}
+
 static void
 governor_thread(__unused void *arg, __unused wait_result_t wr)
 {
@@ -266,6 +335,12 @@ governor_thread(__unused void *arg, __unused wait_result_t wr)
 	uint64_t idle_before[EPSS_CORES] = { 0 }, then = mach_absolute_time();
 	uint64_t boost_abs, daily_down_abs, gaming_down_abs, report_at = 0;
 	uint32_t gaming_hi_ticks = 0, gaming_lo_ticks = 0;
+	bool batt_crit = false, batt_hot = false, batt_warm = false;
+	bool prior_dark = annibale_display_is_off();
+	uint64_t tick_abs, dark_tick_abs;
+	nanoseconds_to_absolutetime(TICK_MS * NSEC_PER_MSEC, &tick_abs);
+	nanoseconds_to_absolutetime(DARK_TICK_MS * NSEC_PER_MSEC, &dark_tick_abs);
+	uint64_t next_period = epss_next_period(then, prior_dark ? dark_tick_abs : tick_abs);
 
 	nanoseconds_to_absolutetime(BOOST_MS * NSEC_PER_MSEC, &boost_abs);
 	nanoseconds_to_absolutetime(DAILY_DOWN_MS * NSEC_PER_MSEC, &daily_down_abs);
@@ -273,18 +348,55 @@ governor_thread(__unused void *arg, __unused wait_result_t wr)
 	for (unsigned int i = 0; i < topology->num_cpus && i < EPSS_CORES; i++) {
 		ml_cpu_idle_time((int)i, &idle_before[i]);
 	}
-	epss_governing = true;
+	nanoseconds_to_absolutetime(WI_HINT_GAP_MS * NSEC_PER_MSEC, &epss_hint_gap_abs);
+	nanoseconds_to_absolutetime(WI_HINT_MAX_AGE_MS * NSEC_PER_MSEC, &epss_hint_age_abs);
+	nanoseconds_to_absolutetime(WI_HINT_MAX_HOLD_MS * NSEC_PER_MSEC, &epss_hint_hold_abs);
+	nanoseconds_to_absolutetime(WI_HINT_RUN_GAP_MS * NSEC_PER_MSEC, &epss_hint_run_gap_abs);
+	__atomic_store_n(&epss_governing, true, __ATOMIC_RELEASE);
 	for (;;) {
 		uint32_t busy[EPSS_DOMAINS] = { 0 }, active_domains = 0;
 		uint64_t now, span, ns, touched, down_abs;
-		int32_t tenths, battery_c = annibale_battery_temperature();
-		bool valid, high_demand, dark;
+		int32_t tenths, battery_c;
+		bool valid, all_fresh, high_demand, dark;
 
 		dark = annibale_platform_is_waffle() && annibale_display_is_off();
-		assert_wait_timeout((event_t)&epss_touch_event, THREAD_UNINT, dark ? DARK_TICK_MS : TICK_MS, NSEC_PER_MSEC);
-		thread_block(THREAD_CONTINUE_NULL);
+		if (epss_events_enabled) {
+			/* Arm then test: a producer before registration leaves a
+			 * pending bit; a producer after registration wakes us.
+			 * The fixed deadline is the independent recovery path. */
+			assert_wait_deadline((event_t)&epss_touch_event, THREAD_UNINT, next_period);
+			if (epss_hint_pending(&epss_hints)) clear_wait(current_thread(), THREAD_AWAKENED);
+			else thread_block(THREAD_CONTINUE_NULL);
+			(void)epss_hint_consume(&epss_hints);
+		} else {
+			assert_wait_timeout((event_t)&epss_touch_event, THREAD_UNINT,
+			    dark ? DARK_TICK_MS : TICK_MS, NSEC_PER_MSEC);
+			thread_block(THREAD_CONTINUE_NULL);
+		}
 		dark = annibale_platform_is_waffle() && annibale_display_is_off();
 		now = mach_absolute_time();
+		battery_c = annibale_battery_temperature(); /* sample after waking */
+		if (epss_events_enabled) {
+			if (!epss_period_due(now, next_period, dark, prior_dark)) {
+				__atomic_add_fetch(&epss_early_wakes, 1, __ATOMIC_RELAXED);
+				touched = dark ? 0 : annibale_cpufreq_touched();
+				bool touch_active = touched && now >= touched && now - touched < boost_abs;
+				if (!dark && (touch_active || epss_hint_active(&epss_hints, now))) {
+					valid = hottest(&tenths, &all_fresh);
+					if (epss_urgent_allowed(dark, valid && all_fresh, tenths, battery_c,
+					    batt_crit || batt_hot || batt_warm)) {
+						epss_urgent_lift();
+					} else {
+						__atomic_add_fetch(&epss_hint_thermal_skips, 1, __ATOMIC_RELAXED);
+					}
+				}
+				/* No accounting, cap release, warm/hot tick, or timing
+				 * reset on an advisory early wake. */
+				continue;
+			}
+			prior_dark = dark;
+			next_period = epss_next_period(now, dark ? dark_tick_abs : tick_abs);
+		}
 		span = now - then;
 		then = now;
 		if (span == 0) {
@@ -309,14 +421,13 @@ governor_thread(__unused void *arg, __unused wait_result_t wr)
 				active_domains++;
 			}
 		}
-		valid = hottest(&tenths);
+		valid = hottest(&tenths, &all_fresh);
 		touched = dark ? 0 : annibale_cpufreq_touched();
 		/* Smooth battery thermal hysteresis matching GPU:
 		 *  - < 44 C: no cap (allows 40-42 C normal USB charging)
 		 *  - 44..46 C (release < 42 C): gentle ~2.4 GHz trim
 		 *  - 47..49 C (release < 45 C): gaming_floor & exit Gaming
 		 *  - >= 50 C (release < 48 C): critical minimum clock */
-		static bool batt_crit, batt_hot, batt_warm;
 		if (!batt_temp_valid(battery_c)) {
 			/* Uninitialized (-273 C before QBG/ADSP) is treated as safe/unavailable rather than hot. */
 			if (battery_c <= BATT_TEMP_MIN_VALID_C) {
@@ -437,6 +548,11 @@ governor_thread(__unused void *arg, __unused wait_result_t wr)
 			if (touched != 0 && now - touched < boost_abs && dom[d].boost > floor) {
 				floor = dom[d].boost;
 			}
+			if (epss_events_enabled && epss_hint_active(&epss_hints, now) &&
+			    epss_urgent_allowed(dark, valid && all_fresh, tenths, battery_c,
+			    batt_crit || batt_hot || batt_warm) && dom[d].boost > floor) {
+				floor = dom[d].boost;
+			}
 			want = mode == 3 ? cap : epss_want(dom[d].level, dom[d].count, dom[d].now, busy[d], target, floor, cap);
 			if (want > cap) {
 				want = cap;
@@ -464,7 +580,7 @@ void
 annibale_epss_init(void)
 {
 	const ml_topology_info_t *topology = ml_get_topology_info();
-	uint32_t ceiling_mhz = 0, with_boost = 1;
+	uint32_t ceiling_mhz = 0, with_boost = 1, work_events = 0;
 	thread_t thread;
 
 	if (!annibale_platform_is_waffle() || !PE_parse_boot_argn("cpufreq", &mode, sizeof(mode)) || mode < 1 || mode > 3) {
@@ -473,6 +589,9 @@ annibale_epss_init(void)
 	PE_parse_boot_argn("cpufreq_mhz", &ceiling_mhz, sizeof(ceiling_mhz));
 	PE_parse_boot_argn("cpufreq_boost", &with_boost, sizeof(with_boost));
 	PE_parse_boot_argn("cpufreq_profile", &profile_override, sizeof(profile_override));
+	PE_parse_boot_argn("waffle_epss_events", &work_events, sizeof(work_events));
+	epss_events_enabled = mode == 1 && work_events == 1;
+	if (epss_events_enabled) printf("cpufreq: opt-in bounded work-interval wakes\n");
 	for (uint32_t g = 0; g < SENSOR_GROUPS; g++) {
 		tsens[g] = ml_io_map(cpu_sensors[g].phys, 0x200);
 	}

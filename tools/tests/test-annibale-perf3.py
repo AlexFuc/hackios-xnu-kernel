@@ -47,6 +47,8 @@ perf_want_match = re.search(
 )
 assert perf_want_match is not None
 perf_want_fn = perf_want_match.group()
+batt_cap_fn = re.search(r"static uint32_t\nbatt_thermal_cap\(.*?\n\}", CPUFREQ_C, re.S).group()
+batt_defs = "\n".join(re.findall(r"^#define BATT_(?:WARM|HOT)(?:_RELEASE)?_C\s+\d+", CPUFREQ_C, re.M))
 perfctl_block = CPUFREQ_C[
     CPUFREQ_C.index("static void\natomic_max_u64(") :
     CPUFREQ_C.index("/* A touch (annibale_input.c's touch_post())")
@@ -211,12 +213,19 @@ struct sched_perfcontrol_callbacks {{
 
 static uint32_t mode = 1;
 static uint64_t mock_now;
-static unsigned wakeups;
+static unsigned wakeups, epss_hook_calls;
 static uint64_t mach_absolute_time(void) {{ return mock_now; }}
 static void thread_wakeup(event_t e) {{ (void)e; wakeups++; }}
+void annibale_epss_work_hint(uint32_t kind, uint64_t start, uint64_t deadline) {{ assert(kind == 0 && start == 10 && deadline == 20); ++epss_hook_calls; }}
 
 {cpufreq_state}
 {pd_struct}
+{batt_defs}
+static uint8_t batt_thermal_state;
+static int mock_batt_c = 30;
+static int annibale_battery_temperature(void) {{ return mock_batt_c; }}
+#define tell(...) ((void)0)
+{batt_cap_fn}
 {perf_want_fn}
 {perfctl_block}
 
@@ -226,6 +235,11 @@ int main(void) {{
     wi_overrun_abs = 32000000ULL;
     wi_wake_gap_abs = 8000000ULL;
     wi_run_gap_abs = 50000000ULL;
+    governing = false;
+    annibale_perfctl_work_interval(6u, WORK_INTERVAL_TYPE_CA_RENDER_SERVER, 10, 0, 20);
+    annibale_perfctl_work_interval(6u, WORK_INTERVAL_TYPE_COREAUDIO, 10, 0, 20);
+    annibale_perfctl_work_interval(8u, WORK_INTERVAL_TYPE_CA_RENDER_SERVER, 10, 15, 20);
+    assert(epss_hook_calls == 1);
     governing = true;
     for (int d = 0; d < 2; d++) {{
         perf_domain[d].ours = true;
@@ -267,6 +281,13 @@ int main(void) {{
     assert(perf_want(0, 100, mock_now, 300000000ULL, true, 500, true, true) == 3);
     // Thermal CUT_TENTHS (750) overrides overrun ceiling boost down to limit 0.
     assert(perf_want(0, 100, mock_now, 300000000ULL, true, 760, true, true) == 0);
+
+    mock_batt_c = BATT_HOT_C;
+    assert(batt_thermal_cap(0) == 0);
+    mock_batt_c = BATT_HOT_RELEASE_C;
+    assert(batt_thermal_cap(0) == 0);
+    mock_batt_c = BATT_WARM_RELEASE_C-1;
+    assert(batt_thermal_cap(0) == perf_domain[0].ceiling);
 
     // IRQ-off state_update tracks UI quantum expiries cleanly.
     struct perfcontrol_thread_data ui_thr = {{ PERFCONTROL_CLASS_USER_INITIATED }};

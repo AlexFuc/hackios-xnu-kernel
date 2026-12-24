@@ -674,14 +674,14 @@ report(uint64_t span)
 		for (uint32_t i = 0; i < pd->count && at < (int)sizeof(line) - 24; i++) {
 			absolutetime_to_nanoseconds(pd->at[i], &ns);
 			if (ns * 100 / span != 0) {
-				at = catf(line, at, sizeof(line), " %u MHz %llu%%", pd->khz[i] / 1000, ns * 100 / span);
+				at = catf(line, at, sizeof(line), " %u MHz %llu%%", pd->khz[i] / 1000, (unsigned long long)(ns * 100 / span));
 			}
 			pd->at[i] = 0;
 		}
 		absolutetime_to_nanoseconds(pd->asking, &ns);
 		if (governing) {
 			at = catf(line, at, sizeof(line), "; %u changes, %llu us each; %u times at the limit; ", pd->changes,
-			    pd->changes ? ns / 1000 / pd->changes : 0, pd->hot_entries);
+			    (unsigned long long)(pd->changes ? ns / 1000 / pd->changes : 0), pd->hot_entries);
 		} else {
 			at = catf(line, at, sizeof(line), " ");
 		}
@@ -730,7 +730,7 @@ report(uint64_t span)
 			for (uint32_t i = 0; i < pd->count && at < (int)sizeof(line) - 24; i++) {
 				absolutetime_to_nanoseconds(pd->hot_at[i], &ns);
 				if (governing && ns * 100 / hot_ns != 0) {
-					at = catf(line, at, sizeof(line), " %u MHz %llu%%", pd->khz[i] / 1000, ns * 100 / hot_ns);
+					at = catf(line, at, sizeof(line), " %u MHz %llu%%", pd->khz[i] / 1000, (unsigned long long)(ns * 100 / hot_ns));
 				}
 				pd->hot_at[i] = 0;
 			}
@@ -1036,6 +1036,17 @@ perfctl_record_interval(uint32_t op, uint32_t wi_type, uint64_t start, uint64_t 
 void
 annibale_perfctl_work_interval(uint32_t op, uint32_t wi_type, uint64_t start, uint64_t finish, uint64_t deadline)
 {
+	/* The syscall has already resolved this thread's actual interval type.
+	 * On Waffle the EPSS worker is separate from the SCMI governor; the
+	 * EPSS hint hook is itself inert until explicitly enabled and ready. */
+	if (!governing && op == 6u) {
+		int kind = perfctl_wi_interactive(wi_type);
+		if (kind >= 0) {
+			extern void annibale_epss_work_hint(uint32_t kind, uint64_t start, uint64_t deadline);
+			annibale_epss_work_hint((uint32_t)kind, start, deadline);
+		}
+		return;
+	}
 	perfctl_record_interval(op, wi_type, start, finish, deadline);
 }
 

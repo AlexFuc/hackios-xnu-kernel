@@ -7,6 +7,11 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 text = (ROOT / "xnu/files/bsd/dev/annibale/annibale_cpufreq.c").read_text()
 block = text[text.index("#define SCMI_SHMEM_PHYS"):]
+# The diagnostic chain decoder is AArch64-only, not the governor. Retain its
+# iteration count in the host fixture without assembling ARM instructions.
+arm_add = r'__asm__ volatile (".rept 1000\n\tadd %0, %0, #1\n\t.endr" : "+r"(x));'
+assert block.count(arm_add) == 1
+block = block.replace(arm_add, "x += 1000; (void)x;")
 
 head = r'''
 #include <assert.h>
@@ -32,6 +37,8 @@ typedef struct { unsigned int num_cpus; ml_topology_cpu_t cpus[2]; } ml_topology
 #define NSEC_PER_SEC 1000000000ULL
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
 #define MAX(a, b) ((a) > (b) ? (a) : (b))
+#define __printflike(a, b) __attribute__((format(__printf__, a, b)))
+#define __unused __attribute__((unused))
 #define __builtin_arm_rsr64(name) 0x10100ULL
 #define __builtin_arm_dsb(kind) ((void)0)
 #define os_atomic_load(p, order) (*(p))
@@ -107,6 +114,10 @@ static void nanoseconds_to_absolutetime(uint64_t n, uint64_t *a) { *a = n; }
 static void thread_deallocate(thread_t t) { (void)t; }
 static kern_return_t kernel_thread_start(thread_continue_t f, void *arg, thread_t *t) { (void)arg; thread_fn = f; *t = 0; threads++; return 0; }
 static void thread_wakeup(event_t e) { (void)e; wakeups++; }
+void annibale_epss_work_hint(uint32_t kind, uint64_t start, uint64_t deadline) { (void)kind; (void)start; (void)deadline; }
+void annibale_epss_touch_wakeup(void) {}
+bool annibale_platform_is_waffle(void) { return false; }
+bool annibale_epss_gpu_temperature(int32_t *t) { (void)t; assert(false); return false; }
 static wait_result_t assert_wait_timeout(event_t e, int i, uint32_t interval, uint64_t scale) { (void)e; (void)i; assert(interval * scale == 50000000ULL); return 0; }
 static bool ml_cpu_idle_time(int cpu, uint64_t *idle) { *idle = idle_ns[cpu]; return true; }
 /* annibale_threads.c's freeze watchdog runs from this thread's tick; it has no part in the governor. */

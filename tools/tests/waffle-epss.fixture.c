@@ -155,6 +155,90 @@ test_core_map(void)
 	CHECK(epss_core_domain[7] == 2 && epss_core_domain[2] == 3 && epss_core_domain[5] == 1);
 }
 
+/* Deterministic producer/worker schedule using the same atomic mailbox and
+ * absolute periodic deadline as the driver, with a one-tick-per-ms clock. */
+static void
+test_work_hints(void)
+{
+	struct epss_hint_state hint = {0};
+	const uint64_t age = 40, hold = 18, gap = 8;
+	CHECK(!epss_hint_request(&hint, 100, 0, 120, age, hold, gap));
+	CHECK(!epss_hint_request(&hint, 100, 101, 120, age, hold, gap));
+	CHECK(!epss_hint_request(&hint, 100, 59, 120, age, hold, gap));
+	CHECK(!epss_hint_request(&hint, 100, 99, 100, age, hold, gap));
+	CHECK(!epss_hint_pending(&hint));
+
+	struct epss_hint_state run = {0};
+	CHECK(!epss_hint_frame_run(&run,0,100,99,110,age,hold,50));
+	CHECK(!epss_hint_frame_run(&run,0,200,199,210,age,hold,50)); /* idle, 10Hz */
+	CHECK(epss_hint_frame_run(&run,0,216,215,226,age,hold,50));
+	CHECK(!epss_hint_frame_run(&run,0,214,213,224,age,hold,50)); /* reorder */
+	CHECK(!epss_hint_frame_run(&run,1,220,219,230,age,hold,50)); /* another kind */
+	CHECK(!epss_hint_frame_run(&run,4,220,219,230,age,hold,50)); /* invalid */
+	CHECK(!epss_hint_frame_run(&run,1,221,222,230,age,hold,50)); /* future start */
+	CHECK(epss_hint_frame_run(&run,1,236,235,246,age,hold,50));
+
+	/* Producer runs before the worker's assert_wait_deadline. Pending
+	 * survives until the recheck and makes the wait immediately runnable. */
+	uint64_t next = epss_next_period(100, 15);
+	CHECK(epss_hint_request(&hint, 105, 104, 120, age, hold, gap));
+	CHECK(epss_hint_pending(&hint) && epss_hint_consume(&hint));
+	CHECK(!epss_hint_consume(&hint));
+	CHECK(!epss_period_due(105, next, false, false) && next == 115);
+	CHECK(epss_hint_active(&hint, 105) && !epss_hint_active(&hint, 120));
+	/* Thermal deadline still reached at 115, not postponed to 120. */
+	CHECK(epss_period_due(115, next, false, false));
+	CHECK(!epss_hint_request(&hint, 112, 111, 130, age, hold, gap));
+	CHECK(epss_hint_request(&hint, 113, 112, UINT64_MAX, age, hold, gap));
+	CHECK(epss_hint_pending(&hint) && epss_hint_consume(&hint));
+	CHECK(epss_hint_active(&hint, 130) && !epss_hint_active(&hint, 131));
+	CHECK(!epss_hint_request(&hint, 110, 109, 121, age, hold, gap));
+
+	/* A touch or hint after consumer exchange is not lost at next arm. */
+	epss_hint_signal(&hint);
+	CHECK(epss_hint_consume(&hint));epss_hint_signal(&hint);
+	CHECK(epss_hint_pending(&hint) && epss_hint_consume(&hint));
+	CHECK(!epss_hint_pending(&hint));
+
+	/* At most a wake per rate interval during a stream of requests;
+	 * each accepted producer sets the pending bit. */
+	struct epss_hint_state burst = {0};
+	unsigned accepted = 0;
+	for (uint64_t ms = 100; ms < 200; ms++) {
+		bool yes = epss_hint_request(&burst, ms, ms - 1, ms + 40, age, hold, gap);
+		accepted += yes;
+		CHECK(epss_hint_pending(&burst) == yes);
+		CHECK(epss_hint_consume(&burst) == yes);
+	}
+	CHECK(accepted == 13);
+	/* Dark/foreground change forces a fresh sample even if the old dark
+	 * deadline was 150 ms away. Overflow-safe arithmetic. */
+	CHECK(epss_period_due(101, 250, false, true));
+	CHECK(!epss_period_due(101, 250, true, true));
+	CHECK(epss_next_period(UINT64_MAX - 2, 15) == UINT64_MAX);
+	CHECK(epss_hint_expiry(UINT64_MAX-3,UINT64_MAX-4,UINT64_MAX,age,hold)==UINT64_MAX);
+	/* Hints are lifts only, never a means to exceed caps. If current
+	 * already exceeds a new cap the periodic thermal path lowers it. */
+	CHECK(epss_hint_lift(18,1,14,17,17,true)==14);
+	CHECK(epss_hint_lift(18,1,14,5,17,true)==5);
+	CHECK(epss_hint_lift(18,1,14,17,4,true)==4);
+	CHECK(epss_hint_lift(18,1,14,0,17,true)==1);
+	CHECK(epss_hint_lift(18,1,14,17,17,false)==1);
+	CHECK(epss_hint_lift(18,8,14,0,17,true)==8);
+	CHECK(epss_hint_lift(0,2,14,17,17,true)==2);
+
+	/* Max 14ms reduction in decision wait for accepted events in this
+	 * 15ms synthetic tick; physical scheduling and transition remain unmeasured. */
+	for(unsigned phase=1; phase<15; phase++) {
+		struct epss_hint_state one={0};
+		uint64_t arrival=100+phase;
+		CHECK(epss_hint_request(&one,arrival,arrival-1,arrival+8,age,hold,gap));
+		CHECK(epss_hint_pending(&one));
+		CHECK(!epss_period_due(arrival,115,false,false));
+		CHECK(epss_period_due(115,115,false,false));
+	}
+}
+
 int
 main(void)
 {
@@ -163,6 +247,7 @@ main(void)
 	test_thermal();
 	test_tsens();
 	test_core_map();
+	test_work_hints();
 	printf(failures ? "%d FAILED\n" : "all passed\n", failures);
 	return failures != 0;
 }

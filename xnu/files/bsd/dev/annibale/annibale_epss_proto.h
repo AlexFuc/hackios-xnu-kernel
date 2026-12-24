@@ -184,4 +184,103 @@ epss_tsens_reading(uint32_t status, int32_t *tenths)
 	return (status & (1u << 21)) != 0;
 }
 
+/* Work-interval hints are advisory and bounded. Producers only publish an
+ * expiry and a pending bit; the governor remains the sole MMIO writer. */
+struct epss_hint_state {
+	uint64_t last, until, frame_at[4];
+	bool pending;
+};
+
+static inline uint64_t
+epss_hint_expiry(uint64_t now, uint64_t start, uint64_t deadline,
+    uint64_t max_age, uint64_t max_hold)
+{
+	if (!now || !start || start > now || now - start > max_age ||
+	    deadline <= now || !max_hold) return 0;
+	return deadline - now > max_hold ? now + max_hold : deadline;
+}
+
+/* A lone frame is not an interactive run (the idle home screen can
+ * repaint periodically). Each verified interval kind has its own cadence. */
+static inline bool
+epss_hint_frame_run(struct epss_hint_state *s, unsigned kind, uint64_t now,
+    uint64_t start, uint64_t deadline, uint64_t max_age, uint64_t max_hold, uint64_t run_gap)
+{
+	if (kind >= 4u || !epss_hint_expiry(now,start,deadline,max_age,max_hold)) return false;
+	uint64_t last = __atomic_load_n(&s->frame_at[kind], __ATOMIC_RELAXED);
+	if (last >= now || !__atomic_compare_exchange_n(&s->frame_at[kind], &last,
+	    now, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return false;
+	return last && now - last <= run_gap;
+}
+
+static inline bool
+epss_hint_request(struct epss_hint_state *s, uint64_t now, uint64_t start,
+    uint64_t deadline, uint64_t max_age, uint64_t max_hold, uint64_t gap)
+{
+	uint64_t until = epss_hint_expiry(now, start, deadline, max_age, max_hold);
+	if (!until) return false;
+	uint64_t last = __atomic_load_n(&s->last, __ATOMIC_RELAXED);
+	if (last && (now < last || now - last < gap)) return false;
+	if (!__atomic_compare_exchange_n(&s->last, &last, now, false,
+	    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return false;
+
+	/* A delayed older producer cannot shorten a newer hint. */
+	uint64_t old = __atomic_load_n(&s->until, __ATOMIC_RELAXED);
+	while (old < until && !__atomic_compare_exchange_n(&s->until, &old, until,
+	    true, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
+	__atomic_store_n(&s->pending, true, __ATOMIC_RELEASE);
+	return true;
+}
+
+static inline bool
+epss_hint_active(const struct epss_hint_state *s, uint64_t now)
+{
+	return now < __atomic_load_n(&s->until, __ATOMIC_ACQUIRE);
+}
+
+static inline void
+epss_hint_signal(struct epss_hint_state *s)
+{
+	__atomic_store_n(&s->pending, true, __ATOMIC_RELEASE);
+}
+
+static inline bool
+epss_hint_pending(const struct epss_hint_state *s)
+{
+	return __atomic_load_n(&s->pending, __ATOMIC_ACQUIRE);
+}
+
+static inline bool
+epss_hint_consume(struct epss_hint_state *s)
+{
+	return __atomic_exchange_n(&s->pending, false, __ATOMIC_ACQ_REL);
+}
+
+/* Preserve the periodic thermal/deadline cadence across early wakeups.
+ * A screen state change gets a fresh policy sample instead of carrying
+ * the dark-period deadline into a foreground update. */
+static inline uint64_t
+epss_next_period(uint64_t now, uint64_t period)
+{
+	return period > UINT64_MAX - now ? UINT64_MAX : now + period;
+}
+
+static inline bool
+epss_period_due(uint64_t now, uint64_t next, bool dark, bool last_dark)
+{
+	return now >= next || dark != last_dark;
+}
+
+/* Urgent wake paths never override caps or relax thermal hysteresis. */
+static inline uint32_t
+epss_hint_lift(uint32_t count, uint32_t now, uint32_t boost,
+    uint32_t limit, uint32_t ceiling, bool allowed)
+{
+	if (!allowed || !count || now >= count) return now;
+	uint32_t cap = limit < ceiling ? limit : ceiling;
+	if (cap >= count) cap = count - 1;
+	uint32_t want = boost < cap ? boost : cap;
+	return want > now ? want : now;
+}
+
 #endif /* ANNIBALE_EPSS_PROTO_H */
