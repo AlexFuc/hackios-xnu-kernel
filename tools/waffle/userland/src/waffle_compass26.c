@@ -921,6 +921,9 @@ static bool
 wc_consume_motion_locked(unsigned k, const struct wc_timed_event *event, const double v[3], double t)
 {
 	uint64_t ts = event->sample.received_at;
+	/* An excessive measured gyro interval invalidates the fused epoch and
+	 * queued callbacks even if a later mapped sample itself is valid. */
+	if (k == 1 && event->dt > 0.25) wc_invalidate_motion_locked(3u);
 	if (!event->ap_valid || !(t > 0)) {
 		if (k == 1) {
 			if (!g_gyro_unmapped) { ++g_motion_epoch; ++g_stream_epoch[1]; }

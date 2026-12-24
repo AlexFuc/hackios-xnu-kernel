@@ -261,14 +261,17 @@ wc_timed_next(struct wc_timed_reader *r, const struct wc_timed_window rows[3], u
 		if (best < 0) return -1;
 		unsigned k = (unsigned)best;
 		const struct wc_timed_sample *s = &rows[k].samples[idx[k]++];
-		if (!wc_seq_forward(s->sample.sequence, r->cursor[k])) continue;
+		uint32_t previous = r->cursor[k];
+		if (!wc_seq_forward(s->sample.sequence, previous)) continue;
+		uint32_t expected = previous == UINT32_MAX ? 1u : previous + 1u;
+		bool skipped = previous && s->sample.sequence != expected;
 		r->cursor[k] = s->sample.sequence;
 		memset(out, 0, sizeof(*out));
 		out->v2 = r->mode == WC_V2;
 		/* Epoch changed during the read: consume old cursors, not old values. */
 		if (out->v2 && s->generation != r->generation) continue;
 		out->sample = s->sample;
-		out->discontinuity = r->gap[k] || ((s->flags & WC_GAP) != 0);
+		out->discontinuity = r->gap[k] || skipped || ((s->flags & WC_GAP) != 0);
 		out->anchor_changed = (s->flags & WC_ANCHOR) != 0;
 		if (out->v2) {
 			out->raw_valid = (s->flags & WC_RAW_TIME) && s->ssc_ticks && s->generation;

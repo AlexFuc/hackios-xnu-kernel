@@ -136,6 +136,14 @@ int main(void) {
         count++;
     }
     assert(count==64 && batch.cursor[1]==164);
+    /* Overwrite between pages must reset at the actual sequence gap, not
+       only the first sample of the independently collected two-page batch. */
+    memset(rows,0,sizeof(rows)); memset(ix,0,sizeof(ix));
+    rows[1].count=2;
+    rows[1].samples[0]=rec(165,65*96000,6500000,4,3);
+    rows[1].samples[1]=rec(168,68*96000,6800000,4,3);
+    assert(wc_timed_next(&batch,rows,ix,1,1,&e)==1 && e.dt>.004 && !e.discontinuity);
+    assert(wc_timed_next(&batch,rows,ix,1,1,&e)==1 && e.dt==0 && e.discontinuity);
 }
 ''')
 
@@ -172,6 +180,10 @@ int main(void) {
     assert(wc_consume_motion_locked(1,&e,w,10.101)); /* raw delta 5ms, AP delta 1ms */
     assert(g_fused_ts==1200 && g_gyro_ts==1200 && !g_gyro_unmapped);
     assert(g_vectors.field[0]>x+.18 && g_vectors.field[0]<x+.25);
+    uint64_t epoch=g_motion_epoch;
+    e.sample.received_at=1300; e.dt=.4;
+    assert(wc_consume_motion_locked(1,&e,w,10.5));
+    assert(g_motion_epoch>epoch && !g_vectors.ready && !g_vectors.valid && !g_has_accel);
     wc_invalidate_motion_locked(7);
     assert(!g_fused_ts && !g_vectors.ready && !g_vectors.valid && !g_has_accel && !g_has_mag);
 }
