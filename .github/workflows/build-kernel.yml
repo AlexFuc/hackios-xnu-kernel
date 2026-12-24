@@ -14,6 +14,14 @@ on:
         description: 'SHA-256 the kernel should have (empty: only report it)'
         required: false
         default: ''
+      kernel_runner:
+        description: 'Build all three kernels, or only the Xcode 26.6 Intel fallback'
+        type: choice
+        options:
+          - all
+          - macos-26-intel
+        required: false
+        default: all
 
 permissions:
   contents: read
@@ -61,18 +69,13 @@ jobs:
   kernel:
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          # the Xcode the K90 v0.3.3 kernel was built with (LC_BUILD_VERSION sdk 27.1, ld 27037.1)
-          - runner: xcode-27
-            xcode: '27.1'
-          # the standard image, in case no xcode-27 runner takes the job
-          - runner: macos-26
-            xcode: '26.6'
-          # Intel: the arm64 Macs were too busy to take a job twice in a row (runs 49809458213 and
-          # 49812718918); the kernel is cross-built for arm64 either way
-          - runner: macos-26-intel
-            xcode: '26.6'
+      # Pushes and default dispatches retain the original matrix:
+      # Xcode 27.1 (the K90 v0.3.3 toolchain), standard Xcode 26.6, and Intel Xcode 26.6.
+      # On an explicit Intel-only dispatch the other entries are never queued.
+      matrix: >-
+        ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.kernel_runner == 'macos-26-intel'
+          && '{"include":[{"runner":"macos-26-intel","xcode":"26.6"}]}'
+          || '{"include":[{"runner":"xcode-27","xcode":"27.1"},{"runner":"macos-26","xcode":"26.6"},{"runner":"macos-26-intel","xcode":"26.6"}]}') }}
     name: kernel (${{ matrix.runner }}, Xcode ${{ matrix.xcode }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 300
