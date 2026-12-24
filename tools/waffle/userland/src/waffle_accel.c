@@ -135,6 +135,7 @@ static IOHIDServiceClientRef g_gyro_service;
 static IOHIDServiceClientRef g_mag_service;
 static IOHIDServiceClientRef g_fusion_service;
 static struct waffle_fusion6_state g_fusion6;
+static bool g_fusion_clock_unmapped;
 static mach_timebase_info_data_t g_timebase = {1u, 1u};
 static uint64_t last_sample_ts;
 static double last_ax, last_ay, last_az;
@@ -242,19 +243,14 @@ waffle_fusion6_feed_accel(struct waffle_fusion6_state *st, float ax, float ay, f
 
 static void
 waffle_fusion6_step_gyro(struct waffle_fusion6_state *st, float rx, float ry, float rz, float dt_s,
-    struct waffle_spu_fusion_report_v3 *out)
+    bool correct, struct waffle_spu_fusion_report_v3 *out)
 {
 	float wx = rx, wy = ry, wz = rz;
 	float gx, gy, gz, qx, qy, qz, qw, qn;
 
-	if (!(dt_s == dt_s) || dt_s <= 0.0f) {
-		dt_s = 0.025f;
-	} else if (dt_s < 0.0005f) {
-		dt_s = 0.0005f;
-	} else if (dt_s > 0.05f) {
-		dt_s = 0.05f;
-	}
-	if (st->has_accel) {
+	/* Caller has verified a real interval. Never replace/clamp elapsed time. */
+	if (!(dt_s > 0.0f && dt_s <= 0.10f)) return;
+	if (correct && st->has_accel) {
 		float a2 = st->last_ax * st->last_ax + st->last_ay * st->last_ay + st->last_az * st->last_az;
 		if (a2 >= 0.36f && a2 <= 1.96f) {
 			float inv = 1.0f / sqrtf(a2);
@@ -282,7 +278,7 @@ waffle_fusion6_step_gyro(struct waffle_fusion6_state *st, float rx, float ry, fl
 	out->client_id = ++st->seq;
 	out->qx = st->qx; out->qy = st->qy; out->qz = st->qz; out->qw = st->qw;
 	out->rx = rx; out->ry = ry; out->rz = rz;
-	if (st->has_accel) {
+	if (correct && st->has_accel) {
 		out->ax = st->last_ax - gx;
 		out->ay = st->last_ay - gy;
 		out->az = st->last_az - gz;
@@ -292,11 +288,11 @@ waffle_fusion6_step_gyro(struct waffle_fusion6_state *st, float rx, float ry, fl
 static IOHIDEventRef
 make_orientation_event(uint64_t ts, uint32_t orient)
 {
-	if (!fn_hid_event_create || orient < 1 || orient > 6) {
+	if (!ts || !fn_hid_event_create || orient < 1 || orient > 6) {
 		return NULL;
 	}
 	IOHIDEventRef ev = fn_hid_event_create(NULL, HID_EVENT_TYPE_ORIENTATION,
-	    ts ? ts : mach_absolute_time(), 0);
+	    ts, 0);
 	if (!ev) {
 		return NULL;
 	}
@@ -309,10 +305,10 @@ make_orientation_event(uint64_t ts, uint32_t orient)
 static IOHIDEventRef
 make_accel_event(uint64_t ts, double ax, double ay, double az)
 {
-	if (!fn_hid_accel_create) {
+	if (!ts || !fn_hid_accel_create) {
 		return NULL;
 	}
-	IOHIDEventRef ev = fn_hid_accel_create(NULL, ts ? ts : mach_absolute_time(), ax, ay, az, 0);
+	IOHIDEventRef ev = fn_hid_accel_create(NULL, ts, ax, ay, az, 0);
 	if (!ev) {
 		return NULL;
 	}
@@ -323,7 +319,8 @@ make_accel_event(uint64_t ts, double ax, double ay, double az)
 static IOHIDEventRef
 make_gyro_event(uint64_t ts, double gx, double gy, double gz)
 {
-	uint64_t t = ts ? ts : mach_absolute_time();
+	if (!ts) return NULL;
+	uint64_t t = ts;
 	IOHIDEventRef ev = NULL;
 
 	if (fn_hid_gyro_create) {
@@ -345,7 +342,8 @@ make_gyro_event(uint64_t ts, double gx, double gy, double gz)
 static IOHIDEventRef
 make_compass_event(uint64_t ts, double mx, double my, double mz)
 {
-	uint64_t t = ts ? ts : mach_absolute_time();
+	if (!ts) return NULL;
+	uint64_t t = ts;
 	IOHIDEventRef ev = NULL;
 
 	if (fn_hid_compass_create) {
@@ -427,6 +425,15 @@ accel_set_property(__unused void *target, void *refcon, IOHIDServiceClientRef se
 	return true;
 }
 
+/* Cached synchronous reads must not return an indefinitely stale event
+ * when the ADSP stream goes quiet or loses its mapped sample clock. */
+static bool
+motion_ts_recent(uint64_t ts, uint64_t now, double max_age_ns)
+{
+	return ts && ts <= now && g_timebase.numer && g_timebase.denom &&
+	    (double)(now-ts)*g_timebase.numer/g_timebase.denom <= max_age_ns;
+}
+
 static IOHIDEventRef
 accel_copy_event(__unused void *target, __unused void *refcon, __unused IOHIDServiceClientRef service,
     uint32_t type, __unused IOHIDEventRef matching, __unused uint32_t options)
@@ -451,16 +458,17 @@ accel_copy_event(__unused void *target, __unused void *refcon, __unused IOHIDSer
 	orient = current_orient;
 	pthread_mutex_unlock(&accel_state_lock);
 
-	if (type == HID_EVENT_TYPE_ORIENTATION && orient >= 1 && orient <= 6) {
+	uint64_t now = mach_absolute_time();
+	if (type == HID_EVENT_TYPE_ORIENTATION && motion_ts_recent(ts, now, 250e6) && orient >= 1 && orient <= 6) {
 		return make_orientation_event(ts, orient);
 	}
-	if (type == HID_EVENT_TYPE_ACCELEROMETER && ts != 0) {
+	if (type == HID_EVENT_TYPE_ACCELEROMETER && motion_ts_recent(ts, now, 250e6)) {
 		return make_accel_event(ts, ax, ay, az);
 	}
-	if (type == HID_EVENT_TYPE_GYRO && gts != 0) {
+	if (type == HID_EVENT_TYPE_GYRO && motion_ts_recent(gts, now, 250e6)) {
 		return make_gyro_event(gts, gx, gy, gz);
 	}
-	if (type == HID_EVENT_TYPE_COMPASS && mts != 0) {
+	if (type == HID_EVENT_TYPE_COMPASS && motion_ts_recent(mts, now, 300e6)) {
 		return make_compass_event(mts, mx, my, mz);
 	}
 	return NULL;
@@ -729,10 +737,16 @@ lift_step(struct lift_state *s, uint64_t now, double x, double y, double z, bool
 
 extern bool waffle_proximity_clear(void);
 static int lift_token = -1;
+static struct lift_state lift;
+static void
+lift_invalidate(void)
+{
+	/* Keep cooldown, but never finish an interrupted pickup gesture. */
+	lift.last = lift.flat = lift.held = lift.armed = 0;
+}
 static void
 lift_poll(uint64_t ts, double x, double y, double z)
 {
-	static struct lift_state lift;
 	if (lift_token < 0) return;
 	uint64_t clock = mach_absolute_time();
 	if (!ts || ts > clock || (double)(clock-ts) * g_timebase.numer/g_timebase.denom > 150e6) return;
@@ -817,11 +831,19 @@ hid_due(unsigned sensor, uint64_t ts)
 }
 
 static void
-publish_accel(IOHIDEventSystemClientRef client, const struct waffle_motion_snapshot_v1 *sample)
+publish_accel(IOHIDEventSystemClientRef client, const struct wc_timed_event *sample)
 {
 	static unsigned log_count, accel_dispatches;
-	const struct waffle_motion_snapshot_v1 snap = *sample;
-
+	const struct waffle_motion_snapshot_v1 snap = sample->sample;
+	if (!sample->ap_valid) {
+		lift_invalidate();
+		candidate_orient = candidate_streak = 0;
+		pthread_mutex_lock(&accel_state_lock);
+		last_sample_ts = 0;
+		g_fusion6.has_accel = false;
+		pthread_mutex_unlock(&accel_state_lock);
+		return;
+	}
 	if (!g_accel_service) {
 		g_accel_service = register_accel_service(client);
 	}
@@ -851,7 +873,7 @@ publish_accel(IOHIDEventSystemClientRef client, const struct waffle_motion_snaps
 	last_ax = ax;
 	last_ay = ay;
 	last_az = az;
-	waffle_fusion6_feed_accel(&g_fusion6, (float)ax, (float)ay, (float)az);
+	if (!g_fusion_clock_unmapped) waffle_fusion6_feed_accel(&g_fusion6, (float)ax, (float)ay, (float)az);
 	uint32_t prev = current_orient;
 	pthread_mutex_unlock(&accel_state_lock);
 
@@ -914,10 +936,11 @@ publish_accel(IOHIDEventSystemClientRef client, const struct waffle_motion_snaps
 }
 
 static void
-publish_gyro(IOHIDEventSystemClientRef client, const struct waffle_motion_snapshot_v1 *sample)
+publish_gyro(IOHIDEventSystemClientRef client, const struct wc_timed_event *sample)
 {
 	static unsigned gyro_dispatches, fusion_dispatches;
-	const struct waffle_motion_snapshot_v1 snap = *sample;
+	const struct waffle_motion_snapshot_v1 snap = sample->sample;
+	if (!sample->ap_valid && !sample->raw_valid) return;
 
 	if (!g_gyro_service) {
 		g_gyro_service = register_simple_sensor_service(client, "gyro", CFSTR("Annibale gyroscope"),
@@ -951,20 +974,28 @@ publish_gyro(IOHIDEventSystemClientRef client, const struct waffle_motion_snapsh
 	last_gy = gy;
 	last_gz = gz;
 	if (g_fusion_service && fn_hid_vendor_create) {
-		float dt_s = 0.0f;
-		if (g_fusion6.last_ts_abs != 0 && ts > g_fusion6.last_ts_abs && g_timebase.denom != 0) {
-			uint64_t dt_ns = ((ts - g_fusion6.last_ts_abs) * g_timebase.numer) / g_timebase.denom;
-			dt_s = (float)((double)dt_ns * 1e-9);
-		}
 		g_fusion6.last_ts_abs = ts;
-		if (dt_s > 0 && dt_s <= 0.10f) {
-			waffle_fusion6_step_gyro(&g_fusion6, (float)gx, (float)gy, (float)gz, dt_s, &frep);
-			emit_fusion = true;
+		bool correct = ts && last_sample_ts && ts >= last_sample_ts &&
+		    (double)(ts-last_sample_ts)*g_timebase.numer/g_timebase.denom <= 100e6;
+		if (ts && g_fusion_clock_unmapped && correct) {
+			waffle_fusion6_feed_accel(&g_fusion6, (float)last_ax, (float)last_ay, (float)last_az);
+		}
+		g_fusion_clock_unmapped = !ts;
+		if (sample->dt > 0.10) {
+			uint64_t seq = g_fusion6.seq;
+			waffle_fusion6_init(&g_fusion6);
+			g_fusion6.seq = seq;
+			if (correct) waffle_fusion6_feed_accel(&g_fusion6, (float)last_ax, (float)last_ay, (float)last_az);
+		} else if (g_fusion6.initialized && sample->dt > 0.0) {
+			/* No cross-clock accel correction on an unmapped gyro record. */
+			waffle_fusion6_step_gyro(&g_fusion6, (float)gx, (float)gy, (float)gz,
+			    (float)sample->dt, correct, &frep);
+			emit_fusion = ts && correct;
 		}
 	}
 	pthread_mutex_unlock(&accel_state_lock);
 
-	IOHIDEventRef gev = hid_due(1, ts) ? make_gyro_event(ts, gx, gy, gz) : NULL;
+	IOHIDEventRef gev = ts && hid_due(1, ts) ? make_gyro_event(ts, gx, gy, gz) : NULL;
 	if (gev) {
 		Boolean ok = IOHIDVirtualServiceClientDispatchEvent(g_gyro_service, gev);
 		if (gyro_dispatches < 3 || (!ok && (gyro_dispatches & 1023u) == 0)) {
@@ -991,10 +1022,16 @@ publish_gyro(IOHIDEventSystemClientRef client, const struct waffle_motion_snapsh
 }
 
 static void
-publish_mag(IOHIDEventSystemClientRef client, const struct waffle_motion_snapshot_v1 *sample)
+publish_mag(IOHIDEventSystemClientRef client, const struct wc_timed_event *sample)
 {
 	static unsigned mag_dispatches;
-	const struct waffle_motion_snapshot_v1 snap = *sample;
+	const struct waffle_motion_snapshot_v1 snap = sample->sample;
+	if (!sample->ap_valid) {
+		pthread_mutex_lock(&accel_state_lock);
+		last_mag_ts = 0;
+		pthread_mutex_unlock(&accel_state_lock);
+		return;
+	}
 
 	if (!g_mag_service) {
 		g_mag_service = register_simple_sensor_service(client, "compass", CFSTR("Annibale compass"),
@@ -1038,36 +1075,51 @@ publish_mag(IOHIDEventSystemClientRef client, const struct waffle_motion_snapsho
 	}
 }
 
-/* The serial sensor queue is the sole owner of this descriptor and the three
- * independent FIFO cursors. Dispatch complete batches even when HID clients
- * request a slower timer; latest-only snapshots lose turns during VIO. */
+/* A real gap/epoch change invalidates published cached values and prevents a
+ * synthetic interval across disconnection. Keep the vendor report sequence
+ * monotonic even when the orientation must be re-initialized. */
+static void
+motion_invalidate(unsigned mask)
+{
+	if (mask & 1u) {
+		lift_invalidate();
+		candidate_orient = candidate_streak = 0;
+	}
+	pthread_mutex_lock(&accel_state_lock);
+	if (mask & 1u) { last_sample_ts = 0; current_orient = 0; }
+	if (mask & 2u) last_gyro_ts = 0;
+	if (mask & 4u) last_mag_ts = 0;
+	if (mask & 3u) {
+		uint64_t seq = g_fusion6.seq;
+		waffle_fusion6_init(&g_fusion6);
+		g_fusion6.seq = seq;
+		g_fusion_clock_unmapped = false;
+	}
+	pthread_mutex_unlock(&accel_state_lock);
+}
+
+/* Serial ownership; no fabricated sample timestamps when AP mapping fails. */
 static void
 poll_motion(IOHIDEventSystemClientRef client)
 {
 	static int fd = -1;
-	static bool legacy;
-	static uint32_t cursor[3];
-	static uint64_t seen[3];
+	static struct wc_timed_reader reader;
 	if (fd < 0) fd = open(ANNIBALE_SENSORS_DEVICE, O_RDONLY | O_NONBLOCK);
 	if (fd < 0) return;
-	struct wc_window rows[3];
+	struct wc_timed_window rows[3];
 	unsigned idx[3] = {0};
 	bool reopen = false;
-	for (unsigned k = 0; k < 3; ++k)
-		if (wc_read_window(fd, k, cursor[k], &legacy, &rows[k]) < 0 &&
-		    (errno == ENXIO || errno == EBADF)) reopen = true;
-	if (reopen) { close(fd); fd = -1; legacy = false; }
-	if (rows[1].dropped) {
-		pthread_mutex_lock(&accel_state_lock);
-		g_fusion6.last_ts_abs = 0;
-		pthread_mutex_unlock(&accel_state_lock);
-	}
-	const struct waffle_motion_snapshot_v1 *sample;
+	unsigned reset = wc_timed_read(fd, &reader, rows, &reopen);
+	if (reopen) { close(fd); fd = -1; }
+	if (reset) motion_invalidate(reset);
+	struct wc_timed_event event;
 	int k;
-	while ((k = wc_next_sample(rows, idx, cursor, seen, &sample)) >= 0) {
-		if (k == 0) publish_accel(client, sample);
-		else if (k == 1) publish_gyro(client, sample);
-		else publish_mag(client, sample);
+	while ((k = wc_timed_next(&reader, rows, idx, g_timebase.numer, g_timebase.denom, &event)) >= 0) {
+		if (event.discontinuity && !(reset & (1u << k))) motion_invalidate(1u << k);
+		reset &= ~(1u << k);
+		if (k == 0) publish_accel(client, &event);
+		else if (k == 1) publish_gyro(client, &event);
+		else publish_mag(client, &event);
 	}
 }
 
@@ -1076,11 +1128,8 @@ waffle_accel_start(IOHIDEventSystemClientRef client, dispatch_queue_t sensor_que
 {
 	accel_resolve_symbols();
 	parse_accel_bootargs();
-	(void)mach_timebase_info(&g_timebase);
-	if (g_timebase.denom == 0u) {
-		g_timebase.numer = 1u;
-		g_timebase.denom = 1u;
-	}
+	if (mach_timebase_info(&g_timebase) != KERN_SUCCESS ||
+	    !g_timebase.numer || !g_timebase.denom) return;
 	waffle_fusion6_init(&g_fusion6);
 	(void)notify_register_check("com.apple.backboardd.rawOrientation", &raw_orient_token);
 	(void)notify_register_check("com.annibale.waffle.orientation", &waffle_orient_token);

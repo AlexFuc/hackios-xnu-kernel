@@ -104,19 +104,22 @@ static int fake_io(int, unsigned long, void *);
 #define close(fd) ((void)(fd))
 #define pthread_mutex_lock(x) ((void)(x))
 #define pthread_mutex_unlock(x) ((void)(x))
-static int accel_state_lock, round_n;
+static int round_n;
 static struct { unsigned long long last_ts_abs; } g_fusion6;
+static struct { unsigned numer, denom; } g_timebase = {1,1};
+static void motion_invalidate(unsigned mask) { if (mask & 2) g_fusion6.last_ts_abs=0; }
 typedef void *IOHIDEventSystemClientRef;
 static uint64_t consumed;
 static int emitted[3];
-static void push(int kind,const struct waffle_motion_snapshot_v1 *s) {
-    assert(s->received_at>consumed); consumed=s->received_at; ++emitted[kind];
+static void push(int kind,const struct wc_timed_event *s) {
+    assert(s->ap_valid && s->sample.received_at>consumed); consumed=s->sample.received_at; ++emitted[kind];
 }
 #define publish_accel(c,s) ((void)(c),push(0,s))
 #define publish_gyro(c,s) ((void)(c),push(1,s))
 #define publish_mag(c,s) ((void)(c),push(2,s))
 static int fake_io(int fd,unsigned long op,void *arg) {
-    (void)fd; assert(op==ANNIBALE_SENSORS_DRAIN_MOTION_V1);
+    (void)fd; if (op==ANNIBALE_SENSORS_DRAIN_MOTION_V2) { errno=ENOTTY; return -1; }
+    assert(op==ANNIBALE_SENSORS_DRAIN_MOTION_V1);
     struct wc_drain *d=arg; unsigned k=d->sensor;
     if (round_n==2) { errno=EAGAIN; return -1; }
     if (round_n==3) { d->dropped=(k==1); return 0; }

@@ -568,6 +568,10 @@ int main(void) {
 static bool g_has_accel = true, g_has_mag = true, g_heading_init, g_heading_pending;
 static double g_ax, g_ay, g_az = 9.81, g_mx, g_my = 40, g_mz, g_smooth_sin, g_smooth_cos;
 ''' + func + '''
+static void wc_update_vectors(struct wc_vectors *v,double now,const double gyro[3],const double acc[3],const double mag[3]) {
+    double dt=gyro && v->last_gyro && now>v->last_gyro ? now-v->last_gyro : 0.0;
+    wc_update_vectors_timed(v,now,gyro,acc,mag,dt);
+}
 static double read_heading(bool fresh) {
     double e[3], n[3], u[3], h, mag, incl;
     g_heading_pending = fresh;

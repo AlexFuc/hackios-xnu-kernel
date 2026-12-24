@@ -146,13 +146,9 @@ wc_log(const char *msg)
 static double
 wc_ticks_to_sec(uint64_t ticks)
 {
-	if (ticks == 0) {
-		return (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9;
-	}
+	if (!ticks) return 0.0;
 	(void)pthread_once(&wc_tb_once, wc_init_tb);
-	if (g_tb.denom == 0) {
-		return (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9;
-	}
+	if (!g_tb.denom || !g_tb.numer) return 0.0;
 	return ((double)ticks * (double)g_tb.numer / (double)g_tb.denom) * 1e-9;
 }
 
@@ -206,7 +202,9 @@ static bool g_has_accel, g_has_gyro, g_has_mag;
 static double g_ax = 0.0, g_ay = 0.0, g_az = 9.80665;
 static double g_gx = 0.0, g_gy = 0.0, g_gz = 0.0;
 static double g_mx = 0.0, g_my = 40.0, g_mz = 0.0;
-static uint64_t g_accel_ts, g_gyro_ts;
+static uint64_t g_accel_ts, g_gyro_ts, g_mag_ts, g_fused_ts, g_motion_epoch;
+static bool g_gyro_unmapped;
+static uint64_t g_stream_epoch[3];
 static double g_smooth_sin = 0.0, g_smooth_cos = 1.0;
 static bool g_heading_init, g_heading_pending;
 static bool g_reader_running;
@@ -217,6 +215,7 @@ static bool g_reader_running;
 
 struct wc_cl_entry {
 	bool heading_queued;
+	uint64_t heading_epoch;
 	struct waffle_cl_client_heading latest;
 	uintptr_t key;
 	id        mgr;
@@ -238,6 +237,7 @@ struct wc_cm_entry {
 	bool            native_seen;
 	uint64_t        generation;
 	bool            queued;
+	uint64_t        motion_epoch;
 	id              latest;
 	double          native_until;
 };
@@ -409,16 +409,15 @@ wc_predict(double v[3], const double w[3], double dt)
 }
 
 static void
-wc_update_vectors(struct wc_vectors *v, double now, const double gyro[3],
-    const double acc[3], const double mag[3])
+wc_update_vectors_timed(struct wc_vectors *v, double now, const double gyro[3],
+    const double acc[3], const double mag[3], double dt)
 {
 	if (!(now > 0) || !isfinite(now)) return;
 	if (gyro && now > v->last_gyro) {
-		double dt = now - v->last_gyro;
-		if (v->last_gyro && dt <= 0.25) {
+		if (dt > 0 && dt <= 0.25) {
 			if (v->ready) wc_predict(v->up, gyro, dt);
 			if (v->valid) wc_predict(v->field, gyro, dt);
-		} else if (v->last_gyro) {
+		} else if (dt > 0.25 || (v->last_gyro && now - v->last_gyro > 0.25 && dt <= 0)) {
 			if (now - v->last_acc > 0.25) v->ready = false;
 			if (now - v->magnetic > 0.25) v->valid = false;
 		}
@@ -449,6 +448,15 @@ wc_update_vectors(struct wc_vectors *v, double now, const double gyro[3],
 			v->valid = true;
 		}
 	}
+}
+static inline void
+wc_predict_unmapped(struct wc_vectors *v, const double gyro[3], double dt)
+{
+	if (dt > 0 && dt <= 0.25) {
+		if (v->ready) wc_predict(v->up, gyro, dt);
+		if (v->valid) wc_predict(v->field, gyro, dt);
+	}
+	/* AP clock, tracking timestamps and sample freshness are intentionally unchanged. */
 }
 /* END WC_VECTOR_FILTER */
 
@@ -559,7 +567,10 @@ static bool
 wc_fill_heading_locked(struct waffle_cl_client_heading *ch)
 {
 	double E[3], N[3], U[3], h = 0.0, mn = 0.0, incl = 0.0;
-	if (!wc_recent(g_vectors.magnetic, 0.3) || !wc_compute_enu_locked(E, N, U, &h, &mn, &incl)) return false;
+	if (g_gyro_unmapped || !g_fused_ts || !g_has_accel || !g_has_mag ||
+	    !g_vectors.ready || !g_vectors.valid || !wc_recent(wc_ticks_to_sec(g_fused_ts), 0.25) ||
+	    !wc_recent(wc_ticks_to_sec(g_accel_ts), 0.25) || !wc_recent(wc_ticks_to_sec(g_mag_ts), 0.3) ||
+	    !wc_recent(g_vectors.magnetic, 0.3) || !wc_compute_enu_locked(E, N, U, &h, &mn, &incl)) return false;
 	memset(ch, 0, sizeof(*ch));
 	ch->x = g_mx;
 	ch->y = g_my;
@@ -567,7 +578,8 @@ wc_fill_heading_locked(struct waffle_cl_client_heading *ch)
 	ch->magneticHeading = h;
 	ch->trueHeading = -1.0;
 	ch->accuracy = 10.0;
-	ch->timestamp = CFAbsoluteTimeGetCurrent();
+	/* Convert the verified monotonic sample estimate to CF wall time by age. */
+	ch->timestamp = CFAbsoluteTimeGetCurrent() - (wc_ticks_to_sec(mach_absolute_time()) - wc_ticks_to_sec(g_fused_ts));
 	ch->temperature = 25.0;
 	ch->magnitude = mn;
 	ch->inclination = incl;
@@ -580,7 +592,11 @@ static bool
 wc_fill_dm_locked(struct waffle_cm_device_motion_arg *dm, struct waffle_cm_device_motion_internal_arg *dmi, uint64_t *ts_out)
 {
 	double E[3], N[3], U[3], h = 0.0, mn = 0.0, incl = 0.0;
-	if (!wc_recent(g_vectors.magnetic, 0.3) || !wc_compute_enu_locked(E, N, U, &h, &mn, &incl)) return false;
+	if (g_gyro_unmapped || !g_fused_ts || !g_has_accel || !g_has_gyro || !g_has_mag ||
+	    !g_vectors.ready || !g_vectors.valid || !wc_recent(wc_ticks_to_sec(g_fused_ts), 0.25) ||
+	    !wc_recent(wc_ticks_to_sec(g_accel_ts), 0.25) || !wc_recent(wc_ticks_to_sec(g_gyro_ts), 0.25) ||
+	    !wc_recent(wc_ticks_to_sec(g_mag_ts), 0.3) || !wc_recent(g_vectors.magnetic, 0.3) ||
+	    !wc_compute_enu_locked(E, N, U, &h, &mn, &incl)) return false;
 	memset(dm, 0, sizeof(*dm));
 	memset(dmi, 0, sizeof(*dmi));
 	double r[3][3] = {
@@ -604,7 +620,7 @@ wc_fill_dm_locked(struct waffle_cm_device_motion_arg *dm, struct waffle_cm_devic
 	dm->isInitialized = 1;
 	dm->heading = (float)h;
 	dmi->headingAccuracy = 10.0f;
-	if (ts_out) *ts_out = g_accel_ts > g_gyro_ts ? g_accel_ts : g_gyro_ts;
+	if (ts_out) *ts_out = g_fused_ts;
 	return true;
 }
 
@@ -634,6 +650,7 @@ static id
 wc_alloc_dm_obj(const struct waffle_cm_device_motion_arg *dm,
     const struct waffle_cm_device_motion_internal_arg *dmi, uint64_t ts_ticks)
 {
+	if (!(wc_ticks_to_sec(ts_ticks) > 0)) return nil;
 	Class cls = objc_getClass("CMDeviceMotion");
 	if (!cls) return nil;
 	id obj = ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("alloc"));
@@ -647,7 +664,7 @@ wc_alloc_dm_obj(const struct waffle_cm_device_motion_arg *dm,
 static id
 wc_alloc_accel_obj(double ax_mps2, double ay_mps2, double az_mps2, uint64_t ts_ticks)
 {
-	if (g_acc_abi_kind == 0) return nil;
+	if (g_acc_abi_kind == 0 || !(wc_ticks_to_sec(ts_ticks) > 0)) return nil;
 	Class cls = objc_getClass("CMAccelerometerData");
 	if (!cls) return nil;
 	id obj = ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("alloc"));
@@ -667,7 +684,7 @@ wc_alloc_accel_obj(double ax_mps2, double ay_mps2, double az_mps2, uint64_t ts_t
 static id
 wc_alloc_gyro_obj(double gx_rads, double gy_rads, double gz_rads, uint64_t ts_ticks)
 {
-	if (g_gyr_abi_kind == 0) return nil;
+	if (g_gyr_abi_kind == 0 || !(wc_ticks_to_sec(ts_ticks) > 0)) return nil;
 	Class cls = objc_getClass("CMGyroData");
 	if (!cls) return nil;
 	id obj = ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("alloc"));
@@ -816,7 +833,7 @@ wc_deliver_cm_table(struct wc_cm_entry *table, id (^make_obj)(void))
 	 * accelerometer/gyro handlers instead receive every sample in enqueue order. */
 	bool coalesce = table == g_cm_mgrs;
 	double now = wc_ticks_to_sec(mach_absolute_time());
-	struct { uintptr_t key; uint64_t gen; id queue; wc_cm_handler_t handler; } targets[WC_MAX_MGRS];
+	struct { uintptr_t key; uint64_t gen, motion_epoch; id queue; wc_cm_handler_t handler; } targets[WC_MAX_MGRS];
 	unsigned n = 0;
 	os_unfair_lock_lock(&g_lock);
 	bool interested = false;
@@ -832,19 +849,21 @@ wc_deliver_cm_table(struct wc_cm_entry *table, id (^make_obj)(void))
 		if (coalesce) {
 			id old = e->latest;
 			e->latest = ((id (*)(id, SEL))objc_msgSend)(object, sel_registerName("retain"));
+			e->motion_epoch = g_motion_epoch;
 			if (old) ((void (*)(id, SEL))objc_msgSend)(old, sel_registerName("release"));
 			if (e->queued) continue;
 			e->queued = true;
 		}
 		targets[n].key = e->key;
 		targets[n].gen = e->generation;
+		targets[n].motion_epoch = coalesce ? g_motion_epoch : g_stream_epoch[table == g_cm_acc_mgrs ? 0 : 1];
 		targets[n].queue = ((id (*)(id, SEL))objc_msgSend)(e->queue, sel_registerName("retain"));
 		targets[n++].handler = Block_copy(e->handler);
 	}
 	os_unfair_lock_unlock(&g_lock);
 	for (unsigned i = 0; i < n; ++i) {
 		uintptr_t key = targets[i].key;
-		uint64_t gen = targets[i].gen;
+		uint64_t gen = targets[i].gen, motion_epoch = targets[i].motion_epoch;
 		id queue = targets[i].queue;
 		wc_cm_handler_t handler = targets[i].handler;
 		id raw = coalesce ? nil : ((id (*)(id, SEL))objc_msgSend)(object, sel_registerName("retain"));
@@ -856,7 +875,9 @@ wc_deliver_cm_table(struct wc_cm_entry *table, id (^make_obj)(void))
 				struct wc_cm_entry *e = table + j;
 				if (e->key != key || e->generation != gen) continue;
 				data = coalesce ? e->latest : raw;
-				deliver_it = e->native_until <= wc_ticks_to_sec(mach_absolute_time());
+				deliver_it = e->native_until <= wc_ticks_to_sec(mach_absolute_time()) &&
+				    (coalesce ? (e->motion_epoch == g_motion_epoch && !g_gyro_unmapped && g_fused_ts) :
+				    motion_epoch == g_stream_epoch[table == g_cm_acc_mgrs ? 0 : 1]);
 				if (coalesce) { e->latest = nil; e->queued = false; }
 				break;
 			}
@@ -877,14 +898,78 @@ wc_deliver_cm_table(struct wc_cm_entry *table, id (^make_obj)(void))
 
 
 
+/* Caller holds g_lock. The mapping epoch invalidates queued data from a
+ * prior timing segment. Do not silently maintain a stale absolute snapshot. */
+static void
+wc_invalidate_motion_locked(unsigned mask)
+{
+	++g_motion_epoch;
+	for (unsigned k = 0; k < 3; ++k) if (mask & (1u<<k)) ++g_stream_epoch[k];
+	if (mask & 1u) { g_has_accel = false; g_accel_ts = 0; }
+	if (mask & 2u) { g_has_gyro = false; g_gyro_ts = 0; g_gyro_unmapped = false; }
+	if (mask & 4u) { g_has_mag = false; g_mag_ts = 0; }
+	if (mask & 3u) memset(&g_vectors, 0, sizeof(g_vectors));
+	else if (mask & 4u) { g_vectors.valid = false; g_vectors.magnetic = 0; }
+	g_fused_ts = 0;
+	g_heading_init = false;
+}
+
+/* Returns true only when this event has a verified AP-domain timestamp for
+ * publication. Raw-valid unmapped gyro events still predict internally;
+ * they cannot advance AP timestamps or publish a fused snapshot. */
+static bool
+wc_consume_motion_locked(unsigned k, const struct wc_timed_event *event, const double v[3], double t)
+{
+	uint64_t ts = event->sample.received_at;
+	if (!event->ap_valid || !(t > 0)) {
+		if (k == 1) {
+			if (!g_gyro_unmapped) { ++g_motion_epoch; ++g_stream_epoch[1]; }
+			g_has_gyro = false; g_gyro_ts = 0; g_fused_ts = 0;
+			g_gyro_unmapped = true;
+			if (event->raw_valid && event->dt <= 0.25)
+				wc_predict_unmapped(&g_vectors, v, event->dt);
+			else if (event->dt > 0.25) {
+				memset(&g_vectors, 0, sizeof(g_vectors)); g_heading_init = false;
+			}
+		} else {
+			/* Unknown cross-stream placement: do not apply an accel/mag correction. */
+			if (k == 0) { g_has_accel = false; g_accel_ts = 0; g_vectors.ready = false; }
+			else { g_has_mag = false; g_mag_ts = 0; g_vectors.valid = false; g_vectors.magnetic = 0; }
+			++g_motion_epoch;
+			++g_stream_epoch[k];
+			g_fused_ts = 0;
+		}
+		return false;
+	}
+	if (k == 0) {
+		g_ax=v[0]; g_ay=v[1]; g_az=v[2]; g_accel_ts=ts; g_has_accel=true;
+	} else if (k == 1) {
+		g_gx=v[0]; g_gy=v[1]; g_gz=v[2]; g_gyro_ts=ts; g_has_gyro=true;
+		g_gyro_unmapped = false;
+		if (event->dt > 0.25) {
+			memset(&g_vectors, 0, sizeof(g_vectors));
+			g_heading_init = false;
+		}
+	} else {
+		g_mx=v[0]; g_my=v[1]; g_mz=v[2]; g_mag_ts=ts; g_has_mag=true;
+	}
+	/* If gyro is currently unmapped, valid raw accel/gyro callbacks still
+	 * have their own timestamps. Defer cross-sensor corrections until a
+	 * mapped gyro re-establishes the fusion clock. */
+	if (!g_gyro_unmapped) {
+		wc_update_vectors_timed(&g_vectors, t, k==1 ? v : NULL, k==0 ? v : NULL, k==2 ? v : NULL,
+		    k==1 ? event->dt : 0.0);
+		if (ts > g_fused_ts) g_fused_ts = ts;
+	}
+	return true;
+}
+
 static void *
 wc_reader_thread(void *arg __unused)
 {
 	int fd = open(ANNIBALE_SENSORS_DEVICE, O_RDONLY | O_NONBLOCK);
 	int mfd = -1;
-	uint32_t cursor[3] = {0};
-	uint64_t seen[3] = {0};
-	bool snapshots_only = false;
+	struct wc_timed_reader reader = {0};
 	unsigned loc_tick = 0;
 	uint64_t delivered_ts = 0;
 	unsigned heading_count = 0;
@@ -900,6 +985,7 @@ wc_reader_thread(void *arg __unused)
 		for (unsigned i = 0; !heading_active && i < WC_MAX_MGRS; i++)
 			heading_active = g_cl_mgrs[i].key != 0;
 		if (active == 0) {
+			wc_invalidate_motion_locked(7);
 			g_reader_running = false;
 			os_unfair_lock_unlock(&g_lock);
 			break;
@@ -962,41 +1048,32 @@ wc_reader_thread(void *arg __unused)
 		}
 		bool imu_updated = false;
 		if (fd >= 0 && (imu_active || heading_active)) {
-			struct wc_window rows[3];
+			struct wc_timed_window rows[3];
 			unsigned idx[3] = {0};
 			bool reopen = false;
-			for (unsigned k = 0; k < 3; ++k)
-				if (wc_read_window(fd, k, cursor[k], &snapshots_only, &rows[k]) < 0 &&
-				    (errno == EBADF || errno == ENXIO)) reopen = true;
-			if (reopen) { close(fd); fd = -1; snapshots_only = false; }
-			if (rows[1].dropped) {
-				/* The intervening angular velocity is unknown; don't extrapolate it. */
+			unsigned reset = wc_timed_read(fd, &reader, rows, &reopen);
+			if (reopen) { close(fd); fd = -1; }
+			if (reset) {
 				os_unfair_lock_lock(&g_lock);
-				g_vectors.last_gyro = 0;
-				g_vectors.ready = g_vectors.valid = g_heading_init = false;
+				wc_invalidate_motion_locked(reset);
 				os_unfair_lock_unlock(&g_lock);
 			}
 			int k;
 			bool updated = false;
-			const struct waffle_motion_snapshot_v1 *sample = NULL;
-			while ((k = wc_next_sample(rows, idx, cursor, seen, &sample)) >= 0) {
-				uint64_t ts = sample->received_at;
+			struct wc_timed_event event;
+			while ((k = wc_timed_next(&reader, rows, idx, g_tb.numer, g_tb.denom, &event)) >= 0) {
+				uint64_t ts = event.sample.received_at;
 				double t = wc_ticks_to_sec(ts), v[3];
-				for (int i = 0; i < 3; ++i) v[i] = sample->sensor_xyz_milli[i] * 0.001;
+				for (int i = 0; i < 3; ++i) v[i] = event.sample.sensor_xyz_milli[i] * 0.001;
 				os_unfair_lock_lock(&g_lock);
-				if (k == 0) {
-					g_ax = v[0]; g_ay = v[1]; g_az = v[2]; g_accel_ts = ts; g_has_accel = true;
-				} else if (k == 1) {
-					g_gx = v[0]; g_gy = v[1]; g_gz = v[2]; g_gyro_ts = ts; g_has_gyro = true;
-					if (g_vectors.last_gyro && t - g_vectors.last_gyro > 0.25) g_heading_init = false;
-				} else {
-					g_mx = v[0]; g_my = v[1]; g_mz = v[2]; g_has_mag = true;
-				}
-				wc_update_vectors(&g_vectors, t, k == 1 ? v : NULL, k == 0 ? v : NULL, k == 2 ? v : NULL);
+				if (event.discontinuity && !(reset & (1u<<k))) wc_invalidate_motion_locked(1u<<k);
+				reset &= ~(1u<<k);
+				bool mapped = wc_consume_motion_locked((unsigned)k, &event, v, t);
 				os_unfair_lock_unlock(&g_lock);
+				if (!mapped) continue;
 				updated = true;
 				if (k < 2) imu_updated = true;
-				const double x = v[0], y = v[1], z = v[2];
+				const double x=v[0], y=v[1], z=v[2];
 				if (k == 0 && imu_active && g_acc_abi_kind)
 					wc_deliver_cm_table(g_cm_acc_mgrs, ^id{ return wc_alloc_accel_obj(x,y,z,ts); });
 				if (k == 1 && imu_active && g_gyr_abi_kind)
@@ -1004,8 +1081,9 @@ wc_reader_thread(void *arg __unused)
 			}
 			if (updated && !logged_sensor_ok) {
 				logged_sensor_ok = true;
-				wc_log(snapshots_only ? "waffle_compass26: legacy snapshot transport" :
-				    "waffle_compass26: ordered IMU FIFO transport");
+				wc_log(reader.mode == WC_V2 ? "waffle_compass26: S/14 source-clock IMU FIFO" :
+				    reader.mode == WC_SNAPSHOT ? "waffle_compass26: legacy snapshot transport" :
+				    "waffle_compass26: S/12 ordered AP-time IMU FIFO transport");
 			}
 			if (updated) {
 				struct waffle_cl_client_heading ch;
@@ -1020,6 +1098,7 @@ wc_reader_thread(void *arg __unused)
 					for (unsigned i = 0; i < WC_MAX_MGRS; i++) {
 						if (g_cl_mgrs[i].key != 0 && g_cl_mgrs[i].mgr != nil) {
 							g_cl_mgrs[i].latest = ch;
+							g_cl_mgrs[i].heading_epoch = g_motion_epoch;
 							if (g_cl_mgrs[i].heading_queued) continue;
 							g_cl_mgrs[i].heading_queued = true;
 							targets[nt++] = ((id (*)(id, SEL))objc_msgSend)(
@@ -1047,7 +1126,8 @@ wc_reader_thread(void *arg __unused)
 								if (g_cl_mgrs[j].key == (uintptr_t)mgr) {
 									ch_copy = g_cl_mgrs[j].latest;
 									g_cl_mgrs[j].heading_queued = false;
-									alive = true;
+									alive = g_cl_mgrs[j].heading_epoch == g_motion_epoch &&
+									    !g_gyro_unmapped && g_fused_ts;
 									break;
 								}
 							}
@@ -1397,7 +1477,8 @@ wc_cl_on_evt(id self, SEL cmd, id evt)
 {
 	/* Suppress CoreLocation's frozen 0.0° dummy heading events once live magnetometer data is active. */
 	os_unfair_lock_lock(&g_lock);
-	bool have_mag = g_has_mag && g_vectors.valid && wc_recent(g_vectors.magnetic, 0.3);
+	bool have_mag = !g_gyro_unmapped && g_fused_ts && g_has_mag && g_vectors.valid &&
+	    wc_recent(wc_ticks_to_sec(g_mag_ts), 0.3) && wc_recent(g_vectors.magnetic, 0.3);
 	os_unfair_lock_unlock(&g_lock);
 	if (have_mag) return;
 	if (g_orig_cl_on_evt) ((void (*)(id, SEL, id))g_orig_cl_on_evt)(self, cmd, evt);
@@ -1687,7 +1768,7 @@ wc_cm_acc_data(id self, SEL cmd)
 		double ax, ay, az;
 		uint64_t ts;
 		os_unfair_lock_lock(&g_lock);
-		bool ok = g_has_accel && wc_recent(g_vectors.last_acc, 0.25);
+		bool ok = g_has_accel && g_accel_ts && wc_recent(wc_ticks_to_sec(g_accel_ts), 0.25);
 		ax = g_ax; ay = g_ay; az = g_az; ts = g_accel_ts;
 		os_unfair_lock_unlock(&g_lock);
 		if (ok) {
@@ -1705,7 +1786,7 @@ wc_cm_gyr_data(id self, SEL cmd)
 		double gx, gy, gz;
 		uint64_t ts;
 		os_unfair_lock_lock(&g_lock);
-		bool ok = g_has_gyro && wc_recent(g_vectors.last_gyro, 0.25);
+		bool ok = g_has_gyro && g_gyro_ts && wc_recent(wc_ticks_to_sec(g_gyro_ts), 0.25);
 		gx = g_gx; gy = g_gy; gz = g_gz; ts = g_gyro_ts;
 		os_unfair_lock_unlock(&g_lock);
 		if (ok) {
@@ -2175,7 +2256,7 @@ waffle_compass26_init(void)
 	const char *prog = getprogname();
 	if (!prog) return;
 	g_prog = prog;
-	mach_timebase_info(&g_tb);
+	(void)pthread_once(&wc_tb_once, wc_init_tb);
 	if (strcmp(prog, "locationd") == 0) {
 		(void)mkdir("/private/var/root/Library/Caches/locationd", 0755);
 		(void)mkdir("/private/var/db/locationd", 0755);
