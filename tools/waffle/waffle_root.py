@@ -271,9 +271,9 @@ def install_input26(root, artifacts, scratch):
         )
         apps_dir = root.children.get('apps')
         if apps_dir is None:
-            apps_dir = mkapfs.Node('apps', stat.S_IFDIR | 0o755, children={})
+            apps_dir = mkapfs.Node('apps', stat.S_IFDIR | 0o755)
             root.children['apps'] = apps_dir
-        app_dir = mkapfs.Node('SwitchToColorOS.app', stat.S_IFDIR | 0o755, children={})
+        app_dir = mkapfs.Node('SwitchToColorOS.app', stat.S_IFDIR | 0o755)
         for src_name, dst_name, mode in switch_files:
             art = artifacts / src_name
             if not art.exists():
