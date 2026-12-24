@@ -120,9 +120,11 @@ jobs:
           key: ath12k-src-${{ hashFiles('tools/mk-ath12k.sh') }}
 
       - name: Apple xnu-12377.121.6 + patches
+        timeout-minutes: 10
         run: bash xnu26/apply.sh
 
       - name: Dependencies, stage 1
+        timeout-minutes: 15
         run: bash xnu26/deps-macos.sh --stage1
 
       - name: Kernel headers

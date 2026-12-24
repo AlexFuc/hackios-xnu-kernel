@@ -22,7 +22,13 @@ git init -q "$DIR"
 trap 'echo "apply.sh: failed; removing the incomplete $DIR" >&2; rm -rf "$DIR"' ERR
 cd "$DIR"
 git remote add origin "$URL"
-git fetch -q --depth 1 origin "refs/tags/$TAG:refs/tags/$TAG"
+for attempt in 1 2 3; do
+	git -c http.version=HTTP/1.1 -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=45 \
+		fetch --depth 1 origin "refs/tags/$TAG:refs/tags/$TAG" && break
+	[ "$attempt" -eq 3 ] && exit 1
+	echo "apply.sh: fetch attempt $attempt failed, retrying in 5s..." >&2
+	sleep 5
+done
 git checkout -q -b annibale26 "$TAG"
 [ "$(git rev-parse HEAD)" = "$BASE" ] || { echo "apply.sh: $TAG is $(git rev-parse HEAD), expected $BASE" >&2; false; }
 echo 'BUILD/' >> .git/info/exclude
