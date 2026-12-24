@@ -5,6 +5,8 @@
  *   sensors        drop to uid 501 and verify /dev/annibale-sensors (accel/gyro/mag) + modem loc
  *   audio          inspect AVAudioSession, AVOutputContext, and AVSystemController pickable routes/volume
  *   video [front]  run real AVCaptureSession video+audio capture for 2.5 s and count non-black frames
+ *   photo [front]  capture and encode in memory, without saving or logging the picture
+ *   carriers       compare service providers without printing subscriber identifiers
  *   open BUNDLEID  launch an iOS app via FBSOpenApplicationService / LSApplicationWorkspace
  */
 #import <AVFoundation/AVFoundation.h>
@@ -192,13 +194,14 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 	(void)connection;
 	CVImageBufferRef img = CMSampleBufferGetImageBuffer(sampleBuffer);
 	if (!img) return;
-	CVPixelBufferLockBaseAddress(img, kCVPixelBufferLock_ReadOnly);
+	if (CVPixelBufferGetPlaneCount(img) < 2 ||
+	    CVPixelBufferLockBaseAddress(img, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) return;
 	size_t w = CVPixelBufferGetWidth(img);
 	size_t h = CVPixelBufferGetHeight(img);
 	const uint8_t *y = (const uint8_t *)CVPixelBufferGetBaseAddressOfPlane(img, 0);
 	size_t bpr = CVPixelBufferGetBytesPerRowOfPlane(img, 0);
 	uint64_t sum = 0, cnt = 0;
-	if (y && w > 0 && h > 0) {
+	if (y && w > 0 && h > 0 && bpr >= w) {
 		for (size_t row = 0; row < h; row += 16) {
 			const uint8_t *rp = y + row * bpr;
 			for (size_t col = 0; col < w; col += 16) {
@@ -213,12 +216,89 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 	self.width = (int)w;
 	self.height = (int)h;
 	self.avgLuma = mean;
-	if (mean > 2.0) self.nonBlack++;
+	if (mean > 18.0) self.nonBlack++;
+}
+@end
+
+@interface WafflePhotoSink : NSObject <AVCapturePhotoCaptureDelegate>
+@property (atomic) BOOL finished;
+@property (atomic) NSUInteger bytes;
+@property (atomic) NSInteger failure;
+@end
+
+@implementation WafflePhotoSink
+- (void)captureOutput:(AVCapturePhotoOutput *)output didFinishProcessingPhoto:(AVCapturePhoto *)photo
+                error:(NSError *)error
+{
+	(void)output;
+	self.failure = error.code;
+	if (!error) self.bytes = photo.fileDataRepresentation.length;
+}
+- (void)captureOutput:(AVCapturePhotoOutput *)output didFinishCaptureForResolvedSettings:(AVCaptureResolvedPhotoSettings *)settings
+                error:(NSError *)error
+{
+	(void)output;
+	(void)settings;
+	if (error) self.failure = error.code;
+	self.finished = YES;
 }
 @end
 
 static int
-cmd_video(bool front)
+probe_photo(AVCaptureSession *session)
+{
+	AVCapturePhotoOutput *out = [AVCapturePhotoOutput new];
+	if (![session canAddOutput:out]) {
+		printf("waffle_probe: photo output rejected\n");
+		return 1;
+	}
+	[session addOutput:out];
+	WafflePhotoSink *sink = [WafflePhotoSink new];
+	[session startRunning];
+	if (!session.running) {
+		printf("waffle_probe: photo session did not start\n");
+		return 1;
+	}
+	[out capturePhotoWithSettings:[AVCapturePhotoSettings photoSettings] delegate:sink];
+	double deadline = NSProcessInfo.processInfo.systemUptime + 12.0;
+	while (!sink.finished && NSProcessInfo.processInfo.systemUptime < deadline) {
+		[[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+	}
+	[session stopRunning];
+	printf("waffle_probe: photo complete=%d encoded_bytes=%lu error=%ld\n",
+	    sink.finished, (unsigned long)sink.bytes, (long)sink.failure);
+	return sink.finished && sink.bytes && !sink.failure ? 0 : 1;
+}
+
+static int
+cmd_carriers(void)
+{
+	/* Service keys are opaque. Never label dictionary order as physical SIM slots. */
+	if (!dlopen("/System/Library/Frameworks/CoreTelephony.framework/CoreTelephony", RTLD_LAZY)) return 1;
+	Class cls = NSClassFromString(@"CTTelephonyNetworkInfo");
+	id info = [[cls alloc] init];
+	SEL services = sel_registerName("serviceSubscriberCellularProviders");
+	if (![info respondsToSelector:services]) return 1;
+	NSDictionary *providers = ((id (*)(id, SEL))objc_msgSend)(info, services);
+	if (![providers isKindOfClass:[NSDictionary class]]) return 1;
+	unsigned seen = 0;
+	for (id carrier in providers.allValues) {
+		SEL country = sel_registerName("mobileCountryCode"), network = sel_registerName("mobileNetworkCode");
+		if (![carrier respondsToSelector:country] || ![carrier respondsToSelector:network]) continue;
+		NSString *mcc = ((id (*)(id, SEL))objc_msgSend)(carrier, country);
+		NSString *mnc = ((id (*)(id, SEL))objc_msgSend)(carrier, network);
+		if (mcc.length != 3 || mnc.length < 2 || mnc.length > 3) continue;
+		NSCharacterSet *invalid = [NSCharacterSet characterSetWithCharactersInString:@"0123456789"].invertedSet;
+		if ([[mcc stringByAppendingString:mnc] rangeOfCharacterFromSet:invalid].location != NSNotFound) continue;
+		printf("waffle_probe: carrier MCC=%s MNC=%s\n", mcc.UTF8String, mnc.UTF8String);
+		seen++;
+	}
+	printf("waffle_probe: providers=%lu valid_network_codes=%u\n", (unsigned long)providers.count, seen);
+	return seen >= 2 ? 0 : 1;
+}
+
+static int
+cmd_video(bool front, bool photo)
 {
 	AVCaptureDevicePosition pos = front ? AVCaptureDevicePositionFront : AVCaptureDevicePositionBack;
 	AVCaptureDevice *dev = [AVCaptureDevice defaultDeviceWithDeviceType:AVCaptureDeviceTypeBuiltInWideAngleCamera
@@ -235,33 +315,37 @@ cmd_video(bool front)
 		return 1;
 	}
 	AVCaptureSession *session = [[AVCaptureSession alloc] init];
-	session.sessionPreset = AVCaptureSessionPreset1280x720;
+	session.sessionPreset = photo ? AVCaptureSessionPresetPhoto : AVCaptureSessionPreset1280x720;
 	if (![session canAddInput:vin]) {
 		printf("waffle_probe: cannot add video input\n");
 		return 1;
 	}
 	[session addInput:vin];
+	if (photo) return probe_photo(session);
 
 	AVCaptureDevice *adev = [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeAudio];
 	AVCaptureDeviceInput *ain = adev ? [AVCaptureDeviceInput deviceInputWithDevice:adev error:&err] : nil;
-	if (ain && [session canAddInput:ain]) {
+	BOOL withAudio = ain && [session canAddInput:ain];
+	if (withAudio) {
 		[session addInput:ain];
 	}
 	WaffleVideoSink *sink = [[WaffleVideoSink alloc] init];
 	AVCaptureVideoDataOutput *vout = [[AVCaptureVideoDataOutput alloc] init];
 	dispatch_queue_t q = dispatch_queue_create("waffle.probe.video", DISPATCH_QUEUE_SERIAL);
 	[vout setSampleBufferDelegate:sink queue:q];
-	if ([session canAddOutput:vout]) {
-		[session addOutput:vout];
-	}
+	if (![session canAddOutput:vout]) return 1;
+	[session addOutput:vout];
+	vout.videoSettings = @{ (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) };
 	printf("waffle_probe: video (%s) starting session (audio_in=%d)...\n",
-	    front ? "front" : "back", ain != nil);
+	    front ? "front" : "back", withAudio);
 	[session startRunning];
 	usleep(2500000);
 	[session stopRunning];
+	[vout setSampleBufferDelegate:nil queue:NULL];
+	dispatch_sync(q, ^{});
 	printf("waffle_probe: video (%s) done: frames=%d nonBlack=%d dims=%dx%d luma=%.1f\n",
 	    front ? "front" : "back", sink.frames, sink.nonBlack, sink.width, sink.height, sink.avgLuma);
-	return sink.frames > 0 ? 0 : 1;
+	return sink.nonBlack > 0 ? 0 : 1;
 }
 
 static int
@@ -308,12 +392,14 @@ main(int argc, char **argv)
 	@autoreleasepool {
 		setvbuf(stdout, NULL, _IONBF, 0);
 		if (argc < 2) {
-			printf("usage: waffle_probe sensors | audio | video [front] | open BUNDLEID\n");
+			printf("usage: waffle_probe sensors | audio | video [front] | photo [front] | carriers | open BUNDLEID\n");
 			return 2;
 		}
 		if (strcmp(argv[1], "sensors") == 0) return cmd_sensors();
 		if (strcmp(argv[1], "audio") == 0) return cmd_audio();
-		if (strcmp(argv[1], "video") == 0) return cmd_video(argc > 2 && strcmp(argv[2], "front") == 0);
+		if (strcmp(argv[1], "carriers") == 0) return cmd_carriers();
+		if (strcmp(argv[1], "video") == 0 || strcmp(argv[1], "photo") == 0)
+			return cmd_video(argc > 2 && strcmp(argv[2], "front") == 0, strcmp(argv[1], "photo") == 0);
 		if (strcmp(argv[1], "open") == 0 && argc > 2) return cmd_open(argv[2]);
 		printf("unknown subcommand: %s\n", argv[1]);
 		return 2;
