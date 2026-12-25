@@ -37,6 +37,9 @@ def check(services):
     assert "zsl_matches(zf, shutter," in function(stream, "still_prepare")
     assert "isp_frame_intrinsics(" in function(stream, "attach_frame_intrinsics")
     assert "attach_frame_intrinsics(" in function(stream, "deliver_unlocked")
+    faces_fn = function(stream, "build_detected_objects_info")
+    assert '"AngleInfoRoll"' in faces_fn and '"AngleInfoYaw"' in faces_fn
+    assert 'put(fd, "AngleInfoRoll"' in faces_fn and 'put(hd, "AngleInfoRoll"' in faces_fn
     fixture = Path(__file__).with_name("camera_capture_host.fixture.c").read_text(encoding="utf-8")
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp)

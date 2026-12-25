@@ -1,0 +1,115 @@
+--- a/userland/src/inject/inject_app.c	2026-12-25 22:25:36.001002283 +0800
++++ b/userland/src/inject/inject_app.c	2026-12-25 22:25:36.001049575 +0800
+@@ -355,38 +355,73 @@
+ static IMP orig_wkpref_init;
+ static int app_vp9_hook_installed;
+ 
++static int
++app_set_wk_feature(id self, Class cls, const char *list_name, const char *set_name,
++    const char *target_key, BOOL enabled)
++{
++	SEL featuresSel = sel_registerName(list_name);
++	SEL setEnabledSel = sel_registerName(set_name);
++	if (cls == Nil || !class_getInstanceMethod(cls, setEnabledSel)) {
++		return 0;
++	}
++	id features = nil;
++	if (class_getClassMethod(cls, featuresSel) != NULL) {
++		features = ((id (*)(id, SEL))objc_msgSend)((id)cls, featuresSel);
++	} else if (class_getInstanceMethod(cls, featuresSel) != NULL) {
++		features = ((id (*)(id, SEL))objc_msgSend)(self, featuresSel);
++	}
++	if (features == nil) {
++		return 0;
++	}
++	SEL countSel = sel_registerName("count");
++	SEL objAtSel = sel_registerName("objectAtIndexedSubscript:");
++	SEL keySel = sel_registerName("key");
++	SEL utf8Sel = sel_registerName("UTF8String");
++	unsigned long count = ((unsigned long (*)(id, SEL))objc_msgSend)(features, countSel);
++	for (unsigned long i = 0; i < count; i++) {
++		id feat = ((id (*)(id, SEL, unsigned long))objc_msgSend)(features, objAtSel, i);
++		if (feat == nil) {
++			continue;
++		}
++		id key = ((id (*)(id, SEL))objc_msgSend)(feat, keySel);
++		if (key == nil) {
++			continue;
++		}
++		const char *cstr = ((const char * (*)(id, SEL))objc_msgSend)(key, utf8Sel);
++		if (cstr != NULL && strcmp(cstr, target_key) == 0) {
++			((void (*)(id, SEL, BOOL, id))objc_msgSend)(self, setEnabledSel, enabled, feat);
++			return 1;
++		}
++	}
++	return 0;
++}
++
+ static id
+ app_swizzled_wkpref_init(id self, SEL _cmd)
+ {
+ 	self = ((id (*)(id, SEL))orig_wkpref_init)(self, _cmd);
+ 	if (self != NULL) {
+ 		Class cls = object_getClass(self);
+-		SEL featuresSel = sel_registerName("_internalDebugFeatures");
+-		if (cls && class_getInstanceMethod(cls, featuresSel)) {
+-			id features = ((id (*)(id, SEL))objc_msgSend)((id)cls, featuresSel);
+-			if (features != NULL) {
+-				SEL countSel = sel_registerName("count");
+-				SEL objAtSel = sel_registerName("objectAtIndexedSubscript:");
+-				SEL keySel = sel_registerName("key");
+-				SEL setEnabledSel = sel_registerName("_setEnabled:forInternalDebugFeature:");
+-				unsigned long count = ((unsigned long (*)(id, SEL))objc_msgSend)(features, countSel);
+-				for (unsigned long i = 0; i < count; i++) {
+-					id feat = ((id (*)(id, SEL, unsigned long))objc_msgSend)(features, objAtSel, i);
+-					if (feat != NULL) {
+-						id key = ((id (*)(id, SEL))objc_msgSend)(feat, keySel);
+-						if (key != NULL) {
+-							const char *cstr = ((const char * (*)(id, SEL))objc_msgSend)(key, sel_registerName("UTF8String"));
+-							if (cstr && strcmp(cstr, "SWVPDecodersAlwaysEnabled") == 0) {
+-								if (class_getInstanceMethod(cls, setEnabledSel)) {
+-									((void (*)(id, SEL, BOOL, id))objc_msgSend)(self, setEnabledSel, YES, feat);
+-									fprintf(stderr, "annibale-app: enabled SWVPDecodersAlwaysEnabled on WKPreferences %p\n", (void *)self);
+-								}
+-								break;
+-							}
+-						}
+-					}
+-				}
+-			}
++		static int logged_vp9, logged_120hz;
++		if (app_set_wk_feature(self, cls, "_internalDebugFeatures",
++		    "_setEnabled:forInternalDebugFeature:", "SWVPDecodersAlwaysEnabled", YES) &&
++		    !logged_vp9) {
++			logged_vp9 = 1;
++			fprintf(stderr, "annibale-app: enabled SWVPDecodersAlwaysEnabled on WKPreferences %p
++", (void *)self);
++		}
++		/* iOS WebKit caps requestAnimationFrame at 60 Hz unless this feature is disabled. */
++		int d1 = app_set_wk_feature(self, cls, "_internalDebugFeatures",
++		    "_setEnabled:forInternalDebugFeature:", "PreferPageRenderingUpdatesNear60FPS", NO);
++		int d2 = app_set_wk_feature(self, cls, "_experimentalFeatures",
++		    "_setEnabled:forExperimentalFeature:", "PreferPageRenderingUpdatesNear60FPS", NO);
++		int d3 = app_set_wk_feature(self, cls, "_features",
++		    "_setEnabled:forFeature:", "PreferPageRenderingUpdatesNear60FPS", NO);
++		if ((d1 || d2 || d3) && !logged_120hz) {
++			logged_120hz = 1;
++			fprintf(stderr, "annibale-app: disabled PreferPageRenderingUpdatesNear60FPS (%d/%d/%d) on WKPreferences %p
++",
++			    d1, d2, d3, (void *)self);
+ 		}
+ 	}
+ 	return self;
+@@ -429,8 +464,12 @@
+ 				if (strCls && class_getInstanceMethod(object_getClass(defs), setBoolSel)) {
+ 					id k1 = ((id (*)(Class, SEL, const char *))objc_msgSend)(strCls, strSel, "SWVPDecodersAlwaysEnabled");
+ 					id k2 = ((id (*)(Class, SEL, const char *))objc_msgSend)(strCls, strSel, "WebKitSWVPDecodersAlwaysEnabled");
++					id k3 = ((id (*)(Class, SEL, const char *))objc_msgSend)(strCls, strSel, "PreferPageRenderingUpdatesNear60FPS");
++					id k4 = ((id (*)(Class, SEL, const char *))objc_msgSend)(strCls, strSel, "WebKitPreferPageRenderingUpdatesNear60FPS");
+ 					((void (*)(id, SEL, BOOL, id))objc_msgSend)(defs, setBoolSel, YES, k1);
+ 					((void (*)(id, SEL, BOOL, id))objc_msgSend)(defs, setBoolSel, YES, k2);
++					((void (*)(id, SEL, BOOL, id))objc_msgSend)(defs, setBoolSel, NO, k3);
++					((void (*)(id, SEL, BOOL, id))objc_msgSend)(defs, setBoolSel, NO, k4);
+ 				}
+ 			}
+ 		}

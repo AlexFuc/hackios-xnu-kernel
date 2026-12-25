@@ -148,6 +148,7 @@ static struct {
 } bb_cell_trans_last[2];
 static uint64_t bb_usage_sub1_rearm_next;
 static bool bb_waffle_sub1_usage_ok;
+static uint8_t bb_waffle_ims_ind_mask[2];
 
 static void
 bb_usage_clear_sub1_ok(void)
@@ -1424,7 +1425,7 @@ bb_pending_expire(void)
 #define BB_USAGE_QMI_RETRIES    6u
 static uint32_t bb_usage_arg, bb_serving_changes, bb_usage_requests, bb_wds_selftest_arg;
 static struct {
-	bool known, usage_sent, pre_usage_sent;
+	bool known, usage_sent, pre_usage_sent, ims_ind_sent;
 	uint8_t reg, cs, ps, rat;
 } bb_serving[2];
 static struct {
@@ -1476,9 +1477,44 @@ bb_waffle_nas33_rearm_sub1(void)
 	}
 }
 
-/* Data bearer state is deliberately independent of IMS registration.
- * The modem's real NAS preference/VoPS/CS state is forwarded unchanged;
- * no fabricated IMS indications are emitted on registration or WDS changes. */
+/*
+ * Emit a NAS 0x0074 (IpPrefInfo) indication on LTE/NR5G registration with SMS (0x02)
+ * enabled so CommCenter stays registered on CS-detached 5G SA/LTE subscriptions
+ * (e.g. CTCC SIM 2) without spoofing IMS Voice (0x01) when no IMS PDN/SIP stack exists.
+ * Caller holds bb_lock.
+ */
+static void
+bb_waffle_send_ims_ind(unsigned sub, uint8_t rat)
+{
+	if (!annibale_platform_is_waffle() || sub >= 2u || bb_serving[sub].ims_ind_sent ||
+	    (rat != 0x08u && rat != 0x0cu)) {
+		return;
+	}
+	uint8_t mask = 0x02u;
+	uint8_t pref9[9] = { rat, mask, 0, 0, 0, 0, 0, 0, 0 };
+	uint8_t tlv[12];
+	uint8_t ind_frame[64];
+	uint32_t tl = bb_tlv(tlv, 0x01u, pref9, sizeof(pref9));
+	uint32_t sent_cids = 0;
+	for (unsigned i = 0; i < BBQ_MAX_CLIENTS; i++) {
+		const struct bbq_client *c = &bb_qmux.client[i];
+		if (c->state == BBQ_OPEN && c->service == 0x03u &&
+		    bbq_client_mux_index(c) == (int)sub) {
+			uint32_t fn = bbq_service_message(BBQ_INDICATION, 0, 0x0074u, 0x03u, c->cid,
+			    0, tlv, tl, ind_frame, sizeof(ind_frame));
+			if (fn != 0) {
+				bb_push(bb_qmux_channel(c->channel), ind_frame, fn, (int)i);
+				sent_cids++;
+			}
+		}
+	}
+	if (sent_cids > 0) {
+		bb_serving[sub].ims_ind_sent = true;
+		bb_waffle_ims_ind_mask[sub] = mask;
+		IOLog("annibale-bb: waffle NAS 0x0074 sub=%u synthesized IMS SMS ind (rat=0x%x, mask=0x%02x, cids=%u)\n",
+		    sub, rat, mask, sent_cids);
+	}
+}
 static void
 bb_usage_pre_request_sub1(int slot)
 {
@@ -1647,6 +1683,7 @@ bb_nas_serving(unsigned sub, int slot, const uint8_t *sdu, uint32_t n)
 	uint8_t rat = vlen > 5u && v[4] != 0 ? v[5] : 0;
 	bool changed = !bb_serving[sub].known || v[0] != bb_serving[sub].reg ||
 	    v[1] != bb_serving[sub].cs || v[2] != bb_serving[sub].ps || rat != bb_serving[sub].rat;
+	bool rat_changed = bb_serving[sub].known && rat != bb_serving[sub].rat;
 	if (changed) {
 		IOLog("annibale-bb: NAS serving system%s: registration %u, CS %u, PS %u, radio %u\n",
 		    sub == 0u ? "" : " (sub 1)", v[0], v[1], v[2], rat);
@@ -1659,6 +1696,8 @@ bb_nas_serving(unsigned sub, int slot, const uint8_t *sdu, uint32_t n)
 	}
 	if (v[0] != 1u) {
 		bb_serving[sub].usage_sent = false;
+		bb_serving[sub].ims_ind_sent = false;
+		bb_waffle_ims_ind_mask[sub] = 0u;
 		if (annibale_platform_is_waffle() && sub == 1u && bb_usage_arg == 2u &&
 		    !bb_serving[1].pre_usage_sent && !bb_waffle_sub1_usage_ok && !bb_usage[1].want &&
 		    (v[0] == 0u || v[0] == 2u)) {
@@ -1674,6 +1713,14 @@ bb_nas_serving(unsigned sub, int slot, const uint8_t *sdu, uint32_t n)
 			bb_usage[1].retry_after = 0u;
 		}
 		return;
+	}
+	if (rat_changed) {
+		bb_serving[sub].ims_ind_sent = false;
+		bb_waffle_ims_ind_mask[sub] = 0u;
+	}
+	if (annibale_platform_is_waffle() && !bb_serving[sub].ims_ind_sent &&
+	    (rat == 0x08u || rat == 0x0cu)) {
+		bb_waffle_send_ims_ind(sub, rat);
 	}
 	if (bb_usage_arg != 2u || bb_serving[sub].usage_sent) {
 		return;

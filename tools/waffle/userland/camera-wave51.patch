@@ -1,0 +1,128 @@
+--- a/userland/src/services/camera_device.c	2026-12-25 22:28:35.073483369 +0800
++++ b/userland/src/services/camera_device.c	2026-12-25 22:28:35.073670046 +0800
+@@ -801,6 +801,12 @@
+ 			bool vr = (out_pf[i] == PF_420V || out_pf[i] == PF_X420 || out_pf[i] == PF_X422);
+ 			put(d, output_names[i], CFRetain(colour_attachments(cs, vr)));
+ 		}
++		static unsigned ci_logs;
++		if (ci_logs < 12) {
++			ci_logs++;
++			say("stream: colorinfo fmt=%d cs=%d p0=%08x p1=%08x p2=%08x p3=%08x p4=%08x",
++			    s->format_index, cs, out_pf[0], out_pf[1], out_pf[2], out_pf[3], out_pf[4]);
++		}
+ 		value = d;
+ 	} else if (key_is(key, "SupportedPropertiesDictionary")) {
+ 		value = CFRetain(s->supported);
+@@ -1056,6 +1062,19 @@
+ 		bool changed = s->format_index != (int)i;
+ 		/* Keep capture_epoch intact across FormatIndex changes while stream stays active
+ 		 * so in-flight still jobs are not silently dropped; zsl_matches() checks geometry/format. */
++		if (changed && s->state != CAM_STREAM_ACTIVE) {
++			for (int oi = 0; oi < OUTPUTS; oi++) {
++				if (s->out[oi].config != NULL &&
++				    CFDictionaryContainsKey(s->out[oi].config, CFSTR("BufferPool"))) {
++					CFMutableDictionaryRef mc = CFDictionaryCreateMutableCopy(NULL, 0, s->out[oi].config);
++					if (mc != NULL) {
++						CFDictionaryRemoveValue(mc, CFSTR("BufferPool"));
++						CFRelease(s->out[oi].config);
++						s->out[oi].config = mc;
++					}
++				}
++			}
++		}
+ 		s->format_index = (int)i;
+ 		pthread_mutex_unlock(&s->lock);
+ 		if (changed) say("stream: sensor %u format %lld", s->profile.sensor, (long long)i);
+--- a/userland/src/services/camera_device_stream.inc	2026-12-25 22:28:35.080714612 +0800
++++ b/userland/src/services/camera_device_stream.inc	2026-12-25 22:28:35.080920401 +0800
+@@ -574,8 +574,12 @@
+ 		put(fd, "FaceID", number_i32(fc->id));
+ 		put(fd, "ConfidenceLevel", number_i32(fc->confidence));
+ 		put(fd, "Timestamp", number_i((int64_t)frame_time));
+-		put(fd, "RollAngle", number_i32((int32_t)lrintf(fc->roll)));
+-		put(fd, "YawAngle", number_i32((int32_t)lrintf(fc->yaw)));
++		int32_t roll_i = (int32_t)lrintf(fc->roll);
++		int32_t yaw_i = (int32_t)lrintf(fc->yaw);
++		put(fd, "AngleInfoRoll", number_i32(roll_i));
++		put(fd, "AngleInfoYaw", number_i32(yaw_i));
++		put(fd, "RollAngle", number_i32(roll_i));
++		put(fd, "YawAngle", number_i32(yaw_i));
+ 		CFArrayAppendValue(face_arr, fd);
+ 		CFRelease(fd);
+ 
+@@ -588,8 +592,10 @@
+ 		put(hd, "ObjectID", number_i32(1000 + fc->id));
+ 		put(hd, "ConfidenceLevel", number_i32(880));
+ 		put(hd, "Timestamp", number_i((int64_t)frame_time));
+-		put(hd, "RollAngle", number_i32((int32_t)lrintf(fc->roll)));
+-		put(hd, "YawAngle", number_i32((int32_t)lrintf(fc->yaw)));
++		put(hd, "AngleInfoRoll", number_i32(roll_i));
++		put(hd, "AngleInfoYaw", number_i32(yaw_i));
++		put(hd, "RollAngle", number_i32(roll_i));
++		put(hd, "YawAngle", number_i32(yaw_i));
+ 		CFArrayAppendValue(head_arr, hd);
+ 		CFRelease(hd);
+ 
+--- a/userland/src/inject/inject_media.c	2026-12-25 22:28:35.086325379 +0800
++++ b/userland/src/inject/inject_media.c	2026-12-25 22:28:35.086379526 +0800
+@@ -197,6 +197,8 @@
+ 	{ watched_IOSurfaceGetBaseAddressOfPlane, IOSurfaceGetBaseAddressOfPlane },
+ };
+ 
++static bool say_via_sysctl;
++
+ static void
+ say(const char *format, ...)
+ {
+@@ -207,10 +209,17 @@
+ 	va_start(ap, format);
+ 	n = vsnprintf(line, sizeof(line), format, ap);
+ 	va_end(ap);
++	if (n <= 0) {
++		return;
++	}
+ 	if (n > (int)sizeof(line) - 1) {
+ 		n = sizeof(line) - 1;
+ 	}
+-	write(2, line, (size_t)n);
++	if (say_via_sysctl) {
++		sysctlbyname("kern.annibale.say", NULL, NULL, line, (size_t)n);
++	} else {
++		write(2, line, (size_t)n);
++	}
+ }
+ 
+ extern const void *_dyld_get_shared_cache_range(size_t *length);
+@@ -645,8 +654,22 @@
+ 				vh = d.height;
+ 			}
+ 		}
+-		say("annibale: media: -[BWMultiStreamCameraSourceNode allocateOrReuseBufferPoolsFromSourceNode:] -> %d (fmt=%d dims=%dx%d node=%p)\n",
+-		    err, fmt_idx, vw, vh, (void *)node);
++		const char *desc_s = "";
++		static unsigned pool_err_logs;
++		if (pool_err_logs < 6u) {
++			pool_err_logs++;
++			SEL s_desc = sel_registerName("description");
++			if (self_cls != Nil && class_respondsToSelector(self_cls, s_desc)) {
++				id ds = ((id (*)(id, SEL))objc_msgSend)(self, s_desc);
++				if (ds != nil) {
++					desc_s = ((const char *(*)(id, SEL))objc_msgSend)(ds, sel_registerName("UTF8String"));
++					if (desc_s == NULL) desc_s = "";
++				}
++			}
++		}
++		say("annibale: media: -[BWMultiStreamCameraSourceNode allocateOrReuseBufferPoolsFromSourceNode:] -> %d (fmt=%d dims=%dx%d node=%p %.120s)
++",
++		    err, fmt_idx, vw, vh, (void *)node, desc_s);
+ 	} else {
+ 		say("annibale: media: -[BWMultiStreamCameraSourceNode allocateOrReuseBufferPoolsFromSourceNode:] -> 0\n");
+ 	}
+@@ -1108,6 +1131,7 @@
+ 		return;
+ 	}
+ 	if (strcmp(name, "deferredmediad") == 0) {
++		say_via_sysctl = true;
+ 		register_hevc_encoder();
+ 		(void)dlopen("/System/Library/PrivateFrameworks/CMCapture.framework/CMCapture", RTLD_LAZY | RTLD_GLOBAL);
+ 		align_cmcapture_compression_caps();

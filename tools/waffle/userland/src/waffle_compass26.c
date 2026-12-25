@@ -569,10 +569,11 @@ static bool
 wc_fill_heading_locked(struct waffle_cl_client_heading *ch)
 {
 	double E[3], N[3], U[3], h = 0.0, mn = 0.0, incl = 0.0;
+	double max_age = g_heading_bridge_live ? 5.0 : 2.0;
 	if (g_gyro_unmapped || !g_fused_ts || !g_has_accel || !g_has_mag ||
-	    !g_vectors.ready || !g_vectors.valid || !wc_recent(wc_ticks_to_sec(g_fused_ts), 0.25) ||
-	    !wc_recent(wc_ticks_to_sec(g_accel_ts), 0.25) || !wc_recent(wc_ticks_to_sec(g_mag_ts), 0.3) ||
-	    !wc_recent(g_vectors.magnetic, 0.3) || !wc_compute_enu_locked(E, N, U, &h, &mn, &incl)) return false;
+	    !g_vectors.ready || !g_vectors.valid || !wc_recent(wc_ticks_to_sec(g_fused_ts), max_age) ||
+	    !wc_recent(wc_ticks_to_sec(g_accel_ts), max_age) || !wc_recent(wc_ticks_to_sec(g_mag_ts), max_age) ||
+	    !wc_recent(g_vectors.magnetic, max_age) || !wc_compute_enu_locked(E, N, U, &h, &mn, &incl)) return false;
 	memset(ch, 0, sizeof(*ch));
 	ch->x = g_mx;
 	ch->y = g_my;
@@ -595,10 +596,11 @@ static bool
 wc_fill_dm_locked(struct waffle_cm_device_motion_arg *dm, struct waffle_cm_device_motion_internal_arg *dmi, uint64_t *ts_out)
 {
 	double E[3], N[3], U[3], h = 0.0, mn = 0.0, incl = 0.0;
+	double max_age = g_heading_bridge_live ? 5.0 : 2.0;
 	if (g_gyro_unmapped || !g_fused_ts || !g_has_accel || !g_has_gyro || !g_has_mag ||
-	    !g_vectors.ready || !g_vectors.valid || !wc_recent(wc_ticks_to_sec(g_fused_ts), 0.25) ||
-	    !wc_recent(wc_ticks_to_sec(g_accel_ts), 0.25) || !wc_recent(wc_ticks_to_sec(g_gyro_ts), 0.25) ||
-	    !wc_recent(wc_ticks_to_sec(g_mag_ts), 0.3) || !wc_recent(g_vectors.magnetic, 0.3) ||
+	    !g_vectors.ready || !g_vectors.valid || !wc_recent(wc_ticks_to_sec(g_fused_ts), max_age) ||
+	    !wc_recent(wc_ticks_to_sec(g_accel_ts), max_age) || !wc_recent(wc_ticks_to_sec(g_gyro_ts), max_age) ||
+	    !wc_recent(wc_ticks_to_sec(g_mag_ts), max_age) || !wc_recent(g_vectors.magnetic, max_age) ||
 	    !wc_compute_enu_locked(E, N, U, &h, &mn, &incl)) return false;
 	memset(dm, 0, sizeof(*dm));
 	memset(dmi, 0, sizeof(*dmi));

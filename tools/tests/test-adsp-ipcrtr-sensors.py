@@ -799,8 +799,31 @@ static void test_clock_scaled_boundaries(void) {
     ssc_qrtr_server(NULL,false,QMI_SVC_SNS_CLIENT,1,0,5,30);
     gPEClockFrequencyInfo.timebase_frequency_hz=19200000;
     assert(!annibale_mach_timebase_scaled()&&ssc_raw_delta_mach(1,4,&d)&&d==3);
+    /* Sustained 4.0 s AP/SSC lag (< 10 s SSC_MOTION_PAST_TICKS) must re-anchor
+     * after 3 un-batched reports without bumping ssc_motion_generation or
+     * moving published timestamps backwards. */
+    waffle=true;
+    gPEClockFrequencyInfo.timebase_frequency_hz=24000000;
+    clock_restart();
+    uint64_t lraw=500000000ULL, larr=1000000000ULL;
+    for(unsigned k=0;k<3;k++)batch_rx(k,&lraw,1,larr,false,false,false);
+    uint64_t lag_epoch=ssc_motion_generation;
+    annibale_motion_snapshot_v1 before_lag=legacy_motion(2);
+    /* Simulate a 4.0 s AP pause relative to SSC ticks (still within 10 s). */
+    lraw+=19200000ULL; larr+=120000000ULL; /* +1.0s raw, +5.0s AP => +4.0s lag */
+    batch_rx(2,&lraw,1,larr,false,false,false);
+    assert(legacy_motion(2).received_at < larr);
+    lraw+=192000ULL; larr+=240000ULL;
+    batch_rx(2,&lraw,1,larr,false,false,false);
+    assert(legacy_motion(2).received_at < larr);
+    lraw+=192000ULL; larr+=240000ULL;
+    batch_rx(2,&lraw,1,larr,false,false,false);
+    assert(ssc_motion_generation==lag_epoch);
+    assert(legacy_motion(2).received_at==larr);
+    assert(legacy_motion(2).received_at>before_lag.received_at);
     waffle=false;
-    puts("PASS: 24MHz mapping fractional phase, overflow, 1s and 10s/2s gates, valid offset epoch and reconnect");
+    gPEClockFrequencyInfo.timebase_frequency_hz=19200000;
+    puts("PASS: 24MHz mapping fractional phase, overflow, 1s/10s/2s gates, 4s sustained lag recovery and reconnect");
 }
 #endif /* !SSC_CLOCK_SCALE_BASELINE */
 #endif /* !SSC_CLOCK_NATIVE_ONLY */

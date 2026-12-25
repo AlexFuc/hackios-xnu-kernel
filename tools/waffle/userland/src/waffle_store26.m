@@ -362,9 +362,71 @@ ws_url_is_gsa_host(const char *url)
 }
 
 static bool
+ws_url_is_interactive_apple_web_page(const char *url)
+{
+	if (url == NULL || url[0] == '\0') return false;
+	static const char k_scheme[] = "https://";
+	const size_t slen = sizeof(k_scheme) - 1u;
+	size_t len = strlen(url);
+	if (len < slen + 13u) return false;
+	for (size_t i = 0u; i < slen; i++) {
+		if (ws_ascii_tolower((unsigned char)url[i]) != (unsigned char)k_scheme[i]) {
+			return false;
+		}
+	}
+	const char *p = url + slen;
+	static const char *const k_direct_hosts[] = {
+		"iforgot.apple.com",
+		"appleid.apple.com",
+		"account.apple.com",
+	};
+	for (size_t hi = 0u; hi < sizeof(k_direct_hosts) / sizeof(k_direct_hosts[0]); hi++) {
+		size_t hlen = strlen(k_direct_hosts[hi]);
+		if (len < slen + hlen) continue;
+		bool eq = true;
+		for (size_t i = 0u; i < hlen; i++) {
+			if (ws_ascii_tolower((unsigned char)p[i]) != (unsigned char)k_direct_hosts[hi][i]) {
+				eq = false;
+				break;
+			}
+		}
+		if (eq) {
+			const char *after = p + hlen;
+			if (after[0] == ':' && after[1] == '4' && after[2] == '4' && after[3] == '3') after += 4;
+			if (after[0] == '/' || after[0] == '?' || after[0] == '\0') return true;
+		}
+	}
+	static const struct { const char *host; const char *path; } k_direct_prefixes[] = {
+		{ "gsa.apple.com", "/iforgot" },
+		{ "idmsa.apple.com", "/IDMSWebAuth" },
+	};
+	for (size_t pi = 0u; pi < sizeof(k_direct_prefixes) / sizeof(k_direct_prefixes[0]); pi++) {
+		size_t hlen = strlen(k_direct_prefixes[pi].host);
+		size_t plen = strlen(k_direct_prefixes[pi].path);
+		if (len < slen + hlen + plen) continue;
+		bool eq = true;
+		for (size_t i = 0u; i < hlen; i++) {
+			if (ws_ascii_tolower((unsigned char)p[i]) != (unsigned char)k_direct_prefixes[pi].host[i]) {
+				eq = false;
+				break;
+			}
+		}
+		if (!eq) continue;
+		const char *after = p + hlen;
+		if (after[0] == ':' && after[1] == '4' && after[2] == '4' && after[3] == '3') after += 4;
+		if (strncmp(after, k_direct_prefixes[pi].path, plen) == 0 &&
+		    (after[plen] == '/' || after[plen] == '?' || after[plen] == '\0')) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static bool
 ws_url_is_gsa_proxy_host(const char *url)
 {
 	if (url == NULL || url[0] == '\0') return false;
+	if (ws_url_is_interactive_apple_web_page(url)) return false;
 	size_t len = 0u;
 	for (; url[len] != '\0'; len++) {
 		unsigned char c = (unsigned char)url[len];
@@ -385,9 +447,6 @@ ws_url_is_gsa_proxy_host(const char *url)
 		"gsa.apple.com",
 		"gsas.apple.com",
 		"idmsa.apple.com",
-		"iforgot.apple.com",
-		"appleid.apple.com",
-		"account.apple.com",
 		"setup.icloud.com",
 	};
 	for (size_t hi = 0u; hi < sizeof(k_hosts) / sizeof(k_hosts[0]); hi++) {
@@ -896,12 +955,17 @@ ws_match_battery_bundle_name(const char *path, char *name_out, size_t name_cap)
 	static const char *const k_tokens[] = {
 		"BatteryUsageUI",
 		"BatterySettingsExtension",
+		"BatterySettingsIntentsExtension",
 		"BatteryUIExtension",
 		"BatteryHealth",
 		"BatteryHealthUI",
 		"BatterySettings",
 		"BatteryCenter",
 		"BatteryUI",
+		"PowerUI",
+		"CoreRepair",
+		"CoreRepairKit",
+		"SettingsBattery",
 		"SettingsUI",
 	};
 	const char *base = strrchr(path, '/');
@@ -5872,6 +5936,19 @@ ws_gsa_read_request_body(NSURLRequest *req)
 				if ([stObj isKindOfClass:[NSNumber class]]) {
 					NSInteger upSt = [(NSNumber *)stObj integerValue];
 					if (upSt >= 100 && upSt <= 599) {
+						/* If Apple/Akamai WAF rejects a non-GrandSlam GET through the TLS 1.2
+						 * HTTP/1.1 proxy (503/403), retry directly over native TLS 1.3 / HTTP/2. */
+						if ((upSt == 503 || upSt == 403) &&
+						    [method isEqualToString:@"GET"] &&
+						    [urlStr rangeOfString:@"/grandslam/" options:NSCaseInsensitiveSearch].location == NSNotFound) {
+							char fbuf[224];
+							snprintf(fbuf, sizeof(fbuf),
+							    "waffle_store26(%s): gsa_proxy waf_retry_direct path=%s http=%ld\n",
+							    g_prog, safePathNS != nil ? safePathNS.UTF8String : "gsa", (long)upSt);
+							ws_log(fbuf);
+							[self ws_runDirectFallback:req body:reqBody];
+							return;
+						}
 						ws_cb_ok(&g_gsa_proxy_cb_mu, &g_gsa_proxy_cb);
 						NSMutableDictionary<NSString *, NSString *> *respHdrs =
 						    [hdrObj isKindOfClass:[NSDictionary class]]
@@ -8027,8 +8104,11 @@ ws_powerlog_helper_available(void)
 static bool
 ws_powerui_should_fallback(void)
 {
-	/* A missing history service does not imply smart charging is offline. */
-	return g_is_preferences && !ws_mach_service_available("com.apple.powerui.smartCharge");
+	/* PowerUIAgent registers com.apple.powerui.smartChargeManager; fall back when
+	 * that service is absent OR when powerlogHelperd is absent so Settings never spins. */
+	return g_is_preferences &&
+	    (!ws_mach_service_available("com.apple.powerui.smartChargeManager") ||
+	     !ws_powerlog_helper_available());
 }
 
 static NSDictionary *
@@ -9058,11 +9138,12 @@ ws_discover_battery_health_classes(void)
 		g_bui_img_scanned[slot] = true;
 		pthread_mutex_unlock(&g_bui_disc_mu);
 
-		char matchedLog[200] = "";
+		char matchedLog[384] = "";
 		size_t logPos = 0u;
 		unsigned matchedCls = 0u;
 		unsigned hookedMethods = 0u;
 		unsigned int limit = clsCnt;
+		unsigned diagSelLines = 0u;
 
 		for (unsigned int ci = 0u; ci < limit; ci++) {
 			const char *cname = clsNames[ci];
@@ -9070,20 +9151,22 @@ ws_discover_battery_health_classes(void)
 			if (ws_strcasestr_ascii(cname, "Accessibility") || strncmp(cname, "AX", 2u) == 0) continue;
 			bool isHealth = ws_strcasestr_ascii(cname, "BatteryHealth") ||
 			                ws_strcasestr_ascii(cname, "BatteryCapacity") ||
-			                ws_strcasestr_ascii(cname, "BatteryState");
+			                ws_strcasestr_ascii(cname, "BatteryState") ||
+			                ws_strcasestr_ascii(cname, "RepairStatus") ||
+			                ws_strcasestr_ascii(cname, "PowerUI") ||
+			                ws_strcasestr_ascii(cname, "Charging");
 			bool isBat = isHealth ||
 			             ws_strcasestr_ascii(cname, "BatteryUsage") ||
-			             ws_strcasestr_ascii(cname, "ChargingOptimization") ||
-			             ws_strcasestr_ascii(cname, "BatteryUI");
+			             ws_strcasestr_ascii(cname, "BatteryUI") ||
+			             ws_strcasestr_ascii(cname, "Battery");
 			if (!isBat) continue;
 
-			if (matchedCls < 8u && logPos + 2u < sizeof(matchedLog)) {
+			if (matchedCls < 16u && logPos + 2u < sizeof(matchedLog)) {
 				int w = snprintf(matchedLog + logPos, sizeof(matchedLog) - logPos,
 				    "%s%.32s", matchedCls > 0u ? "," : "", cname);
 				if (w > 0 && (size_t)w < sizeof(matchedLog) - logPos) logPos += (size_t)w;
 			}
 			matchedCls++;
-			if (!isHealth && matchedCls > 24u) continue;
 
 			Class cls = objc_getClass(cname);
 			if (cls == Nil) continue;
@@ -9091,20 +9174,43 @@ ws_discover_battery_health_classes(void)
 			Method *methods = class_copyMethodList(cls, &mcnt);
 			if (methods == NULL) continue;
 			unsigned int mlim = mcnt > 256u ? 256u : mcnt;
+			char selLog[224] = "";
+			size_t selPos = 0u;
 			for (unsigned int mi = 0u; mi < mlim; mi++) {
 				Method m = methods[mi];
-				if (method_getNumberOfArguments(m) != 2u) continue;
-				IMP curImp = method_getImplementation(m);
-				if (curImp == NULL || ws_imp_belongs_to_self(curImp)) continue;
 				const char *sname = sel_getName(method_getName(m));
 				const char *enc = method_getTypeEncoding(m);
 				if (sname == NULL || enc == NULL || enc[0] == '\0') continue;
+				if ((isHealth || ws_strcasestr_ascii(cname, "Controller") ||
+				     ws_strcasestr_ascii(cname, "Model") ||
+				     ws_strcasestr_ascii(cname, "DataSource") ||
+				     ws_strcasestr_ascii(cname, "Manager") ||
+				     ws_strcasestr_ascii(cname, "Client")) &&
+				    (ws_strcasestr_ascii(sname, "health") ||
+				     ws_strcasestr_ascii(sname, "capacity") ||
+				     ws_strcasestr_ascii(sname, "cycle") ||
+				     ws_strcasestr_ascii(sname, "loading") ||
+				     ws_strcasestr_ascii(sname, "query") ||
+				     ws_strcasestr_ascii(sname, "fetch") ||
+				     ws_strcasestr_ascii(sname, "ready") ||
+				     ws_strcasestr_ascii(sname, "spinner") ||
+				     ws_strcasestr_ascii(sname, "battery"))) {
+					if (selPos + 2u < sizeof(selLog)) {
+						int w = snprintf(selLog + selPos, sizeof(selLog) - selPos,
+						    "%s%.40s", selPos > 0u ? "," : "", sname);
+						if (w > 0 && (size_t)w < sizeof(selLog) - selPos) selPos += (size_t)w;
+					}
+				}
+				if (method_getNumberOfArguments(m) != 2u) continue;
+				IMP curImp = method_getImplementation(m);
+				if (curImp == NULL || ws_imp_belongs_to_self(curImp)) continue;
 
 				IMP rep = NULL;
 				if (strcmp(sname, "maximumCapacityPercent") == 0 ||
 				    strcmp(sname, "maxCapacityPercent") == 0 ||
 				    strcmp(sname, "batteryHealthPercent") == 0 ||
-				    strcmp(sname, "batteryMaximumCapacity") == 0) {
+				    strcmp(sname, "batteryMaximumCapacity") == 0 ||
+				    strcmp(sname, "maximumCapacity") == 0) {
 					if (enc[0] == '@') rep = (IMP)hook_dyn_bh_max_cap_obj;
 					else if (ws_bh_is_int_encoding(enc)) rep = (IMP)hook_dyn_bh_max_cap_int;
 				} else if (strcmp(sname, "batteryCycleCount") == 0 ||
@@ -9116,12 +9222,14 @@ ws_discover_battery_health_classes(void)
 						rep = (IMP)hook_dyn_bh_cycles_int;
 				} else if (strcmp(sname, "isBatteryHealthDataReady") == 0 ||
 				    strcmp(sname, "batteryHealthDataReady") == 0 ||
-				    strcmp(sname, "hasLoadedBatteryHealth") == 0) {
+				    strcmp(sname, "hasLoadedBatteryHealth") == 0 ||
+				    strcmp(sname, "isDataReady") == 0) {
 					if (enc[0] == 'B' || enc[0] == 'c') rep = (IMP)hook_dyn_bh_bool_yes;
 				} else if (isHealth &&
 				    (strcmp(sname, "isLoading") == 0 ||
 				     strcmp(sname, "isFetchingBatteryHealth") == 0 ||
-				     strcmp(sname, "isUpdatingBatteryHealth") == 0)) {
+				     strcmp(sname, "isUpdatingBatteryHealth") == 0 ||
+				     strcmp(sname, "isFetching") == 0)) {
 					if (enc[0] == 'B' || enc[0] == 'c') rep = (IMP)hook_dyn_bh_bool_no;
 				}
 				if (rep != NULL) {
@@ -9131,6 +9239,14 @@ ws_discover_battery_health_classes(void)
 				}
 			}
 			free(methods);
+			if (selPos > 0u && diagSelLines < 20u) {
+				diagSelLines++;
+				char sbuf[320];
+				snprintf(sbuf, sizeof(sbuf),
+				    "waffle_store26(Preferences): BH cls=%.48s sels=[%s]\n",
+				    cname, selLog);
+				ws_log(sbuf);
+			}
 		}
 		free(clsNames);
 

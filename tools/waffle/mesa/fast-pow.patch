@@ -1,54 +1,146 @@
---- a/src/compiler/air/air_intrinsics.c
-+++ b/src/compiler/air/air_intrinsics.c
-@@ -21,6 +21,7 @@
- 
- #include "air_private.h"
- 
-+#include <stdlib.h>
- #include <string.h>
- 
- #include "nir_builtin_builder.h"
-@@ -308,6 +309,27 @@
-       r = nir_flog2(&c->b, a[0]);
+--- a/src/compiler/air/air_intrinsics.c	2026-12-25 22:28:13.683624568 +0800
++++ b/src/compiler/air/air_intrinsics.c	2026-12-25 22:28:13.683902036 +0800
+@@ -116,9 +116,14 @@
+    if (!strcmp(op, "fast_fabs") || !strcmp(op, "fabs")) {
+       r = nir_fabs(&c->b, a[0]);
+    } else if (!strcmp(op, "fast_sqrt") || !strcmp(op, "sqrt")) {
+-      r = nir_fsqrt(&c->b, a[0]);
++      /* Guard negative inputs (exact mode stops algebraic passes dropping the guard). */
++      air_builder_set_exact(&c->b, true);
++      nir_def *zero = nir_imm_floatN_t(&c->b, 0.0, a[0]->bit_size);
++      r = nir_fsqrt(&c->b, nir_fmax(&c->b, a[0], zero));
+    } else if (!strcmp(op, "fast_rsqrt") || !strcmp(op, "rsqrt")) {
+-      r = nir_frsq(&c->b, a[0]);
++      air_builder_set_exact(&c->b, true);
++      nir_def *min_pos = nir_imm_floatN_t(&c->b, a[0]->bit_size == 16 ? 1e-4 : 1e-30, a[0]->bit_size);
++      r = nir_frsq(&c->b, nir_fmax(&c->b, a[0], min_pos));
+    } else if (!strcmp(op, "fast_floor") || !strcmp(op, "floor")) {
+       r = nir_ffloor(&c->b, a[0]);
+    } else if (!strcmp(op, "fast_ceil") || !strcmp(op, "ceil")) {
+@@ -226,10 +231,13 @@
+        * reach atan2(0, 0) -- x and 1 - x*x are not both zero -- so the origin
+        * this file corrects for plain atan2 is unreachable from here.
+        */
+-      nir_def *x = a[0];
+-      nir_def *root = nir_fsqrt(&c->b,
+-         nir_fmul(&c->b, nir_fsub(&c->b, nir_imm_floatN_t(&c->b, 1.0, x->bit_size), x),
+-                  nir_fadd_imm(&c->b, x, 1.0)));
++      air_builder_set_exact(&c->b, true);
++      nir_def *one = nir_imm_floatN_t(&c->b, 1.0, a[0]->bit_size);
++      nir_def *neg_one = nir_imm_floatN_t(&c->b, -1.0, a[0]->bit_size);
++      nir_def *x = nir_fmin(&c->b, nir_fmax(&c->b, a[0], neg_one), one);
++      nir_def *zero = nir_imm_floatN_t(&c->b, 0.0, x->bit_size);
++      nir_def *rad = nir_fmul(&c->b, nir_fsub(&c->b, one, x), nir_fadd(&c->b, x, one));
++      nir_def *root = nir_fsqrt(&c->b, nir_fmax(&c->b, rad, zero));
+       bool is_asin = !strcmp(op, "fast_asin") || !strcmp(op, "asin");
+       r = is_asin ? nir_atan2(&c->b, x, root) : nir_atan2(&c->b, root, x);
+    } else if (!strcmp(op, "fast_atan") || !strcmp(op, "atan")) {
+@@ -303,15 +311,37 @@
+    } else if (!strcmp(op, "fast_exp10") || !strcmp(op, "exp10")) {
+       r = nir_fexp2(&c->b, nir_fmul_imm(&c->b, a[0], 3.321928094887362)); /* log2(10) */
+    } else if (!strcmp(op, "fast_log") || !strcmp(op, "log")) {
+-      r = nir_fmul_imm(&c->b, nir_flog2(&c->b, a[0]), 1.0 / M_LOG2E);
++      air_builder_set_exact(&c->b, true);
++      nir_def *min_pos = nir_imm_floatN_t(&c->b, a[0]->bit_size == 16 ? 1e-4 : 1e-30, a[0]->bit_size);
++      r = nir_fmul_imm(&c->b, nir_flog2(&c->b, nir_fmax(&c->b, a[0], min_pos)), 1.0 / M_LOG2E);
+    } else if (!strcmp(op, "fast_log2") || !strcmp(op, "log2")) {
+-      r = nir_flog2(&c->b, a[0]);
++      air_builder_set_exact(&c->b, true);
++      nir_def *min_pos = nir_imm_floatN_t(&c->b, a[0]->bit_size == 16 ? 1e-4 : 1e-30, a[0]->bit_size);
++      r = nir_flog2(&c->b, nir_fmax(&c->b, a[0], min_pos));
     } else if (!strcmp(op, "fast_log10") || !strcmp(op, "log10")) {
-       r = nir_fmul_imm(&c->b, nir_flog2(&c->b, a[0]), 0.30102999566398120); /* 1/log2(10) */
-+   } else if (!strcmp(op, "fast_pow") || !strcmp(op, "fast_powr") ||
-+              ((!strcmp(op, "pow") || !strcmp(op, "powr")) &&
-+               (!strcmp(getprogname(), "Weather") ||
-+                !strcmp(getprogname(), "MercuryPosterExtension") ||
-+                !strcmp(getprogname(), "WeatherWidget")))) {
-+      /* Evaluate log2 only on positive magnitudes. Fractional powers of
-+       * negative coverage are outside fast_pow's domain. Mask them to zero.
-+       * Apply fast_pow/fast_powr unconditionally across all processes so
-+       * Control Center, Weather, MercuryPosterExtension, and widgets never
-+       * emit NaN black squares on Adreno SFU. */
+-      r = nir_fmul_imm(&c->b, nir_flog2(&c->b, a[0]), 0.30102999566398120); /* 1/log2(10) */
++      air_builder_set_exact(&c->b, true);
++      nir_def *min_pos = nir_imm_floatN_t(&c->b, a[0]->bit_size == 16 ? 1e-4 : 1e-30, a[0]->bit_size);
++      r = nir_fmul_imm(&c->b, nir_flog2(&c->b, nir_fmax(&c->b, a[0], min_pos)), 0.30102999566398120); /* 1/log2(10) */
+    } else if (!strcmp(op, "fast_pow") || !strcmp(op, "pow") ||
+               !strcmp(op, "fast_powr") || !strcmp(op, "powr")) {
+-      /* powr is pow with x >= 0 promised, which is what nir_fpow computes */
+-      r = nir_fpow(&c->b, a[0], a[1]);
++      /* Unconditionally guard pow/powr/fast_pow/fast_powr across all processes.
++       * Enable exact mode and flush denormals/zeroes below min_pos to safe base 1.0
++       * so Adreno SFU never evaluates log2(denormal -> 0) * 0 = NaN in RGBA16F blur buffers. */
++      air_builder_set_exact(&c->b, true);
 +      nir_def *x = a[0], *y = a[1];
 +      nir_def *zero = nir_imm_floatN_t(&c->b, 0.0, x->bit_size);
 +      nir_def *one = nir_imm_floatN_t(&c->b, 1.0, x->bit_size);
-+      nir_def *base = nir_bcsel(&c->b, nir_feq(&c->b, x, zero), one, nir_fabs(&c->b, x));
++      nir_def *min_pos = nir_imm_floatN_t(&c->b, x->bit_size == 16 ? 1e-4 : 1e-30, x->bit_size);
++      nir_def *abs_x = nir_fabs(&c->b, x);
++      nir_def *small = nir_flt(&c->b, abs_x, min_pos);
++      nir_def *base = nir_bcsel(&c->b, small, one, abs_x);
 +      nir_def *mag = nir_fpow(&c->b, base, y);
 +      nir_def *whole = nir_feq(&c->b, y, nir_ffloor(&c->b, y));
 +      nir_def *odd = nir_fneu(&c->b, nir_ffract(&c->b, nir_fmul_imm(&c->b, y, 0.5)), zero);
 +      nir_def *neg = nir_bcsel(&c->b, odd, nir_fneg(&c->b, mag), mag);
 +      r = nir_bcsel(&c->b, nir_flt(&c->b, x, zero), nir_bcsel(&c->b, whole, neg, zero), mag);
-+      r = nir_bcsel(&c->b, nir_feq(&c->b, x, zero), zero, r);
++      r = nir_bcsel(&c->b, small, zero, r);
 +      r = nir_bcsel(&c->b, nir_feq(&c->b, y, zero), one, r);
-    } else if (!strcmp(op, "fast_pow") || !strcmp(op, "pow") ||
-               !strcmp(op, "fast_powr") || !strcmp(op, "powr")) {
-       /* powr is pow with x >= 0 promised, which is what nir_fpow computes */
-@@ -1101,3 +1123,5 @@
+    } else if (!strcmp(op, "fast_fmod") || !strcmp(op, "fmod") ||
+               !strcmp(op, "fast_mod") || !strcmp(op, "mod")) {
+       /* One lowering for the fast form as well as the plain one. Metal's
+@@ -1101,3 +1131,5 @@
  }
  
  #include "air_debug.inc"
 +
-+__attribute__((used)) static const char waffle_air_abi[] = "waffle-rwa-draw-344-w50-v1";
---- a/src/compiler/air/air_metal_nircache.inc
-+++ b/src/compiler/air/air_metal_nircache.inc
++__attribute__((used)) static const char waffle_air_abi[] = "waffle-rwa-draw-344-w51-v1";
+--- a/src/compiler/air/air_cfg.inc	2026-12-25 22:28:13.690519014 +0800
++++ b/src/compiler/air/air_cfg.inc	2026-12-25 22:28:13.690574132 +0800
+@@ -18,6 +18,25 @@
+ static bool emit_callee_agg_return(struct air_ctx *c, const struct air_type *t,
+                                    const struct air_val *v, unsigned *fidx);
+ 
++static nir_def *
++sanitize_frag_color_output(struct air_ctx *c, nir_variable *var, nir_def *val)
++{
++   if (c->b.shader->info.stage != MESA_SHADER_FRAGMENT || var == NULL ||
++       var->data.location < FRAG_RESULT_DATA0 || val == NULL)
++      return val;
++   enum glsl_base_type base = glsl_get_base_type(glsl_without_array(var->type));
++   if (base != GLSL_TYPE_FLOAT && base != GLSL_TYPE_FLOAT16)
++      return val;
++   uint32_t saved_math = c->b.fp_math_ctrl;
++   air_builder_set_exact(&c->b, true);
++   nir_def *zero = nir_imm_floatN_t(&c->b, 0.0, val->bit_size);
++   nir_def *lim = nir_imm_floatN_t(&c->b, val->bit_size == 16 ? 65000.0 : 1e30, val->bit_size);
++   nir_def *finite = nir_flt(&c->b, nir_fabs(&c->b, val), lim);
++   nir_def *clean = nir_bcsel(&c->b, finite, val, zero);
++   c->b.fp_math_ctrl = saved_math;
++   return clean;
++}
++
+ static bool
+ emit_return(struct air_ctx *c, const struct air_inst *in)
+ {
+@@ -67,8 +86,9 @@
+          }
+          if (!v->elems[i] || v->elems[i]->kind != AIR_VAL_SSA)
+             continue; /* a field left undef is a target nothing writes */
+-         nir_store_var(&c->b, c->outputs[i].var, v->elems[i]->def,
+-                       BITFIELD_MASK(v->elems[i]->def->num_components));
++         nir_def *oval = sanitize_frag_color_output(c, c->outputs[i].var, v->elems[i]->def);
++         nir_store_var(&c->b, c->outputs[i].var, oval,
++                       BITFIELD_MASK(oval->num_components));
+       }
+       return true;
+    }
+@@ -76,7 +96,8 @@
+       return air_error(c, "instruction: a returned value that is not a number");
+    if (!c->num_outputs || !c->outputs[0].var)
+       return air_error(c, "interface: a returned value with no output");
+-   nir_store_var(&c->b, c->outputs[0].var, v->def, BITFIELD_MASK(v->def->num_components));
++   nir_def *oval = sanitize_frag_color_output(c, c->outputs[0].var, v->def);
++   nir_store_var(&c->b, c->outputs[0].var, oval, BITFIELD_MASK(oval->num_components));
+    return true;
+ }
+ 
+--- a/src/compiler/air/air_metal_nircache.inc	2026-12-25 22:28:13.695843414 +0800
++++ b/src/compiler/air/air_metal_nircache.inc	2026-12-25 22:28:13.695918151 +0800
 @@ -117,6 +117,7 @@
     static const char tag[] = "annibale-nircache-v3";
     struct mesa_blake3 ctx;
     _mesa_blake3_init(&ctx);
-+   nircache_hash_str(&ctx, "waffle-pow-v2");
++   nircache_hash_str(&ctx, "waffle-nan-guard-v3");
     _mesa_blake3_update(&ctx, tag, sizeof(tag));
  
     uint8_t sw = software ? 1 : 0;

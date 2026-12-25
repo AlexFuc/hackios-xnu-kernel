@@ -1029,13 +1029,15 @@ wmic_datapath_on(void)
 	/*
 	 * SM8650 swr_ctrl_dlkm.ko (50 rows x 16 cols = 0x0f for both 4.8 MHz and 9.6 MHz):
 	 *   4.8 MHz (1-mic ADC_LP default): clk_div=2 (1<<8), ssp=2 (2<<16), scale=3, WCD 0x3405=1, si=1
-	 *   9.6 MHz (waffle_mic_clk=9600):  clk_div=1 (0<<8), ssp=5 (5<<16), scale=2, WCD 0x3405=0, si=3
+	 *   9.6 MHz (waffle_mic_clk=9600):  clk_div=1 (0<<8), ssp=5 (5<<16), scale=2, WCD 0x3405=0, si=1
+	 * Keep si=1 at 9.6 MHz: si=3 decimates the 1-bit PDM stream by 2x and folds
+	 * sigma-delta quantization noise (-16.4 dBFS, 6.56 kHz tone) into the audio band.
 	 */
 	uint8_t  wcd_rate  = use_9600 ? 0u : 1u;
 	uint8_t  sdw_scale = use_9600 ? 2u : 3u;
 	uint32_t clk_div   = use_9600 ? 0u : 1u;
 	uint32_t ssp_val   = use_9600 ? 5u : 2u;
-	uint16_t si        = (wmic_si_override != 0u) ? (uint16_t)wmic_si_override : (use_9600 ? 3u : 1u);
+	uint16_t si        = (wmic_si_override != 0u) ? (uint16_t)wmic_si_override : 1u;
 	uint8_t  frame_byte = (1u << 3) | 7u; /* 50 rows x 16 cols = 0x0f */
 
 	uint8_t scp_ctl = 0;

@@ -149,7 +149,7 @@ void annibale_audio_reach_init(void);
 #define FADE_IN_FRAMES          96u             /* 2 ms */
 #define RESTART_MS              80u
 #define FADE_OUT_FRAMES         240u            /* 5 ms */
-#define QUIET_PERIODS           (15u * RATE / PERIOD_FRAMES) /* 15 s silence threshold to avoid frequent amp power cycles */
+#define QUIET_PERIODS           (120u * RATE / PERIOD_FRAMES) /* 120 s silence threshold to avoid frequent amp power cycles */
 #define STALL_TIMEOUT_MS        500u            /* recover SG_PLAY/SG_SPEAKER if OP_WRITE_DONE stalls */
 #define MAX_STALL_RECOVERIES    4u
 
@@ -1504,7 +1504,24 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 				}
 
 				if (non_silent) {
-					/* Pre-queue full ring of silence periods (160 ms) so SG_PLAY never underruns during amp start. */
+					/* Power the TFA9874 amps BEFORE queueing warmup periods so the ~70 ms
+					 * bit-banged I2C startup does not drain the ADSP DMA ring mid-warmup. */
+					if (annibale_audio_amp_power(true)) {
+						amp_powered = true;
+						quiet_count = 0;
+						/* Allow the amplifier to settle before consuming the first audio frames. */
+						post_start_silence = 1;
+						say("damp: smart amplifier powered on\n");
+					} else {
+						amp_retry_cooldown = 50;
+						static uint32_t amp_startup_errors = 0;
+						amp_startup_errors++;
+						say("amplifier startup failed (err=%u); continuing\n", amp_startup_errors);
+					}
+#if defined(KERNEL)
+					prev_active_loop_ns = 0;
+#endif
+					/* Pre-queue full ring of silence periods (160 ms) so SG_PLAY never underruns during start. */
 					uint32_t warm_target = SLOTS;
 #if defined(KERNEL)
 					if (annibale_platform_is_waffle() && annibale_mic_is_active()) {
@@ -1543,19 +1560,6 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 						lck_spin_unlock(audio_spin_lock);
 					}
 					report_drain = true;
-
-					if (annibale_audio_amp_power(true)) {
-						amp_powered = true;
-						quiet_count = 0;
-						/* Allow the amplifier to settle before consuming the first audio frames. */
-						post_start_silence = 1;
-						say("damp: smart amplifier powered on\n");
-					} else {
-						amp_retry_cooldown = 50;
-						static uint32_t amp_startup_errors = 0;
-						amp_startup_errors++;
-						say("amplifier startup failed (err=%u); continuing\n", amp_startup_errors);
-					}
 					lck_spin_lock(audio_spin_lock);
 					backlog = ring_head - ring_tail;
 					inflight = (uint32_t)__builtin_popcount(in_flight_mask);
@@ -1595,6 +1599,9 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 					amp_startup_errors++;
 					say("amplifier startup failed (err=%u); continuing\n", amp_startup_errors);
 				}
+#if defined(KERNEL)
+				prev_active_loop_ns = 0;
+#endif
 			}
 			__atomic_store_n(&reach_stream_active, true, __ATOMIC_RELAXED);
 

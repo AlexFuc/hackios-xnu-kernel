@@ -80,6 +80,9 @@ static int32_t ssc_mag_bias_milli[3];
  * envelope remains one second, not a guessed counter rollover width. */
 #define SSC_MOTION_AGE_TICKS 19200000ULL       /* 1.0s future / freshness threshold */
 #define SSC_MOTION_PAST_TICKS 192000000ULL     /* 10.0s causal past delivery tolerance */
+#define SSC_MOTION_LAG_REBASE_TICKS 3840000ULL /* 200ms sustained lag re-anchor threshold */
+#define SSC_MOTION_UNBATCH_SPAN_TICKS 1920000ULL /* 100ms un-batched report span limit */
+#define SSC_MOTION_LAG_STREAK_LIMIT 3u
 /* Recovery is not a guessed counter wrap or a single-packet fallback.
  * Require a quiet common clock and several independent, coherent forward
  * reports from one source. Convert all observation windows to AP units. */
@@ -98,6 +101,7 @@ struct ssc_time_anchor {
 	bool valid;
 };
 static struct ssc_time_anchor ssc_qtimer_anchor;
+static uint32_t ssc_clock_lag_streak;
 static uint64_t ssc_clock_anchors, ssc_clock_late, ssc_clock_duplicates,
     ssc_clock_rejected, ssc_clock_unmapped, ssc_clock_untimed,
     ssc_clock_recovery_reports, ssc_clock_rebases;
@@ -966,6 +970,7 @@ ssc_clock_rebase_locked(uint64_t raw, uint64_t ap)
 		streams[k]->pending_gap = true;
 	}
 	bzero(ssc_clock_probes, sizeof(ssc_clock_probes));
+	ssc_clock_lag_streak = 0;
 	ssc_clock_rebases++;
 }
 
@@ -993,13 +998,36 @@ ssc_finish_motion_time(struct ssc_report_time *report)
 		struct ssc_time_anchor next_anchor = {
 			.raw = report->last_raw, .ap = report->arrival, .valid = true
 		};
-		if (!ssc_qtimer_anchor.valid ||
-		    (ssc_time_near(&ssc_qtimer_anchor, report->last_raw, report->arrival) &&
-		    ssc_time_map(&ssc_qtimer_anchor, report->last_raw, &mapped) &&
-		    mapped > report->arrival)) {
+		if (!ssc_qtimer_anchor.valid) {
 			ssc_qtimer_anchor = next_anchor;
+			ssc_clock_lag_streak = 0;
 			report->anchor_changed = true;
 			ssc_clock_anchors++;
+		} else if (ssc_time_near(&ssc_qtimer_anchor, report->last_raw, report->arrival) &&
+		    ssc_time_map(&ssc_qtimer_anchor, report->last_raw, &mapped)) {
+			if (mapped > report->arrival) {
+				ssc_qtimer_anchor = next_anchor;
+				ssc_clock_lag_streak = 0;
+				report->anchor_changed = true;
+				ssc_clock_anchors++;
+			} else if (report->arrival - mapped > ssc_ap_interval(SSC_MOTION_LAG_REBASE_TICKS) &&
+			    (report->last_raw - report->first_raw) < SSC_MOTION_UNBATCH_SPAN_TICKS) {
+				/* After an AP/SSC sleep gap smaller than SSC_MOTION_PAST_TICKS (e.g. ~4 s),
+				 * forward-only ratcheting leaves every sample permanently stamped in the past.
+				 * Moving anchor.ap forward preserves monotonic ordering for new samples without
+				 * bumping ssc_motion_generation or discarding valid history. */
+				ssc_clock_lag_streak++;
+				if (ssc_clock_lag_streak >= SSC_MOTION_LAG_STREAK_LIMIT) {
+					ssc_qtimer_anchor = next_anchor;
+					ssc_clock_lag_streak = 0;
+					report->anchor_changed = true;
+					ssc_clock_anchors++;
+				}
+			} else {
+				ssc_clock_lag_streak = 0;
+			}
+		} else {
+			ssc_clock_lag_streak = 0;
 		}
 	}
 	if (report->last_raw || !ssc_qtimer_anchor.valid) {
@@ -1678,6 +1706,7 @@ ssc_qrtr_server(void *context __unused, bool arrived, uint32_t service, uint32_t
 	ssc_qtimer_anchor.valid = false;
 	ssc_clock_last_mapped_arrival = 0;
 	bzero(ssc_clock_probes, sizeof(ssc_clock_probes));
+	ssc_clock_lag_streak = 0;
 	ssc_motion_generation++;
 	ssc_accel.last_raw = ssc_gyro.last_raw = ssc_mag.last_raw = 0;
 	struct ssc_motion_diag *const diag[] = { &ssc_accel.diag, &ssc_gyro.diag, &ssc_mag.diag };
