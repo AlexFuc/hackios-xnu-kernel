@@ -1,6 +1,6 @@
 --- a/userland/src/inject/inject_app.c	2026-12-25 22:25:36.001002283 +0800
 +++ b/userland/src/inject/inject_app.c	2026-12-25 22:25:36.001049575 +0800
-@@ -355,38 +355,73 @@
+@@ -355,38 +355,71 @@
  static IMP orig_wkpref_init;
  static int app_vp9_hook_installed;
  
@@ -82,8 +82,7 @@
 +		    "_setEnabled:forInternalDebugFeature:", "SWVPDecodersAlwaysEnabled", YES) &&
 +		    !logged_vp9) {
 +			logged_vp9 = 1;
-+			fprintf(stderr, "annibale-app: enabled SWVPDecodersAlwaysEnabled on WKPreferences %p
-+", (void *)self);
++			fprintf(stderr, "annibale-app: enabled SWVPDecodersAlwaysEnabled on WKPreferences %p\n", (void *)self);
 +		}
 +		/* iOS WebKit caps requestAnimationFrame at 60 Hz unless this feature is disabled. */
 +		int d1 = app_set_wk_feature(self, cls, "_internalDebugFeatures",
@@ -94,13 +93,12 @@
 +		    "_setEnabled:forFeature:", "PreferPageRenderingUpdatesNear60FPS", NO);
 +		if ((d1 || d2 || d3) && !logged_120hz) {
 +			logged_120hz = 1;
-+			fprintf(stderr, "annibale-app: disabled PreferPageRenderingUpdatesNear60FPS (%d/%d/%d) on WKPreferences %p
-+",
++			fprintf(stderr, "annibale-app: disabled PreferPageRenderingUpdatesNear60FPS (%d/%d/%d) on WKPreferences %p\n",
 +			    d1, d2, d3, (void *)self);
  		}
  	}
  	return self;
-@@ -429,8 +464,12 @@
+@@ -429,8 +462,12 @@
  				if (strCls && class_getInstanceMethod(object_getClass(defs), setBoolSel)) {
  					id k1 = ((id (*)(Class, SEL, const char *))objc_msgSend)(strCls, strSel, "SWVPDecodersAlwaysEnabled");
  					id k2 = ((id (*)(Class, SEL, const char *))objc_msgSend)(strCls, strSel, "WebKitSWVPDecodersAlwaysEnabled");

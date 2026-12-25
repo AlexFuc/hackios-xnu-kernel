@@ -93,7 +93,7 @@
  }
  
  extern const void *_dyld_get_shared_cache_range(size_t *length);
-@@ -645,8 +654,22 @@
+@@ -645,8 +654,21 @@
  				vh = d.height;
  			}
  		}
@@ -112,13 +112,12 @@
 +				}
 +			}
 +		}
-+		say("annibale: media: -[BWMultiStreamCameraSourceNode allocateOrReuseBufferPoolsFromSourceNode:] -> %d (fmt=%d dims=%dx%d node=%p %.120s)
-+",
++		say("annibale: media: -[BWMultiStreamCameraSourceNode allocateOrReuseBufferPoolsFromSourceNode:] -> %d (fmt=%d dims=%dx%d node=%p %.120s)\n",
 +		    err, fmt_idx, vw, vh, (void *)node, desc_s);
  	} else {
  		say("annibale: media: -[BWMultiStreamCameraSourceNode allocateOrReuseBufferPoolsFromSourceNode:] -> 0\n");
  	}
-@@ -1108,6 +1131,7 @@
+@@ -1108,6 +1130,7 @@
  		return;
  	}
  	if (strcmp(name, "deferredmediad") == 0) {
