@@ -857,8 +857,18 @@ ssc_finish_motion_time(struct ssc_report_time *report)
 			/* Another report may have legitimately advanced the anchor
 			 * or sample watermark during this indication's preflight. */
 			if (!streams[k]->suid.valid || raw <= streams[k]->last_raw ||
-			    ssc_time_near(&ssc_qtimer_anchor, raw, report->arrival) ||
-			    (p->reports && (raw <= p->raw || report->arrival <= p->ap)))
+			    ssc_time_near(&ssc_qtimer_anchor, raw, report->arrival))
+				continue;
+			/* The candidate is NOT the published raw watermark. A
+			 * single extreme forward outlier must not permanently
+			 * shadow real, forward measurements. Expire only on a
+			 * strictly newer AP observation after the bounded
+			 * window, before checking candidate raw ordering.
+			 * Expiry merely starts a new three-report hypothesis. */
+			if (p->reports && report->arrival > p->ap &&
+			    report->arrival - p->first_ap > SSC_CLOCK_RECOVERY_MAX_TICKS)
+				bzero(p, sizeof(*p));
+			if (p->reports && (raw <= p->raw || report->arrival <= p->ap))
 				continue;
 			ssc_clock_recovery_reports++;
 			if (ssc_clock_probe_observe(p, raw, report->arrival)) {

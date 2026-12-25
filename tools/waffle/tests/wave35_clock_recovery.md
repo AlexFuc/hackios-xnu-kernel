@@ -35,6 +35,13 @@ recovery, not a measured device root cause.
 * Same source needs >=3 independent forward observations, AP and raw spans
   >=100ms, <=10s, bounded relative drift (elapsed-smaller/4 + 20ms, capped
   at 250ms) and <=250ms individual inter-report offset change.
+* An unconfirmed candidate expires after the inclusive 10s AP observation
+  window, even when a newer valid forward raw measurement is below that
+  candidate's raw value. Strictly newer AP arrival and actual published
+  raw watermark are checked first. Backward callbacks, stale/duplicate
+  candidate samples, and one extreme outlier cannot confirm recovery.
+  The expired candidate does not become a sample: the next valid report
+  is only observation 1 of a new hypothesis.
 * Confirmed recovery establishes a new *estimated* AP mapping for this
   timing epoch. Clear stale ring contents/legacy snapshots, retain source
   and published AP monotonic watermarks and exact real sequences, set

@@ -546,6 +546,65 @@ static void test_clock_recovery(void) {
     puts("PASS: stalled shared clock, coherent forward recovery, all three legacy probes, S/12+S/14 epoch and rejection gates");
 }
 
+
+/* One huge, unconfirmed forward outlier must not poison a recovery
+ * probe permanently. Keep the established published raw watermark,
+ * expire candidate observations using monotonically advancing AP time,
+ * and demand three new reports before any epoch change. */
+static void test_clock_recovery_expiry(void) {
+    clock_restart();
+    uint64_t raw=100000000ULL,arr=100096000ULL;
+    for(unsigned k=0;k<3;k++)batch_rx(k,&raw,1,arr,false,false,false);
+    annibale_motion_snapshot_v1 initial=legacy_motion(1);
+    uint64_t epoch=ssc_motion_generation,rebases=ssc_clock_rebases;
+    uint64_t considered=ssc_clock_recovery_reports;
+    uint64_t first_ap=150000000ULL,poison=UINT64_MAX-64ULL;
+    batch_rx(1,&poison,1,first_ap,false,false,false);
+    assert(ssc_clock_probes[1].reports==1&&ssc_clock_probes[1].raw==poison);
+    assert(ssc_clock_recovery_reports==considered+1&&ssc_clock_rebases==rebases);
+    raw=104000000ULL+SSC_CLOCK_RECOVERY_MAX_TICKS;
+    arr=first_ap+SSC_CLOCK_RECOVERY_MAX_TICKS;
+    batch_rx(1,&raw,1,arr,false,false,false);
+    /* Still inside the inclusive evidence window; this lower raw
+     * value alone can't replace the unconfirmed forward candidate. */
+    assert(ssc_clock_probes[1].raw==poison&&ssc_clock_recovery_reports==considered+1);
+    /* A callback preflighted before the probe was established can
+     * finish out of order. Never expire on a backward AP observation. */
+    struct ssc_report_time stale={
+        .arrival=first_ap-1,.generation=ssc_service_generation,
+        .motion_generation=ssc_motion_generation,.anchor=ssc_qtimer_anchor,
+        .far_raw={0,raw,0}
+    };
+    assert(ssc_finish_motion_time(&stale));
+    assert(ssc_clock_probes[1].raw==poison&&ssc_clock_rebases==rebases);
+    raw++;arr++;
+    batch_rx(1,&raw,1,arr,false,false,false);
+    assert(ssc_clock_probes[1].reports==1&&ssc_clock_probes[1].raw==raw&&
+        ssc_clock_probes[1].first_ap==arr&&ssc_clock_recovery_reports==considered+2);
+    /* Expiry reopens observation, not publication. Genuine duplicate
+     * candidate timestamps do not count toward recovery. */
+    assert(legacy_motion(1).sequence==initial.sequence);
+    batch_rx(1,&raw,1,arr+384000ULL,false,false,false);
+    assert(ssc_clock_probes[1].reports==1&&ssc_clock_recovery_reports==considered+2);
+    raw+=1920000ULL;arr+=1920000ULL;
+    batch_rx(1,&raw,1,arr,false,false,false);
+    assert(ssc_clock_probes[1].reports==2&&ssc_clock_rebases==rebases);
+    raw+=1920000ULL;arr+=1920000ULL;
+    batch_rx(1,&raw,1,arr,false,false,false);
+    assert(ssc_clock_rebases==rebases+1&&ssc_motion_generation==epoch+1);
+    struct annibale_motion_drain_v2 d=clock_drain(1,initial.sequence,1,0);
+    assert(d.samples[0].ssc_ticks==raw&&d.samples[0].sample.received_at==arr&&
+        d.samples[0].generation==epoch+1&&(d.samples[0].flags&ANNIBALE_MOTION_DISCONTINUITY));
+    assert(legacy_motion(1).sequence==initial.sequence+1);
+    /* Pre-confirmation outlier was never admitted; an ordinary duplicate
+     * after recovery still cannot be promoted into a fresh sample. */
+    batch_rx(1,&raw,1,arr+96000ULL,false,false,false);
+    assert(ssc_clock_rebases==rebases+1&&legacy_motion(1).sequence==initial.sequence+1);
+    ssc_qrtr_server(NULL,false,QMI_SVC_SNS_CLIENT,1,0,5,30);
+    waffle=false;
+    puts("PASS: expired poisoned recovery candidate, AP reorder, no duplicate evidence, real fresh epoch");
+}
+
 int main(void) {
     /* 1. ADSP IPCRTR node 5 + bidirectional open + DTB intents */
     assert(QRTR_NODE_ADSP == 5u);
@@ -1242,6 +1301,7 @@ int main(void) {
 
     test_clock_batch();
     test_clock_recovery();
+    test_clock_recovery_expiry();
     printf("PASS: annibale_adsp_ipcrtr + sensors XPU guard + SNS_CLIENT SSC + SPU/V2 (ASan+UBSan)\n");
     return 0;
 }
