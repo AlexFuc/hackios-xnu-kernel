@@ -433,6 +433,32 @@ bb_find_loc(void *context, uint32_t service, uint32_t *node, uint32_t *port)
 	return service == BBQ_SERVICE_LOC ? annibale_qrtr_mpss_server_find(service, node, port) : 0u;
 }
 
+/*
+ * These per-client standard QMI services do not rewrite message or transaction IDs
+ * or update local WDS/NAS/UIM state on admission. A local failure BEFORE sending
+ * must not be mistaken for modem silence or a real unsupported-service reply.
+ * Do not use this for a request which may already have reached the modem.
+ */
+static void
+bb_telephony_unsent_error(unsigned slot, uint64_t generation, uint8_t service, uint8_t cid,
+    const uint8_t *sdu, uint32_t len, void *owner = NULL)
+{
+	if (!annibale_platform_is_waffle() || (service != 0x05u && service != 0x09u && service != 0x12u &&
+	    service != 0x14u && service != 0x21u && service != 0x28u)) { /* WMS, VOICE, IMS, CSD, IMSA, IMSRTP */
+		return;
+	}
+	if (!bbq_queued_client_current(&bb_qmux, slot, generation) ||
+	    bb_qmux.client[slot].service != service || bb_qmux.client[slot].cid != cid ||
+	    len < BBQ_SDU_HDR || sdu[0] != BBQ_REQUEST || BBQ_SDU_HDR + bbq_rd16(sdu + 5) != len) {
+		return;
+	}
+	uint32_t n = bbq_service_message(BBQ_RESPONSE, bbq_rd16(sdu + 1), bbq_rd16(sdu + 3),
+	    service, cid, BBQ_ERR_INTERNAL, NULL, 0, bb_out, sizeof(bb_out));
+	if (n != 0) {
+		bb_push(bb_qmux_channel(bb_qmux.client[slot].channel), bb_out, n, (int)slot, owner);
+	}
+}
+
 static bool
 bb_queue_tx(const struct bbq_result &r, const uint8_t *sdu)
 {
@@ -900,6 +926,9 @@ bb_host_qmux(uint32_t channel, const uint8_t *data, uint32_t len, void *owner = 
 				bb_nas_cell_trans_clear((uint32_t)r.slot, bb_qmux.client[r.slot].generation,
 				    (uint16_t)bbq_rd16(tx_sdu + 1));
 			}
+		} else if (r.slot >= 0 && !r.rewritten) {
+			bb_telephony_unsent_error((unsigned)r.slot, bb_qmux.client[r.slot].generation,
+			    r.service, r.cid, data + BBQ_HDR, len - BBQ_HDR, owner);
 		}
 		break;
 	}
@@ -1041,7 +1070,8 @@ bb_qrtr_receive(void *context, uint32_t node, uint32_t port, const void *data, s
 	}
 	IOLockLock(bb_lock);
 	r = bbq_modem(&bb_qmux, slot, node, port, sdu, (uint32_t)length, bb_out, sizeof(bb_out));
-	if (r.action == BBQ_REPLY && length >= BBQ_SDU_HDR && sdu[0] == BBQ_RESPONSE && bb_pending_answered(r.slot, bbq_rd16(sdu + 1))) {
+	if (r.action == BBQ_REPLY && length >= BBQ_SDU_HDR && sdu[0] == BBQ_RESPONSE &&
+	    bb_pending_answered(r.slot, bbq_rd16(sdu + 1), r.message, r.service)) {
 		r.action = BBQ_DROP;
 	}
 	if (r.action == BBQ_REPLY) {
@@ -1157,11 +1187,9 @@ bb_qrtr_mux_receive(void *context, uint32_t node, uint32_t port, const void *dat
 		if (r.action != BBQ_REPLY) {
 			break;
 		}
-		if (bb_out[BBQ_HDR] == BBQ_RESPONSE && bb_pending_answered(r.slot, bbq_rd16(bb_out + BBQ_HDR + 1))) {
-			if (annibale_platform_is_waffle() && r.service == 0x03u && r.slot >= 0) {
-				bb_nas_cell_trans_clear((uint32_t)r.slot, bb_qmux.client[r.slot].generation,
-				    (uint16_t)bbq_rd16(bb_out + BBQ_HDR + 1));
-			}
+		if (bb_out[BBQ_HDR] == BBQ_RESPONSE && bb_pending_answered(r.slot, bbq_rd16(bb_out + BBQ_HDR + 1), r.message, r.service, (int)m,
+		    (uint16_t)bbq_rd16(sdu + 1))) {
+			/* Expiration already retired this request's translation. Do not touch a newer one. */
 			continue;
 		}
 		if (!annibale_platform_is_waffle() && r.service == 0x03u && bb_out[BBQ_HDR] == BBQ_INDICATION &&
@@ -1438,7 +1466,11 @@ annibale_bb_poll(void)
 			/* The bridge's transaction goes out in place of the client's, which is put back after the send. */
 			txn = bbq_rd16(tx.data + 1);
 			IOLockLock(bb_lock);
-			mux_txn = bbq_mux_track_on(&bb_qmux, (unsigned)mux, tx.slot, tx.generation, txn);
+			mux_txn = bbq_mux_track_on(&bb_qmux, (unsigned)mux, tx.slot, tx.generation, txn,
+			    (uint16_t)bbq_rd16(tx.data + 3));
+			if (pending != NULL) {
+				pending->mux_txn = (uint16_t)mux_txn;
+			}
 			IOLockUnlock(bb_lock);
 			live = mux_txn != 0;
 			if (live) {
@@ -1481,6 +1513,10 @@ annibale_bb_poll(void)
 			}
 		}
 		if (error != 0) {
+			/* No QRTR port was allocated: the send branch was never called. */
+			if (live && port == NULL) {
+				bb_telephony_unsent_error(tx.slot, tx.generation, tx.service, tx.cid, tx.data, tx.len);
+			}
 			bb_tx_dropped++;
 			IOLog("annibale-bb: request svc 0x%x for %u:%u not sent (error %d)\n", tx.service, tx.node, tx.port, error);
 		} else if (live) {
