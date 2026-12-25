@@ -1,8 +1,8 @@
 diff --git a/userland/src/inject/inject_media.c b/userland/src/inject/inject_media.c
-index 10eec4f..31f93f6 100644
+index 10eec4f..fc85460 100644
 --- a/userland/src/inject/inject_media.c
 +++ b/userland/src/inject/inject_media.c
-@@ -626,7 +626,28 @@ static int
+@@ -626,7 +626,30 @@ static int
  ms_allocate_pools(id self, SEL selector, id node)
  {
  	int err = ((int (*)(id, SEL, id))original_ms_allocate_pools)(self, selector, node);
@@ -13,26 +13,28 @@ index 10eec4f..31f93f6 100644
 +		SEL s_cfg = sel_registerName("configuration");
 +		SEL s_fi = sel_registerName("activeFormatIndex");
 +		SEL s_dims = sel_registerName("videoDimensions");
-+		if ([self respondsToSelector:s_cfg]) {
++		Class self_cls = self != nil ? object_getClass(self) : Nil;
++		if (self_cls != Nil && class_respondsToSelector(self_cls, s_cfg)) {
 +			id cfg = ((id (*)(id, SEL))objc_msgSend)(self, s_cfg);
-+			if (cfg != nil && [cfg respondsToSelector:s_fi]) {
++			Class cfg_cls = cfg != nil ? object_getClass(cfg) : Nil;
++			if (cfg_cls != Nil && class_respondsToSelector(cfg_cls, s_fi)) {
 +				fmt_idx = ((int (*)(id, SEL))objc_msgSend)(cfg, s_fi);
 +			}
-+			if (cfg != nil && [cfg respondsToSelector:s_dims]) {
-+				struct { int32_t width; int32_t height; } d = ((struct { int32_t width; int32_t height; } (*)(id, SEL))objc_msgSend)(cfg, s_dims);
++			if (cfg_cls != Nil && class_respondsToSelector(cfg_cls, s_dims)) {
++				CMVideoDimensions d = ((CMVideoDimensions (*)(id, SEL))objc_msgSend)(cfg, s_dims);
 +				vw = d.width;
 +				vh = d.height;
 +			}
 +		}
 +		say("annibale: media: -[BWMultiStreamCameraSourceNode allocateOrReuseBufferPoolsFromSourceNode:] -> %d (fmt=%d dims=%dx%d node=%p)\n",
-+		    err, fmt_idx, vw, vh, node);
++		    err, fmt_idx, vw, vh, (void *)node);
 +	} else {
 +		say("annibale: media: -[BWMultiStreamCameraSourceNode allocateOrReuseBufferPoolsFromSourceNode:] -> 0\n");
 +	}
  	return err;
  }
  
-@@ -1088,8 +1109,24 @@ annibale_media_init(void)
+@@ -1088,8 +1111,24 @@ annibale_media_init(void)
  		register_hevc_encoder();
  		(void)dlopen("/System/Library/PrivateFrameworks/CMCapture.framework/CMCapture", RTLD_LAZY | RTLD_GLOBAL);
  		align_cmcapture_compression_caps();
@@ -74,10 +76,10 @@ index bc12204..0194eac 100644
  		pthread_mutex_unlock(&s->lock);
  		if (changed) say("stream: sensor %u format %lld", s->profile.sensor, (long long)i);
 diff --git a/userland/src/services/camera_device_stream.inc b/userland/src/services/camera_device_stream.inc
-index bf39ac5..20db3ab 100644
+index bf39ac5..1f1d664 100644
 --- a/userland/src/services/camera_device_stream.inc
 +++ b/userland/src/services/camera_device_stream.inc
-@@ -1012,6 +1012,7 @@ deliver_depth_unlocked(struct stream *s, struct output *out, CVPixelBufferPoolRe
+@@ -1012,16 +1012,12 @@ deliver_depth_unlocked(struct stream *s, struct output *out, CVPixelBufferPoolRe
      const struct isp *isp, const struct annibale_camera_frame *f, CFDictionaryRef metadata,
      const struct shot_env *env)
  {
@@ -85,7 +87,17 @@ index bf39ac5..20db3ab 100644
  	CVPixelBufferRef pb = pool_acquire_unlocked(s, out, pool);
  	if (pb == NULL) return;
  	uint32_t pf = CVPixelBufferGetPixelFormatType(pb);
-@@ -1134,6 +1135,7 @@ deliver_depth_unlocked(struct stream *s, struct output *out, CVPixelBufferPoolRe
+ 	uint32_t width = (uint32_t)CVPixelBufferGetWidth(pb);
+ 	uint32_t height = (uint32_t)CVPixelBufferGetHeight(pb);
+-	const uint32_t PF_HDIS = 0x68646973u;
+-	const uint32_t PF_FDIS = 0x66646973u;
+-	const uint32_t PF_HDEP = 0x68646570u;
+-	const uint32_t PF_FDEP = 0x66646570u;
+-	const uint32_t PF_L00H = 0x4c303068u;
+ 	if (width == 0 || height == 0 ||
+ 	    (pf != PF_HDIS && pf != PF_FDIS && pf != PF_HDEP && pf != PF_FDEP && pf != PF_L00H && pf != PF_L008)) {
+ 		pthread_mutex_lock(&s->lock);
+@@ -1134,6 +1130,7 @@ deliver_depth_unlocked(struct stream *s, struct output *out, CVPixelBufferPoolRe
  	}
  	CVPixelBufferUnlockBaseAddress(pb, 0);
  
@@ -93,7 +105,7 @@ index bf39ac5..20db3ab 100644
  	attach_metadata(s, out, pb, metadata, isp, env);
  	CMTime pts = CMClockMakeHostTimeFromSystemUnits(f->time);
  	if (__atomic_load_n(&s->state, __ATOMIC_ACQUIRE) != CAM_STREAM_ACTIVE) {
-@@ -1335,6 +1337,16 @@ still_deliver(void *context)
+@@ -1335,6 +1332,16 @@ still_deliver(void *context)
  		}
  		say("the photograph is given (%llu so far): %.0f ms in the graph's handler",
  		    given, handler_ms);
@@ -110,7 +122,7 @@ index bf39ac5..20db3ab 100644
  	}
  	still_free(j);
  }
-@@ -1415,6 +1427,17 @@ still_run(void *context)
+@@ -1415,6 +1422,17 @@ still_run(void *context)
  		still_deliver(j);
  		return;
  	}
@@ -128,7 +140,7 @@ index bf39ac5..20db3ab 100644
  	still_free(j);
  }
  
-@@ -1523,6 +1546,10 @@ still_prepare(struct stream *s, struct output *out, const struct isp *isp, const
+@@ -1523,6 +1541,10 @@ still_prepare(struct stream *s, struct output *out, const struct isp *isp, const
  			}
  		}
  	}

@@ -5878,17 +5878,24 @@ ws_gsa_read_request_body(NSURLRequest *req)
 						    ? [(NSDictionary *)hdrObj mutableCopy]
 						    : [NSMutableDictionary dictionary];
 						id setCookiesObj = d[@"set_cookies"];
-						if ([setCookiesObj isKindOfClass:[NSArray class]] && req.HTTPShouldHandleCookies && !g_is_webkit_auth_proc) {
+						if ([setCookiesObj isKindOfClass:[NSArray class]]) {
+							NSMutableArray<NSString *> *cookieLines = [NSMutableArray array];
 							for (id scObj in (NSArray *)setCookiesObj) {
 								if (![scObj isKindOfClass:[NSString class]] || [(NSString *)scObj length] == 0) continue;
-								NSArray<NSHTTPCookie *> *parsedCookies = [NSHTTPCookie
-								    cookiesWithResponseHeaderFields:@{ @"Set-Cookie": (NSString *)scObj }
-								                             forURL:origURL];
-								if (parsedCookies.count > 0) {
-									[[NSHTTPCookieStorage sharedHTTPCookieStorage] setCookies:parsedCookies
-									                                                   forURL:origURL
-									                                          mainDocumentURL:req.mainDocumentURL];
+								[cookieLines addObject:(NSString *)scObj];
+								if (req.HTTPShouldHandleCookies && !g_is_webkit_auth_proc) {
+									NSArray<NSHTTPCookie *> *parsedCookies = [NSHTTPCookie
+									    cookiesWithResponseHeaderFields:@{ @"Set-Cookie": (NSString *)scObj }
+									                             forURL:origURL];
+									if (parsedCookies.count > 0) {
+										[[NSHTTPCookieStorage sharedHTTPCookieStorage] setCookies:parsedCookies
+										                                                   forURL:origURL
+										                                          mainDocumentURL:req.mainDocumentURL];
+									}
 								}
+							}
+							if (cookieLines.count > 0) {
+								respHdrs[@"Set-Cookie"] = [cookieLines componentsJoinedByString:@", "];
 							}
 						}
 						NSData *upData = ([b64Obj isKindOfClass:[NSString class]] && [(NSString *)b64Obj length] > 0)
@@ -5945,7 +5952,6 @@ ws_gsa_read_request_body(NSURLRequest *req)
 									id<NSURLProtocolClient> c = self.client;
 									if (c == nil) return;
 									[c URLProtocol:self wasRedirectedToRequest:redirReq redirectResponse:httpResp];
-									[c URLProtocolDidFinishLoading:self];
 								}
 								return;
 							}
