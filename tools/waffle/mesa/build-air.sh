@@ -23,6 +23,8 @@ gpatch -N --fuzz=0 --batch -d "$src" -p1 < tools/waffle/mesa/fast-pow.patch
 gpatch -N --fuzz=0 --batch -d "$src" -p1 < tools/waffle/mesa/barriers.patch
 # Localized upstream Bilibili compatibility fixes; no Mesa or draw-ABI bump.
 gpatch -N --fuzz=0 --batch -d "$src" -p1 < tools/waffle/mesa/video-compat.patch
+gpatch -N --fuzz=0 --batch -d "$src" -p1 < tools/waffle/mesa/copy-layer.patch
+ANNIBALE_AIR_DIR="$PWD/$src/src/compiler/air" python3 tools/waffle/mesa/tests/test-air-copy-layer.py
 ANNIBALE_AIR_DIR="$PWD/$src/src/compiler/air" python3 tools/waffle/mesa/tests/test-air-metal-primitive.py
 ANNIBALE_AIR_DIR="$PWD/$src/src/compiler/air" python3 tools/waffle/mesa/tests/test-air-sampler-phi.py
 grep -F 'sizeof(struct rwa_draw) == 344' "$src/src/compiler/air/air_metal_render_create.inc"
