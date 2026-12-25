@@ -103,12 +103,27 @@ static uint64_t ssc_clock_anchors, ssc_clock_late, ssc_clock_duplicates,
 struct ssc_report_time {
 	uint64_t arrival, generation, motion_generation, first_raw, last_raw;
 	uint64_t far_raw[3];
+	/* Fully validated, forward candidates, independent of the clock gate.
+	 * Per-source values are only committed by the complete-report pass. */
+	uint64_t observed_first[3], observed_last[3];
+	uint32_t observed_count[3];
 	struct ssc_time_anchor anchor;
 	bool anchor_changed;
 };
 static uint32_t ssc_als_smooth_lux;
 #define SSC_MOTION_HISTORY 64u
 static struct annibale_color_snapshot_v1 ssc_color;
+/* Numeric, read-only clock diagnostics, protected by sensors_lck.
+ * No axes, SUIDs, absolute source times or payload bytes are exported.
+ * Counts/maxima are per boot; report endpoints are per SSC service. */
+struct ssc_motion_diag {
+	uint64_t reports, report_samples, report_nonmonotone, report_span_restarts;
+	uint64_t first_raw, first_ap, last_raw, last_ap;
+	uint64_t max_ap_gap, max_raw_gap, max_batch_raw_span, max_batch_samples;
+	uint64_t mapped, unmapped, untimed, late, duplicates;
+	uint64_t reject_past, reject_future, reject_no_anchor, reject_arithmetic, reject_no_report;
+	uint64_t max_past, max_future, max_mapped_age;
+};
 static struct ssc_motion_stream {
 	struct ssc_suid suid;
 	annibale_motion_snapshot_v1 sample;
@@ -118,6 +133,7 @@ static struct ssc_motion_stream {
 	bool has_ssc_ticks;
 	uint64_t last_raw, last_mapped;
 	bool pending_gap;
+	struct ssc_motion_diag diag;
 } ssc_accel, ssc_gyro, ssc_mag;
 static struct ssc_pressure_stream {
 	struct ssc_suid suid;
@@ -779,16 +795,118 @@ ssc_collect_motion_time(struct ssc_report_time *report, const struct ssc_suid *u
 	lck_mtx_unlock(&sensors_lck);
 	int32_t xyz[3];
 	if (!stream || !ssc_motion_xyz(stream, f32, n, xyz)) return;
+	unsigned k = stream == &ssc_accel ? 0u : stream == &ssc_gyro ? 1u : 2u;
+	if (!report->observed_first[k] || *ticks < report->observed_first[k])
+		report->observed_first[k] = *ticks;
+	if (*ticks > report->observed_last[k]) report->observed_last[k] = *ticks;
+	report->observed_count[k]++;
 	if (report->anchor.valid &&
 	    !ssc_time_near(&report->anchor, *ticks, report->arrival)) {
 		/* Only the newest eligible raw tick per source per indication
 		 * is evidence. Side effects are deferred until full validation. */
-		unsigned k = stream == &ssc_accel ? 0u : stream == &ssc_gyro ? 1u : 2u;
 		if (*ticks > report->far_raw[k]) report->far_raw[k] = *ticks;
 		return;
 	}
 	if (!report->first_raw || *ticks < report->first_raw) report->first_raw = *ticks;
 	if (*ticks > report->last_raw) report->last_raw = *ticks;
+}
+
+/* Called under sensors_lck only after the entire indication validates.
+ * The newest valid forward raw sample is an observation, not a new
+ * anchor or proof of absolute sample time. No rate is fitted here. */
+static void
+ssc_diag_report(struct ssc_motion_diag *d, const struct ssc_report_time *r, unsigned k)
+{
+	uint64_t raw = r->observed_last[k], ap = r->arrival;
+	if (!raw || !ap || !r->observed_count[k]) return;
+	d->reports++;
+	d->report_samples += r->observed_count[k];
+	uint64_t span = raw - r->observed_first[k];
+	if (span > d->max_batch_raw_span) d->max_batch_raw_span = span;
+	if (r->observed_count[k] > d->max_batch_samples) d->max_batch_samples = r->observed_count[k];
+	if (d->last_raw && (raw <= d->last_raw || ap <= d->last_ap)) {
+		d->report_nonmonotone++;
+		if (ap > d->last_ap && raw < d->last_raw) {
+			/* Break only this observational span. A single forward
+			 * outlier must not shadow subsequent genuine reports.
+			 * This is not a clock reset or an accepted sample. */
+			d->first_raw = d->last_raw = raw;
+			d->first_ap = d->last_ap = ap;
+			d->report_span_restarts++;
+		}
+		return;
+	}
+	if (!d->first_raw) {
+		d->first_raw = raw;
+		d->first_ap = ap;
+	} else {
+		uint64_t ar = ap - d->last_ap, rr = raw - d->last_raw;
+		if (ar > d->max_ap_gap) d->max_ap_gap = ar;
+		if (rr > d->max_raw_gap) d->max_raw_gap = rr;
+	}
+	d->last_raw = raw;
+	d->last_ap = ap;
+}
+
+/* Classify only an already-rejected sample. These observations have no
+ * effect on the existing age gate, watermark, rebase, or FIFO. */
+static void
+ssc_diag_reject(struct ssc_motion_diag *d, const struct ssc_report_time *r,
+    uint64_t raw, uint64_t arrival)
+{
+	uint64_t mapped;
+	if (!r) d->reject_no_report++;
+	else if (!r->anchor.valid) d->reject_no_anchor++;
+	else if (!ssc_time_map(&r->anchor, raw, &mapped)) d->reject_arithmetic++;
+	else if (arrival >= mapped) {
+		d->reject_past++;
+		uint64_t gap = arrival - mapped;
+		if (gap > d->max_past) d->max_past = gap;
+	} else {
+		d->reject_future++;
+		uint64_t gap = mapped - arrival;
+		if (gap > d->max_future) d->max_future = gap;
+	}
+}
+
+/* Copy under lock and format after releasing it. Endpoints remain
+ * private; only relative intervals and cumulative numeric counts leave
+ * the kernel. AP intervals use the actual Mach timebase. */
+static int
+ssc_motion_diag_format(const struct ssc_motion_stream *stream, char *text, size_t size)
+{
+	lck_mtx_lock(&sensors_lck);
+	struct ssc_motion_diag d = stream->diag;
+	bool available = ssc_srv_up && stream->suid.valid;
+	uint64_t generation = ssc_service_generation, now = mach_absolute_time();
+	uint64_t sample_at = stream->sample.received_at;
+	lck_mtx_unlock(&sensors_lck);
+	bool have = available && d.last_ap && now >= d.last_ap;
+	bool sample_have = available && sample_at && now >= sample_at;
+	return snprintf(text, size,
+	    "v=1 available=%u service_generation=%llu ap_hz=%u raw_hz_assumed=%u "
+	    "reports=%llu report_samples=%llu report_nonmonotone=%llu span_restarts=%llu raw_span=%llu ap_span=%llu "
+	    "report_age_valid=%u report_age=%llu sample_age_valid=%u sample_age=%llu max_ap_gap=%llu max_raw_gap=%llu "
+	    "max_batch_raw_span=%llu max_batch_samples=%llu mapped=%llu unmapped=%llu untimed=%llu "
+	    "late=%llu duplicates=%llu reject_past=%llu reject_future=%llu reject_no_anchor=%llu "
+	    "reject_arithmetic=%llu reject_no_report=%llu max_past=%llu max_future=%llu max_mapped_age=%llu",
+	    (unsigned)available, (unsigned long long)generation,
+	    (unsigned)gPEClockFrequencyInfo.timebase_frequency_hz,
+	    (unsigned)ANNIBALE_HW_TIMEBASE_HZ,
+	    (unsigned long long)d.reports, (unsigned long long)d.report_samples,
+	    (unsigned long long)d.report_nonmonotone, (unsigned long long)d.report_span_restarts,
+	    (unsigned long long)(available ? d.last_raw - d.first_raw : 0),
+	    (unsigned long long)(available ? d.last_ap - d.first_ap : 0),
+	    (unsigned)have, (unsigned long long)(have ? now - d.last_ap : 0),
+	    (unsigned)sample_have, (unsigned long long)(sample_have ? now - sample_at : 0),
+	    (unsigned long long)d.max_ap_gap, (unsigned long long)d.max_raw_gap,
+	    (unsigned long long)d.max_batch_raw_span, (unsigned long long)d.max_batch_samples,
+	    (unsigned long long)d.mapped, (unsigned long long)d.unmapped, (unsigned long long)d.untimed,
+	    (unsigned long long)d.late, (unsigned long long)d.duplicates,
+	    (unsigned long long)d.reject_past, (unsigned long long)d.reject_future,
+	    (unsigned long long)d.reject_no_anchor, (unsigned long long)d.reject_arithmetic,
+	    (unsigned long long)d.reject_no_report, (unsigned long long)d.max_past,
+	    (unsigned long long)d.max_future, (unsigned long long)d.max_mapped_age);
 }
 
 /* Caller holds sensors_lck. A sustained offset step (e.g. delivery stalls
@@ -861,6 +979,9 @@ ssc_finish_motion_time(struct ssc_report_time *report)
 		lck_mtx_unlock(&sensors_lck);
 		return false;
 	}
+	ssc_diag_report(&ssc_accel.diag, report, 0);
+	ssc_diag_report(&ssc_gyro.diag, report, 1);
+	ssc_diag_report(&ssc_mag.diag, report, 2);
 	bool candidate = report->last_raw && report->arrival &&
 	    report->last_raw - report->first_raw < SSC_MOTION_AGE_TICKS;
 	if (candidate) {
@@ -942,13 +1063,19 @@ ssc_handle_motion_sample(struct ssc_motion_stream *stream, const struct ssc_suid
 			 * assumed to be a wrap at any particular bit width. */
 			if (raw == stream->last_raw) {
 				ssc_clock_duplicates++;
+				stream->diag.duplicates++;
 				lck_mtx_unlock(&sensors_lck);
 				return;
 			}
 			if (raw < stream->last_raw || report == NULL ||
 			    !ssc_time_near(&report->anchor, raw, now_abs)) {
-				if (raw < stream->last_raw) ssc_clock_late++;
-				else ssc_clock_rejected++;
+				if (raw < stream->last_raw) {
+					ssc_clock_late++;
+					stream->diag.late++;
+				} else {
+					ssc_clock_rejected++;
+					ssc_diag_reject(&stream->diag, report, raw, now_abs);
+				}
 				stream->pending_gap = true;
 				lck_mtx_unlock(&sensors_lck);
 				return;
@@ -962,14 +1089,19 @@ ssc_handle_motion_sample(struct ssc_motion_stream *stream, const struct ssc_suid
 				 * Never invent a one-tick interval or future time. */
 				ts_abs = 0;
 				ssc_clock_unmapped++;
+				stream->diag.unmapped++;
 			} else {
 				time_flags |= ANNIBALE_MOTION_AP_MAPPED;
+				stream->diag.mapped++;
+				uint64_t age = now_abs - ts_abs;
+				if (age > stream->diag.max_mapped_age) stream->diag.max_mapped_age = age;
 			}
 		} else {
 			/* Without a source time the report-arrival time is the
 			 * only honest, low-confidence timestamp. Multiple
 			 * untimed events in one report cannot be spaced. */
 			ssc_clock_untimed++;
+			stream->diag.untimed++;
 			stream->pending_gap = true;
 			if (ts_abs <= stream->last_mapped) ts_abs = 0;
 		}
@@ -1543,6 +1675,10 @@ ssc_qrtr_server(void *context __unused, bool arrived, uint32_t service, uint32_t
 	bzero(ssc_clock_probes, sizeof(ssc_clock_probes));
 	ssc_motion_generation++;
 	ssc_accel.last_raw = ssc_gyro.last_raw = ssc_mag.last_raw = 0;
+	struct ssc_motion_diag *const diag[] = { &ssc_accel.diag, &ssc_gyro.diag, &ssc_mag.diag };
+	for (unsigned k = 0; k < 3; k++) {
+		diag[k]->first_raw = diag[k]->first_ap = diag[k]->last_raw = diag[k]->last_ap = 0;
+	}
 	ssc_accel.last_mapped = ssc_gyro.last_mapped = ssc_mag.last_mapped = 0;
 	ssc_accel.pending_gap = ssc_gyro.pending_gap = ssc_mag.pending_gap = true;
 	bzero(ssc_mag_bias_milli, sizeof(ssc_mag_bias_milli));

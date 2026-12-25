@@ -17,6 +17,7 @@ SPU_CPP = ROOT / "xnu/files/iokit/Kernel/AnnibaleSPU.cpp"
 
 HARNESS = r"""
 #include <assert.h>
+#include <pthread.h>
 #include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -45,15 +46,23 @@ static uint64_t mach_absolute_time(void) { return clock_ticks; }
  * field values from the platform patch rather than a second algorithm. */
 #ifndef SSC_CLOCK_NATIVE_ONLY
 #define ANNIBALE_ARM64E_USERLAND 1
+#endif
 static struct { uint32_t dec_clock_rate_hz, timebase_frequency_hz; }
     gPEClockFrequencyInfo = {19200000, 19200000};
-#endif
 __TIMEBASE_H__
 
 typedef int lck_mtx_t;
 static lck_mtx_t sensors_lck;
-static void lck_mtx_lock(lck_mtx_t *l) { (void)l; }
-static void lck_mtx_unlock(lck_mtx_t *l) { (void)l; }
+/* Most hardware mocks are single-threaded. For the observation snapshot
+ * concurrency fixture, use a real pthread mutex for the production lock. */
+static pthread_mutex_t sensors_host_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool sensors_host_lock_enabled;
+static void lck_mtx_lock(lck_mtx_t *l) {
+    if(l==&sensors_lck&&sensors_host_lock_enabled)assert(!pthread_mutex_lock(&sensors_host_lock));
+}
+static void lck_mtx_unlock(lck_mtx_t *l) {
+    if(l==&sensors_lck&&sensors_host_lock_enabled)assert(!pthread_mutex_unlock(&sensors_host_lock));
+}
 static void say(const char *fmt, ...) { (void)fmt; }
 
 __SENSORS_H__
@@ -760,6 +769,171 @@ static void test_clock_scaled_boundaries(void) {
 #endif /* !SSC_CLOCK_SCALE_BASELINE */
 #endif /* !SSC_CLOCK_NATIVE_ONLY */
 
+
+
+#if !defined(SSC_CLOCK_SCALE_BASELINE) && !defined(SSC_CLOCK_OBSERVE_BASELINE)
+/* Snapshot uses the same sensors_lck as sample/report writers. Exercise
+ * it against a concurrent, coherent writer; formatting must never emit
+ * a mixed-generation tuple even though it runs after releasing the lock. */
+static void *diag_tuple_writer(void *arg) {
+    struct ssc_motion_stream *st=arg;
+    for(uint64_t i=1;i<=20000;i++){
+        lck_mtx_lock(&sensors_lck);
+        st->diag.reports=i;st->diag.report_samples=i*4;
+        st->diag.first_raw=1;st->diag.last_raw=1+i*384000ULL;
+        st->diag.first_ap=1;st->diag.last_ap=1+i*480000ULL;
+        st->sample.received_at=st->diag.last_ap;
+        lck_mtx_unlock(&sensors_lck);
+    }
+    return NULL;
+}
+static uint64_t diag_field(const char *row,const char *name) {
+    const char *p=strstr(row,name);
+    assert(p);return strtoull(p+strlen(name),NULL,10);
+}
+static void test_clock_diag_snapshot_concurrent(void) {
+    struct ssc_motion_stream fixture={0};
+    clock_restart();fixture.suid.valid=true;clock_ticks=100000000000ULL;
+    pthread_t writer;
+    sensors_host_lock_enabled=true;
+    assert(!pthread_create(&writer,NULL,diag_tuple_writer,&fixture));
+    for(unsigned i=0;i<5000;i++){
+        char row[1152];
+        int n=ssc_motion_diag_format(&fixture,row,sizeof(row));
+        assert(n>0&&(size_t)n<sizeof(row));
+        uint64_t r=diag_field(row,"reports=");
+        assert(diag_field(row,"report_samples=")==r*4);
+        assert(diag_field(row,"raw_span=")==r*384000ULL);
+        assert(diag_field(row,"ap_span=")==r*480000ULL);
+        if(r)assert(diag_field(row,"report_age=")==diag_field(row," sample_age="));
+    }
+    assert(!pthread_join(writer,NULL));
+    sensors_host_lock_enabled=false;
+    ssc_qrtr_server(NULL,false,QMI_SVC_SNS_CLIENT,1,0,5,30);
+    waffle=false;
+    puts("PASS: 20K concurrent writer updates / 5K locked diagnostic snapshots remain coherent");
+}
+#endif
+
+/* The W44 snapshot series proves gyro can stall while another source
+ * advances, and aggregate rejection grows. It does not contain raw SSC
+ * ticks or ingress arrival times. These are deliberately two synthetic
+ * negative controls using the real parser, not reconstructed phone data:
+ * opposite reject directions can create the same external stale result. */
+static void test_clock_reject_observations(void) {
+#if !defined(SSC_CLOCK_SCALE_BASELINE) && !defined(SSC_CLOCK_NATIVE_ONLY)
+    gPEClockFrequencyInfo.timebase_frequency_hz=24000000;
+#endif
+    const uint64_t raw0=100000000ULL, ap0=200000000ULL;
+    const uint64_t step_raw=384000ULL, step_ap=annibale_hw_ticks_to_mach(step_raw);
+    const uint64_t two_raw=38400000ULL, two_ap=annibale_hw_ticks_to_mach(two_raw);
+    for(unsigned future=0;future<2u;future++){
+        clock_restart();
+        uint64_t raw=raw0;
+        for(unsigned k=0;k<3;k++)batch_rx(k,&raw,1,ap0,false,false,false);
+        annibale_motion_snapshot_v1 start=legacy_motion(1);
+        uint64_t rejected=ssc_clock_rejected, rebased=ssc_clock_rebases, anchors=ssc_clock_anchors;
+#if !defined(SSC_CLOCK_SCALE_BASELINE) && !defined(SSC_CLOCK_OBSERVE_BASELINE)
+        struct ssc_motion_diag init=ssc_gyro.diag;
+#endif
+        for(unsigned i=0;i<4;i++){
+            uint64_t healthy=raw0+two_raw+(uint64_t)i*step_raw;
+            uint64_t arr=ap0+two_ap+(uint64_t)i*step_ap;
+            batch_rx(0,&healthy,1,arr,false,false,false);
+            uint64_t bad = future ? healthy+two_raw : raw0+(i+1)*96000ULL;
+            batch_rx(1,&bad,1,arr,false,false,false);
+            batch_rx(2,&healthy,1,arr,false,false,false);
+            assert(legacy_motion(0).received_at==arr&&legacy_motion(2).received_at==arr);
+            annibale_motion_snapshot_v1 stuck=legacy_motion(1);
+            assert(stuck.sequence==start.sequence&&stuck.received_at==start.received_at);
+        }
+        assert(ssc_clock_rejected==rejected+4&&ssc_clock_rebases==rebased&&ssc_clock_anchors==anchors);
+#if !defined(SSC_CLOCK_SCALE_BASELINE) && !defined(SSC_CLOCK_OBSERVE_BASELINE)
+        assert(ssc_gyro.diag.reject_past-init.reject_past==(future?0u:4u));
+        assert(ssc_gyro.diag.reject_future-init.reject_future==(future?4u:0u));
+        assert((future?ssc_gyro.diag.max_future:ssc_gyro.diag.max_past)>=annibale_hw_ticks_to_mach(19200000));
+        assert(ssc_gyro.diag.reports-init.reports==4&&ssc_gyro.diag.report_samples-init.report_samples==4);
+        assert(ssc_gyro.diag.max_ap_gap>=two_ap);
+        char row[1152];
+        int z=ssc_motion_diag_format(&ssc_gyro,row,sizeof(row));
+        assert(z>0&&(size_t)z<sizeof(row)&&strstr(row,"raw_hz_assumed=19200000"));
+        assert(strstr(row,gPEClockFrequencyInfo.timebase_frequency_hz==24000000?"ap_hz=24000000":"ap_hz=19200000"));
+        assert(strstr(row,"report_age_valid=1")&&strstr(row,"report_age=0 sample_age_valid=1")&&
+            strstr(row,"reject_past=")&&strstr(row,"reject_future="));
+        struct ssc_motion_diag nochange=ssc_gyro.diag;
+        uint64_t truncated=raw0+two_raw+4*step_raw;
+        batch_rx(1,&truncated,1,ap0+two_ap+4*step_ap,false,false,true);
+        assert(!memcmp(&ssc_gyro.diag,&nochange,sizeof(nochange)));
+#endif
+        uint64_t good[2]={raw0+two_raw+4*step_raw,raw0+two_raw+4*step_raw+96000};
+        uint64_t goodat=ap0+two_ap+4*step_ap+annibale_hw_ticks_to_mach(96000);
+        batch_rx(1,good,2,goodat,false,false,false);
+        struct annibale_motion_drain_v2 g=clock_drain(1,start.sequence,2,0);
+        assert(g.samples[0].ssc_ticks==good[0]&&g.samples[1].ssc_ticks==good[1]&&
+            g.samples[1].sample.received_at==goodat&&g.samples[1].sample.sequence==start.sequence+2);
+        assert(ssc_clock_rejected==rejected+4&&ssc_clock_rebases==rebased&&ssc_clock_anchors==anchors);
+#if !defined(SSC_CLOCK_SCALE_BASELINE) && !defined(SSC_CLOCK_OBSERVE_BASELINE)
+        assert(ssc_gyro.diag.max_batch_raw_span>=96000&&ssc_gyro.diag.max_batch_samples>=2);
+        assert(ssc_gyro.diag.mapped==init.mapped+2);
+        if(future)assert(ssc_gyro.diag.report_span_restarts==init.report_span_restarts+1);
+#endif
+        printf("CLOCK_REJECT_CONTROL direction=%s rejected=4 stale_gyro=4 healthy_other=8 recovered=2\n",
+            future ? "future" : "past");
+        ssc_qrtr_server(NULL,false,QMI_SVC_SNS_CLIENT,1,0,5,30);
+    }
+#if !defined(SSC_CLOCK_SCALE_BASELINE) && !defined(SSC_CLOCK_OBSERVE_BASELINE)
+    clock_restart();
+    /* An initial malformed time span cannot establish an anchor. */
+    struct ssc_motion_diag init=ssc_accel.diag;
+    uint64_t far[2]={raw0,raw0+19200000};
+    batch_rx(0,far,2,ap0,false,false,false);
+    assert(!ssc_qtimer_anchor.valid&&ssc_accel.diag.reject_no_anchor==init.reject_no_anchor+2);
+    uint64_t good=raw0+38400000ULL;
+    batch_rx(0,&good,1,ap0+two_ap,false,false,false);
+    assert(ssc_qtimer_anchor.valid);
+    uint64_t poison=UINT64_MAX;
+    batch_rx(0,&poison,1,ap0+two_ap+step_ap,false,false,false);
+    /* No map is representable: keep anchor and distinguish from age. */
+    assert(ssc_accel.diag.reject_arithmetic==init.reject_arithmetic+1);
+    uint64_t dup=good,late=good-1;
+    batch_rx(0,&dup,1,ap0+two_ap+2*step_ap,false,false,false);
+    batch_rx(0,&late,1,ap0+two_ap+2*step_ap,false,false,false);
+    assert(ssc_accel.diag.duplicates==init.duplicates+1&&ssc_accel.diag.late==init.late+1);
+    const uint32_t xyz[3]={0x3f800000u,0,0};
+    uint64_t next=good+96000;
+    ssc_handle_motion_sample(&ssc_accel,&ssc_accel.suid,xyz,3,3,&next,NULL);
+    assert(ssc_accel.diag.reject_no_report==init.reject_no_report+1);
+    uint64_t rejected=ssc_accel.diag.reject_no_anchor+ssc_accel.diag.reject_arithmetic+
+        ssc_accel.diag.reject_no_report+ssc_accel.diag.reject_past+ssc_accel.diag.reject_future;
+    assert(rejected==init.reject_no_anchor+init.reject_arithmetic+init.reject_no_report+
+        init.reject_past+init.reject_future+4);
+    ssc_qrtr_server(NULL,false,QMI_SVC_SNS_CLIENT,1,0,5,30);
+    assert(!ssc_accel.diag.first_raw&&!ssc_accel.diag.last_ap&&ssc_accel.diag.reports>init.reports);
+    char row[1152];
+    assert(ssc_motion_diag_format(&ssc_accel,row,sizeof(row))>0&&strstr(row,"available=0")&&
+        strstr(row,"raw_span=0 ap_span=0 report_age_valid=0"));
+    /* Worst decimal-field widths cannot exceed the actual sysctl buffer. */
+    struct ssc_motion_stream wide={0};
+    memset(&wide.diag,0xff,sizeof(wide.diag));
+    int n=ssc_motion_diag_format(&wide,row,sizeof(row));
+    assert(n>0&&(size_t)n<sizeof(row));
+    struct ssc_motion_stream *const streams[]={&ssc_accel,&ssc_gyro,&ssc_mag};
+    uint64_t sum=0,mapped_only=0,untimed=0,late_count=0,duplicates=0;
+    for(unsigned k=0;k<3;k++){
+        const struct ssc_motion_diag *d=&streams[k]->diag;
+        sum+=d->reject_past+d->reject_future+d->reject_no_anchor+d->reject_arithmetic+d->reject_no_report;
+        mapped_only+=d->unmapped;untimed+=d->untimed;late_count+=d->late;duplicates+=d->duplicates;
+    }
+    assert(sum==ssc_clock_rejected&&mapped_only==ssc_clock_unmapped&&untimed==ssc_clock_untimed&&
+        late_count==ssc_clock_late&&duplicates==ssc_clock_duplicates);
+    puts("PASS: reject partition, actual complete-report stats, readonly formatting, service lifetime");
+#endif
+#if !defined(SSC_CLOCK_SCALE_BASELINE) && !defined(SSC_CLOCK_NATIVE_ONLY)
+    gPEClockFrequencyInfo.timebase_frequency_hz=19200000;
+#endif
+    waffle=false;
+}
+
 int main(void) {
     /* 1. ADSP IPCRTR node 5 + bidirectional open + DTB intents */
     assert(QRTR_NODE_ADSP == 5u);
@@ -1457,6 +1631,10 @@ int main(void) {
     test_clock_batch();
     test_clock_recovery();
     test_clock_recovery_expiry();
+    test_clock_reject_observations();
+#if !defined(SSC_CLOCK_SCALE_BASELINE) && !defined(SSC_CLOCK_OBSERVE_BASELINE)
+    test_clock_diag_snapshot_concurrent();
+#endif
 #ifndef SSC_CLOCK_NATIVE_ONLY
     test_clock_scaled_mach_replay();
 #ifndef SSC_CLOCK_SCALE_BASELINE
@@ -1696,12 +1874,14 @@ def main() -> None:
     # current checkout, including the complete prior regression suite.
     baseline = sys.argv[1:] == ["--clock-scale-baseline"]
     native_only = sys.argv[1:] == ["--clock-native-only"]
-    if sys.argv[1:] and not (baseline or native_only):
-        raise SystemExit("usage: test-adsp-ipcrtr-sensors.py [--clock-scale-baseline|--clock-native-only]")
+    observe_baseline = sys.argv[1:] == ["--clock-observe-baseline"]
+    if sys.argv[1:] and not (baseline or native_only or observe_baseline):
+        raise SystemExit("usage: test-adsp-ipcrtr-sensors.py [--clock-scale-baseline|--clock-native-only|--clock-observe-baseline]")
     def source(p: Path) -> str:
-        if baseline:
+        if baseline or observe_baseline:
+            ref = "14bae8efbd3c6d693e67f92f4c63a540821bc94a" if baseline else "0d6515c79b1c3972a6590b319d13bc6aa54f1e82"
             return subprocess.check_output(
-                ["git", "show", "14bae8efbd3c6d693e67f92f4c63a540821bc94a:" + p.relative_to(ROOT).as_posix()],
+                ["git", "show", ref + ":" + p.relative_to(ROOT).as_posix()],
                 cwd=ROOT, text=True)
         return p.read_text()
     ssc_text = source(SSC_INC).replace("#include <sys/annibale_qrtr.h>", "").replace("#include <arm/annibale_mach_timebase.h>", "")
@@ -1728,8 +1908,10 @@ def main() -> None:
             [
                 "clang",
                 "-std=c11",
+                "-pthread",
                 *(["-DSSC_CLOCK_SCALE_BASELINE"] if baseline else []),
                 *(["-DSSC_CLOCK_NATIVE_ONLY"] if native_only else []),
+                *(["-DSSC_CLOCK_OBSERVE_BASELINE"] if observe_baseline else []),
                 "-O1",
                 "-g",
                 "-Wall",

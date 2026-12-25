@@ -246,6 +246,25 @@ SYSCTL_QUAD(_kern_annibale, OID_AUTO, motion_clock_recovery_reports, CTLFLAG_RD 
     &ssc_clock_recovery_reports, "distinct reports considered for a stalled motion clock recovery");
 SYSCTL_QUAD(_kern_annibale, OID_AUTO, motion_clock_rebases, CTLFLAG_RD | CTLFLAG_LOCKED,
     &ssc_clock_rebases, "corroborated motion clock timing epoch recoveries");
+/* The existing aggregate counters cannot distinguish delayed vs future
+ * reports. Per-source read-only snapshots partition rejects and observe
+ * complete report intervals; never initiate sensor or transport work. */
+static int
+motion_clock_stream_sysctl(__unused struct sysctl_oid *oidp, void *arg1,
+    __unused int arg2, struct sysctl_req *req)
+{
+	if (!waffle) return ENXIO;
+	char text[1152];
+	int n = ssc_motion_diag_format((const struct ssc_motion_stream *)arg1, text, sizeof(text));
+	if (n < 0 || (size_t)n >= sizeof(text)) return EOVERFLOW;
+	return SYSCTL_OUT(req, text, (size_t)n + 1);
+}
+SYSCTL_PROC(_kern_annibale, OID_AUTO, motion_clock_accel, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    &ssc_accel, 0, motion_clock_stream_sysctl, "SSC accelerometer report-clock numeric observations");
+SYSCTL_PROC(_kern_annibale, OID_AUTO, motion_clock_gyro, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    &ssc_gyro, 0, motion_clock_stream_sysctl, "SSC gyroscope report-clock numeric observations");
+SYSCTL_PROC(_kern_annibale, OID_AUTO, motion_clock_mag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    &ssc_mag, 0, motion_clock_stream_sysctl, "SSC magnetometer report-clock numeric observations");
 #include "annibale_waffle_periph.inc"
 
 /* ---- bitbang hardware driver ------------------------------------------------------------------------ */
