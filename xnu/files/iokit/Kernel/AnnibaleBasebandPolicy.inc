@@ -1205,8 +1205,9 @@ static struct bb_pending {
 	uint64_t generation;                    /* the client's when the request left; 0: the entry is free */
 	uint64_t due;                           /* answer it here (or, once answered here, forget it) at this time */
 	uint32_t slot;
-	uint16_t txn, message;
+	uint16_t txn, message, mux_txn;
 	uint8_t service, cid, nas_sub;
+	int8_t mux;
 	bool answered;
 } bb_pending[BB_PENDING];
 static uint32_t bb_answered_here;
@@ -1237,6 +1238,8 @@ bb_pending_add(const bb_tx &tx)
 	e->slot = tx.slot;
 	e->txn = (uint16_t)bbq_rd16(tx.data + 1);
 	e->message = (uint16_t)bbq_rd16(tx.data + 3);
+	e->mux = tx.mux;
+	e->mux_txn = 0;
 	e->service = tx.service;
 	e->cid = tx.cid;
 	e->nas_sub = 0u;
@@ -1252,13 +1255,14 @@ bb_pending_add(const bb_tx &tx)
 	return e;
 }
 
-/* The modem answered client `slot`'s transaction `txn`: true if that request was answered here already, so this answer goes. */
+/* Match the actual modem message before any host-side translation. A reused transaction may identify a different request. */
 static bool
-bb_pending_answered(int slot, uint32_t txn)
+bb_pending_answered(int slot, uint32_t txn, uint16_t message, uint8_t service, int mux = -1, uint16_t mux_txn = 0)
 {
-	for (unsigned i = 0; slot >= 0 && i < BB_PENDING; i++) {
+	for (unsigned i = 0; slot >= 0 && slot < (int)BBQ_MAX_CLIENTS && i < BB_PENDING; i++) {
 		struct bb_pending *e = &bb_pending[i];
 		if (e->generation != 0 && e->slot == (uint32_t)slot && e->txn == txn &&
+		    e->message == message && e->service == service && e->mux == mux && e->mux_txn == mux_txn &&
 		    e->generation == bb_qmux.client[slot].generation) {
 			bool late = e->answered;
 			e->generation = 0;

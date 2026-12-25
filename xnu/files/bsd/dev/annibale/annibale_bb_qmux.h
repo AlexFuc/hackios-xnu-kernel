@@ -152,7 +152,7 @@ bbq_mux_index(uint32_t service)
 struct bbq_mux_request {
 	uint64_t generation;                    /* the client's when it was sent; 0: the entry is free */
 	uint32_t order;                         /* the sending order, to find the oldest */
-	uint16_t txn, client_txn;
+	uint16_t txn, client_txn, message;
 	uint8_t slot;
 };
 
@@ -857,7 +857,7 @@ bbq_mux_find(struct bbq_mux *x, uint32_t txn)
  * has a port of its own. With every entry in flight, the oldest request is given up and counted in `evicted`.
  */
 static inline uint32_t
-bbq_mux_track_on(struct bbq_bridge *b, unsigned m, unsigned slot, uint64_t generation, uint32_t client_txn)
+bbq_mux_track_on(struct bbq_bridge *b, unsigned m, unsigned slot, uint64_t generation, uint32_t client_txn, uint16_t message)
 {
 	struct bbq_mux_request *q = BBQ_NULL, *oldest;
 	struct bbq_mux *x;
@@ -888,20 +888,21 @@ bbq_mux_track_on(struct bbq_bridge *b, unsigned m, unsigned slot, uint64_t gener
 	q->order = ++x->order;
 	q->txn = x->next_txn;
 	q->client_txn = (uint16_t)client_txn;
+	q->message = message;
 	q->slot = (uint8_t)slot;
 	x->waiting++;
 	return q->txn;
 }
 
 static inline uint32_t
-bbq_mux_track(struct bbq_bridge *b, unsigned slot, uint64_t generation, uint32_t client_txn)
+bbq_mux_track(struct bbq_bridge *b, unsigned slot, uint64_t generation, uint32_t client_txn, uint16_t message)
 {
 	int m;
 
 	if (!bbq_queued_client_current(b, slot, generation) || (m = bbq_client_mux_index(&b->client[slot])) < 0) {
 		return 0;
 	}
-	return bbq_mux_track_on(b, (unsigned)m, slot, generation, client_txn);
+	return bbq_mux_track_on(b, (unsigned)m, slot, generation, client_txn, message);
 }
 
 /* NAS indications register leaving a shared port: CC clients turn off indications others wait for (0x24/0x4e/0x51 never
@@ -970,8 +971,12 @@ bbq_mux_modem(struct bbq_bridge *b, unsigned m, uint32_t node, uint32_t port, co
 
 		if (q != BBQ_NULL) {
 			c = &b->client[q->slot];
-			if (c->generation != q->generation || c->node != node || c->port != port || !bbq_client_current(b, c)) {
+			if (c->generation != q->generation || !bbq_client_current(b, c)) {
 				c = BBQ_NULL;
+			} else if (c->node != node || c->port != port || q->message != bbq_rd16(sdu + 3)) {
+				/* The current request still awaits its own message from its own endpoint. */
+				b->mux[m].dropped++;
+				return r;
 			}
 			txn = q->client_txn;
 			q->generation = 0;

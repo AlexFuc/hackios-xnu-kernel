@@ -92,7 +92,7 @@ static uint32_t send_request(struct bbq_bridge *b, const struct client *c, uint3
     uint8_t f[64];
     struct bbq_result r = bbq_host(b, c->channel, f, qmi_request(f, 0x03, c->cid, txn, 0x4d), out, sizeof out);
     assert(r.action == BBQ_FORWARD && r.slot == c->slot && r.node == 0 && r.port == 41);
-    return bbq_mux_track(b, (unsigned)c->slot, c->generation, txn);
+    return bbq_mux_track(b, (unsigned)c->slot, c->generation, txn, 0x4d);
 }
 /* Frames for one modem message on the shared port; *got receives the slots in order. */
 static unsigned receive(struct bbq_bridge *b, uint32_t port, const uint8_t *sdu, uint32_t n, int *got, uint8_t *txns) {
@@ -139,10 +139,10 @@ static void test_shared_nas(void) {
     { uint8_t f[64];
       struct bbq_result r = bbq_host(&b, 0, f, qmi_request(f, 0x01, wds.cid, 9, 0x22), out, sizeof out);
       assert(r.action == BBQ_FORWARD && r.slot == wds.slot && r.port == 40);
-      assert(bbq_mux_track(&b, (unsigned)wds.slot, wds.generation, 9) == 0);
+      assert(bbq_mux_track(&b, (unsigned)wds.slot, wds.generation, 9, 0x22) == 0);
       r = bbq_host(&b, 1, f, qmi_request(f, 0x0b, uim.cid, 11, 0x2f), out, sizeof out);
       assert(r.action == BBQ_FORWARD && r.slot == uim.slot && r.port == 42);
-      assert(bbq_mux_track(&b, (unsigned)uim.slot, uim.generation, 11) == 0);
+      assert(bbq_mux_track(&b, (unsigned)uim.slot, uim.generation, 11, 0x2f) == 0);
       assert(b.mux[0].waiting == NAS_CLIENTS);
       uint32_t n = modem_sdu(s, BBQ_RESPONSE, 9, 0x22);
       r = bbq_modem(&b, (unsigned)wds.slot, 0, 40, s, n, out, sizeof out);
@@ -204,7 +204,7 @@ static void test_shared_nas(void) {
       assert(receive(&b, 41, s, n, got, txns) == 0); }
 
     /* a request queued by a client that has gone since is not tracked */
-    { assert(bbq_mux_track(&b, (unsigned)nas[0].slot, nas[0].generation + 1000, 1) == 0); }
+    { assert(bbq_mux_track(&b, (unsigned)nas[0].slot, nas[0].generation + 1000, 1, 0x4d) == 0); }
 
     /* the shared port stays while any NAS client is open; CLOSING ones do not hold it */
     for (unsigned i = 0; i + 1 < NAS_CLIENTS; i++) {
@@ -260,20 +260,20 @@ static void test_table_full(void) {
     bbq_init(&b, find_server, (void *)0);
     struct client a = open_client(&b, 0, 0x03);
     for (unsigned i = 0; i < BBQ_MUX_PENDING; i++) {
-        t[i] = bbq_mux_track(&b, (unsigned)a.slot, a.generation, i);
+        t[i] = bbq_mux_track(&b, (unsigned)a.slot, a.generation, i, 0x4d);
         assert(t[i] == i + 1);
     }
     assert(b.mux[0].waiting == BBQ_MUX_PENDING && b.mux[0].evicted == 0);
     /* one more gives up the oldest request */
-    t[BBQ_MUX_PENDING] = bbq_mux_track(&b, (unsigned)a.slot, a.generation, 0x200);
+    t[BBQ_MUX_PENDING] = bbq_mux_track(&b, (unsigned)a.slot, a.generation, 0x200, 0x4d);
     assert(t[BBQ_MUX_PENDING] == BBQ_MUX_PENDING + 1 && b.mux[0].evicted == 1 && b.mux[0].waiting == BBQ_MUX_PENDING);
     uint32_t n = modem_sdu(s, BBQ_RESPONSE, t[0], 0x4d);
     assert(receive(&b, 41, s, n, got, txns) == 0 && b.mux[0].dropped == 1);
     n = modem_sdu(s, BBQ_RESPONSE, t[1], 0x4d);
     assert(receive(&b, 41, s, n, got, txns) == 1 && txns[0] == 1);
     /* the answered entry is taken first; when the table is full again the oldest in flight (sent third) is given up */
-    assert(bbq_mux_track(&b, (unsigned)a.slot, a.generation, 0x201) == BBQ_MUX_PENDING + 2 && b.mux[0].evicted == 1);
-    assert(bbq_mux_track(&b, (unsigned)a.slot, a.generation, 0x202) == BBQ_MUX_PENDING + 3 && b.mux[0].evicted == 2);
+    assert(bbq_mux_track(&b, (unsigned)a.slot, a.generation, 0x201, 0x4d) == BBQ_MUX_PENDING + 2 && b.mux[0].evicted == 1);
+    assert(bbq_mux_track(&b, (unsigned)a.slot, a.generation, 0x202, 0x4d) == BBQ_MUX_PENDING + 3 && b.mux[0].evicted == 2);
     n = modem_sdu(s, BBQ_RESPONSE, 3, 0x4d);
     assert(receive(&b, 41, s, n, got, txns) == 0 && b.mux[0].dropped == 2);
     n = modem_sdu(s, BBQ_RESPONSE, 4, 0x4d);
@@ -287,11 +287,11 @@ static void test_table_full(void) {
     bbq_init(&b, find_server, (void *)0);
     a = open_client(&b, 0, 0x03);
     b.mux[0].next_txn = 1;
-    assert(bbq_mux_track(&b, (unsigned)a.slot, a.generation, 7) == 2);
+    assert(bbq_mux_track(&b, (unsigned)a.slot, a.generation, 7, 0x4d) == 2);
     b.mux[0].next_txn = 0xfffe;
-    assert(bbq_mux_track(&b, (unsigned)a.slot, a.generation, 7) == 0xffff);
-    assert(bbq_mux_track(&b, (unsigned)a.slot, a.generation, 7) == 1);
-    assert(bbq_mux_track(&b, (unsigned)a.slot, a.generation, 7) == 3);
+    assert(bbq_mux_track(&b, (unsigned)a.slot, a.generation, 7, 0x4d) == 0xffff);
+    assert(bbq_mux_track(&b, (unsigned)a.slot, a.generation, 7, 0x4d) == 1);
+    assert(bbq_mux_track(&b, (unsigned)a.slot, a.generation, 7, 0x4d) == 3);
 }
 
 int main(void) {
@@ -367,7 +367,11 @@ static void IOLockLock(IOLock *) { assert(!locked); locked = true; }
 static void IOLockUnlock(IOLock *) { assert(locked); locked = false; }
 static void IOLockWakeup(IOLock *, void *, bool) { assert(locked); }
 static void thread_call_enter(thread_call_t) { assert(locked); }
-static void *IOMallocData(size_t n) { return malloc(n); }
+static bool fail_alloc_once, fail_open_once;
+static void *IOMallocData(size_t n) {
+    if (fail_alloc_once) { fail_alloc_once = false; return NULL; }
+    return malloc(n);
+}
 static void IOFreeData(void *p, size_t) { free(p); }
 static std::string logged;
 static void IOLog(const char *format, ...) {
@@ -389,17 +393,19 @@ static void clock_interval_to_deadline(uint32_t interval, uint32_t scale, uint64
 /* The router: ports of node 1; the test hands the modem's messages to a port's receive callback. */
 struct annibale_qrtr_port { annibale_qrtr_receive_t receive; void *context; bool open; };
 static annibale_qrtr_port ports[256];
-static unsigned opens, closes, sends;
+static unsigned opens, closes, sends, send_attempts;
 static int send_error;
 struct sent_t { annibale_qrtr_port *port; uint32_t node, to, len; uint8_t data[96]; };
 static sent_t sent[1024];
 static annibale_qrtr_port *fake_open(annibale_qrtr_receive_t receive, annibale_qrtr_server_t, void *context) {
     assert(!locked && opens < 256);
+    if (fail_open_once) { fail_open_once = false; return NULL; }
     ports[opens] = { receive, context, true };
     return &ports[opens++];
 }
 static int fake_send(annibale_qrtr_port *port, uint32_t node, uint32_t to, const void *data, size_t length) {
     assert(!locked && port->open && length <= sizeof(sent[0].data) && sends < 1024);
+    ++send_attempts;
     if (send_error != 0) return send_error;
     sent[sends].port = port; sent[sends].node = node; sent[sends].to = to; sent[sends].len = (uint32_t)length;
     memcpy(sent[sends++].data, data, length);
@@ -410,7 +416,7 @@ static void fake_close(annibale_qrtr_port *port) { assert(!locked && port->open)
 extern "C" const struct annibale_qrtr_ops annibale_qrtr = { fake_open, fake_send, fake_lookup, fake_close };
 /* WDS, DMS, NAS and UIM of the MPSS */
 static uint64_t mpss_generation = 1;
-static bool imsa_available;
+static bool imsa_available, telephony_available;
 extern "C" uint64_t annibale_qrtr_mpss_server_find(uint32_t service, uint32_t *node, uint32_t *port) {
     switch (service) {
     case 0x01: *node = 0; *port = 40; return mpss_generation;
@@ -420,7 +426,15 @@ extern "C" uint64_t annibale_qrtr_mpss_server_find(uint32_t service, uint32_t *n
     case BBQ_SERVICE_DPM: *node = 0; *port = 43; return mpss_generation;
     case BBQ_SERVICE_WDA: *node = 0; *port = 44; return mpss_generation;
     case 0x22: *node = 0; *port = 45; return mpss_generation;
-    case BB_IMSA_SERVICE: if (imsa_available) { *node=0; *port=47; return mpss_generation; } return 0;
+    // Keep the original observer fixture's endpoint, and the generic fixture's separate endpoint.
+    case BB_IMSA_SERVICE:
+        if (telephony_available) { *node = 0; *port = 60 + service; return mpss_generation; }
+        if (imsa_available) { *node = 0; *port = 47; return mpss_generation; }
+        return 0;
+    // Public QMI service IDs, fake in-memory endpoints only; no real modem API.
+    case 0x05: case 0x09: case 0x12: case 0x14: case 0x28:
+        if (!telephony_available) return 0;
+        *node = 0; *port = 60 + service; return mpss_generation;
     default: return 0;
     }
 }
@@ -535,9 +549,9 @@ static void request(const client &c, uint32_t txn) {
     uint8_t f[64];
     host(c.channel, f, qmi_request(f, c.service, c.cid, txn, 0x4d));
 }
-static void deliver(annibale_qrtr_port *port, uint32_t from, uint8_t type, uint32_t txn) {
+static void deliver(annibale_qrtr_port *port, uint32_t from, uint8_t type, uint32_t txn, uint16_t reply_msg = 0x4d) {
     uint8_t s[64];
-    uint32_t n = modem_sdu(s, type, txn, type == BBQ_RESPONSE ? 0x4d : 0x51);
+    uint32_t n = modem_sdu(s, type, txn, type == BBQ_RESPONSE ? reply_msg : 0x51);
     port->receive(port->context, 0, from, s, n);
 }
 static std::string status() {
@@ -576,6 +590,202 @@ static void radio_diagnostics() {
     assert(logged.find("PHONE", start) == std::string::npos);
     bb_radio_diag_arg = 0;
     IOLockUnlock(bb_lock);
+}
+
+/* Transport regressions use only synthetic message IDs, inert TLVs and fake routing.
+ * No handset, subscriber identity, call or SMS payload is represented. */
+static void telephony_transport() {
+    const uint8_t services[] = { 0x05, 0x09, 0x12, 0x14, 0x21, 0x28 };
+    const uint16_t msg_a = 0x7f10, msg_b = 0x7f11, txn = 0x8101;
+    got_t got[128]; uint8_t f[64], response[64], framed[64];
+    auto expect = [&](const client &c, uint16_t t, uint16_t msg, uint16_t err) {
+        assert(drain(got) == 1 && got[0].channel == c.channel && got[0].service == c.service &&
+               got[0].cid == c.cid && got[0].type == BBQ_RESPONSE && got[0].txn == t &&
+               got[0].message == msg && got[0].err == err);
+    };
+    auto send = [&](const client &c, uint16_t t, uint16_t msg) {
+        host(c.channel, f, qmi_request(f, c.service, c.cid, t, msg));
+    };
+    auto recv = [&](annibale_qrtr_port *port, uint32_t node, uint32_t endpoint,
+                    uint8_t type, uint16_t t, uint16_t msg) {
+        uint32_t n = modem_sdu(response, type, t, msg);
+        port->receive(port->context, node, endpoint, response, n);
+    };
+    auto reset = [&]() {
+        annibale_bb_modem_reset(); (void)drain(got); annibale_bb_poll(); (void)drain(got);
+        waffle_stub = true; telephony_available = false;
+    };
+    reset();
+    {
+        for (uint8_t service : services) {
+            const uint32_t endpoint = 60 + service;
+            host(0, f, get_client(f, service));
+            uint32_t refused_len = 0;
+            assert(drain_one_raw(0, framed, sizeof(framed), &refused_len));
+            assert(refused_len >= BBQ_HDR + BBQ_CTL_HDR + 7u && framed[4] == 0 &&
+                   bbq_rd16(framed+8) == BBQ_CTL_GET_CLIENT_ID && bbq_rd16(framed+17) == BBQ_ERR_INVALID_SERVICE_TYPE);
+            assert(bbq_find_client(&bb_qmux, 0, service, bb_qmux.last_cid[0][service]) < 0);
+            telephony_available = true;
+            client a = open_client(0, service), b = open_client(1, service);
+            unsigned before = sends;
+            send(a, txn, msg_a); send(b, txn, msg_a); annibale_bb_poll();
+            assert(sends == before + 2 && sent[before].port != sent[before+1].port);
+            for (unsigned i = 0; i != 2; ++i) {
+                const client &c = i == 0 ? a : b;
+                uint32_t n = qmi_request(f, c.service, c.cid, txn, msg_a);
+                assert(sent[before+i].node == 0 && sent[before+i].to == endpoint &&
+                       sent[before+i].len == n-BBQ_HDR && !memcmp(sent[before+i].data, f+BBQ_HDR, n-BBQ_HDR));
+            }
+            recv(sent[before].port, 1, endpoint, BBQ_RESPONSE, txn, msg_a);
+            recv(sent[before].port, 0, endpoint+1, BBQ_RESPONSE, txn, msg_a);
+            assert(drain(got) == 0);
+            for (unsigned i = 0; i != 2; ++i) {
+                const client &c = i == 0 ? a : b; uint32_t n = 0;
+                recv(sent[before+i].port, 0, endpoint, BBQ_RESPONSE, txn, msg_a);
+                assert(drain_one_raw(c.channel, framed, sizeof(framed), &n));
+                assert(n == BBQ_HDR + 14 && framed[4] == c.service && framed[5] == c.cid &&
+                       !memcmp(framed+BBQ_HDR, response, 14));
+            }
+            // An indication is not a request completion. Preserve the exact body.
+            send(a, txn, msg_b); annibale_bb_poll();
+            recv(sent[before].port, 0, endpoint, BBQ_INDICATION, txn, msg_a);
+            assert(drain(got) == 1 && got[0].type == BBQ_INDICATION && got[0].message == msg_a);
+            recv(sent[before].port, 0, endpoint, BBQ_RESPONSE, txn, msg_b);
+            expect(a, txn, msg_b, 0);
+            // Losing real endpoint generation makes even valid-looking old messages stale.
+            send(a, txn+1, msg_a); annibale_bb_poll(); telephony_available = false;
+            recv(sent[before].port, 0, endpoint, BBQ_RESPONSE, txn+1, msg_a);
+            assert(drain(got) == 0);
+            telephony_available = true;
+            close_client(a); close_client(b); annibale_bb_poll();
+            reset();
+        }
+        puts("generic telephony service routing (six services, two channels): PASS");
+    }
+    {
+        telephony_available = true;
+        client a = open_client(0, 0x05);
+        unsigned before = sends;
+        send(a, txn, msg_a); annibale_bb_poll();
+        assert(sends == before + 1);
+        now_abs += (uint64_t)(BB_ANSWER_SECONDS+1) * kSecondScale;
+        IOLockLock(bb_lock); bb_pending_expire(); IOLockUnlock(bb_lock);
+        expect(a, txn, msg_a, BBQ_ERR_NOT_SUPPORTED);
+        // Distinct operation reuses transaction after timeout. It must not consume A's tombstone.
+        send(a, txn, msg_b); annibale_bb_poll();
+        assert(sends == before + 2);
+        recv(sent[before].port, 0, 60+0x05, BBQ_RESPONSE, txn, msg_b);
+        expect(a, txn, msg_b, 0);
+        recv(sent[before].port, 0, 60+0x05, BBQ_RESPONSE, txn, msg_a);
+        assert(drain(got) == 0);
+        // Conversely, A may return before B, and neither may consume the other's entry.
+        send(a, txn, msg_a); annibale_bb_poll();
+        now_abs += (uint64_t)(BB_ANSWER_SECONDS+1) * kSecondScale;
+        IOLockLock(bb_lock); bb_pending_expire(); IOLockUnlock(bb_lock);
+        expect(a, txn, msg_a, BBQ_ERR_NOT_SUPPORTED);
+        send(a, txn, msg_b); annibale_bb_poll();
+        recv(sent[before].port, 0, 60+0x05, BBQ_RESPONSE, txn, msg_a);
+        assert(drain(got) == 0);
+        recv(sent[before].port, 0, 60+0x05, BBQ_RESPONSE, txn, msg_b);
+        expect(a, txn, msg_b, 0);
+        close_client(a); annibale_bb_poll(); reset();
+        puts("pending full identity and late-answer isolation: PASS");
+    }
+    {
+        client a = open_client(0, 0x03);
+        unsigned before = sends;
+        send(a, txn, msg_a); annibale_bb_poll();
+        assert(sends == before + 1);
+        uint16_t bridge_txn = (uint16_t)bbq_rd16(sent[before].data+1);
+        recv(sent[before].port, 0, 41, BBQ_RESPONSE, bridge_txn, msg_b);
+        assert(drain(got) == 0 && bb_qmux.mux[0].waiting == 1);
+        recv(sent[before].port, 1, 41, BBQ_RESPONSE, bridge_txn, msg_a);
+        assert(drain(got) == 0 && bb_qmux.mux[0].waiting == 1);
+        recv(sent[before].port, 0, 41, BBQ_RESPONSE, bridge_txn, msg_a);
+        expect(a, txn, msg_a, 0);
+        assert(bb_qmux.mux[0].waiting == 0);
+        // Even an identical client txn+message is distinguishable on the shared
+        // port by the bridge transaction. The new actual reply must win its own entry.
+        before = sends;
+        send(a, txn, msg_a); annibale_bb_poll();
+        now_abs += (uint64_t)(BB_ANSWER_SECONDS+1)*kSecondScale;
+        IOLockLock(bb_lock); bb_pending_expire(); IOLockUnlock(bb_lock);
+        expect(a, txn, msg_a, BBQ_ERR_NOT_SUPPORTED);
+        send(a, txn, msg_a); annibale_bb_poll();
+        assert(sends == before+2);
+        uint16_t old_bridge = (uint16_t)bbq_rd16(sent[before].data+1);
+        uint16_t new_bridge = (uint16_t)bbq_rd16(sent[before+1].data+1);
+        assert(old_bridge != new_bridge && bb_qmux.mux[0].waiting == 2);
+        recv(sent[before].port, 0, 41, BBQ_RESPONSE, new_bridge, msg_a);
+        expect(a, txn, msg_a, 0);
+        recv(sent[before].port, 0, 41, BBQ_RESPONSE, old_bridge, msg_a);
+        assert(drain(got) == 0 && bb_qmux.mux[0].waiting == 0);
+
+        // A late unrelated NAS message must not remove the newer cell query's
+        // existing message translation. Its real modem error also stays an error.
+        before = sends;
+        send(a, txn+1, msg_b); annibale_bb_poll();
+        now_abs += (uint64_t)(BB_ANSWER_SECONDS+1)*kSecondScale;
+        IOLockLock(bb_lock); bb_pending_expire(); IOLockUnlock(bb_lock);
+        expect(a, txn+1, msg_b, BBQ_ERR_NOT_SUPPORTED);
+        send(a, txn+1, 0x5556); annibale_bb_poll();
+        assert(sends == before+2 && bbq_rd16(sent[before+1].data+3) == 0x0043);
+        recv(sent[before].port, 0, 41, BBQ_RESPONSE, bbq_rd16(sent[before].data+1), msg_b);
+        assert(drain(got) == 0);
+        uint32_t rn = modem_sdu(response, BBQ_RESPONSE, bbq_rd16(sent[before+1].data+1), 0x0043);
+        bbq_wr16(response+BBQ_SDU_HDR+3, 1); bbq_wr16(response+BBQ_SDU_HDR+5, BBQ_ERR_INTERNAL);
+        sent[before+1].port->receive(sent[before+1].port->context, 0, 41, response, rn);
+        expect(a, txn+1, 0x5556, BBQ_ERR_INTERNAL);
+        close_client(a); annibale_bb_poll(); reset();
+        puts("shared NAS correlation, reused bridge txn and translation isolation: PASS");
+    }
+    {
+        telephony_available = true;
+        for (uint8_t service : services) {
+            client a = open_client(1, service);
+            unsigned before = sends;
+            fail_alloc_once = true; send(a, txn, msg_a);
+            expect(a, txn, msg_a, BBQ_ERR_INTERNAL);
+            assert(bb_tx_count == 0 && sends == before);
+            // A port allocation failure proves this request did not enter the link.
+            send(a, txn+1, msg_b); fail_open_once = true; annibale_bb_poll();
+            expect(a, txn+1, msg_b, BBQ_ERR_INTERNAL);
+            assert(bb_tx_count == 0 && sends == before);
+            send(a, txn+2, msg_a); annibale_bb_poll();
+            assert(sends == before + 1);
+            recv(sent[before].port, 0, 60+service, BBQ_RESPONSE, txn+2, msg_a);
+            expect(a, txn+2, msg_a, 0);
+            // A client-specific direct failure must remain with the host that posted it.
+            int posting_owner = 0, other_owner = 0;
+            uint32_t n = qmi_request(f, a.service, a.cid, txn+3, msg_b);
+            IOLockLock(bb_lock); fail_alloc_once = true;
+            bb_host_qmux(BBB_QMUX2, f, n, &posting_owner);
+            assert(!bb_frame_ready(BBB_QMUX2, &other_owner) && !bb_frame_ready(BBB_QMUX2));
+            assert(bb_frame_ready(BBB_QMUX2, &posting_owner));
+            bb_frame owned = bb_take_frame(BBB_QMUX2, &posting_owner);
+            assert(owned.data && owned.owner == &posting_owner && owned.len >= BBQ_HDR+BBQ_SDU_HDR+7 &&
+                   owned.data[4] == service && owned.data[5] == a.cid && owned.data[6] == BBQ_RESPONSE &&
+                   bbq_rd16(owned.data+7) == txn+3 && bbq_rd16(owned.data+9) == msg_b &&
+                   bbq_rd16(owned.data+BBQ_HDR+BBQ_SDU_HDR+5) == BBQ_ERR_INTERNAL);
+            IOFreeData(owned.data, owned.len); IOLockUnlock(bb_lock);
+            // After calling the link, delivery is not proven absent. Do not synthesize this error.
+            unsigned attempts = send_attempts;
+            send(a, txn+4, msg_b); send_error = ENOSPC; annibale_bb_poll(); send_error = 0;
+            assert(send_attempts == attempts+1 && bb_tx_count == 0 && drain(got) == 0);
+            close_client(a); annibale_bb_poll();
+        }
+        client a = open_client(0, 0x09), b = open_client(1, 0x05);
+        unsigned before = sends;
+        for (unsigned i = 0; i != BB_TX; ++i) send(a, (uint16_t)(0x100 + i), msg_a);
+        assert(bb_tx_count == BB_TX);
+        send(b, txn, msg_b);
+        expect(b, txn, msg_b, BBQ_ERR_INTERNAL);
+        assert(bb_tx_count == BB_TX && sends == before);
+        reset();
+        assert(bb_tx_count == 0 && sends == before);
+        puts("generic admission and unopened-port failure ownership: PASS");
+    }
+    waffle_stub = false;
 }
 
 int main() {
@@ -1027,7 +1237,7 @@ int main() {
         assert(prefs(s1, 84, 0x31) == 0 && sends == b0 + 3 && sent[b0 + 2].port == sec_port);
         assert(sent[b0 + 2].len == BBQ_SDU_HDR + 4 && sent[b0 + 2].data[BBQ_SDU_HDR] == 0x31);
         /* response on sec_port routes back to s1 with client txn 84 */
-        deliver(sec_port, 41, BBQ_RESPONSE, bbq_rd16(sent[b0 + 2].data + 1));
+        deliver(sec_port, 41, BBQ_RESPONSE, bbq_rd16(sent[b0 + 2].data + 1), 0x33);
         assert(drain(got) == 1 && got[0].service == 0x03 && got[0].cid == s1.cid && got[0].txn == 84);
         /* indications on pri_port reach ONLY p1; indications on sec_port reach ONLY s1 and s2 */
         deliver(pri_port, 41, BBQ_INDICATION, 0);
@@ -2417,6 +2627,7 @@ int main() {
         bb_usage_arg = 0u;
         waffle_stub = false;
     }
+    telephony_transport();
     puts("bb shared port worker path: PASS");
     return 0;
 }
@@ -2451,6 +2662,14 @@ MUTATIONS = (
     ("AnnibaleBaseband.cpp", "if (tlvs[i] < 0xa0u ||", "if (tlvs[i] < 0x10u ||"),
     ("AnnibaleBaseband.cpp", "if (new_len != 0) {", "if (false && new_len != 0) {"),
     ("AnnibaleBaseband.cpp", "bbq_rd16(tx.data + 3) == BBQ_WDS_START_NETWORK && !annibale_ipa_data_ready()", "false"),
+    ("AnnibaleBaseband.cpp", "e->message == message && e->service == service", "(void(message), true) && e->service == service"),
+    ("annibale_bb_qmux.h", " || q->message != bbq_rd16(sdu + 3)", ""),
+    ("annibale_bb_qmux.h", "c->node != node || c->port != port || q->message != bbq_rd16(sdu + 3)", "q->message != bbq_rd16(sdu + 3)"),
+    ("AnnibaleBaseband.cpp", "bb_push(bb_qmux_channel(bb_qmux.client[slot].channel), bb_out, n, (int)slot, owner);", "(void)owner;"),
+    ("AnnibaleBaseband.cpp", "bb_telephony_unsent_error(tx.slot, tx.generation, tx.service, tx.cid, tx.data, tx.len);", "(void)tx;"),
+    ("AnnibaleBaseband.cpp", "e->mux_txn == mux_txn &&", "(void(mux_txn), true) &&"),
+    ("AnnibaleBaseband.cpp", "/* Expiration already retired this request's translation. Do not touch a newer one. */",
+     "bb_nas_cell_trans_clear((uint32_t)r.slot, bb_qmux.client[r.slot].generation, (uint16_t)bbq_rd16(bb_out + BBQ_HDR + 1));"),
 )
 
 
