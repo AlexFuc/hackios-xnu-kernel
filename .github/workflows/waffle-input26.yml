@@ -65,6 +65,7 @@ jobs:
           python3 tools/tests/test-metal-harvest-stream.py
           python3 tools/tests/test-metal-rotation-resolve.py
           python3 tools/tests/test-metal-g31-trace.py
+          python3 tools/waffle/tests/test_telephony_status.py
 
       - name: K90 userland and the waffle patches
         run: |

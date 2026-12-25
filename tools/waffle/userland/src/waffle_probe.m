@@ -7,12 +7,14 @@
  *   video [front]  run real AVCaptureSession video+audio capture for 2.5 s and count non-black frames
  *   photo [front]  capture and encode in memory, without saving or logging the picture
  *   carriers       compare service providers without printing subscriber identifiers
+ *   telephony      observe public CoreTelephony radio/data service status only (no identifiers)
  *   open BUNDLEID  launch an iOS app via FBSOpenApplicationService / LSApplicationWorkspace
  */
 #import <AVFoundation/AVFoundation.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
+#import <CoreFoundation/CoreFoundation.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -26,6 +28,7 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <unistd.h>
+#include "waffle_telephony_status.h"
 
 struct waffle_motion_snapshot_v1 {
 	uint64_t received_at;
@@ -324,6 +327,103 @@ cmd_carriers(void)
 	return seen >= 2 ? 0 : 1;
 }
 
+/* These are public CTTelephonyNetworkInfo observations only. Never request
+ * a call, SMS, IMS registration, policy override, carrier details or an active
+ * network test. Opaque data-service keys are only compared in memory. */
+static enum waffle_ct_rat
+probe_telephony_rat(void *framework, id value)
+{
+    if (value == nil) return WAFFLE_RAT_NOT_REPORTED;
+    if (![value isKindOfClass:NSString.class]) return WAFFLE_RAT_INVALID;
+    if ([(NSString *)value length] == 0u) return WAFFLE_RAT_NOT_REPORTED;
+    if ([(NSString *)value length] > 128u) return WAFFLE_RAT_INVALID;
+    for (size_t i = 0; i < sizeof(waffle_ct_symbols) / sizeof(waffle_ct_symbols[0]); i++) {
+        CFStringRef const *slot = (CFStringRef const *)dlsym(framework, waffle_ct_symbols[i].symbol);
+        if (slot != NULL && *slot != NULL && CFEqual((__bridge CFStringRef)value, *slot))
+            return waffle_ct_symbols[i].rat;
+    }
+    return WAFFLE_RAT_OTHER;
+}
+
+static enum waffle_ct_state
+probe_telephony_key_state(id value)
+{
+    if (value == nil) return WAFFLE_CT_NOT_REPORTED;
+    if (![value isKindOfClass:NSString.class] || [(NSString *)value length] > 256u)
+        return WAFFLE_CT_MALFORMED;
+    if ([(NSString *)value length] == 0u) return WAFFLE_CT_NOT_REPORTED;
+    return WAFFLE_CT_REPORTED;
+}
+
+static NSString *
+probe_telephony_key(id value, enum waffle_ct_state *state)
+{
+    *state = probe_telephony_key_state(value);
+    /* Only snapshot the selected service identifier for the two-read check.
+     * Other opaque service keys are classified without copying or printing. */
+    return *state == WAFFLE_CT_REPORTED ? [(NSString *)value copy] : nil;
+}
+
+static enum waffle_ct_state
+probe_telephony_radio_map(id value, NSDictionary **snapshot)
+{
+    *snapshot = nil;
+    if (value == nil) return WAFFLE_CT_NOT_REPORTED;
+    if (![value isKindOfClass:NSDictionary.class] ||
+        [(NSDictionary *)value count] > WAFFLE_TELEPHONY_MAX_SERVICES)
+        return WAFFLE_CT_MALFORMED;
+    *snapshot = [(NSDictionary *)value copy];
+    if ((*snapshot).count > WAFFLE_TELEPHONY_MAX_SERVICES) {
+        *snapshot = nil;
+        return WAFFLE_CT_MALFORMED;
+    }
+    return WAFFLE_CT_REPORTED;
+}
+
+static int
+cmd_telephony(void)
+{
+    struct waffle_telephony_observation o = {0};
+    void *framework = dlopen("/System/Library/Frameworks/CoreTelephony.framework/CoreTelephony",
+        RTLD_LAZY | RTLD_LOCAL);
+    Class cls = framework != NULL ? NSClassFromString(@"CTTelephonyNetworkInfo") : Nil;
+    id info = cls != Nil ? [[cls alloc] init] : nil;
+    if (info != nil) {
+        o.coretelephony = true;
+        /* Sample the public default data-service key on either side of the RAT
+         * dictionary. Do not label a changed default as a stable association. */
+        SEL ds = sel_registerName("dataServiceIdentifier");
+        SEL rs = sel_registerName("serviceCurrentRadioAccessTechnology");
+        enum waffle_ct_state before = WAFFLE_CT_UNSUPPORTED, after = WAFFLE_CT_UNSUPPORTED;
+        NSString *first = [info respondsToSelector:ds] ?
+            probe_telephony_key(((id (*)(id, SEL))objc_msgSend)(info, ds), &before) : nil;
+        NSDictionary *snapshot = nil;
+        if ([info respondsToSelector:rs])
+            o.radio_map = probe_telephony_radio_map(((id (*)(id, SEL))objc_msgSend)(info, rs), &snapshot);
+        NSString *last = [info respondsToSelector:ds] ?
+            probe_telephony_key(((id (*)(id, SEL))objc_msgSend)(info, ds), &after) : nil;
+        o.data_service = waffle_data_sample_state(before, after,
+            first != nil && last != nil && [first isEqualToString:last]);
+        o.data_rat = WAFFLE_RAT_UNAVAILABLE;
+        if (o.radio_map == WAFFLE_CT_REPORTED) {
+            for (id key in snapshot) {
+                enum waffle_ct_state key_state = probe_telephony_key_state(key);
+                enum waffle_ct_rat rat = key_state == WAFFLE_CT_REPORTED ?
+                    probe_telephony_rat(framework, [snapshot objectForKey:key]) : WAFFLE_RAT_INVALID;
+                if (!waffle_radio_observe(&o, rat)) return 1;
+            }
+            if (o.data_service == WAFFLE_CT_REPORTED)
+                o.data_rat = probe_telephony_rat(framework, [snapshot objectForKey:first]);
+        }
+        /* Keep the framework resident for this short process: ARC objects
+         * created by it can outlive the local strong references. */
+    }
+    char line[512];
+    if (!waffle_telephony_format(&o, line, sizeof(line))) return 1;
+    fputs(line, stdout);
+    return waffle_telephony_observed(&o) ? 0 : 1;
+}
+
 static int
 cmd_video(bool front, bool photo)
 {
@@ -419,12 +519,13 @@ main(int argc, char **argv)
 	@autoreleasepool {
 		setvbuf(stdout, NULL, _IONBF, 0);
 		if (argc < 2) {
-			printf("usage: waffle_probe sensors | audio | video [front] | photo [front] | carriers | open BUNDLEID\n");
+			printf("usage: waffle_probe sensors | audio | video [front] | photo [front] | carriers | telephony | open BUNDLEID\n");
 			return 2;
 		}
 		if (strcmp(argv[1], "sensors") == 0) return cmd_sensors();
 		if (strcmp(argv[1], "audio") == 0) return cmd_audio();
 		if (strcmp(argv[1], "carriers") == 0) return cmd_carriers();
+		if (strcmp(argv[1], "telephony") == 0) return cmd_telephony();
 		if (strcmp(argv[1], "video") == 0 || strcmp(argv[1], "photo") == 0)
 			return cmd_video(argc > 2 && strcmp(argv[2], "front") == 0, strcmp(argv[1], "photo") == 0);
 		if (strcmp(argv[1], "open") == 0 && argc > 2) return cmd_open(argv[2]);
