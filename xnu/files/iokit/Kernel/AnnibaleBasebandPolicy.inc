@@ -1201,6 +1201,7 @@ bb_waffle_dms_filter_ids(struct bbq_result *r, uint8_t *frame, uint32_t room)
 #define BB_ANSWER_SECONDS       20u
 #define BB_LATE_SECONDS         120u    /* how long an answered-here entry waits for the late answer it drops */
 
+enum bb_late_state { BB_LATE_NORMAL, BB_LATE_UNDELIVERED, BB_LATE_CLOSED_WAIT, BB_LATE_RESOLVED };
 static struct bb_pending {
 	uint64_t generation;                    /* the client's when the request left; 0: the entry is free */
 	uint64_t due;                           /* answer it here (or, once answered here, forget it) at this time */
@@ -1209,8 +1210,45 @@ static struct bb_pending {
 	uint8_t service, cid, nas_sub;
 	int8_t mux;
 	bool answered;
+	enum bb_late_state late_state;
 } bb_pending[BB_PENDING];
 static uint32_t bb_answered_here;
+
+static bool
+bb_pending_late_key(const struct bb_pending &e, unsigned slot, uint64_t generation, uint8_t service,
+    uint16_t txn, uint16_t message)
+{
+	return e.generation == generation && generation != 0 && e.slot == slot && e.service == service &&
+	    e.txn == txn && e.message == message && e.mux < 0 && e.late_state != BB_LATE_NORMAL;
+}
+
+/* An old direct-port request is still in flight and its local timeout was
+ * never queued. A second identical wire key could not distinguish the two
+ * responses; refuse only this definitely unsent operation, never resend it.
+ * Distinct message/txn or generation is unaffected. The old record is held
+ * until a genuine response or the existing bounded late window. */
+static bool
+bb_telephony_reuse_blocked(unsigned slot, uint64_t generation, uint8_t service, uint8_t cid,
+    const uint8_t *sdu, uint32_t len, void *owner = NULL)
+{
+	struct bb_tel_route *route = bb_tel_stats(service);
+	if (route == NULL || len < BBQ_SDU_HDR || sdu[0] != BBQ_REQUEST ||
+	    BBQ_SDU_HDR + bbq_rd16(sdu + 5) != len ||
+	    !bbq_queued_client_current(&bb_qmux, slot, generation)) return false;
+	for (unsigned i = 0; i < BB_PENDING; i++) {
+		struct bb_pending &e = bb_pending[i];
+		if (!bb_pending_late_key(e, slot, generation, service, (uint16_t)bbq_rd16(sdu + 1),
+		    (uint16_t)bbq_rd16(sdu + 3)) || e.late_state == BB_LATE_RESOLVED) continue;
+		route->reuse_block++;
+		/* Only a successfully queued error closes the wire key at the
+		 * host, not the old modem operation. Its real outcome remains unknown. */
+		if (bb_telephony_unsent_error(slot, generation, service, cid, sdu, len, owner)) {
+			e.late_state = BB_LATE_CLOSED_WAIT;
+		}
+		return true;
+	}
+	return false;
+}
 
 /*
  * A request is about to leave for the modem: tracked until answered, from before the send so that an answer cannot overtake it.
@@ -1223,6 +1261,16 @@ bb_pending_add(const bb_tx &tx)
 
 	if (tx.len < BBQ_SDU_HDR || tx.data[0] != BBQ_REQUEST) {
 		return NULL;
+	}
+	/* A previously resolved late record only suppresses duplicates until
+	 * a new request using that key actually enters the send path. */
+	if (tx.mux < 0 && bb_tel_stats(tx.service) != NULL) {
+		for (unsigned i = 0; i < BB_PENDING; i++) {
+			struct bb_pending &q = bb_pending[i];
+			if (q.late_state == BB_LATE_RESOLVED &&
+			    bb_pending_late_key(q, tx.slot, tx.generation, tx.service,
+			    (uint16_t)bbq_rd16(tx.data + 1), (uint16_t)bbq_rd16(tx.data + 3))) q.generation = 0;
+		}
 	}
 	for (unsigned i = 0; i < BB_PENDING; i++) {
 		if (bb_pending[i].generation == 0) {
@@ -1252,18 +1300,30 @@ bb_pending_add(const bb_tx &tx)
 		}
 	}
 	e->answered = false;
+	e->late_state = BB_LATE_NORMAL;
 	return e;
 }
 
 /* Match the actual modem message before any host-side translation. A reused transaction may identify a different request. */
 static bool
-bb_pending_answered(int slot, uint32_t txn, uint16_t message, uint8_t service, int mux = -1, uint16_t mux_txn = 0)
+bb_pending_answered(int slot, uint32_t txn, uint16_t message, uint8_t service, int mux = -1, uint16_t mux_txn = 0, struct bb_pending **late_delivery = NULL)
 {
 	for (unsigned i = 0; slot >= 0 && slot < (int)BBQ_MAX_CLIENTS && i < BB_PENDING; i++) {
 		struct bb_pending *e = &bb_pending[i];
 		if (e->generation != 0 && e->slot == (uint32_t)slot && e->txn == txn &&
 		    e->message == message && e->service == service && e->mux == mux && e->mux_txn == mux_txn &&
 		    e->generation == bb_qmux.client[slot].generation) {
+			if (e->late_state == BB_LATE_UNDELIVERED && late_delivery != NULL) {
+				/* Preserve the record until the true reply is queued. */
+				*late_delivery = e;
+				return false;
+			}
+			if (e->late_state == BB_LATE_CLOSED_WAIT || e->late_state == BB_LATE_RESOLVED) {
+				e->late_state = BB_LATE_RESOLVED;
+				struct bb_tel_route *route = bb_tel_stats(e->service);
+				if (route != NULL) route->late_suppressed++;
+				return true;
+			}
 			bool late = e->answered;
 			e->generation = 0;
 			return late;
@@ -1282,6 +1342,12 @@ bb_pending_expire(void)
 		uint32_t n;
 
 		if (e->generation == 0 || now < e->due) {
+			continue;
+		}
+		/* All failed-delivery states retain their full key only for
+		 * BB_LATE_SECONDS, never reissue a local timeout or modem request. */
+		if (e->late_state != BB_LATE_NORMAL) {
+			e->generation = 0;
 			continue;
 		}
 		if (e->answered || !bbq_queued_client_current(&bb_qmux, e->slot, e->generation)) {
@@ -1311,8 +1377,17 @@ bb_pending_expire(void)
 		}
 		n = bbq_service_message(BBQ_RESPONSE, e->txn, resp_msg, e->service, e->cid, BBQ_ERR_NOT_SUPPORTED, NULL, 0, bb_out,
 		    sizeof(bb_out));
-		if (n != 0) {
-			bb_push(bb_qmux_channel(bb_qmux.client[e->slot].channel), bb_out, n, (int)e->slot);
+		bool queued = n != 0 && bb_push(bb_qmux_channel(bb_qmux.client[e->slot].channel),
+		    bb_out, n, (int)e->slot);
+		struct bb_tel_route *route = bb_tel_stats(e->service);
+		if (route != NULL) {
+			if (!queued) {
+				route->timeout_drop++;
+				e->late_state = BB_LATE_UNDELIVERED;
+				clock_interval_to_deadline(BB_LATE_SECONDS, kSecondScale, &e->due);
+				continue;
+			}
+			route->timeout_ack++;
 		}
 		if (bb_answered_here++ < 32u) {
 			IOLog("annibale-bb: svc 0x%x msg 0x%x txn %u of cid %u unanswered by the modem for %u s; answered not supported\n",

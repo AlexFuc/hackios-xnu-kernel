@@ -788,6 +788,200 @@ static void telephony_transport() {
     waffle_stub = false;
 }
 
+/* Host reply delivery fault injection, using only inert fake QMI payloads. */
+static void telephony_delivery_reset() {
+    got_t got[128];
+    annibale_bb_modem_reset(); (void)drain(got);
+    annibale_bb_poll(); (void)drain(got);
+    waffle_stub = true; telephony_available = true;
+}
+static unsigned open_slots() {
+    unsigned n = 0;
+    for (unsigned i=0; i<BBQ_MAX_CLIENTS; ++i)
+        n += bb_qmux.client[i].state == BBQ_OPEN;
+    return n;
+}
+static void telephony_client_ack_delivery() {
+    got_t got[128]; uint8_t f[64], reply[64];
+    telephony_delivery_reset();
+    client survivor = open_client(0, 0x09);
+    const int ssize = bbq_find_client(&bb_qmux, survivor.channel, survivor.service, survivor.cid);
+    assert(ssize >= 0);
+    const uint64_t generation = bb_qmux.client[ssize].generation;
+    const struct bb_tel_route stats_before = *bb_tel_stats(0x21);
+    unsigned initial = open_slots(), before = sends;
+    // Each GET_CLIENT_ID allocation succeeds internally but its host response cannot be copied.
+    for (unsigned i=0; i<BBQ_MAX_CLIENTS+1; ++i) {
+        fail_alloc_once = true;
+        host(1, f, get_client(f, 0x21));
+        assert(drain(got)==0);
+    }
+    unsigned n=0;
+    host(1, f, get_client(f, 0x21));
+    assert(drain_one_raw(1, reply, sizeof(reply), &n) && n>=19);
+    unsigned error=bbq_rd16(reply+17);
+    printf("CLIENT_ACK_RECOVERY open=%u initial=%u restored_ctl_error=%u\n",
+           open_slots(), initial, error); fflush(stdout);
+    assert(open_slots()==initial+1 && error==0 && sends==before);
+    const struct bb_tel_route &allocated_stats=*bb_tel_stats(0x21);
+    assert(allocated_stats.alloc_req==stats_before.alloc_req+BBQ_MAX_CLIENTS+2 &&
+           allocated_stats.alloc_ack==stats_before.alloc_ack+1 &&
+           allocated_stats.alloc_drop==stats_before.alloc_drop+BBQ_MAX_CLIENTS+1 &&
+           allocated_stats.alloc_refused==stats_before.alloc_refused);
+    assert(bb_qmux.client[ssize].generation==generation && bb_qmux.client[ssize].state==BBQ_OPEN);
+    const uint8_t *allocated=bbq_tlv(reply+BBQ_HDR+BBQ_CTL_HDR,bbq_rd16(reply+10),1,&n);
+    assert(allocated && n==2 && allocated[0]==0x21);
+    client ready={1,0x21,allocated[1]};
+
+    // A full output queue is the other way the allocation ACK can be lost.
+    // Fill with actual host frames; never send a modem request.
+    IOLockLock(bb_lock);
+    n=bbq_ctl_message(f,sizeof(f),BBQ_CTL_RESPONSE,1,BBQ_CTL_SYNC,0,0,NULL,0);
+    assert(n>0);
+    for (unsigned i=0; i<BB_QUEUE; ++i) bb_push(BBB_QMUX1,f,n);
+    assert(bb_ch[BBB_QMUX1].count==BB_QUEUE); IOLockUnlock(bb_lock);
+    unsigned opened=open_slots();
+    host(0,f,get_client(f,0x05));
+    assert(open_slots()==opened && bb_ch[BBB_QMUX1].count==BB_QUEUE);
+    IOLockLock(bb_lock);
+    for (unsigned i=0; i<BB_QUEUE; ++i) { bb_frame q=bb_pop(BBB_QMUX1); assert(q.data); IOFreeData(q.data,q.len); }
+    assert(!bb_ch[BBB_QMUX1].count); IOLockUnlock(bb_lock);
+
+    client sms=open_client(0,0x05);
+    assert(open_slots()==opened+1 && bb_qmux.client[ssize].generation==generation);
+    // A restored valid allocation reaches the fake router using the unchanged generic path.
+    host(ready.channel,f,qmi_request(f,ready.service,ready.cid,0x7101,0x7f31));
+    annibale_bb_poll(); assert(sends==before+1);
+    uint32_t len=modem_sdu(f,BBQ_RESPONSE,0x7101,0x7f31);
+    sent[before].port->receive(sent[before].port->context,0,60+0x21,f,len);
+    assert(drain(got)==1 && got[0].service==0x21 && got[0].cid==ready.cid && got[0].err==0);
+    assert(allocated_stats.req_queued==stats_before.req_queued+1 &&
+           allocated_stats.send_try==stats_before.send_try+1 && allocated_stats.send_ok==stats_before.send_ok+1 &&
+           allocated_stats.rx_resp==stats_before.rx_resp+1 && allocated_stats.resp_queued==stats_before.resp_queued+1);
+    // Snapshot is pure local aggregation. Even with a current real-shaped client
+    // it neither opens a route nor performs any send; no peer details are returned.
+    unsigned prior_sends=sends, prior_opens=opens, prior_attempts=send_attempts;
+    char status[2048], tiny[8]; int size=annibale_bb_tel_status(status,sizeof(status));
+    assert(size>0 && (unsigned)size==strlen(status) && annibale_bb_tel_status(tiny,sizeof(tiny))==-1);
+    assert(sends==prior_sends && opens==prior_opens && send_attempts==prior_attempts);
+    assert(strstr(status,"schema=1 fields=current,alloc_req,alloc_ack,alloc_refused,alloc_drop,") &&
+           strstr(status,"ctl_version_req=") && strstr(status,"imsa_reg_req=") &&
+           strstr(status," wms=") && strstr(status," voice=") && strstr(status," ims=") &&
+           strstr(status," csd=") && strstr(status," imsa=1,") && strstr(status," imsrtp="));
+    uint32_t ctl_before=bb_ctl_version_requests;
+    const uint8_t empty=0;
+    host(0,f,ctl_request(f,1,0x21,&empty,0)); // existing version-request metadata only; no version is fabricated here
+    assert(drain(got)==1 && bb_ctl_version_requests==ctl_before+1 && sends==prior_sends);
+    close_client(ready);close_client(sms);close_client(survivor);annibale_bb_poll();
+    puts("undelivered allocation ACK rollback, existing client preservation and recovery: PASS");
+    telephony_delivery_reset(); waffle_stub=false;
+}
+static void telephony_timeout_delivery() {
+    got_t got[128]; uint8_t f[64];
+    const uint16_t a_msg=0x7f31,b_msg=0x7f32,txn=0x7101;
+    telephony_delivery_reset();
+    client a=open_client(1,0x21);
+    const struct bb_tel_route prior=*bb_tel_stats(0x21);
+    auto send = [&](uint16_t t,uint16_t m) { host(a.channel,f,qmi_request(f,a.service,a.cid,t,m)); };
+    auto expire = [&]() {
+        now_abs+=(uint64_t)(BB_ANSWER_SECONDS+1)*kSecondScale;
+        IOLockLock(bb_lock);fail_alloc_once=true;bb_pending_expire();IOLockUnlock(bb_lock);
+        assert(drain(got)==0); // no local timeout reply got into the host queue
+    };
+    auto recv = [&](annibale_qrtr_port *p,uint16_t t,uint16_t m,uint32_t endpoint=60+0x21) {
+        uint32_t n=modem_sdu(f,BBQ_RESPONSE,t,m);
+        p->receive(p->context,0,endpoint,f,n);
+    };
+    auto expect = [&](uint16_t t,uint16_t m,uint16_t err) {
+        const unsigned n=drain(got);
+        if(n!=1) { printf("TIMEOUT_DELIVERY expected one reply but received %u\n",n); fflush(stdout); }
+        assert(n==1&&got[0].channel==a.channel&&got[0].service==a.service&&got[0].cid==a.cid&&
+               got[0].type==BBQ_RESPONSE&&got[0].txn==t&&got[0].message==m&&got[0].err==err);
+    };
+    unsigned before=sends;
+    send(txn,a_msg);annibale_bb_poll();assert(sends==before+1);
+    annibale_qrtr_port *port=sent[before].port;
+    expire();
+    recv(port,txn,a_msg,60+0x21+1);assert(drain(got)==0); // wrong endpoint remains rejected
+    recv(port,txn,a_msg);expect(txn,a_msg,0);
+    // A real late reply which was queued is not delivered again as a duplicate.
+    recv(port,txn,a_msg);recv(port,txn,a_msg);assert(drain(got)==0);
+    // Once the real reply was delivered, a new request using its wire key is valid.
+    send(txn,a_msg);annibale_bb_poll();assert(sends==before+2);
+    recv(port,txn,a_msg);expect(txn,a_msg,0);
+
+    // A distinct message reusing the client txn can progress independently.
+    send(txn+1,a_msg);annibale_bb_poll();expire();
+    send(txn+1,b_msg);annibale_bb_poll();
+    recv(port,txn+1,b_msg);expect(txn+1,b_msg,0);
+    recv(port,txn+1,a_msg);expect(txn+1,a_msg,0);
+    recv(port,txn+1,a_msg);assert(drain(got)==0);
+
+    // If the old wire key still awaits its actual reply and no timeout was queued,
+    // a second exact-key request must not reach the link. It is a separate unsent operation.
+    send(txn+2,a_msg);annibale_bb_poll();expire();
+    before=sends;
+    send(txn+2,a_msg);annibale_bb_poll();expect(txn+2,a_msg,BBQ_ERR_INTERNAL);assert(sends==before);
+    // The original still may be in flight; avoid a duplicate actual modem operation.
+    send(txn+2,a_msg);annibale_bb_poll();expect(txn+2,a_msg,BBQ_ERR_INTERNAL);assert(sends==before);
+    recv(port,txn+2,a_msg);recv(port,txn+2,a_msg);assert(drain(got)==0);
+    // Old operation returned; a new request may now use this key.
+    send(txn+2,a_msg);annibale_bb_poll();assert(sends==before+1);
+    recv(port,txn+2,a_msg);expect(txn+2,a_msg,0);
+
+    // If delivering the real late reply also fails locally, no reply was delivered.
+    send(txn+3,a_msg);annibale_bb_poll();expire();
+    fail_alloc_once=true;recv(port,txn+3,a_msg);assert(drain(got)==0);
+    recv(port,txn+3,a_msg);expect(txn+3,a_msg,0);
+    recv(port,txn+3,a_msg);assert(drain(got)==0);
+
+    // An identical key may have been admitted to the local queue before
+    // the earlier timeout was lost. Check again before its FIRST send.
+    send(txn+4,a_msg);annibale_bb_poll();
+    send(txn+4,a_msg);assert(bb_tx_count==1);
+    expire();before=sends;annibale_bb_poll();
+    expect(txn+4,a_msg,BBQ_ERR_INTERNAL);assert(sends==before && bb_tx_count==0);
+    recv(port,txn+4,a_msg);assert(drain(got)==0);
+
+    // If the new unsent error itself cannot be queued, the original
+    // response remains eligible, rather than manufacturing an answered key.
+    send(txn+5,a_msg);annibale_bb_poll();expire();before=sends;
+    fail_alloc_once=true;send(txn+5,a_msg);annibale_bb_poll();
+    assert(sends==before && drain(got)==0);
+    recv(port,txn+5,a_msg);expect(txn+5,a_msg,0);
+    recv(port,txn+5,a_msg);assert(drain(got)==0);
+
+    // No indefinite wait or retry: a lost timeout expires after the existing
+    // late grace even if no modem answer arrives.
+    send(txn+6,a_msg);annibale_bb_poll();expire();before=sends;
+    now_abs+=(uint64_t)(BB_LATE_SECONDS+1)*kSecondScale;
+    IOLockLock(bb_lock);bb_pending_expire();IOLockUnlock(bb_lock);
+    assert(drain(got)==0 && sends==before);
+    send(txn+6,a_msg);annibale_bb_poll();assert(sends==before+1);
+    recv(port,txn+6,a_msg);expect(txn+6,a_msg,0);
+
+    // Full output queue has the same delivery semantics as OOM.
+    send(txn+7,a_msg);annibale_bb_poll();
+    IOLockLock(bb_lock);
+    uint32_t fn=bbq_ctl_message(f,sizeof(f),BBQ_CTL_RESPONSE,1,BBQ_CTL_SYNC,0,0,NULL,0);
+    for(unsigned i=0;i<BB_QUEUE;++i)bb_push(BBB_QMUX2,f,fn);
+    now_abs+=(uint64_t)(BB_ANSWER_SECONDS+1)*kSecondScale;bb_pending_expire();
+    assert(bb_ch[BBB_QMUX2].count==BB_QUEUE);
+    for(unsigned i=0;i<BB_QUEUE;++i){bb_frame q=bb_pop(BBB_QMUX2);assert(q.data);IOFreeData(q.data,q.len);}
+    IOLockUnlock(bb_lock);
+    recv(port,txn+7,a_msg);expect(txn+7,a_msg,0);
+    recv(port,txn+7,a_msg);assert(drain(got)==0);
+
+    const struct bb_tel_route &after=*bb_tel_stats(0x21);
+    assert(after.timeout_drop==prior.timeout_drop+8 &&
+           after.timeout_ack==prior.timeout_ack &&
+           after.late_queued==prior.late_queued+5 &&
+           after.reuse_block==prior.reuse_block+4 &&
+           after.late_suppressed==prior.late_suppressed+9);
+    close_client(a);annibale_bb_poll();telephony_delivery_reset();waffle_stub=false;
+    puts("undelivered timeout, accurate late reply admission, duplicate and txn reuse isolation: PASS");
+}
+
 int main() {
     got_t got[128];
     bb_lock = &lock_object;
@@ -2628,6 +2822,8 @@ int main() {
         waffle_stub = false;
     }
     telephony_transport();
+    telephony_client_ack_delivery();
+    telephony_timeout_delivery();
     puts("bb shared port worker path: PASS");
     return 0;
 }
@@ -2665,11 +2861,18 @@ MUTATIONS = (
     ("AnnibaleBaseband.cpp", "e->message == message && e->service == service", "(void(message), true) && e->service == service"),
     ("annibale_bb_qmux.h", " || q->message != bbq_rd16(sdu + 3)", ""),
     ("annibale_bb_qmux.h", "c->node != node || c->port != port || q->message != bbq_rd16(sdu + 3)", "q->message != bbq_rd16(sdu + 3)"),
-    ("AnnibaleBaseband.cpp", "bb_push(bb_qmux_channel(bb_qmux.client[slot].channel), bb_out, n, (int)slot, owner);", "(void)owner;"),
+    ("AnnibaleBaseband.cpp", "return n != 0 && bb_push(bb_qmux_channel(bb_qmux.client[slot].channel), bb_out, n, (int)slot, owner);", "(void)owner; return false;"),
     ("AnnibaleBaseband.cpp", "bb_telephony_unsent_error(tx.slot, tx.generation, tx.service, tx.cid, tx.data, tx.len);", "(void)tx;"),
     ("AnnibaleBaseband.cpp", "e->mux_txn == mux_txn &&", "(void(mux_txn), true) &&"),
     ("AnnibaleBaseband.cpp", "/* Expiration already retired this request's translation. Do not touch a newer one. */",
      "bb_nas_cell_trans_clear((uint32_t)r.slot, bb_qmux.client[r.slot].generation, (uint16_t)bbq_rd16(bb_out + BBQ_HDR + 1));"),
+    ("AnnibaleBaseband.cpp", "bbq_slot_free(&bb_qmux, (unsigned)r.slot);", "(void)r.slot;"),
+    ("AnnibaleBaseband.cpp", "e->late_state = BB_LATE_UNDELIVERED;", "e->late_state = BB_LATE_RESOLVED;"),
+    ("AnnibaleBaseband.cpp", "late_delivery->late_state = BB_LATE_RESOLVED;", "(void)late_delivery;"),
+    ("AnnibaleBaseband.cpp", "if (route != NULL && queued) {", "if (route != NULL) {"),
+    ("AnnibaleBaseband.cpp", "if (r.slot >= 0 && !r.rewritten &&\n\t\t    bb_telephony_reuse_blocked", "if (false && r.slot >= 0 && !r.rewritten &&\n\t\t    bb_telephony_reuse_blocked"),
+    ("AnnibaleBaseband.cpp", "if (live && tx.tries == 0 && bb_telephony_reuse_blocked", "if (false && live && tx.tries == 0 && bb_telephony_reuse_blocked"),
+    ("AnnibaleBaseband.cpp", "if (bb_telephony_unsent_error(slot, generation, service, cid, sdu, len, owner)) {", "if ((bb_telephony_unsent_error(slot, generation, service, cid, sdu, len, owner), true)) {"),
 )
 
 
@@ -2706,6 +2909,11 @@ def build(tmp, dev, bridge, quiet=False):
 
 
 def main():
+    modem = (DEV / "annibale_modem.c").read_text()
+    guard = excerpt(modem, "static int modem_tel_sysctl(", "static int sysctl_modem_state")
+    assert "annibale_bb_tel_status(text, sizeof(text))" in guard
+    assert "SYSCTL_PROC(_kern_annibale, OID_AUTO, bb_tel_route, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED," in guard
+    assert "CTLFLAG_WR" not in guard and "annibale_qrtr" not in guard and "send(" not in guard
     # the bridge source with its policy include in place; the mutations below named AnnibaleBaseband.cpp apply to both
     bridge = (IOKIT / "AnnibaleBaseband.cpp").read_text().replace(
         '#include "AnnibaleBasebandPolicy.inc"\n', (IOKIT / "AnnibaleBasebandPolicy.inc").read_text())
