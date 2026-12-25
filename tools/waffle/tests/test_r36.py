@@ -1200,7 +1200,7 @@ int main(void) {
             self.assertNotIn(b'\r', raw, f'{name} must be pure LF (0 CR bytes)')
 
         audio_txt = audio_patch_bytes.decode('utf-8')
-        self.assertIn('int16_t fmic = (int16_t)(sample >> 2);', audio_txt)
+        self.assertIn('int16_t fmic = (int16_t)(sample / 4);', audio_txt)
         self.assertIn('dst[c] = (c == 2u) ? fmic : sample;', audio_txt)
 
         amxd_txt = audiomxd_bytes.decode('utf-8')

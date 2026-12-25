@@ -465,8 +465,8 @@ static void test_clock_recovery(void) {
     assert(ssc_clock_rebases==rebases&&ssc_clock_recovery_reports==considered);
     before[0]=legacy_motion(0);
     /* Delay step: source remains monotone and same-rate, but the old
-     * estimate is now over 2s from report arrival. */
-    raw=104000000ULL;arr=150000000ULL;
+     * estimate is now over 10s from report arrival. */
+    raw=104000000ULL;arr=335000000ULL;
     uint64_t ts[5]={raw,raw+96000ULL,raw+192000ULL,raw+288000ULL,raw+384000ULL};
     batch_rx(1,ts,5,arr,false,false,false);
     assert(ssc_clock_rebases==rebases&&ssc_clock_recovery_reports==considered+1);
@@ -530,12 +530,12 @@ static void test_clock_recovery(void) {
     /* Two coherent distant reports alone cannot establish a new clock,
      * and an intervening trustworthy report from another stream revokes
      * the quiet-clock evidence. */
-    uint64_t healthy_ap=arr2+72000000ULL, far=good+1000000ULL, far_ap=healthy_ap+50000000ULL;
+    uint64_t healthy_ap=arr2+72000000ULL, far=good+1000000ULL, far_ap=healthy_ap+250000000ULL;
     batch_rx(1,&far,1,far_ap,false,false,false);
     far+=1920000ULL;far_ap+=1920000ULL;
     batch_rx(1,&far,1,far_ap,false,false,false);
     assert(ssc_clock_probes[1].reports==2&&ssc_clock_rebases==rebases);
-    uint64_t alive=good+52016000ULL, alive_ap=healthy_ap+52016000ULL;
+    uint64_t alive=good+252016000ULL, alive_ap=healthy_ap+252016000ULL;
     batch_rx(0,&alive,1,alive_ap,false,false,false);
     assert(legacy_motion(0).received_at==alive_ap&&!ssc_clock_probes[1].reports);
     far+=1920000ULL;far_ap+=1920000ULL;
@@ -576,7 +576,7 @@ static void test_clock_recovery_expiry(void) {
     annibale_motion_snapshot_v1 initial=legacy_motion(1);
     uint64_t epoch=ssc_motion_generation,rebases=ssc_clock_rebases;
     uint64_t considered=ssc_clock_recovery_reports;
-    uint64_t first_ap=150000000ULL,poison=UINT64_MAX-64ULL;
+    uint64_t first_ap=335000000ULL,poison=UINT64_MAX-64ULL;
     batch_rx(1,&poison,1,first_ap,false,false,false);
     assert(ssc_clock_probes[1].reports==1&&ssc_clock_probes[1].raw==poison);
     assert(ssc_clock_recovery_reports==considered+1&&ssc_clock_rebases==rebases);
@@ -621,6 +621,40 @@ static void test_clock_recovery_expiry(void) {
     ssc_qrtr_server(NULL,false,QMI_SVC_SNS_CLIENT,1,0,5,30);
     waffle=false;
     puts("PASS: expired poisoned recovery candidate, AP reorder, no duplicate evidence, real fresh epoch");
+}
+
+static void test_waffle_oscillating_lag(void) {
+    /* (a) Oscillating 0.05s -> 4.95s -> 0.05s delivery lag produces 0 reject, 0 unmapped, 0 spurious rebases. */
+    clock_restart();
+    uint64_t raw = 100000000ULL, arr = raw + 960000ULL; /* 0.05s lag */
+    uint64_t rej0 = ssc_clock_rejected, unm0 = ssc_clock_unmapped, reb0 = ssc_clock_rebases;
+    batch_rx(0, &raw, 1, arr, false, false, false);
+    for (unsigned i = 1; i <= 20; i++) {
+        raw += 384000ULL; /* 20 ms */
+        uint64_t lag = (i % 2u) ? (95040000ULL) : (960000ULL); /* 4.95s vs 0.05s */
+        batch_rx(0, &raw, 1, raw + lag, false, false, false);
+    }
+    assert(ssc_clock_rejected == rej0 && ssc_clock_unmapped == unm0 && ssc_clock_rebases == reb0);
+    /* (b) Future >1.0s outlier is rejected without disturbing anchor. */
+    uint64_t fut = raw + 38400000ULL; /* +2.0s ahead */
+    batch_rx(0, &fut, 1, raw + 1000000ULL, false, false, false);
+    assert(ssc_clock_rejected == rej0 + 1 && ssc_clock_rebases == reb0);
+    /* (c) A >1.0s-future (3.0s stale) jump recovers cleanly via 3 coherent reports. */
+    clock_restart();
+    raw = 200000000ULL; arr = 200960000ULL;
+    batch_rx(1, &raw, 1, arr, false, false, false);
+    reb0 = ssc_clock_rebases;
+    uint64_t jump_raw = raw + 60000000ULL; /* ~3.125s jump */
+    uint64_t jump_arr = arr + 20000000ULL; /* only ~1.04s elapsed -> >1.0s future relative to old anchor */
+    for (unsigned i = 0; i < 3; i++) {
+        uint64_t r = jump_raw + (uint64_t)i * 1920000ULL;
+        uint64_t a = jump_arr + (uint64_t)i * 1920000ULL;
+        batch_rx(1, &r, 1, a, false, false, false);
+    }
+    assert(ssc_clock_rebases == reb0 + 1);
+    ssc_qrtr_server(NULL, false, QMI_SVC_SNS_CLIENT, 1, 0, 5, 30);
+    waffle = false;
+    puts("PASS: Waffle oscillating 0.05..4.95s lag, future >1s reject, and 3-report stale recovery");
 }
 
 
@@ -716,8 +750,10 @@ static void test_clock_scaled_boundaries(void) {
     a.ap=UINT64_MAX-2;assert(!ssc_time_map(&a,UINT64_MAX,&v));
     a.ap=2;assert(!ssc_time_map(&a,UINT64_MAX-5,&v));
     a=(struct ssc_time_anchor){.raw=100000000ULL,.ap=200000000ULL,.valid=true};
-    assert(ssc_time_near(&a,a.raw,a.ap+23999999ULL));
-    assert(!ssc_time_near(&a,a.raw,a.ap+24000000ULL));
+    assert(ssc_time_near(&a,a.raw,a.ap+239999999ULL));
+    assert(!ssc_time_near(&a,a.raw,a.ap+240000000ULL));
+    assert(ssc_time_near(&a,a.raw,a.ap-23999999ULL));
+    assert(!ssc_time_near(&a,a.raw,a.ap-24000000ULL));
     /* A real offset step remains recoverable, but three corroborated
      * reports must now compare durations in the correct Mach domain. */
     clock_restart();
@@ -725,7 +761,7 @@ static void test_clock_scaled_boundaries(void) {
     for(unsigned k=0;k<3;k++)batch_rx(k,&raw,1,arr,false,false,false);
     annibale_motion_snapshot_v1 before=legacy_motion(1);
     uint64_t epoch=ssc_motion_generation,rebases=ssc_clock_rebases;
-    uint64_t poison=UINT64_MAX-64ULL, quiet=arr+48000000ULL;
+    uint64_t poison=UINT64_MAX-64ULL, quiet=arr+288000000ULL;
     batch_rx(1,&poison,1,quiet,false,false,false);
     assert(ssc_clock_probes[1].raw==poison);
     /* Exactly ten physical seconds (240M Mach ticks) is inclusive. */
@@ -826,7 +862,7 @@ static void test_clock_reject_observations(void) {
 #endif
     const uint64_t raw0=100000000ULL, ap0=200000000ULL;
     const uint64_t step_raw=384000ULL, step_ap=annibale_hw_ticks_to_mach(step_raw);
-    const uint64_t two_raw=38400000ULL, two_ap=annibale_hw_ticks_to_mach(two_raw);
+    const uint64_t two_raw=211200000ULL, two_ap=annibale_hw_ticks_to_mach(two_raw);
     for(unsigned future=0;future<2u;future++){
         clock_restart();
         uint64_t raw=raw0;
@@ -1631,6 +1667,7 @@ int main(void) {
     test_clock_batch();
     test_clock_recovery();
     test_clock_recovery_expiry();
+    test_waffle_oscillating_lag();
     test_clock_reject_observations();
 #if !defined(SSC_CLOCK_SCALE_BASELINE) && !defined(SSC_CLOCK_OBSERVE_BASELINE)
     test_clock_diag_snapshot_concurrent();

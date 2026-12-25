@@ -154,7 +154,7 @@
  	}
  	for (UInt32 i = frames; i-- > 0;) {
  		int16_t sample = samples[i];
-+		int16_t fmic = (int16_t)(sample >> 2);
++		int16_t fmic = (int16_t)(sample / 4);
 +		int16_t *dst = samples + (size_t)i * CODEC_CHANNELS;
  
 -		for (unsigned c = 0; c < CODEC_CHANNELS; c++) {

@@ -21,9 +21,11 @@ cp -R upstream/tools/mesa/annibale-drm "$src/src/"
 cp -R upstream/tools/mesa/air "$src/src/compiler/"
 gpatch -N --fuzz=0 --batch -d "$src" -p1 < tools/waffle/mesa/fast-pow.patch
 gpatch -N --fuzz=0 --batch -d "$src" -p1 < tools/waffle/mesa/barriers.patch
+gpatch -N --fuzz=0 --batch -d "$src" -p1 < tools/waffle/mesa/btex-upload.patch
 # Localized upstream Bilibili compatibility fixes; no Mesa or draw-ABI bump.
 gpatch -N --fuzz=0 --batch -d "$src" -p1 < tools/waffle/mesa/video-compat.patch
 gpatch -N --fuzz=0 --batch -d "$src" -p1 < tools/waffle/mesa/copy-layer.patch
+ANNIBALE_AIR_DIR="$PWD/$src/src/compiler/air" python3 tools/waffle/mesa/tests/test-air-btex-upload.py
 ANNIBALE_AIR_DIR="$PWD/$src/src/compiler/air" python3 tools/waffle/mesa/tests/test-air-copy-layer.py
 ANNIBALE_AIR_DIR="$PWD/$src/src/compiler/air" python3 tools/waffle/mesa/tests/test-air-metal-primitive.py
 ANNIBALE_AIR_DIR="$PWD/$src/src/compiler/air" python3 tools/waffle/mesa/tests/test-air-sampler-phi.py

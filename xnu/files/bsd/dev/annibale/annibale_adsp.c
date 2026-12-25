@@ -41,6 +41,8 @@ extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, u
 extern void ml_io_unmap(vm_offset_t addr, vm_size_t sz);
 extern uint64_t kvtophys(vm_offset_t va);
 extern kern_return_t thread_terminate(thread_t thread);
+extern kern_return_t kernel_thread_start_priority(thread_continue_t continuation, void *parameter,
+    integer_t priority, thread_t *new_thread);
 extern const uint8_t *annibale_image_file(const char *dir, const char *name, uint64_t *size, int *disk_out);
 extern bool annibale_ufs_fat16_fw_read(const char *name, uint64_t *size_out, volatile void *dst_buf, uint64_t dst_cap);
 extern bool annibale_ufs_fat16_path_read(const char *path, uint64_t *size_out, volatile void *dst_buf, uint64_t dst_cap);
@@ -1356,7 +1358,9 @@ static void annibale_adsp_boot_thread(void *arg __unused, wait_result_t w __unus
 			extern bool annibale_mic_is_active(void);
 			bool active = annibale_audio_reach_is_active() || annibale_mic_is_active();
 			if (rings) {
-				uint32_t wait_ms = (active || glink_gpr_our_cid == 0) ? 20u :
+				bool fast_poll = active || glink_gpr_our_cid == 0 ||
+				    (adsp_fastrpc_wanted && !annibale_display_is_off());
+				uint32_t wait_ms = fast_poll ? 20u :
 				    (annibale_display_is_off() ? 1000u : 250u);
 				annibale_ipcc_wait(&adsp_rung, rung, wait_ms);
 			} else {
@@ -1444,7 +1448,10 @@ void annibale_adsp_init(void)
 	lck_mtx_unlock(&aadsp_lock);
 
 	thread_t th;
-	if (kernel_thread_start(annibale_adsp_boot_thread, NULL, &th) == KERN_SUCCESS) {
+	kern_return_t kr = annibale_platform_is_waffle() ?
+	    kernel_thread_start_priority(annibale_adsp_boot_thread, NULL, 92, &th) :
+	    kernel_thread_start(annibale_adsp_boot_thread, NULL, &th);
+	if (kr == KERN_SUCCESS) {
 		thread_set_thread_name(th, "annibale-adsp-boot");
 		thread_deallocate(th);
 	}

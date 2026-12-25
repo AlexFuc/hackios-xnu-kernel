@@ -241,6 +241,7 @@ static uint64_t mach_absolute_time() { return fake_now; }
 static void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *abs) { *abs = ns; }
 static void lck_mtx_lock(int *) {}
 static void lck_mtx_unlock(int *) {}
+static inline int PE_parse_boot_argn(const char *, void *, int) { return 0; }
 static int pmic_glink_lock;
 static int waffle_battmgr_tx_lock;
 typedef void *event_t;
@@ -1028,6 +1029,13 @@ int main(int argc, char **argv) {
         feed(BATTMGR_OP_BATT_GET, BATTMGR_BATT_CYCLES, 0);
         assert(annibale_waffle_battmgr_build_state(CHGR_DISABLE,-1,0,&out,&raw_t));
         assert(out.cycles == 0 && out.cycles_valid);
+        /* OnePlus 12 2S single-cell / QTI default scaling: 4000000/2151000/1600000 -> 5400000/4302000/3200000 (80%). */
+        feed(BATTMGR_OP_BATT_GET, BATTMGR_BATT_DESIGN, 4000000);
+        feed(BATTMGR_OP_BATT_GET, BATTMGR_BATT_FULL, 2151000);
+        feed(BATTMGR_OP_BATT_GET, BATTMGR_BATT_CHG_CNTR, 1600000);
+        assert(annibale_waffle_battmgr_build_state(CHGR_DISABLE, -1, 0, &out, &raw_t));
+        assert(out.design_uah == 5400000 && out.full_uah == 4302000 && out.charge_uah == 3200000);
+        assert(waffle_max_capacity_percent((uint32_t)(out.full_uah / 1000), (uint32_t)(out.design_uah / 1000)) == 80);
         fake_is_waffle = true;
         annibale_battery_report(&out);
         assert(properties.count("CycleCount") == 1 && properties["CycleCount"] == 0);

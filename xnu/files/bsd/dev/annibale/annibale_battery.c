@@ -1176,23 +1176,43 @@ annibale_waffle_battmgr_build_state(int32_t chgr_hw_state, int32_t curr_sign, ui
 		status = 3; /* POWER_SUPPLY_STATUS_NOT_CHARGING */
 	}
 
-	int32_t design_uah = 0; /* unknown until queried */
-	if (waffle_battmgr_fresh(bat[BATTMGR_W_DESIGN], now, slow_stale_ticks) &&
-	    bval[BATTMGR_W_DESIGN] >= 1000000 && bval[BATTMGR_W_DESIGN] <= 15000000) {
-		design_uah = bval[BATTMGR_W_DESIGN];
-	}
-	int32_t full_uah = 0;
-	if (waffle_battmgr_fresh(bat[BATTMGR_W_FULL], now, slow_stale_ticks) &&
-	    bval[BATTMGR_W_FULL] >= 1000000 && bval[BATTMGR_W_FULL] <= 15000000) {
-		full_uah = bval[BATTMGR_W_FULL];
-	}
-	int32_t charge_uah = 0; /* raw gauge reading only */
-	if (waffle_battmgr_fresh(bat[BATTMGR_W_CHG_CNTR], now, slow_stale_ticks) &&
-	    bval[BATTMGR_W_CHG_CNTR] >= 0 && bval[BATTMGR_W_CHG_CNTR] <= 15000000) {
-		charge_uah = bval[BATTMGR_W_CHG_CNTR];
-	}
+	int32_t raw_design_uah = (waffle_battmgr_fresh(bat[BATTMGR_W_DESIGN], now, slow_stale_ticks) &&
+	    bval[BATTMGR_W_DESIGN] >= 1000000 && bval[BATTMGR_W_DESIGN] <= 15000000) ? bval[BATTMGR_W_DESIGN] : 0;
+	int32_t raw_full_uah = (waffle_battmgr_fresh(bat[BATTMGR_W_FULL], now, slow_stale_ticks) &&
+	    bval[BATTMGR_W_FULL] >= 1000000 && bval[BATTMGR_W_FULL] <= 15000000) ? bval[BATTMGR_W_FULL] : 0;
+	int32_t raw_charge_uah = (waffle_battmgr_fresh(bat[BATTMGR_W_CHG_CNTR], now, slow_stale_ticks) &&
+	    bval[BATTMGR_W_CHG_CNTR] >= 0 && bval[BATTMGR_W_CHG_CNTR] <= 15000000) ? bval[BATTMGR_W_CHG_CNTR] : 0;
 	bool cycles_valid = waffle_battmgr_fresh(bat[BATTMGR_W_CYCLES], now, slow_stale_ticks) &&
 	    bval[BATTMGR_W_CYCLES] >= 0 && bval[BATTMGR_W_CYCLES] <= 10000;
+
+	int32_t design_uah = raw_design_uah;
+	int32_t full_uah = raw_full_uah;
+	int32_t charge_uah = raw_charge_uah;
+	uint32_t target_design_mah = (uint32_t)(BATTMGR_W_DESIGN_UAH / 1000);
+	uint32_t boot_design_mah = 0u;
+	if (PE_parse_boot_argn("battery_design_mah", &boot_design_mah, sizeof(boot_design_mah)) &&
+	    boot_design_mah >= 1000u && boot_design_mah <= 15000u) {
+		target_design_mah = boot_design_mah;
+	}
+	int32_t target_design_uah = (int32_t)(target_design_mah * 1000u);
+	if (raw_design_uah == 4000000 || (raw_full_uah >= 1200000 && raw_full_uah <= 3000000)) {
+		design_uah = target_design_uah;
+		if (full_uah >= 1200000 && full_uah <= 3000000) {
+			full_uah *= 2;
+		}
+		if (charge_uah > 0 && charge_uah <= 3000000 && full_uah > 3000000 &&
+		    charge_uah <= (full_uah / 2) + 200000) {
+			charge_uah *= 2;
+		}
+	}
+	static bool logged_cap_raw;
+	if (!logged_cap_raw && (raw_design_uah != 0 || raw_full_uah != 0 || raw_charge_uah != 0 || cycles_valid)) {
+		logged_cap_raw = true;
+		printf("annibale-battery: battmgr raw design=%d full=%d chg_cntr=%d cycles=%d(valid=%d) -> pack design=%d full=%d chg=%d\n",
+		    raw_design_uah, raw_full_uah, raw_charge_uah,
+		    cycles_valid ? bval[BATTMGR_W_CYCLES] : -1, cycles_valid ? 1 : 0,
+		    design_uah, full_uah, charge_uah);
+	}
 
 	memset(out, 0, sizeof(*out));
 	out->size = sizeof(*out);

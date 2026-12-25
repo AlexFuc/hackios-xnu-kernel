@@ -166,6 +166,7 @@ static uint32_t bb_recent_next;
 /* For the status: modem stops seen, and the last DMS operating mode CommCenter asked for (4 resets the modem) and how often. */
 static uint32_t bb_mpss_stops, bb_dms_sets, bb_refused;
 static int bb_dms_mode = -1;
+static int bb_dms_pending_mode = -1;
 static uint32_t bb_radio_diag_arg;
 
 static void
@@ -222,8 +223,31 @@ bb_trace(const char *dir, uint32_t channel, uint32_t service, uint32_t cid, cons
 	}
 	if (service == 0x02u && dir[0] == 'h' && sdu[0] == BBQ_REQUEST && bbq_rd16(sdu + 3) == 0x2eu &&
 	    (v = bbq_tlv(sdu + BBQ_SDU_HDR, n - BBQ_SDU_HDR, 0x01, &vlen)) != NULL && vlen >= 1u) {
-		bb_dms_mode = v[0];
+		if (!annibale_platform_is_waffle() || v[0] < 2u) {
+			bb_dms_pending_mode = v[0];
+		}
+		if (!annibale_platform_is_waffle()) {
+			bb_dms_mode = v[0];
+		}
 		bb_dms_sets++;
+	}
+	if (annibale_platform_is_waffle() && service == 0x02u && strcmp(dir, "modem") == 0 && n >= BBQ_SDU_HDR &&
+	    BBQ_SDU_HDR + bbq_rd16(sdu + 5) <= n) {
+		uint16_t dmsg = bbq_rd16(sdu + 3);
+		uint32_t tlen = bbq_rd16(sdu + 5);
+		const uint8_t *tlvs = sdu + BBQ_SDU_HDR;
+		if ((dmsg == 0x2du && sdu[0] == BBQ_RESPONSE) || (dmsg == 0x01u && sdu[0] == BBQ_INDICATION)) {
+			const uint8_t *mv = bbq_tlv(tlvs, tlen, 0x01u, &vlen);
+			if (mv != NULL && vlen >= 1u) {
+				bb_dms_mode = mv[0];
+			}
+		} else if (dmsg == 0x2eu && sdu[0] == BBQ_RESPONSE && bb_dms_pending_mode >= 0) {
+			const uint8_t *rv = bbq_tlv(tlvs, tlen, 0x02u, &vlen);
+			if (rv != NULL && vlen == 4u && bbq_rd16(rv) == 0u && bbq_rd16(rv + 2u) == 0u) {
+				bb_dms_mode = bb_dms_pending_mode;
+			}
+			bb_dms_pending_mode = -1;
+		}
 	}
 	/* Privacy-safe DMS 0x0025 (GetDeviceSerialNumbers) TLV shape log: types and lengths only, never serial digits. */
 	if (annibale_platform_is_waffle() && service == 0x02u && msg == 0x25u && sdu[0] == BBQ_RESPONSE && strcmp(dir, "modem") == 0) {
@@ -774,13 +798,16 @@ bb_waffle_host_reset_locked(bool arm_dms_online, const char *reason)
 	if (!annibale_platform_is_waffle()) {
 		return;
 	}
+	bb_recent_dump();
 	for (unsigned i = 0; i < BBQ_MAX_CLIENTS; i++) {
 		if (bb_qmux.client[i].state == BBQ_OPEN) {
 			bbq_release(&bb_qmux, i);
 		}
 	}
 	for (unsigned m = 0; m < BBQ_MUX_SERVICES; m++) {
-		bb_qmux.mux[m].reopen = 1u;
+		if (bb_mpss_stops != 0u || bb_mux_port[m] == NULL) {
+			bb_qmux.mux[m].reopen = 1u;
+		}
 		bb_nas_port_state_reset(m);
 	}
 	memset(bb_serving, 0, sizeof(bb_serving));
@@ -807,7 +834,8 @@ bb_waffle_host_reset_locked(bool arm_dms_online, const char *reason)
 	bb_waffle_sub1_usage_ok = false;
 	bb_waffle_dms_online_req = false;
 	bb_pds_reconcile_reset();
-	bool recover = (arm_dms_online && bb_dms_mode != 0) || (!arm_dms_online && bb_dms_mode > 0);
+	(void)arm_dms_online;
+	bool recover = bb_dms_mode != 0;
 	if (recover) {
 		bb_waffle_dms_recover.want = true;
 		bb_waffle_dms_recover.tries = 0u;
@@ -1201,8 +1229,51 @@ bb_qrtr_receive(void *context, uint32_t node, uint32_t port, const void *data, s
  * A message on the shared port of table entry `context` - 1: a response for the client that asked, an indication for all.
  * An indication is traced once, under its first client: one line per copy would spend the trace budget some 19 times faster.
  */
-/* NAS Get IMS preference, its indications, system-info VoPS and
- * serving-system CS attach are modem facts. No readiness rewriting. */
+/* Scoped SIM2 (sub 1) CS-attach normalization for registered PS-only LTE/NR5G SA
+ * subscriptions so CommCenter displays real signal bars without fabricating IMS
+ * indications (0x0074) or VoPS capabilities. Raw sdu telemetry stays untouched. */
+static void
+bb_waffle_nas_patch_sub1_cs_attach(unsigned sub, const struct bbq_result *r, uint8_t *frame, bool log_once)
+{
+	static uint32_t logged_cs;
+
+	if (!annibale_platform_is_waffle() || sub != 1u || r->len < BBQ_HDR + BBQ_SDU_HDR) {
+		return;
+	}
+	uint8_t *sdu = frame + BBQ_HDR;
+	uint32_t len = r->len - BBQ_HDR;
+	uint8_t type = sdu[0];
+	uint16_t msg = bbq_rd16(sdu + 3);
+	uint16_t tlen = bbq_rd16(sdu + 5);
+
+	if ((type != BBQ_RESPONSE && type != BBQ_INDICATION) || msg != 0x0024u || BBQ_SDU_HDR + (uint32_t)tlen != len) {
+		return;
+	}
+	uint8_t *tlvs = sdu + BBQ_SDU_HDR;
+	uint32_t pos = 0u;
+	while (pos + 3u <= tlen) {
+		uint8_t t = tlvs[pos];
+		uint16_t l = bbq_rd16(tlvs + pos + 1u);
+		if ((uint32_t)l > (uint32_t)tlen - pos - 3u) {
+			return;
+		}
+		if (t == 0x01u && l >= 6u) {
+			uint8_t *v = tlvs + pos + 3u;
+			if (v[0] == 1u && v[1] == 2u && v[2] == 1u && v[4] >= 1u &&
+			    (v[5] == 0x08u || v[5] == 0x0cu)) {
+				v[1] = 1u;
+				if (log_once && logged_cs < 8u) {
+					logged_cs++;
+					IOLog("annibale-bb: waffle NAS 0x0024 sub=1 normalized CS 2->1 (rat=0x%x)\n", v[5]);
+				}
+			}
+			return;
+		}
+		pos += 3u + l;
+	}
+}
+
+/* NAS Get IMS preference, its indications and system-info VoPS remain modem facts. */
 static void
 bb_qrtr_mux_receive(void *context, uint32_t node, uint32_t port, const void *data, size_t length)
 {
@@ -1263,6 +1334,7 @@ bb_qrtr_mux_receive(void *context, uint32_t node, uint32_t port, const void *dat
 		}
 		if (r.service == 0x03u && r.len > BBQ_HDR) {
 			bb_waffle_nas_translate_0043_to_5556(&r, bb_out, sizeof(bb_out));
+			bb_waffle_nas_patch_sub1_cs_attach(m < 2u ? m : 0u, &r, bb_out, copies == 0);
 		}
 		if (copies == 0) {
 			bb_trace("modem", r.channel + 1u, r.service, r.cid, bb_out + BBQ_HDR, r.len - BBQ_HDR);

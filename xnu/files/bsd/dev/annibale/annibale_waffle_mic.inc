@@ -25,7 +25,15 @@ static int wmic_cap_error;
 static uint64_t wmic_last_block_ns;
 static volatile uint64_t wmic_last_read_ns;
 static volatile uint32_t wmic_inflight_mask;
+static uint32_t wmic_ready_slots[MIC_SLOTS];
+static uint32_t wmic_ready_bytes[MIC_SLOTS];
+static uint32_t wmic_ready_head;
+static uint32_t wmic_ready_tail;
+static uint32_t wmic_ready_mask;
+static bool wmic_primed;
 static volatile bool wmic_async_failed;
+extern kern_return_t kernel_thread_start_priority(thread_continue_t continuation, void *parameter,
+    integer_t priority, thread_t *new_thread);
 static volatile uint8_t *wmic_slot_dma_va;
 static uint64_t wmic_slot_dsp_base;
 static uint32_t wmic_slot_map_handle;
@@ -354,6 +362,10 @@ wmic_stop_pipeline(bool close_and_hw_down)
 	if (wmic_ring_lock != NULL) {
 		lck_spin_lock(wmic_ring_lock);
 		wmic_inflight_mask = 0u;
+		wmic_ready_head = 0u;
+		wmic_ready_tail = 0u;
+		wmic_ready_mask = 0u;
+		wmic_primed = false;
 		wmic_ring_head = 0u;
 		wmic_ring_tail = 0u;
 		lck_spin_unlock(wmic_ring_lock);
@@ -420,6 +432,7 @@ wmic_harvest_period(uint32_t slot, volatile uint8_t *dma_va, uint32_t valid_byte
 	int32_t  prev_x = wmic_dc_prev_x;
 	int64_t  prev_y = wmic_dc_prev_y;
 
+	__builtin_arm_dmb(0xf);
 	for (uint32_t i = 0; i < n; i++) {
 		int32_t x = (int32_t)hw[i];
 		/* 1-pole Q12 integer DC-blocker (R = 253/256, fc ~90 Hz @ 48 kHz; zero FPU) + saturating makeup gain */
@@ -476,6 +489,34 @@ wmic_harvest_period(uint32_t slot, volatile uint8_t *dma_va, uint32_t valid_byte
 	}
 }
 
+static void
+wmic_drain_ready_slots(volatile uint8_t *dma_va)
+{
+	for (;;) {
+		uint32_t slot = 0u, bytes = 0u;
+
+		lck_spin_lock(wmic_ring_lock);
+		if (wmic_ready_head == wmic_ready_tail) {
+			lck_spin_unlock(wmic_ring_lock);
+			break;
+		}
+		uint32_t idx = wmic_ready_tail % MIC_SLOTS;
+		slot = wmic_ready_slots[idx];
+		bytes = wmic_ready_bytes[idx];
+		wmic_ready_tail++;
+		lck_spin_unlock(wmic_ring_lock);
+
+		if (wmic_graphs_started && !__atomic_load_n(&wmic_stopping, __ATOMIC_ACQUIRE)) {
+			wmic_harvest_period(slot, dma_va, bytes);
+		}
+		/* Keep inflight bit set until CPU finishes reading the DMA slot so ADSP cannot overwrite it mid-harvest. */
+		lck_spin_lock(wmic_ring_lock);
+		wmic_ready_mask &= ~(1u << slot);
+		wmic_inflight_mask &= ~(1u << slot);
+		lck_spin_unlock(wmic_ring_lock);
+	}
+}
+
 static bool
 waffle_mic_gpr_event(uint32_t src_port, uint32_t dst_port, uint32_t opcode,
     const void *payload, uint32_t len)
@@ -515,7 +556,6 @@ waffle_mic_gpr_event(uint32_t src_port, uint32_t dst_port, uint32_t opcode,
 	lck_spin_lock(wmic_ring_lock);
 	uint64_t dsp_base = wmic_slot_dsp_base;
 	uint32_t map_handle = wmic_slot_map_handle;
-	volatile uint8_t *dma_va = wmic_slot_dma_va;
 	uint32_t mask = wmic_inflight_mask;
 	lck_spin_unlock(wmic_ring_lock);
 
@@ -530,6 +570,7 @@ waffle_mic_gpr_event(uint32_t src_port, uint32_t dst_port, uint32_t opcode,
 		/* Ignore flushed OP_READ_BUF_DONE completions arriving during/after OP_GRAPH_STOP. */
 		if (addr_ok) {
 			lck_spin_lock(wmic_ring_lock);
+			wmic_ready_mask &= ~(1u << slot);
 			wmic_inflight_mask &= ~(1u << slot);
 			lck_spin_unlock(wmic_ring_lock);
 		}
@@ -546,6 +587,7 @@ waffle_mic_gpr_event(uint32_t src_port, uint32_t dst_port, uint32_t opcode,
 		lck_spin_lock(wmic_ring_lock);
 		wmic_err_cnt++;
 		if (addr_ok) {
+			wmic_ready_mask &= ~(1u << slot);
 			wmic_inflight_mask &= ~(1u << slot);
 		}
 		lck_spin_unlock(wmic_ring_lock);
@@ -553,11 +595,19 @@ waffle_mic_gpr_event(uint32_t src_port, uint32_t dst_port, uint32_t opcode,
 		return true;
 	}
 
-	wmic_harvest_period(slot, dma_va, words[4]);
-
+	/* Enqueue completed slot for waffle-mic worker instead of harvesting under glink_rx_lock. */
 	lck_spin_lock(wmic_ring_lock);
-	wmic_inflight_mask &= ~(1u << slot);
-	wmic_done_cnt++;
+	if ((wmic_ready_mask & (1u << slot)) == 0u && (wmic_ready_head - wmic_ready_tail) < MIC_SLOTS) {
+		uint32_t idx = wmic_ready_head % MIC_SLOTS;
+		wmic_ready_slots[idx] = slot;
+		wmic_ready_bytes[idx] = words[4];
+		wmic_ready_head++;
+		wmic_ready_mask |= (1u << slot);
+		wmic_done_cnt++;
+	} else {
+		wmic_err_cnt++;
+		__atomic_store_n(&wmic_async_failed, true, __ATOMIC_RELEASE);
+	}
 	lck_spin_unlock(wmic_ring_lock);
 	thread_wakeup((event_t)__DEVOLATILE(void *, &wmic_inflight_mask));
 	return true;
@@ -693,6 +743,16 @@ waffle_mic_read(struct uio *uio, int ioflag)
 		lck_spin_lock(wmic_ring_lock);
 		uint32_t avail = wmic_ring_head - wmic_ring_tail;
 		if (nonblock) {
+			if (!wmic_primed) {
+				if (avail < 2u * MIC_PERIOD_FRAMES) {
+					lck_spin_unlock(wmic_ring_lock);
+					if (!moved_any) {
+						error = EAGAIN;
+					}
+					break;
+				}
+				wmic_primed = true;
+			}
 			take = (avail < want) ? avail : want;
 			for (uint32_t i = 0; i < take; i++) {
 				chunk[i] = wmic_ring[wmic_ring_tail & MIC_RING_MASK];
@@ -740,6 +800,11 @@ wmic_cdev_open(__unused dev_t dev, __unused int flags, __unused int devtype, str
 	if (wmic_ring == NULL) {
 		lck_mtx_unlock(&wmic_lock);
 		return ENXIO;
+	}
+	if (wmic_open_clients == 0u) {
+		lck_spin_lock(wmic_ring_lock);
+		wmic_primed = false;
+		lck_spin_unlock(wmic_ring_lock);
 	}
 	if (wmic_open_clients == 0u && wmic_cap_error != 0) {
 		wmic_stop_pipeline(false);
@@ -858,6 +923,10 @@ wmic_run_stage3(void)
 	wmic_tot_frames = 0u;
 	wmic_tot_nonzero = 0u;
 	wmic_tot_peak = 0u;
+	wmic_ready_head = 0u;
+	wmic_ready_tail = 0u;
+	wmic_ready_mask = 0u;
+	wmic_primed = false;
 	lck_spin_unlock(wmic_ring_lock);
 
 	lck_mtx_lock(&wmic_lock);
@@ -884,15 +953,11 @@ wmic_run_stage3(void)
 			lck_mtx_unlock(&wmic_lock);
 			break;
 		}
+		wmic_drain_ready_slots(dma_va);
 		lck_spin_lock(wmic_ring_lock);
 		uint32_t mask = wmic_inflight_mask;
 		uint32_t done = wmic_done_cnt;
 		lck_spin_unlock(wmic_ring_lock);
-		if (done >= target_periods) {
-			lck_mtx_unlock(&wmic_lock);
-			break;
-		}
-
 		if (done >= target_periods) {
 			lck_mtx_unlock(&wmic_lock);
 			break;
@@ -934,7 +999,8 @@ wmic_run_stage3(void)
 		assert_wait_timeout((event_t)__DEVOLATILE(void *, &wmic_inflight_mask),
 		    THREAD_INTERRUPTIBLE, 25u, NSEC_PER_MSEC);
 		lck_spin_lock(wmic_ring_lock);
-		bool can_step = (__builtin_popcount(wmic_inflight_mask) < (int)MIC_SLOTS) ||
+		bool can_step = (wmic_ready_head != wmic_ready_tail) ||
+		    (__builtin_popcount(wmic_inflight_mask) < (int)MIC_SLOTS) ||
 		    (wmic_done_cnt >= target_periods) ||
 		    __atomic_load_n(&wmic_async_failed, __ATOMIC_ACQUIRE);
 		lck_spin_unlock(wmic_ring_lock);
@@ -997,6 +1063,7 @@ wmic_run_stage4(void)
 				lck_mtx_unlock(&wmic_lock);
 				continue;
 			}
+			wmic_drain_ready_slots(dma_va);
 
 			lck_spin_lock(wmic_ring_lock);
 			uint32_t mask = wmic_inflight_mask;
@@ -1046,7 +1113,8 @@ wmic_run_stage4(void)
 			assert_wait_timeout((event_t)__DEVOLATILE(void *, &wmic_inflight_mask),
 			    THREAD_INTERRUPTIBLE, 25u, NSEC_PER_MSEC);
 			lck_spin_lock(wmic_ring_lock);
-			bool can_step = (__builtin_popcount(wmic_inflight_mask) < (int)MIC_SLOTS) ||
+			bool can_step = (wmic_ready_head != wmic_ready_tail) ||
+			    (__builtin_popcount(wmic_inflight_mask) < (int)MIC_SLOTS) ||
 			    __atomic_load_n(&wmic_async_failed, __ATOMIC_ACQUIRE);
 			lck_spin_unlock(wmic_ring_lock);
 			if (can_step || !wmic_capture_wanted()) {
@@ -1139,7 +1207,7 @@ waffle_mic_init(void)
 	}
 
 	thread_t th;
-	if (kernel_thread_start(waffle_mic_thread, NULL, &th) == KERN_SUCCESS) {
+	if (kernel_thread_start_priority(waffle_mic_thread, NULL, 92, &th) == KERN_SUCCESS) {
 		thread_set_thread_name(th, "waffle-mic");
 		thread_deallocate(th);
 	}

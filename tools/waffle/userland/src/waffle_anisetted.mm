@@ -548,7 +548,15 @@ wf_ani_url_is_gsa_proxy_allowed(const char *url)
 	}
 	const char *p = url + slen;
 	size_t rem = len - slen;
-	static const char *const k_hosts[] = { "gsa.apple.com", "gsas.apple.com" };
+	static const char *const k_hosts[] = {
+		"gsa.apple.com",
+		"gsas.apple.com",
+		"idmsa.apple.com",
+		"iforgot.apple.com",
+		"appleid.apple.com",
+		"account.apple.com",
+		"setup.icloud.com",
+	};
 	for (size_t hi = 0u; hi < sizeof(k_hosts) / sizeof(k_hosts[0]); hi++) {
 		size_t hlen = strlen(k_hosts[hi]);
 		if (rem < hlen || !wf_ani_prefix_ci(p, rem, k_hosts[hi], hlen)) continue;
@@ -558,6 +566,33 @@ wf_ani_url_is_gsa_proxy_allowed(const char *url)
 		}
 		if (after[0] == '/' || after[0] == '?' || after[0] == '\0') {
 			return true;
+		}
+	}
+	/* Also allow strict *.icloud.com subdomains (no empty labels, no leading dot). */
+	size_t hlen = 0u;
+	while (hlen < rem && p[hlen] != '/' && p[hlen] != '?' && p[hlen] != ':') {
+		unsigned char c = (unsigned char)p[hlen];
+		if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+		      (c >= '0' && c <= '9') || c == '-' || c == '.')) {
+			return false;
+		}
+		hlen++;
+	}
+	static const char k_icloud[] = ".icloud.com";
+	const size_t iclen = sizeof(k_icloud) - 1u;
+	if (hlen > iclen && p[0] != '.' && p[hlen - 1u] != '.') {
+		bool bad_dot = false;
+		for (size_t i = 1u; i < hlen; i++) {
+			if (p[i] == '.' && p[i - 1u] == '.') { bad_dot = true; break; }
+		}
+		if (!bad_dot && wf_ani_prefix_ci(p + (hlen - iclen), iclen, k_icloud, iclen)) {
+			const char *after = p + hlen;
+			if (after[0] == ':' && after[1] == '4' && after[2] == '4' && after[3] == '3') {
+				after += 4;
+			}
+			if (after[0] == '/' || after[0] == '?' || after[0] == '\0') {
+				return true;
+			}
 		}
 	}
 	return false;
@@ -1128,9 +1163,10 @@ connect_nonblock_ms(struct in_addr addr, uint16_t port, int timeout_ms)
 		}
 	}
 	(void)fcntl(fd, F_SETFL, fl);
-	struct timeval tv = { 10, 0 };
-	(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-	(void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+	struct timeval tv_rcv = { 15, 0 };
+	struct timeval tv_snd = { 10, 0 };
+	(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv_rcv, sizeof(tv_rcv));
+	(void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv_snd, sizeof(tv_snd));
 	return fd;
 }
 
@@ -1179,7 +1215,7 @@ struct WfEdge {
 	struct in_addr addr;
 	int64_t until;
 };
-static WfEdge g_edges[8];
+static WfEdge g_edges[16];
 static pthread_mutex_t g_edge_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static bool
@@ -1211,21 +1247,24 @@ wf_edge_remember(const char *host, struct in_addr addr)
 	}
 	strlcpy(slot->host, host, sizeof(slot->host));
 	slot->addr = addr;
-	slot->until = wf_ani_monotonic_ms() + 60000LL;
+	slot->until = wf_ani_monotonic_ms() + 300000LL;
 	pthread_mutex_unlock(&g_edge_mu);
 }
 
 static NSData *
 https_apple_ipv4_ex(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSData *body,
-    long *statusOut, NSDictionary *__autoreleasing *respHdrsOut)
+    long *statusOut, NSDictionary *__autoreleasing *respHdrsOut,
+    NSArray<NSString *> *__autoreleasing *setCookiesOut = NULL)
 {
 	if (statusOut) *statusOut = 0;
 	if (respHdrsOut) *respHdrsOut = nil;
+	if (setCookiesOut) *setCookiesOut = nil;
 	NSURL *u = [NSURL URLWithString:urlStr];
 	NSString *host = u.host;
 	if (!host.length) return nil;
-	/* Strict Apple-only endpoint guard */
-	if (![host.lowercaseString hasSuffix:@".apple.com"]) {
+	/* Strict Apple/iCloud endpoint guard */
+	NSString *hostLower = host.lowercaseString;
+	if (![hostLower hasSuffix:@".apple.com"] && ![hostLower hasSuffix:@".icloud.com"]) {
 		fprintf(stderr, "[waffle_anisetted] REFUSE non-apple host: %s\n", host.UTF8String);
 		return nil;
 	}
@@ -1339,6 +1378,7 @@ https_apple_ipv4_ex(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSDa
 	}
 
 	NSMutableString *req = [NSMutableString stringWithFormat:@"%@ %@ HTTP/1.1\r\nHost: %@\r\nConnection: close\r\nAccept-Encoding: identity\r\n", method, path, host];
+	bool has_ua = false;
 	for (id kObj in hdrs) {
 		if (![kObj isKindOfClass:[NSString class]]) continue;
 		NSString *k = (NSString *)kObj;
@@ -1353,6 +1393,9 @@ https_apple_ipv4_ex(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSDa
 		    [k caseInsensitiveCompare:@"Transfer-Encoding"] == NSOrderedSame) {
 			continue;
 		}
+		if ([k caseInsensitiveCompare:@"User-Agent"] == NSOrderedSame) {
+			has_ua = true;
+		}
 		const char *kc = k.UTF8String;
 		const char *vc = v.UTF8String;
 		if (kc == NULL || vc == NULL ||
@@ -1361,6 +1404,9 @@ https_apple_ipv4_ex(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSDa
 			continue;
 		}
 		[req appendFormat:@"%@: %@\r\n", k, v];
+	}
+	if (!has_ua) {
+		[req appendFormat:@"User-Agent: %@\r\n", @WF_ANI_PROV_USER_AGENT];
 	}
 	if (body != nil && body.length > 0) {
 		[req appendFormat:@"Content-Length: %lu\r\n", (unsigned long)body.length];
@@ -1397,7 +1443,7 @@ https_apple_ipv4_ex(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSDa
 	while (!g_stop && wf_ani_monotonic_ms() < read_deadline) {
 		size_t n = 0;
 		OSStatus r = SSLRead(ssl, buf, sizeof(buf), &n);
-		if (raw.length + n > 1048576u) break;
+		if (raw.length + n > 4194304u) break;
 		if (n) [raw appendBytes:buf length:n];
 		while (!end && wf_ani_find_hdr_end((const char *)raw.bytes, raw.length, &end)) {
 			framing = wf_reply_headers((const char *)raw.bytes, end, head, &length);
@@ -1444,6 +1490,8 @@ https_apple_ipv4_ex(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSDa
 	bool is_chunked = false;
 	NSMutableDictionary<NSString *, NSString *> *parsedHdrs = respHdrsOut != NULL
 	    ? [NSMutableDictionary dictionaryWithCapacity:12] : nil;
+	NSMutableArray<NSString *> *setCookies = setCookiesOut != NULL
+	    ? [NSMutableArray arrayWithCapacity:4] : nil;
 	/* Skip status line */
 	size_t hpos = wf_ani_skip_http_status_line(bytes, hdr_block_len);
 	const char *line = NULL;
@@ -1459,6 +1507,15 @@ https_apple_ipv4_ex(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSDa
 		if (klen == 17u && wf_ani_prefix_ci(line, klen, "transfer-encoding", 17u)) {
 			if (vlen >= 7u && wf_ani_prefix_ci(vstart, vlen, "chunked", 7u)) {
 				is_chunked = true;
+			}
+			continue;
+		}
+		if (klen == 10u && wf_ani_prefix_ci(line, klen, "set-cookie", 10u)) {
+			if (setCookies != nil) {
+				NSString *cv = [[NSString alloc] initWithBytes:vstart length:vlen encoding:NSISOLatin1StringEncoding];
+				if (cv.length > 0) {
+					[setCookies addObject:cv];
+				}
 			}
 			continue;
 		}
@@ -1498,13 +1555,31 @@ https_apple_ipv4_ex(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSDa
 			parsedHdrs[@"Content-Length"] = @(outBody.length).stringValue;
 		*respHdrsOut = [parsedHdrs copy];
 	}
+	if (setCookiesOut != NULL) {
+		*setCookiesOut = [setCookies copy];
+	}
 	return outBody;
+}
+
+static NSString *
+wf_local_timezone_name(void)
+{
+	NSString *tz = [NSTimeZone localTimeZone].name;
+	if (tz.length == 0) tz = [NSTimeZone localTimeZone].abbreviation;
+	return tz.length > 0 ? tz : @"UTC";
+}
+
+static NSString *
+wf_current_locale_id(void)
+{
+	NSString *loc = [NSLocale currentLocale].localeIdentifier;
+	return loc.length > 0 ? loc : @"en_US";
 }
 
 static NSData *
 https_apple_ipv4(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSData *body, long *statusOut)
 {
-	return https_apple_ipv4_ex(method, urlStr, hdrs, body, statusOut, NULL);
+	return https_apple_ipv4_ex(method, urlStr, hdrs, body, statusOut, NULL, NULL);
 }
 #pragma clang diagnostic pop
 
@@ -1688,8 +1763,8 @@ struct AnisetteState {
 			@"X-MMe-Client-Info": @WF_ANI_PROV_CLIENT_INFO,
 			@"X-Apple-Client-App-Name": @WF_ANI_PROV_APP_NAME,
 			@"X-Apple-I-Client-Time": wf_safe_nsstr(iso_utc_now().c_str(), @""),
-			@"X-Apple-I-TimeZone": @"UTC",
-			@"X-Apple-Locale": @"en_US",
+			@"X-Apple-I-TimeZone": wf_local_timezone_name(),
+			@"X-Apple-Locale": wf_current_locale_id(),
 		} mutableCopy];
 
 		long st = 0;
@@ -1807,8 +1882,8 @@ struct AnisetteState {
 					@"X-Apple-I-MD-LU": wf_safe_nsstr(local_user_hash.c_str(), @""),
 					@"X-Apple-I-SRL-NO": wf_safe_nsstr(serial_no.c_str(), @""),
 					@"X-Apple-I-Client-Time": wf_safe_nsstr(now.c_str(), @""),
-					@"X-Apple-I-TimeZone": @"UTC",
-					@"X-Apple-Locale": @"en_US",
+					@"X-Apple-I-TimeZone": wf_local_timezone_name(),
+					@"X-Apple-Locale": wf_current_locale_id(),
 					@"X-Waffle-GSA-Client-Info": @WF_ANI_PROV_CLIENT_INFO,
 					@"X-Waffle-GSA-Device-Id": wf_safe_nsstr(device_id.c_str(), @""),
 				};
@@ -1847,8 +1922,8 @@ struct AnisetteState {
 			@"X-MMe-Client-Info": @WF_ANI_PROV_CLIENT_INFO,
 			@"X-Apple-Client-App-Name": @WF_ANI_PROV_APP_NAME,
 			@"X-Apple-I-Client-Time": wf_safe_nsstr(iso_utc_now().c_str(), @""),
-			@"X-Apple-I-TimeZone": @"UTC",
-			@"X-Apple-Locale": @"en_US",
+			@"X-Apple-I-TimeZone": wf_local_timezone_name(),
+			@"X-Apple-Locale": wf_current_locale_id(),
 		} mutableCopy];
 
 		long st = 0;
@@ -2572,14 +2647,30 @@ handle_gsa_proxy_request(int cfd, const std::vector<uint8_t> &req_body)
 
 		long upStatus = 0;
 		NSDictionary *respHdrs = nil;
-		NSData *respData = https_apple_ipv4_ex(method, urlStr, cleanHdrs, upBody, &upStatus, &respHdrs);
+		NSArray<NSString *> *setCookies = nil;
+		NSData *respData = https_apple_ipv4_ex(method, urlStr, cleanHdrs, upBody, &upStatus, &respHdrs, &setCookies);
 		int64_t elapsed = wf_ani_monotonic_ms() - t0;
 
 		/* Zero-PII diagnostic line: safe host+path (query stripped), status, body byte count, elapsed ms */
 		char safePath[96];
 		wf_ani_format_safe_path(urlC, safePath, sizeof(safePath));
-		fprintf(stderr, "[waffle_anisetted] gsa_proxy path=%s upstream_http=%ld resp_bytes=%lu ms=%lld\n",
-		    safePath, upStatus, (unsigned long)(respData != nil ? respData.length : 0u), (long long)elapsed);
+		fprintf(stderr, "[waffle_anisetted] gsa_proxy path=%s upstream_http=%ld resp_bytes=%lu cookies=%lu ms=%lld\n",
+		    safePath, upStatus, (unsigned long)(respData != nil ? respData.length : 0u),
+		    (unsigned long)(setCookies != nil ? setCookies.count : 0u), (long long)elapsed);
+		if (respData.length > 0 && strstr(safePath, "GsService2") != NULL) {
+			id pl = [NSPropertyListSerialization propertyListWithData:respData options:0 format:NULL error:nil];
+			if ([pl isKindOfClass:[NSDictionary class]]) {
+				id r = ((NSDictionary *)pl)[@"Response"];
+				id st = [r isKindOfClass:[NSDictionary class]] ? ((NSDictionary *)r)[@"Status"] : nil;
+				if ([st isKindOfClass:[NSDictionary class]]) {
+					NSDictionary *sd = (NSDictionary *)st;
+					long long ec = [sd[@"ec"] respondsToSelector:@selector(longLongValue)] ? [sd[@"ec"] longLongValue] : 0LL;
+					long long hsc = [sd[@"hsc"] respondsToSelector:@selector(longLongValue)] ? [sd[@"hsc"] longLongValue] : 0LL;
+					fprintf(stderr, "[waffle_anisetted] gsa_status path=%s ec=%lld hsc=%lld\n",
+					    safePath, ec, hsc);
+				}
+			}
+		}
 
 		if (upStatus < 100L || upStatus > 599L || respData == nil) {
 			send_http_json(cfd, 502, "Bad Gateway", "{\"error\":\"upstream_failed\"}");
@@ -2589,6 +2680,7 @@ handle_gsa_proxy_request(int cfd, const std::vector<uint8_t> &req_body)
 		NSDictionary *outObj = @{
 			@"status": @(upStatus),
 			@"headers": respHdrs != nil ? respHdrs : @{},
+			@"set_cookies": setCookies != nil ? setCookies : @[],
 			@"body_b64": respB64 != nil ? respB64 : @"",
 		};
 		NSData *outJson = [NSJSONSerialization dataWithJSONObject:outObj options:0 error:nil];

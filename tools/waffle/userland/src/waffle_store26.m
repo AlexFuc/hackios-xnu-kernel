@@ -96,9 +96,12 @@ static bool g_is_fp_guard_only = false;
 static bool g_is_cdpd = false;
 static bool g_is_cloudd = false;
 static bool g_is_apsd = false;
+static bool g_is_webkit_auth_proc = false;
+static bool g_is_auth_proxy_proc = false;
 static bool g_fp_ipc_guard = false;
 static bool g_needs_kc_compat = false;
 static volatile int g_sapd_native_ok = 0;
+static _Thread_local int t_in_set_protocol_classes = 0;
 
 static bool ws_has_native_api_token(void);
 static void ws_attach_stocks_protocol(id cfg);
@@ -378,7 +381,15 @@ ws_url_is_gsa_proxy_host(const char *url)
 		}
 	}
 	const char *p = url + slen;
-	static const char *const k_hosts[] = { "gsa.apple.com", "gsas.apple.com" };
+	static const char *const k_hosts[] = {
+		"gsa.apple.com",
+		"gsas.apple.com",
+		"idmsa.apple.com",
+		"iforgot.apple.com",
+		"appleid.apple.com",
+		"account.apple.com",
+		"setup.icloud.com",
+	};
 	for (size_t hi = 0u; hi < sizeof(k_hosts) / sizeof(k_hosts[0]); hi++) {
 		size_t hlen = strlen(k_hosts[hi]);
 		if (len < slen + hlen) continue;
@@ -396,6 +407,44 @@ ws_url_is_gsa_proxy_host(const char *url)
 			}
 			if (after[0] == '/' || after[0] == '?' || after[0] == '\0') {
 				return true;
+			}
+		}
+	}
+	/* Also allow strict *.icloud.com subdomains (no empty labels, no leading dot). */
+	size_t hlen = 0u;
+	size_t rem = len - slen;
+	while (hlen < rem && p[hlen] != '/' && p[hlen] != '?' && p[hlen] != ':') {
+		unsigned char c = (unsigned char)p[hlen];
+		if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+		      (c >= '0' && c <= '9') || c == '-' || c == '.')) {
+			return false;
+		}
+		hlen++;
+	}
+	static const char k_icloud[] = ".icloud.com";
+	const size_t iclen = sizeof(k_icloud) - 1u;
+	if (hlen > iclen && p[0] != '.' && p[hlen - 1u] != '.') {
+		bool bad_dot = false;
+		for (size_t i = 1u; i < hlen; i++) {
+			if (p[i] == '.' && p[i - 1u] == '.') { bad_dot = true; break; }
+		}
+		if (!bad_dot) {
+			bool match = true;
+			const char *sfx = p + (hlen - iclen);
+			for (size_t i = 0u; i < iclen; i++) {
+				if (ws_ascii_tolower((unsigned char)sfx[i]) != (unsigned char)k_icloud[i]) {
+					match = false;
+					break;
+				}
+			}
+			if (match) {
+				const char *after = p + hlen;
+				if (after[0] == ':' && after[1] == '4' && after[2] == '4' && after[3] == '3') {
+					after += 4;
+				}
+				if (after[0] == '/' || after[0] == '?' || after[0] == '\0') {
+					return true;
+				}
 			}
 		}
 	}
@@ -1507,13 +1556,15 @@ hook_cfg_ephemeral(id self, SEL cmd)
 	return cfg;
 }
 
+static NSArray *ws_prepend_gsa_proxy_class(NSArray *classes);
+
 static void (*orig_cfg_set_waits)(id, SEL, BOOL);
 static void
 hook_cfg_set_waits(id self, SEL cmd, BOOL waits)
 {
 	__typeof__(orig_cfg_set_waits) orig = WS_LOAD_ORIG(orig_cfg_set_waits);
 	if (orig != NULL) {
-		orig(self, cmd, g_is_akd ? NO : waits);
+		orig(self, cmd, g_is_auth_proxy_proc ? NO : waits);
 	}
 }
 
@@ -1523,8 +1574,40 @@ hook_cfg_set_waits_cf(id self, SEL cmd, BOOL waits)
 {
 	__typeof__(orig_cfg_set_waits_cf) orig = WS_LOAD_ORIG(orig_cfg_set_waits_cf);
 	if (orig != NULL) {
-		orig(self, cmd, g_is_akd ? NO : waits);
+		orig(self, cmd, g_is_auth_proxy_proc ? NO : waits);
 	}
+}
+
+static void (*orig_cfg_set_proto_classes)(id, SEL, id);
+static void
+hook_cfg_set_proto_classes(id self, SEL cmd, id classes)
+{
+	__typeof__(orig_cfg_set_proto_classes) orig = WS_LOAD_ORIG(orig_cfg_set_proto_classes);
+	if (orig == NULL) return;
+	if (g_is_auth_proxy_proc && t_in_set_protocol_classes == 0) {
+		id next = ws_prepend_gsa_proxy_class([classes isKindOfClass:[NSArray class]] ? (NSArray *)classes : nil);
+		t_in_set_protocol_classes++;
+		orig(self, cmd, next);
+		t_in_set_protocol_classes--;
+		return;
+	}
+	orig(self, cmd, classes);
+}
+
+static void (*orig_cfg_set_proto_classes_cf)(id, SEL, id);
+static void
+hook_cfg_set_proto_classes_cf(id self, SEL cmd, id classes)
+{
+	__typeof__(orig_cfg_set_proto_classes_cf) orig = WS_LOAD_ORIG(orig_cfg_set_proto_classes_cf);
+	if (orig == NULL) return;
+	if (g_is_auth_proxy_proc && t_in_set_protocol_classes == 0) {
+		id next = ws_prepend_gsa_proxy_class([classes isKindOfClass:[NSArray class]] ? (NSArray *)classes : nil);
+		t_in_set_protocol_classes++;
+		orig(self, cmd, next);
+		t_in_set_protocol_classes--;
+		return;
+	}
+	orig(self, cmd, classes);
 }
 
 static id (*orig_cfg_background)(id, SEL, id);
@@ -5257,6 +5340,87 @@ hook_ak_srl_sign_async(id self, SEL cmd, id request, id completionHandler)
 
 /* ---- AIASSession GSA Identity Alignment & AKAppleIDPushHelperService Guards (akd only) ---- */
 
+static void
+ws_align_cpd_dict(NSMutableDictionary *mCpd, NSDictionary *hdrs, NSString *gsaCi, NSString *gsaDevId)
+{
+	static NSString *const kGsaAniKeys[] = {
+		@"X-Apple-I-MD", @"X-Apple-I-MD-M",
+		@"X-Apple-I-MD-RINFO", @"X-Apple-I-MD-LU",
+		@"X-Apple-I-SRL-NO",
+	};
+	ws_dict_set_key_ci(mCpd, @"X-Mme-Device-Id", gsaDevId);
+	if (mCpd[@"X-MMe-Client-Info"] != nil) {
+		ws_dict_set_key_ci(mCpd, @"X-MMe-Client-Info", gsaCi);
+	}
+	if (mCpd[@"X-Apple-I-Provisioning-Device-Id"] != nil) {
+		ws_dict_set_key_ci(mCpd, @"X-Apple-I-Provisioning-Device-Id", gsaDevId);
+	}
+	for (size_t i = 0u; i < sizeof(kGsaAniKeys) / sizeof(kGsaAniKeys[0]); i++) {
+		NSString *k = kGsaAniKeys[i];
+		id v = hdrs[k];
+		if (!ws_nonempty_str(v)) continue;
+		if ([k isEqualToString:@"X-Apple-I-MD-RINFO"] &&
+		    [mCpd[k] isKindOfClass:[NSNumber class]]) {
+			uint64_t rv = ws_anisette_parse_rinfo([(NSString *)v UTF8String]);
+			ws_dict_set_key_ci(mCpd, k, @(rv));
+		} else {
+			ws_dict_set_key_ci(mCpd, k, v);
+		}
+	}
+}
+
+static NSDictionary *
+ws_align_gsa_dict_cpd(NSDictionary *dataDict, NSDictionary *hdrs, NSString *gsaCi, NSString *gsaDevId, bool *changedOut)
+{
+	if (changedOut) *changedOut = false;
+	if (![dataDict isKindOfClass:[NSDictionary class]]) return dataDict;
+	NSMutableDictionary *mData = nil;
+	id cpdObj = dataDict[@"cpd"];
+	if ([cpdObj isKindOfClass:[NSDictionary class]]) {
+		mData = [dataDict mutableCopy];
+		NSMutableDictionary *mCpd = [(NSDictionary *)cpdObj mutableCopy];
+		ws_align_cpd_dict(mCpd, hdrs, gsaCi, gsaDevId);
+		mData[@"cpd"] = [mCpd copy];
+		if (changedOut) *changedOut = true;
+	}
+	id reqObj = dataDict[@"Request"];
+	if ([reqObj isKindOfClass:[NSDictionary class]]) {
+		NSDictionary *reqDict = (NSDictionary *)reqObj;
+		id reqCpd = reqDict[@"cpd"];
+		if ([reqCpd isKindOfClass:[NSDictionary class]]) {
+			if (mData == nil) mData = [dataDict mutableCopy];
+			NSMutableDictionary *mReq = [reqDict mutableCopy];
+			NSMutableDictionary *mCpd = [(NSDictionary *)reqCpd mutableCopy];
+			ws_align_cpd_dict(mCpd, hdrs, gsaCi, gsaDevId);
+			mReq[@"cpd"] = [mCpd copy];
+			mData[@"Request"] = [mReq copy];
+			if (changedOut) *changedOut = true;
+		}
+	}
+	return mData != nil ? [mData copy] : dataDict;
+}
+
+static NSData *
+ws_align_gsa_plist_body(NSData *rawBody, NSDictionary *hdrs)
+{
+	if (rawBody == nil || rawBody.length < 16u || hdrs == nil) return rawBody;
+	id gsaCi = hdrs[@"X-Waffle-GSA-Client-Info"];
+	id gsaDevId = hdrs[@"X-Waffle-GSA-Device-Id"];
+	if (!ws_nonempty_str(gsaCi) || !ws_nonempty_str(gsaDevId)) return rawBody;
+	const char *bytes = (const char *)rawBody.bytes;
+	if (bytes == NULL || (bytes[0] != '<' && !(rawBody.length >= 6u && memcmp(bytes, "bplist", 6) == 0))) {
+		return rawBody;
+	}
+	NSPropertyListFormat fmt = NSPropertyListXMLFormat_v1_0;
+	id pl = [NSPropertyListSerialization propertyListWithData:rawBody options:0 format:&fmt error:nil];
+	if (![pl isKindOfClass:[NSDictionary class]]) return rawBody;
+	bool changed = false;
+	NSDictionary *aligned = ws_align_gsa_dict_cpd((NSDictionary *)pl, hdrs, (NSString *)gsaCi, (NSString *)gsaDevId, &changed);
+	if (!changed) return rawBody;
+	NSData *out = [NSPropertyListSerialization dataWithPropertyList:aligned format:fmt options:0 error:nil];
+	return out.length > 0 ? out : rawBody;
+}
+
 static id (*orig_aias_req_with_url)(id, SEL, id, id, id, id, id, id, id, id);
 static _Thread_local int t_in_aias_hook = 0;
 static volatile uint32_t g_aias_diag_cnt = 0u;
@@ -5315,33 +5479,13 @@ hook_aias_request_with_url(id self, SEL cmd, id url, id data, id clientInfo,
 				effAddHdrs = [mHdrs copy];
 
 				if ([data isKindOfClass:[NSDictionary class]]) {
-					NSDictionary *dataDict = (NSDictionary *)data;
-					id cpdObj = dataDict[@"cpd"];
-					if ([cpdObj isKindOfClass:[NSDictionary class]]) {
-						NSMutableDictionary *mData = [dataDict mutableCopy];
-						NSMutableDictionary *mCpd = [(NSDictionary *)cpdObj mutableCopy];
-						ws_dict_set_key_ci(mCpd, @"X-Mme-Device-Id", gsaDevId);
-						if (mCpd[@"X-MMe-Client-Info"] != nil) {
-							ws_dict_set_key_ci(mCpd, @"X-MMe-Client-Info", gsaCi);
-						}
-						if (mCpd[@"X-Apple-I-Provisioning-Device-Id"] != nil) {
-							ws_dict_set_key_ci(mCpd, @"X-Apple-I-Provisioning-Device-Id", gsaDevId);
-						}
-						for (size_t i = 0u; i < sizeof(kGsaAniKeys) / sizeof(kGsaAniKeys[0]); i++) {
-							NSString *k = kGsaAniKeys[i];
-							id v = hdrs[k];
-							if (!ws_nonempty_str(v)) continue;
-							if ([k isEqualToString:@"X-Apple-I-MD-RINFO"] &&
-							    [mCpd[k] isKindOfClass:[NSNumber class]]) {
-								uint64_t rv = ws_anisette_parse_rinfo([(NSString *)v UTF8String]);
-								ws_dict_set_key_ci(mCpd, k, @(rv));
-							} else {
-								ws_dict_set_key_ci(mCpd, k, v);
-							}
-						}
-						mData[@"cpd"] = [mCpd copy];
-						effData = [mData copy];
+					bool changed = false;
+					NSDictionary *alignedDict = ws_align_gsa_dict_cpd((NSDictionary *)data, hdrs, gsaCi, gsaDevId, &changed);
+					if (changed) {
+						effData = alignedDict;
 					}
+				} else if ([data isKindOfClass:[NSData class]]) {
+					effData = ws_align_gsa_plist_body((NSData *)data, hdrs);
 				}
 			}
 			t_in_aias_hook--;
@@ -5440,7 +5584,9 @@ ws_gsa_proxy_session(void)
 		          @selector(ephemeralSessionConfiguration))
 		    : [NSURLSessionConfiguration ephemeralSessionConfiguration];
 		if (cfg == nil) cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+		t_in_set_protocol_classes++;
 		cfg.protocolClasses = @[];
+		t_in_set_protocol_classes--;
 		cfg.waitsForConnectivity = NO;
 		ws_disable_http3_on_config(cfg);
 		cfg.timeoutIntervalForRequest = 25.0;
@@ -5467,10 +5613,12 @@ ws_gsa_direct_fallback_session(void)
 		          @selector(ephemeralSessionConfiguration))
 		    : [NSURLSessionConfiguration ephemeralSessionConfiguration];
 		if (cfg == nil) cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+		t_in_set_protocol_classes++;
 		cfg.protocolClasses = @[];
+		t_in_set_protocol_classes--;
 		cfg.waitsForConnectivity = NO;
 		ws_disable_http3_on_config(cfg);
-		cfg.timeoutIntervalForRequest = 20.0;
+		cfg.timeoutIntervalForRequest = 25.0;
 		cfg.timeoutIntervalForResource = 30.0;
 		cfg.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
 		cfg.HTTPMaximumConnectionsPerHost = 6;
@@ -5531,7 +5679,7 @@ ws_gsa_read_request_body(NSURLRequest *req)
 
 + (BOOL)canInitWithRequest:(NSURLRequest *)request
 {
-	if (!g_is_akd || request == nil) {
+	if (!g_is_auth_proxy_proc || request == nil) {
 		return NO;
 	}
 	if ([NSURLProtocol propertyForKey:@"WSGsaProxyHandled" inRequest:request] != nil) {
@@ -5651,14 +5799,35 @@ ws_gsa_read_request_body(NSURLRequest *req)
 	}
 	NSMutableDictionary<NSString *, NSString *> *hdrs = [NSMutableDictionary dictionary];
 	NSDictionary<NSString *, NSString *> *allHdrs = req.allHTTPHeaderFields;
+	bool hasCookieHdr = false;
 	for (id k in allHdrs) {
 		if (![k isKindOfClass:[NSString class]]) continue;
 		id v = allHdrs[k];
 		if ([v isKindOfClass:[NSString class]]) {
 			hdrs[(NSString *)k] = (NSString *)v;
+			if ([(NSString *)k caseInsensitiveCompare:@"Cookie"] == NSOrderedSame) {
+				hasCookieHdr = true;
+			}
+		}
+	}
+	if (!hasCookieHdr && req.HTTPShouldHandleCookies && !g_is_webkit_auth_proc) {
+		NSArray<NSHTTPCookie *> *cookies = [[NSHTTPCookieStorage sharedHTTPCookieStorage] cookiesForURL:origURL];
+		if (cookies.count > 0) {
+			NSDictionary<NSString *, NSString *> *cHdrs = [NSHTTPCookie requestHeaderFieldsWithCookies:cookies];
+			NSString *cVal = cHdrs[@"Cookie"];
+			if (cVal.length > 0) {
+				hdrs[@"Cookie"] = cVal;
+			}
 		}
 	}
 	NSString *method = req.HTTPMethod.length > 0 ? req.HTTPMethod : @"GET";
+	if ([method isEqualToString:@"POST"] && reqBody.length > 0 &&
+	    [urlStr rangeOfString:@"GsService2"].location != NSNotFound && !g_is_webkit_auth_proc) {
+		NSDictionary *aniHdrs = ws_fetch_anisette_headers_ex(true);
+		if (aniHdrs != nil) {
+			reqBody = ws_align_gsa_plist_body(reqBody, aniHdrs);
+		}
+	}
 	NSString *bodyB64 = reqBody.length > 0 ? [reqBody base64EncodedStringWithOptions:0] : @"";
 	NSDictionary *payload = @{
 		@"method": method,
@@ -5675,7 +5844,7 @@ ws_gsa_read_request_body(NSURLRequest *req)
 	NSMutableURLRequest *pReq = [NSMutableURLRequest requestWithURL:proxyURL];
 	pReq.HTTPMethod = @"POST";
 	pReq.HTTPBody = jsonPayload;
-	pReq.timeoutInterval = 25.0;
+	pReq.timeoutInterval = 30.0;
 	[pReq setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
 	[pReq setValue:@"application/json" forHTTPHeaderField:@"Accept"];
 	[NSURLProtocol setProperty:@YES forKey:@"WSGsaProxyHandled" inRequest:pReq];
@@ -5704,13 +5873,41 @@ ws_gsa_read_request_body(NSURLRequest *req)
 					NSInteger upSt = [(NSNumber *)stObj integerValue];
 					if (upSt >= 100 && upSt <= 599) {
 						ws_cb_ok(&g_gsa_proxy_cb_mu, &g_gsa_proxy_cb);
-						NSDictionary<NSString *, NSString *> *respHdrs =
-						    [hdrObj isKindOfClass:[NSDictionary class]] ? (NSDictionary *)hdrObj : @{};
+						NSMutableDictionary<NSString *, NSString *> *respHdrs =
+						    [hdrObj isKindOfClass:[NSDictionary class]]
+						    ? [(NSDictionary *)hdrObj mutableCopy]
+						    : [NSMutableDictionary dictionary];
+						id setCookiesObj = d[@"set_cookies"];
+						if ([setCookiesObj isKindOfClass:[NSArray class]] && req.HTTPShouldHandleCookies && !g_is_webkit_auth_proc) {
+							for (id scObj in (NSArray *)setCookiesObj) {
+								if (![scObj isKindOfClass:[NSString class]] || [(NSString *)scObj length] == 0) continue;
+								NSArray<NSHTTPCookie *> *parsedCookies = [NSHTTPCookie
+								    cookiesWithResponseHeaderFields:@{ @"Set-Cookie": (NSString *)scObj }
+								                             forURL:origURL];
+								if (parsedCookies.count > 0) {
+									[[NSHTTPCookieStorage sharedHTTPCookieStorage] setCookies:parsedCookies
+									                                                   forURL:origURL
+									                                          mainDocumentURL:req.mainDocumentURL];
+								}
+							}
+						}
 						NSData *upData = ([b64Obj isKindOfClass:[NSString class]] && [(NSString *)b64Obj length] > 0)
 						    ? [[NSData alloc] initWithBase64EncodedString:(NSString *)b64Obj
 						                                          options:NSDataBase64DecodingIgnoreUnknownCharacters]
 						    : [NSData data];
 						if (upData == nil) upData = [NSData data];
+						if (upSt != 204 && upSt != 304 && ![method isEqualToString:@"HEAD"]) {
+							bool hasCL = false;
+							for (NSString *hk in respHdrs) {
+								if ([hk caseInsensitiveCompare:@"Content-Length"] == NSOrderedSame) {
+									hasCL = true;
+									break;
+								}
+							}
+							if (!hasCL) {
+								respHdrs[@"Content-Length"] = @(upData.length).stringValue;
+							}
+						}
 						NSHTTPURLResponse *httpResp = [[NSHTTPURLResponse alloc]
 						    initWithURL:origURL
 						     statusCode:upSt
@@ -5720,10 +5917,38 @@ ws_gsa_read_request_body(NSURLRequest *req)
 							long long ms = (long long)(ws_monotonic_ms() - startMs);
 							char lbuf[224];
 							snprintf(lbuf, sizeof(lbuf),
-							    "waffle_store26(akd): gsa_proxy ok path=%s http=%ld bytes=%lu ms=%lld\n",
+							    "waffle_store26(%s): gsa_proxy ok path=%s http=%ld bytes=%lu ms=%lld\n",
+							    g_prog,
 							    safePathNS != nil ? safePathNS.UTF8String : "gsa",
 							    (long)upSt, (unsigned long)upData.length, ms);
 							ws_log(lbuf);
+						}
+						if (upSt == 301 || upSt == 302 || upSt == 303 || upSt == 307 || upSt == 308) {
+							NSString *loc = [httpResp valueForHTTPHeaderField:@"Location"];
+							NSURL *redirURL = loc.length > 0 ? [NSURL URLWithString:loc relativeToURL:origURL].absoluteURL : nil;
+							if (redirURL != nil &&
+							    ([redirURL.scheme caseInsensitiveCompare:@"https"] == NSOrderedSame ||
+							     [redirURL.scheme caseInsensitiveCompare:@"http"] == NSOrderedSame)) {
+								NSMutableURLRequest *redirReq = [req mutableCopy];
+								redirReq.URL = redirURL;
+								[NSURLProtocol removePropertyForKey:@"WSGsaProxyHandled" inRequest:redirReq];
+								if (upSt == 303 ||
+								    ((upSt == 301 || upSt == 302) && [method isEqualToString:@"POST"])) {
+									redirReq.HTTPMethod = @"GET";
+									redirReq.HTTPBody = nil;
+									redirReq.HTTPBodyStream = nil;
+									[redirReq setValue:nil forHTTPHeaderField:@"Content-Length"];
+									[redirReq setValue:nil forHTTPHeaderField:@"Content-Type"];
+								}
+								@synchronized(self) {
+									if (__atomic_load_n(&self->_cancelled, __ATOMIC_ACQUIRE) != 0) return;
+									id<NSURLProtocolClient> c = self.client;
+									if (c == nil) return;
+									[c URLProtocol:self wasRedirectedToRequest:redirReq redirectResponse:httpResp];
+									[c URLProtocolDidFinishLoading:self];
+								}
+								return;
+							}
 						}
 						@synchronized(self) {
 							if (__atomic_load_n(&self->_cancelled, __ATOMIC_ACQUIRE) != 0) return;
@@ -5766,30 +5991,41 @@ ws_gsa_read_request_body(NSURLRequest *req)
 
 @end
 
-static void
-ws_attach_gsa_proxy_protocol(id cfg)
+static NSArray *
+ws_prepend_gsa_proxy_class(NSArray *existing)
 {
-	if (!g_is_akd || cfg == nil || ![cfg isKindOfClass:[NSURLSessionConfiguration class]]) {
-		return;
-	}
-	NSURLSessionConfiguration *sc = (NSURLSessionConfiguration *)cfg;
 	Class protoCls = [WSGsaProxyURLProtocol class];
-	NSArray<Class> *existing = sc.protocolClasses;
 	if (existing != nil && [existing containsObject:protoCls]) {
-		return;
+		return existing;
 	}
 	NSMutableArray<Class> *list = [NSMutableArray arrayWithCapacity:(existing != nil ? existing.count : 0u) + 1u];
 	[list addObject:protoCls];
 	if (existing != nil) {
 		[list addObjectsFromArray:existing];
 	}
-	sc.protocolClasses = list;
+	return list;
+}
+
+static void
+ws_attach_gsa_proxy_protocol(id cfg)
+{
+	if (!g_is_auth_proxy_proc || cfg == nil || ![cfg isKindOfClass:[NSURLSessionConfiguration class]]) {
+		return;
+	}
+	NSURLSessionConfiguration *sc = (NSURLSessionConfiguration *)cfg;
+	NSArray<Class> *existing = sc.protocolClasses;
+	NSArray<Class> *next = ws_prepend_gsa_proxy_class(existing);
+	if (next != existing) {
+		t_in_set_protocol_classes++;
+		sc.protocolClasses = next;
+		t_in_set_protocol_classes--;
+	}
 }
 
 static void
 ws_configure_akd_session_config(id cfg)
 {
-	if (!g_is_akd || cfg == nil) return;
+	if (!g_is_auth_proxy_proc || cfg == nil) return;
 	if ([cfg respondsToSelector:@selector(setWaitsForConnectivity:)]) {
 		((void (*)(id, SEL, BOOL))objc_msgSend)(cfg, @selector(setWaitsForConnectivity:), NO);
 	}
@@ -10135,10 +10371,14 @@ hook_aps_kc_has_underlying_changed(id self, SEL cmd)
 #define WS_SCOPE_CDPD          (1u << 8)
 #define WS_SCOPE_CLOUDD        (1u << 9)
 #define WS_SCOPE_APSD          (1u << 10)
+#define WS_SCOPE_WEBKIT_AUTH   (1u << 11)
 #define WS_SCOPE_ALL           (WS_SCOPE_STORE | WS_SCOPE_ACCOUNTSD | WS_SCOPE_AKD | \
                                 WS_SCOPE_PREFS | WS_SCOPE_APPLEACCOUNTD | \
                                 WS_SCOPE_AUTH_UI | WS_SCOPE_AA_DAEMON)
-#define WS_SCOPE_HTTP3_CFG     (WS_SCOPE_ALL | WS_SCOPE_CLOUDD)
+#define WS_SCOPE_AUTH_PROXY    (WS_SCOPE_AKD | WS_SCOPE_PREFS | WS_SCOPE_AUTH_UI | \
+                                WS_SCOPE_APPLEACCOUNTD | WS_SCOPE_ACCOUNTSD | \
+                                WS_SCOPE_AA_DAEMON | WS_SCOPE_WEBKIT_AUTH)
+#define WS_SCOPE_HTTP3_CFG     (WS_SCOPE_ALL | WS_SCOPE_CLOUDD | WS_SCOPE_WEBKIT_AUTH)
 #define WS_SCOPE_BAA           WS_SCOPE_ALL
 #define WS_SCOPE_AA            (WS_SCOPE_PREFS | WS_SCOPE_APPLEACCOUNTD | WS_SCOPE_ACCOUNTSD | WS_SCOPE_AA_DAEMON)
 #define WS_SCOPE_AMS_ANI       (WS_SCOPE_STORE | WS_SCOPE_ACCOUNTSD)
@@ -10175,8 +10415,10 @@ static struct ws_hook g_hooks[] = {
 	{ "NSURLSessionConfiguration",  "defaultSessionConfiguration",                                 true,  WS_SCOPE_HTTP3_CFG, (IMP)hook_cfg_default,     (IMP *)&orig_cfg_default,     false },
 	{ "NSURLSessionConfiguration",  "ephemeralSessionConfiguration",                               true,  WS_SCOPE_HTTP3_CFG, (IMP)hook_cfg_ephemeral,   (IMP *)&orig_cfg_ephemeral,   false },
 	{ "NSURLSessionConfiguration",  "backgroundSessionConfigurationWithIdentifier:",               true,  WS_SCOPE_HTTP3_CFG, (IMP)hook_cfg_background,  (IMP *)&orig_cfg_background,  false },
-	{ "NSURLSessionConfiguration",  "setWaitsForConnectivity:",                                    false, WS_SCOPE_AKD,       (IMP)hook_cfg_set_waits,   (IMP *)&orig_cfg_set_waits,   false },
-	{ "__NSCFURLSessionConfiguration", "setWaitsForConnectivity:",                                 false, WS_SCOPE_AKD,       (IMP)hook_cfg_set_waits_cf,(IMP *)&orig_cfg_set_waits_cf,false },
+	{ "NSURLSessionConfiguration",  "setWaitsForConnectivity:",                                    false, WS_SCOPE_AUTH_PROXY,(IMP)hook_cfg_set_waits,   (IMP *)&orig_cfg_set_waits,   false },
+	{ "__NSCFURLSessionConfiguration", "setWaitsForConnectivity:",                                 false, WS_SCOPE_AUTH_PROXY,(IMP)hook_cfg_set_waits_cf,(IMP *)&orig_cfg_set_waits_cf,false },
+	{ "NSURLSessionConfiguration",  "setProtocolClasses:",                                         false, WS_SCOPE_AUTH_PROXY,(IMP)hook_cfg_set_proto_classes,   (IMP *)&orig_cfg_set_proto_classes,   false },
+	{ "__NSCFURLSessionConfiguration", "setProtocolClasses:",                                      false, WS_SCOPE_AUTH_PROXY,(IMP)hook_cfg_set_proto_classes_cf,(IMP *)&orig_cfg_set_proto_classes_cf,false },
 	{ "AMSURLSession",              "initWithConfiguration:delegate:delegateQueue:",               false, WS_SCOPE_STORE | WS_SCOPE_ACCOUNTSD, (IMP)hook_ams_sess_init_cfg, (IMP *)&orig_ams_sess_init_cfg, false },
 	{ "C2RequestOptions",           "sessionConfigurationWithName:",                               false, WS_SCOPE_CLOUDD,    (IMP)hook_c2_sess_cfg_name,(IMP *)&orig_c2_sess_cfg_name,false },
 	{ "C2RequestOptions",           "copyAndDecorateRequest:",                                     false, WS_SCOPE_CLOUDD,    (IMP)hook_c2_copy_decorate_req, (IMP *)&orig_c2_copy_decorate_req, false },
@@ -10414,7 +10656,8 @@ ws_current_scope_mask(void)
 	       (g_is_fp_guard_only ? WS_SCOPE_FP_GUARD : 0u) |
 	       (g_is_cdpd ? WS_SCOPE_CDPD : 0u) |
 	       (g_is_cloudd ? WS_SCOPE_CLOUDD : 0u) |
-	       (g_is_apsd ? WS_SCOPE_APSD : 0u);
+	       (g_is_apsd ? WS_SCOPE_APSD : 0u) |
+	       (g_is_webkit_auth_proc ? WS_SCOPE_WEBKIT_AUTH : 0u);
 }
 
 static unsigned
@@ -10719,6 +10962,9 @@ waffle_store26_init(void)
 		g_is_aa_daemon = true;
 	} else if (strcmp(prog, "cdpd") == 0) {
 		g_is_cdpd = true;
+	} else if (strcmp(prog, "WebSheet") == 0 ||
+	    strcmp(prog, "com.apple.WebKit.Networking") == 0) {
+		g_is_webkit_auth_proc = true;
 	} else if (strcmp(prog, "itunescloudd") == 0 ||
 	    strcmp(prog, "absd") == 0) {
 		g_is_fp_guard_only = true;
@@ -10753,15 +10999,17 @@ waffle_store26_init(void)
 		return;
 	}
 
+	g_is_auth_proxy_proc = g_is_akd || g_is_preferences || g_is_auth_ui ||
+	    g_is_appleaccountd || g_is_accountsd || g_is_aa_daemon || g_is_webkit_auth_proc;
 	g_fp_ipc_guard = (g_is_store_proc || g_is_accountsd || g_is_fp_guard_only);
-	g_needs_kc_compat = !g_is_fp_guard_only;
+	g_needs_kc_compat = !g_is_fp_guard_only && !g_is_webkit_auth_proc;
 	g_storefront = g_is_books ? @WS_BOOKS_STOREFRONT : @WS_DEFAULT_STOREFRONT;
 	g_fp_devtype = @WS_FALLBACK_FP_DEVTYPE;
 
 	if (g_is_stocks) {
 		[NSURLProtocol registerClass:[WSStocksBridgeURLProtocol class]];
 	}
-	if (g_is_akd) {
+	if (g_is_auth_proxy_proc) {
 		[NSURLProtocol registerClass:[WSGsaProxyURLProtocol class]];
 	}
 

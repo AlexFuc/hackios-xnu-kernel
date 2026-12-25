@@ -1,0 +1,203 @@
+diff --git a/userland/src/inject/inject_media.c b/userland/src/inject/inject_media.c
+index 10eec4f..31f93f6 100644
+--- a/userland/src/inject/inject_media.c
++++ b/userland/src/inject/inject_media.c
+@@ -626,7 +626,28 @@ static int
+ ms_allocate_pools(id self, SEL selector, id node)
+ {
+ 	int err = ((int (*)(id, SEL, id))original_ms_allocate_pools)(self, selector, node);
+-	say("annibale: media: -[BWMultiStreamCameraSourceNode allocateOrReuseBufferPoolsFromSourceNode:] -> %d\n", err);
++	if (err != 0) {
++		int fmt_idx = -1;
++		int32_t vw = 0, vh = 0;
++		SEL s_cfg = sel_registerName("configuration");
++		SEL s_fi = sel_registerName("activeFormatIndex");
++		SEL s_dims = sel_registerName("videoDimensions");
++		if ([self respondsToSelector:s_cfg]) {
++			id cfg = ((id (*)(id, SEL))objc_msgSend)(self, s_cfg);
++			if (cfg != nil && [cfg respondsToSelector:s_fi]) {
++				fmt_idx = ((int (*)(id, SEL))objc_msgSend)(cfg, s_fi);
++			}
++			if (cfg != nil && [cfg respondsToSelector:s_dims]) {
++				struct { int32_t width; int32_t height; } d = ((struct { int32_t width; int32_t height; } (*)(id, SEL))objc_msgSend)(cfg, s_dims);
++				vw = d.width;
++				vh = d.height;
++			}
++		}
++		say("annibale: media: -[BWMultiStreamCameraSourceNode allocateOrReuseBufferPoolsFromSourceNode:] -> %d (fmt=%d dims=%dx%d node=%p)\n",
++		    err, fmt_idx, vw, vh, node);
++	} else {
++		say("annibale: media: -[BWMultiStreamCameraSourceNode allocateOrReuseBufferPoolsFromSourceNode:] -> 0\n");
++	}
+ 	return err;
+ }
+ 
+@@ -1088,8 +1109,24 @@ annibale_media_init(void)
+ 		register_hevc_encoder();
+ 		(void)dlopen("/System/Library/PrivateFrameworks/CMCapture.framework/CMCapture", RTLD_LAZY | RTLD_GLOBAL);
+ 		align_cmcapture_compression_caps();
+-		sysctlbyname("kern.annibale.say", NULL, NULL,
+-		    "media: loaded in deferredmediad\n", sizeof("media: loaded in deferredmediad\n"));
++		{
++			static const struct { const char *cls, *sel; IMP rep; IMP *orig; } diag[] = {
++				{ "BWNodeOutput", "emitNodeError:", (IMP)emit_node_error, &original_emit_node_error },
++				{ "BWPhotoEncoderNode", "renderSampleBuffer:forInput:", (IMP)photo_encoder_render, &original_photo_encoder_render },
++			};
++			int installed = 0;
++			for (size_t i = 0; i < sizeof(diag) / sizeof(diag[0]); i++) {
++				Class cls = objc_getClass(diag[i].cls);
++				Method m = cls != NULL ? class_getInstanceMethod(cls, sel_registerName(diag[i].sel)) : NULL;
++				IMP orig = m != NULL ? method_getImplementation(m) : NULL;
++				if (orig != NULL) {
++					*diag[i].orig = orig;
++					method_setImplementation(m, diag[i].rep);
++					installed++;
++				}
++			}
++			say("annibale: media: loaded in deferredmediad (diag_hooks=%d)\n", installed);
++		}
+ 		return;
+ 	}
+ 	slide = (uintptr_t)_dyld_get_shared_cache_range(&length) - CACHE_BASE;
+diff --git a/userland/src/services/camera_device.c b/userland/src/services/camera_device.c
+index bc12204..0194eac 100644
+--- a/userland/src/services/camera_device.c
++++ b/userland/src/services/camera_device.c
+@@ -1054,7 +1054,8 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
+ 		}
+ 		pthread_mutex_lock(&s->lock);
+ 		bool changed = s->format_index != (int)i;
+-		if (changed) ++s->capture_epoch;
++		/* Keep capture_epoch intact across FormatIndex changes while stream stays active
++		 * so in-flight still jobs are not silently dropped; zsl_matches() checks geometry/format. */
+ 		s->format_index = (int)i;
+ 		pthread_mutex_unlock(&s->lock);
+ 		if (changed) say("stream: sensor %u format %lld", s->profile.sensor, (long long)i);
+diff --git a/userland/src/services/camera_device_stream.inc b/userland/src/services/camera_device_stream.inc
+index bf39ac5..20db3ab 100644
+--- a/userland/src/services/camera_device_stream.inc
++++ b/userland/src/services/camera_device_stream.inc
+@@ -1012,6 +1012,7 @@ deliver_depth_unlocked(struct stream *s, struct output *out, CVPixelBufferPoolRe
+     const struct isp *isp, const struct annibale_camera_frame *f, CFDictionaryRef metadata,
+     const struct shot_env *env)
+ {
++	if (s == NULL || out == NULL || pool == NULL || handler == NULL || isp == NULL || f == NULL) return;
+ 	CVPixelBufferRef pb = pool_acquire_unlocked(s, out, pool);
+ 	if (pb == NULL) return;
+ 	uint32_t pf = CVPixelBufferGetPixelFormatType(pb);
+@@ -1134,6 +1135,7 @@ deliver_depth_unlocked(struct stream *s, struct output *out, CVPixelBufferPoolRe
+ 	}
+ 	CVPixelBufferUnlockBaseAddress(pb, 0);
+ 
++	attach_frame_intrinsics(pb, s, isp, f);
+ 	attach_metadata(s, out, pb, metadata, isp, env);
+ 	CMTime pts = CMClockMakeHostTimeFromSystemUnits(f->time);
+ 	if (__atomic_load_n(&s->state, __ATOMIC_ACQUIRE) != CAM_STREAM_ACTIVE) {
+@@ -1335,6 +1337,16 @@ still_deliver(void *context)
+ 		}
+ 		say("the photograph is given (%llu so far): %.0f ms in the graph's handler",
+ 		    given, handler_ms);
++	} else {
++		unsigned long long cur_epoch;
++		int cur_state;
++		pthread_mutex_lock(&s->lock);
++		cur_state = s->state;
++		cur_epoch = (unsigned long long)s->capture_epoch;
++		pthread_mutex_unlock(&s->lock);
++		say("still_deliver: dropped (%s live=%d state=%d epoch=%llu/%llu handler=%d)",
++		    j->out != NULL ? j->out->name : "?", (int)live, cur_state,
++		    (unsigned long long)j->capture_epoch, cur_epoch, j->handler != NULL);
+ 	}
+ 	still_free(j);
+ }
+@@ -1415,6 +1427,17 @@ still_run(void *context)
+ 		still_deliver(j);
+ 		return;
+ 	}
++	{
++		unsigned long long cur_epoch;
++		int cur_state;
++		pthread_mutex_lock(&s->lock);
++		cur_state = s->state;
++		cur_epoch = (unsigned long long)s->capture_epoch;
++		pthread_mutex_unlock(&s->lock);
++		say("still_run: dropped (%s state=%d epoch=%llu/%llu)",
++		    j->out != NULL ? j->out->name : "?", cur_state,
++		    (unsigned long long)j->capture_epoch, cur_epoch);
++	}
+ 	still_free(j);
+ }
+ 
+@@ -1523,6 +1546,10 @@ still_prepare(struct stream *s, struct output *out, const struct isp *isp, const
+ 			}
+ 		}
+ 	}
++	say("still_prepare: %s %ux%u %c%c%c%c epoch=%llu zsl=%d slot=%d handler=%d",
++	    out->name, width, height,
++	    pf >> 24, pf >> 16 & 255, pf >> 8 & 255, pf & 255,
++	    (unsigned long long)j->capture_epoch, j->zsl_count, slot_idx, j->handler != NULL);
+ 	return j;
+ }
+ 
+diff --git a/userland/src/services/camera_formats_ios26.inc b/userland/src/services/camera_formats_ios26.inc
+index 25e18f9..9725294 100644
+--- a/userland/src/services/camera_formats_ios26.inc
++++ b/userland/src/services/camera_formats_ios26.inc
+@@ -17,6 +17,11 @@
+ #define PF_XF20         0x78663230      /* 'xf20' */
+ #define PF_BGRA         0x42475241      /* 'BGRA' */
+ #define PF_L008         0x4c303038      /* 'L008' */
++#define PF_HDIS         0x68646973      /* 'hdis' */
++#define PF_FDIS         0x66646973      /* 'fdis' */
++#define PF_HDEP         0x68646570      /* 'hdep' */
++#define PF_FDEP         0x66646570      /* 'fdep' */
++#define PF_L00H         0x4c303068      /* 'L00h' */
+ 
+ struct ios26_stream_format_spec {
+ 	uint16_t        sensor_w, sensor_h;
+@@ -120,6 +125,35 @@ output_info(int width, int height, double max_fps)
+  * array, FigCapturePixelFormatWithLeastAverageBandwidth picks nothing, and
+  * FigCapturePixelFormatBytesPerPixel(0) throws 'Unknown pixel format ()', killing cameracaptured.
+  */
++static CFDictionaryRef
++depth_output_info(int width, int height, double max_fps)
++{
++	CFMutableDictionaryRef o = (CFMutableDictionaryRef)new_dict();
++	CFNumberRef pf[6] = {
++		number_i(PF_HDIS), number_i(PF_FDIS),
++		number_i(PF_HDEP), number_i(PF_FDEP),
++		number_i(PF_L00H), number_i(PF_L008)
++	};
++	CFArrayRef pfs = CFArrayCreate(NULL, (const void **)pf, 6, &kCFTypeArrayCallBacks);
++
++	for (int i = 0; i < 6; i++) {
++		CFRelease(pf[i]);
++	}
++	put(o, "SupportedPixelFormats", pfs);
++	put(o, "NativeWidth", number_i(width > 0 ? width : 320));
++	put(o, "NativeHeight", number_i(height > 0 ? height : 240));
++	put(o, "NativeWidthPostGeometricDistortionCorrection", number_i(width > 0 ? width : 320));
++	put(o, "NativeHeightPostGeometricDistortionCorrection", number_i(height > 0 ? height : 240));
++	put(o, "MaxDownscaleFactor", number_f(32));
++	put(o, "MaxScaleFactor", number_f(1));
++	put(o, "MinScaleFactor", number_f(1.0 / 32));
++	put(o, "OutputWidthAlignmentRequirement", number_i(16));
++	put(o, "MaxFrameRate", number_f(max_fps));
++	put(o, "FocusPixelDataSupported", CFRetain(kCFBooleanFalse));
++	put(o, "GeometricDistortionCorrectionSupported", CFRetain(kCFBooleanFalse));
++	return o;
++}
++
+ static void
+ populate_outputs(CFMutableDictionaryRef f, uint32_t width, uint32_t height, double fps)
+ {
+@@ -129,7 +163,9 @@ populate_outputs(CFMutableDictionaryRef f, uint32_t width, uint32_t height, doub
+ 	put(outputs, "SecondaryScaler", output_info((int)width, (int)height, fps));
+ 	put(outputs, "IntermediateTap", output_info((int)width, (int)height, fps));
+ 	put(outputs, "StillImage", output_info((int)width, (int)height, fps));
++	put(outputs, "StillImageQuadra", output_info((int)width, (int)height, fps));
+ 	put(outputs, "StillImageRaw", output_info((int)width, (int)height, fps));
++	put(outputs, "Depth", depth_output_info((int)(width / 4), (int)(height / 4), fps));
+ 	put(f, "SupportedOutputs", outputs);
+ }
+ 

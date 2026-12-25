@@ -27,6 +27,10 @@
 #include "annibale_apps_smmu_private.h"
 
 extern kern_return_t thread_terminate(thread_t thread);
+#if defined(KERNEL)
+extern kern_return_t kernel_thread_start_priority(thread_continue_t continuation, void *parameter,
+    integer_t priority, thread_t *new_thread);
+#endif
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
 
@@ -133,13 +137,13 @@ void annibale_audio_reach_init(void);
 #define MIC_OFFSET              0x8000u         /* 0x8000 .. 0xbfff (16 KiB for capture) */
 #define CMD_OFFSET              0xc000u         /* 0xc000 .. 0xffff (16 KiB for OOB GPR) */
 #define BUFFER_BYTES            0x10000u        /* 64 KiB total */
-#define IN_FLIGHT               3u              /* kept full while the amplifiers are on: the DSP never runs dry */
+#define IN_FLIGHT               5u              /* kept full while the amplifiers are on: the DSP never runs dry */
 #define RING_FRAMES             32768u          /* 32768 frames (~0.68 s) */
 #define RING_MASK               (RING_FRAMES - 1u)
 #define PRIME_FRAMES            2880u           /* 60 ms (IN_FLIGHT periods) in the ring before a stream starts */
 #define WAFFLE_PRIME_FRAMES     1920u           /* 40 ms on waffle: cut software-volume-to-ear latency cleanly */
 #define WAFFLE_VOICE_PRIME_FRAMES PERIOD_FRAMES /* 20 ms on waffle during full-duplex voice/PlayAndRecord */
-#define WAFFLE_DUPLEX_WARMUP_SLOTS 4u           /* 80 ms silence warmup when mic capture is active (preserves GLINK intents) */
+#define WAFFLE_DUPLEX_WARMUP_SLOTS 5u           /* 100 ms silence warmup when mic capture is active (preserves GLINK intents) */
 #define WAFFLE_INLINE_SUBMIT_RETRIES 5u         /* inline 2 ms retries on transient full-duplex GLINK intent shortage */
 #define WAFFLE_MAX_SUBMIT_RETRIES 5u            /* outer loop retries before stopping if ADSP remains up */
 #define FADE_IN_FRAMES          96u             /* 2 ms */
@@ -1299,6 +1303,8 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 	uint32_t last_done = 0;
 	bool stall_armed = false;
 	uint64_t stall_since_ns = 0;
+	uint64_t prev_active_loop_ns = 0;
+	uint32_t loop_stall_logs = 0;
 	uint32_t consecutive_recoveries = 0;
 	uint32_t submit_retries = 0;
 	bool retry_slot_pending = false;
@@ -1435,6 +1441,24 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 
 		bool active = (backlog > 0) || (inflight > 0) || (amp_powered && quiet_count < QUIET_PERIODS);
 		__atomic_store_n(&reach_stream_active, active, __ATOMIC_RELAXED);
+#if defined(KERNEL)
+		if (active) {
+			uint64_t lt = 0, lns = 0;
+			clock_get_uptime(&lt);
+			absolutetime_to_nanoseconds(lt, &lns);
+			if (prev_active_loop_ns != 0 && lns > prev_active_loop_ns) {
+				uint64_t dt_ms = (lns - prev_active_loop_ns) / NSEC_PER_MSEC;
+				if (dt_ms > 40ULL && loop_stall_logs < 16u) {
+					loop_stall_logs++;
+					say("feeder stall: dt=%llu ms backlog=%u inflight=%u mask=%#x\n",
+					    (unsigned long long)dt_ms, backlog, inflight, mask);
+				}
+			}
+			prev_active_loop_ns = lns;
+		} else {
+			prev_active_loop_ns = 0;
+		}
+#endif
 		if (!active && report_drain) {
 			struct annibale_guard_report gr;
 			annibale_guard_take_report(&gr);
@@ -1838,11 +1862,21 @@ annibale_audio_reach_init(void)
 	annibale_adsp_set_gpr_event(reach_gpr_event);
 	annibale_audio_set_sink("annibale-reach", reach_audio_sink);
 
-	/* 8. Launch feeder thread */
+	/* 8. Launch feeder thread (BASEPRI_PREEMPT=92 on waffle to prevent audio starvation) */
 	thread_t th;
+#if defined(KERNEL)
+	kern_return_t kr = annibale_platform_is_waffle() ?
+	    kernel_thread_start_priority(reach_feeder_thread, NULL, 92, &th) :
+	    kernel_thread_start(reach_feeder_thread, NULL, &th);
+	if (kr == KERN_SUCCESS) {
+		thread_set_thread_name(th, "reach-audio-feeder");
+		thread_deallocate(th);
+	}
+#else
 	if (kernel_thread_start(reach_feeder_thread, NULL, &th) == KERN_SUCCESS) {
 		thread_set_thread_name(th, "reach-audio-feeder");
 		thread_deallocate(th);
 	}
+#endif
 	say("ADSP AudioReach initialization completed\n");
 }

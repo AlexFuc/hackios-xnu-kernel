@@ -525,46 +525,61 @@ waffle_iris_pas_authenticate(void)
 	iris_cache_clean_inval((const void *)meta_va, IRIS_MBN_META_MAX);
 
 	uint64_t ans = ~0ULL;
+	iris_say("waffle PAS 9 INIT_IMAGE begin (meta_pa=%#llx hdr=%u hash=%u)\n",
+	    (unsigned long long)meta_pa, img.header_size, img.hash_size);
 	int32_t st = adreno8_scm_call(0x42000201ULL, 0x82ULL, IRIS_PAS_ID, meta_pa, 0, 0, &ans);
+	iris_say("waffle PAS 9 INIT_IMAGE 0x82: st=%d ans=%#llx\n", st, (unsigned long long)ans);
 	if (st != 0 || ans != 0) {
 		st = adreno8_scm_call(0x42000201ULL, 0x22ULL, IRIS_PAS_ID, meta_pa, 0, 0, &ans);
+		iris_say("waffle PAS 9 INIT_IMAGE 0x22: st=%d ans=%#llx\n", st, (unsigned long long)ans);
 	}
 	if (st != 0 || ans != 0) {
 		iris_say("waffle PAS 9 INIT_IMAGE failed: st=%d ans=%#llx\n",
 		    st, (unsigned long long)ans);
 		return false;
 	}
+	iris_say("waffle PAS 9 MEM_SETUP begin (pa=%#llx size=%#x)\n",
+	    (unsigned long long)WAFFLE_IRIS_VIDEO_MEM_PHYS, img.total_mem_size);
 	if (!iris_pas_call(0x42000202ULL, 3ULL, WAFFLE_IRIS_VIDEO_MEM_PHYS, img.total_mem_size)) {
+		iris_say("waffle PAS 9 MEM_SETUP failed\n");
 		return false;
 	}
+	iris_say("waffle PAS 9 copying %u segments (%#x bytes)\n", img.seg_count, img.total_mem_size);
 
 	for (uint32_t i = 0; i < img.seg_count; i++) {
 		const struct iris_mbn_seg *s = &img.segs[i];
 		if (s->paddr < img.min_paddr || s->paddr - img.min_paddr > img.total_mem_size ||
 		    s->mem_sz > img.total_mem_size - (uint32_t)(s->paddr - img.min_paddr)) {
+			iris_say("waffle PAS 9 segment %u out of bounds\n", i);
 			return false;
 		}
 		uint64_t seg_pa = WAFFLE_IRIS_VIDEO_MEM_PHYS + (s->paddr - img.min_paddr);
 		if (!waffle_iris_carveout_write(seg_pa, g_iris.fw_data + s->file_off, s->file_sz, false)) {
+			iris_say("waffle PAS 9 segment %u data copy failed\n", i);
 			return false;
 		}
 		if (s->mem_sz > s->file_sz &&
 		    !waffle_iris_carveout_write(seg_pa + s->file_sz, NULL, s->mem_sz - s->file_sz, true)) {
+			iris_say("waffle PAS 9 segment %u zero fill failed\n", i);
 			return false;
 		}
 	}
+	iris_say("waffle PAS 9 segments copied; AUTH_AND_RESET begin\n");
 
 	/* Latch shutdown requirement before AUTH_AND_RESET starts Xtensa firmware. */
 	g_iris.pas_shutdown_required = true;
 	g_iris.dma_shutdown_unconfirmed = true;
 	WAFFLE_IRIS_DSB();
 	if (!iris_pas_call(0x42000205ULL, 1ULL, 0, 0)) {
+		iris_say("waffle PAS 9 AUTH_AND_RESET failed\n");
 		return false;
 	}
+	iris_say("waffle PAS 9 AUTH_AND_RESET ok; tz_cp_config_vpu3 begin\n");
 
 	/* SM8650 CP non-pixel range (tz_cp_config_vpu3: [0x01000000, +0x24800000)) */
 	uint64_t mp_ans = 0;
-	(void)adreno8_scm_call(0x42000c08ULL, 4ULL, 0, 0x25800000ULL, 0x01000000ULL, 0x24800000ULL, &mp_ans);
+	int32_t mp_st = adreno8_scm_call(0x42000c08ULL, 4ULL, 0, 0x25800000ULL, 0x01000000ULL, 0x24800000ULL, &mp_ans);
+	iris_say("waffle PAS 9 tz_cp_config_vpu3: st=%d ans=%#llx\n", mp_st, (unsigned long long)mp_ans);
 
 	g_iris.pas_authed = true;
 	iris_say("waffle PAS 9 authentication succeeded at %#llx (%u segments, %#x bytes)\n",

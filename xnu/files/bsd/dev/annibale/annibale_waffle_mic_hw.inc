@@ -1035,7 +1035,7 @@ wmic_datapath_on(void)
 	uint8_t  sdw_scale = use_9600 ? 2u : 3u;
 	uint32_t clk_div   = use_9600 ? 0u : 1u;
 	uint32_t ssp_val   = use_9600 ? 5u : 2u;
-	uint16_t si        = (wmic_si_override != 0u) ? (uint16_t)wmic_si_override : 1u;
+	uint16_t si        = (wmic_si_override != 0u) ? (uint16_t)wmic_si_override : (use_9600 ? 3u : 1u);
 	uint8_t  frame_byte = (1u << 3) | 7u; /* 50 rows x 16 cols = 0x0f */
 
 	uint8_t scp_ctl = 0;
@@ -1212,15 +1212,9 @@ wmic_tx_dec_on(void)
 	wmic_tx_dec_apply_gain(dec, false);
 	/* Analog ADC unmute settle delay (stock lpass_cdc_tx_macro_dlkm.ko uses 100 ms for analog SWR_MIC) */
 	wmic_sleep_ms(100u);
-	/* Unmute PGA */
+	/* Unmute PGA while keeping TX decimator HPF at cut-off 2 (150 Hz) to suppress DC/rumble */
 	wmic_upd32(wmic_tx_macro_va, WTX_PATH_CTL(dec), 0x10u, 0x00u);
-	if (wmic_saved_hpf != 2u) {
-		wmic_sleep_ms(30u);
-		wmic_upd32(wmic_tx_macro_va, WTX_PATH_CFG0(dec), 0x60u, (uint32_t)wmic_saved_hpf << 5);
-		wmic_upd32(wmic_tx_macro_va, WTX_PATH_SEC2(dec), 0x03u, 0x02u);
-		wmic_sleep_us(25u);
-		wmic_upd32(wmic_tx_macro_va, WTX_PATH_SEC2(dec), 0x03u, 0x01u);
-	}
+	(void)wmic_saved_hpf;
 	wmic_dec_up = true;
 	wsay("[step 3d OK] TX Macro DEC%u UP (SMIC=%u mux=%#x/%#x ctl=%#x cfg0=%#x vol=%#x)\n",
 	    (unsigned)dec, (unsigned)rt->smic_sel,

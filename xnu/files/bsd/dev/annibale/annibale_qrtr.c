@@ -74,13 +74,21 @@ static uint32_t qrtr_next_port = QRTR_FIRST_PORT, qrtr_in, qrtr_out, qrtr_hellos
 static thread_t calling_thread;                 /* the link's thread, while it holds qrtr_calling */
 static int (*link_send)(const void *data, uint32_t length);
 
-/* Pending RESUME_TX control replies deferred when GLINK TX intents are temporarily exhausted. */
+/* Pending RESUME_TX and DEL_CLIENT/DEL_SERVER control replies deferred when GLINK TX intents are saturated. */
 #define QRTR_MAX_PENDING_RESUME 32
 static struct {
 	bool active;
 	uint32_t from_port, to_node, to_port, client_node, client_port;
 } qrtr_pending_resumes[QRTR_MAX_PENDING_RESUME];
 static uint32_t qrtr_resume_deferred;
+
+#define QRTR_MAX_PENDING_DEL 128
+static struct {
+	bool active;
+	uint32_t type, from_port, to_node, to_port, length;
+	uint8_t data[sizeof(struct qrtr_control)];
+} qrtr_pending_dels[QRTR_MAX_PENDING_DEL];
+static uint32_t qrtr_del_deferred, qrtr_del_dropped;
 
 #define QRTR_MAX_LINKS          4
 static struct {
@@ -205,6 +213,97 @@ qrtr_flush_resumes(uint32_t filter_node)
 			    qrtr_pending_resumes[i].client_node == client_node &&
 			    qrtr_pending_resumes[i].client_port == client_port) {
 				qrtr_pending_resumes[i].active = false;
+			}
+			lck_mtx_unlock(&qrtr_lock);
+		} else {
+			blocked_err = err;
+			if (filter_node != QRTR_NODE_NONE) {
+				break;
+			}
+		}
+	}
+	return blocked_err;
+}
+
+static void
+qrtr_defer_del(uint32_t type, uint32_t from_port, uint32_t to_node, uint32_t to_port,
+    const void *data, uint32_t length, int err)
+{
+	int free_slot = -1;
+	bool duplicate = false;
+
+	if (length == 0 || length > sizeof(struct qrtr_control)) {
+		return;
+	}
+	lck_mtx_lock(&qrtr_lock);
+	for (unsigned i = 0; i < QRTR_MAX_PENDING_DEL; i++) {
+		if (qrtr_pending_dels[i].active) {
+			if (qrtr_pending_dels[i].type == type &&
+			    qrtr_pending_dels[i].from_port == from_port &&
+			    qrtr_pending_dels[i].to_node == to_node &&
+			    qrtr_pending_dels[i].to_port == to_port &&
+			    qrtr_pending_dels[i].length == length &&
+			    memcmp(qrtr_pending_dels[i].data, data, length) == 0) {
+				duplicate = true;
+				break;
+			}
+		} else if (free_slot < 0) {
+			free_slot = (int)i;
+		}
+	}
+	if (!duplicate && free_slot >= 0) {
+		qrtr_pending_dels[free_slot].active = true;
+		qrtr_pending_dels[free_slot].type = type;
+		qrtr_pending_dels[free_slot].from_port = from_port;
+		qrtr_pending_dels[free_slot].to_node = to_node;
+		qrtr_pending_dels[free_slot].to_port = to_port;
+		qrtr_pending_dels[free_slot].length = length;
+		memcpy(qrtr_pending_dels[free_slot].data, data, length);
+	} else if (!duplicate) {
+		qrtr_del_dropped++;
+	}
+	lck_mtx_unlock(&qrtr_lock);
+	if (!duplicate && qrtr_del_deferred++ < 16u) {
+		printf("qrtr: deferred type=%u from=%#x -> %u:%u (err=%d%s)\n",
+		    type, from_port, to_node, to_port, err, free_slot < 0 ? ", full" : "");
+	}
+}
+
+/* Flush deferred DEL_SERVER/DEL_CLIENT packets before new QRTR_DATA so MPSS frees stale QMI client IDs first. */
+static int
+qrtr_flush_dels(uint32_t filter_node)
+{
+	int blocked_err = 0;
+
+	for (unsigned i = 0; i < QRTR_MAX_PENDING_DEL; i++) {
+		uint32_t type, from_port, to_node, to_port, length;
+		uint8_t data[sizeof(struct qrtr_control)];
+
+		lck_mtx_lock(&qrtr_lock);
+		if (!qrtr_pending_dels[i].active ||
+		    (filter_node != QRTR_NODE_NONE && qrtr_pending_dels[i].to_node != filter_node)) {
+			lck_mtx_unlock(&qrtr_lock);
+			continue;
+		}
+		type = qrtr_pending_dels[i].type;
+		from_port = qrtr_pending_dels[i].from_port;
+		to_node = qrtr_pending_dels[i].to_node;
+		to_port = qrtr_pending_dels[i].to_port;
+		length = qrtr_pending_dels[i].length;
+		memcpy(data, qrtr_pending_dels[i].data, length);
+		lck_mtx_unlock(&qrtr_lock);
+
+		int err = qrtr_out_packet(type, from_port, to_node, to_port, data, length);
+		if (err == 0 || err == ENOTCONN) {
+			lck_mtx_lock(&qrtr_lock);
+			if (qrtr_pending_dels[i].active &&
+			    qrtr_pending_dels[i].type == type &&
+			    qrtr_pending_dels[i].from_port == from_port &&
+			    qrtr_pending_dels[i].to_node == to_node &&
+			    qrtr_pending_dels[i].to_port == to_port &&
+			    qrtr_pending_dels[i].length == length &&
+			    memcmp(qrtr_pending_dels[i].data, data, length) == 0) {
+				qrtr_pending_dels[i].active = false;
 			}
 			lck_mtx_unlock(&qrtr_lock);
 		} else {
@@ -553,6 +652,7 @@ static void
 qrtr_fresh(void)
 {
 	(void)qrtr_flush_resumes(QRTR_NODE_NONE);
+	(void)qrtr_flush_dels(QRTR_NODE_NONE);
 	for (unsigned p = 0; p < sizeof(qrtr_ports) / sizeof(qrtr_ports[0]); p++) {
 		for (unsigned l = 0; l < 4; l++) {
 			annibale_qrtr_server_t server;
@@ -609,6 +709,10 @@ qrtr_send(struct annibale_qrtr_port *port, uint32_t node, uint32_t to, const voi
 		return EINVAL;
 	}
 	rerr = qrtr_flush_resumes(node);
+	if (rerr != 0) {
+		return rerr;
+	}
+	rerr = qrtr_flush_dels(node);
 	if (rerr != 0) {
 		return rerr;
 	}
@@ -692,9 +796,15 @@ qrtr_close(struct annibale_qrtr_port *port)
 				.command = QRTR_DEL_SERVER,
 				.words = { owned[s].service, owned[s].instance, QRTR_US, pnum },
 			};
-			qrtr_out_packet(QRTR_DEL_SERVER, QRTR_CONTROL, peers[i], QRTR_CONTROL, &del, sizeof(del));
+			int derr = qrtr_out_packet(QRTR_DEL_SERVER, QRTR_CONTROL, peers[i], QRTR_CONTROL, &del, sizeof(del));
+			if (derr != 0 && derr != ENOTCONN) {
+				qrtr_defer_del(QRTR_DEL_SERVER, QRTR_CONTROL, peers[i], QRTR_CONTROL, &del, sizeof(del), derr);
+			}
 		}
-		qrtr_out_packet(QRTR_DEL_CLIENT, pnum, peers[i], QRTR_CONTROL, &gone, sizeof(gone));
+		int cerr = qrtr_out_packet(QRTR_DEL_CLIENT, pnum, peers[i], QRTR_CONTROL, &gone, sizeof(gone));
+		if (cerr != 0 && cerr != ENOTCONN) {
+			qrtr_defer_del(QRTR_DEL_CLIENT, pnum, peers[i], QRTR_CONTROL, &gone, sizeof(gone), cerr);
+		}
 	}
 }
 

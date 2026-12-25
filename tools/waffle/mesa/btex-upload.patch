@@ -1,0 +1,155 @@
+--- a/src/compiler/air/air_metal_texture.inc
++++ b/src/compiler/air/air_metal_texture.inc
+@@ -265,32 +265,79 @@
+ static int
+ buffer_texture_upload(struct rwa_buffer_texture *backing, char *why, size_t why_size)
+ {
+-   const char *bytes = buffer_texture_bytes(backing, why, why_size);
++   struct rwa_buffer *source = backing->source;
++   struct rwa_texture *tex = backing->texture;
++   struct pipe_resource *res = tex ? tex->res : NULL;
++   if (!res) {
++      say(why, why_size, "buffer texture has no backing pipe resource");
++      return -1;
++   }
+    size_t span = buffer_texture_span(backing);
+-   struct pipe_context *pipe = backing->texture->device->pipe;
+-   struct pipe_transfer *transfer = NULL;
+-   uint64_t h;
+-
+-   if (!bytes)
++   if (!source || backing->offset > source->size || span > source->size - backing->offset) {
++      say(why, why_size, "buffer texture range runs past the backing buffer");
+       return -1;
+-   /* The rows are read through the buffer's persistent mapping, which does not wait for the
+-    * GPU, and a command buffer still running may be writing them as a buffer: in Metal the
+-    * texture and the buffer are one memory. A read mapping of the range waits for those
+-    * writes first. Deep Fusion's second photograph of kernel-12377-lens2-w29 came out dark
+-    * green from rows uploaded before its previous command buffer had written them. */
+-   if (backing->source->res &&
+-       pipe_buffer_map_range(pipe, backing->source->res, backing->offset, span, PIPE_MAP_READ, &transfer))
+-      pipe_buffer_unmap(pipe, transfer);
+-   h = rows_hash(bytes, span);
++   }
++   struct pipe_context *pipe = tex->device->pipe;
++   struct pipe_transfer *src_xfer = NULL, *dst_xfer = NULL;
++   const char *src_bytes = NULL;
++   if (source->res) {
++      src_bytes = pipe_buffer_map_range(pipe, source->res, backing->offset, span,
++                                        PIPE_MAP_READ, &src_xfer);
++      if (!src_bytes || !src_xfer) {
++         if (src_xfer)
++            pipe_buffer_unmap(pipe, src_xfer);
++         say(why, why_size, "failed to map source buffer range (%zu bytes at offset %zu) for read",
++             span, backing->offset);
++         return -1;
++      }
++   } else {
++      src_bytes = buffer_texture_bytes(backing, why, why_size);
++      if (!src_bytes)
++         return -1;
++   }
++   uint64_t h = rows_hash(src_bytes, span);
+    if (backing->hashed && backing->hash == h) {
++      if (src_xfer)
++         pipe_buffer_unmap(pipe, src_xfer);
+       upload_count.unchanged++;
+       return 0;
+    }
+-   if (rwa_texture_write(backing->texture, 0, 0, NULL, NULL, bytes, backing->row_bytes, why,
+-                         why_size) != 0)
++   struct pipe_box box = {
++      .x = 0, .y = 0, .z = 0,
++      .width = (int)res->width0, .height = (int)res->height0, .depth = 1,
++   };
++   char *dst_bytes = pipe->texture_map(pipe, res, 0, PIPE_MAP_WRITE, &box, &dst_xfer);
++   if (!dst_bytes || !dst_xfer) {
++      if (dst_xfer)
++         pipe->texture_unmap(pipe, dst_xfer);
++      if (src_xfer)
++         pipe_buffer_unmap(pipe, src_xfer);
++      say(why, why_size, "failed to map target texture %ux%u for write", res->width0, res->height0);
++      return -1;
++   }
++   size_t row_bytes = util_format_get_stride(res->format, res->width0);
++   unsigned nrows = util_format_get_nblocksy(res->format, res->height0);
++   if (backing->row_bytes < row_bytes || (size_t)dst_xfer->stride < row_bytes) {
++      pipe->texture_unmap(pipe, dst_xfer);
++      if (src_xfer)
++         pipe_buffer_unmap(pipe, src_xfer);
++      say(why, why_size, "buffer texture stride mismatch: row=%zu src_stride=%u dst_stride=%u",
++          row_bytes, backing->row_bytes, dst_xfer->stride);
+       return -1;
++   }
++   for (unsigned y = 0; y < nrows; y++)
++      memcpy(dst_bytes + (size_t)y * dst_xfer->stride,
++             src_bytes + (size_t)y * backing->row_bytes, row_bytes);
++   pipe->texture_unmap(pipe, dst_xfer);
++   if (src_xfer)
++      pipe_buffer_unmap(pipe, src_xfer);
++   texture_written(tex);
++   if (tex->view)
++      state_invalidate_view(tex->device, tex->view);
++   if (tex->chroma && tex->chroma->view)
++      state_invalidate_view(tex->device, tex->chroma->view);
+    upload_count.uploads++;
+-   buffer_texture_clear_written(backing->texture->device, backing);   /* the texture now holds the buffer's bytes */
++   buffer_texture_clear_written(tex->device, backing);   /* the texture now holds the buffer's bytes */
+    backing->hashed = true;
+    backing->hash = h;
+    return 0;
+@@ -770,6 +817,29 @@
+    return false;
+ }
+ 
++/* Hold the target record, resource owner and borrowed source across the alias
++ * transfers. A view retains its owner, but buffer destruction can unlink the
++ * owner's backing; an unlocked atomic load alone does not pin that record.
++ * Match buffer_textures_collect's lock/ref protocol, and release outside lock. */
++static bool
++buffer_texture_pin_target(struct rwa_texture *owner, struct rwa_btex_pin *pin)
++{
++   {
++      RWA_BTEX_LOCKED;
++      struct rwa_buffer_texture *b = owner->backing;
++      if (!b || b->unlinked || b->texture != owner || !b->source ||
++          !rwa_try_retain_u(&owner->references))
++         return false;
++      if (rwa_try_retain_u(&b->source->references)) {
++         b->refs++;
++         *pin = (struct rwa_btex_pin){ .b = b, .tex = owner, .src = b->source };
++         return true;
++      }
++   }
++   rwa_texture_destroy(owner);
++   return false;
++}
++
+ /* Flush any written copy-wrapper texture that aliases t's backing memory (same buffer or
+  * overlapping IOSurface mirror) before the GPU reads or partially overwrites t within the
+  * same command buffer. Read-only paths exit immediately on written_buffer_textures == 0. */
+@@ -778,9 +848,14 @@
+ {
+    if (!t || __atomic_load_n(&t->device->written_buffer_textures, __ATOMIC_ACQUIRE) == 0)
+       return 0;
+-   struct rwa_buffer_texture *target = __atomic_load_n(&t->backing, __ATOMIC_ACQUIRE);
+-   if (!target || !target->source)
++   /* Views share the root's resource and the one backing/writeback record.
++    * Do not attach that record to the view (only its root owns it). */
++   if (t->storage_owner)
++      t = t->storage_owner;
++   struct rwa_btex_pin target_pin;
++   if (!buffer_texture_pin_target(t, &target_pin))
+       return 0;
++   struct rwa_buffer_texture *target = target_pin.b;
+    struct rwa_btex_pin stack[16], *pins = NULL;
+    unsigned n = buffer_textures_collect(t->device, NULL, true, stack, ARRAY_SIZE(stack), &pins);
+    bool synced = false;
+@@ -806,6 +881,7 @@
+          rc = -1;
+    }
+    buffer_textures_release(pins, n, stack);
++   buffer_textures_release(&target_pin, 1, &target_pin);
+    return rc;
+ }
+ 

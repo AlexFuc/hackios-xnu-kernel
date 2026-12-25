@@ -285,5 +285,71 @@ int main(void) {
 }
 ''')
 
+    def test_compass_no_dummy_north_leak(self):
+        full = (SRC / "waffle_compass26.c").read_text(encoding="utf8")
+        s_evt = full.index("static void\nwc_cl_on_evt(")
+        on_evt = full[s_evt:full.index("\n}\n", s_evt) + 3]
+        s_get = full.index("static id\nwc_cl_get(")
+        cl_get = full[s_get:full.index("\n}\n", s_get) + 3]
+        self.c(r'''
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stddef.h>
+typedef void *id;
+typedef void *SEL;
+struct waffle_cl_client_heading { double magneticHeading; };
+static bool g_heading_abi_ok = true;
+static bool g_gyro_unmapped = true;
+static bool g_has_mag = false;
+static bool g_heading_bridge_live = false;
+static bool g_sensors_readable_cached = false;
+static uint64_t g_fused_ts = 0, g_mag_ts = 0;
+static struct { bool valid; double magnetic; } g_vectors = { false, 0.0 };
+static int g_lock;
+#define os_unfair_lock_lock(l) ((void)(l))
+#define os_unfair_lock_unlock(l) ((void)(l))
+#define WC_MAX_MGRS 2
+static struct { uintptr_t key; bool has_heading; struct waffle_cl_client_heading latest; } g_cl_mgrs[WC_MAX_MGRS];
+static unsigned orig_evt_calls, orig_get_calls, alloc_calls;
+static double last_alloc_heading = -1.0;
+static void fake_orig_evt(id self, SEL cmd, id evt) { (void)self; (void)cmd; (void)evt; orig_evt_calls++; }
+static id fake_orig_get(id self, SEL cmd) { (void)self; (void)cmd; orig_get_calls++; return (id)0xdead; }
+static void (*g_orig_cl_on_evt)(id, SEL, id) = fake_orig_evt;
+static id (*g_orig_cl_get)(id, SEL) = fake_orig_get;
+static double wc_ticks_to_sec(uint64_t t) { return (double)t; }
+static bool wc_recent(double t, double s) { (void)t; (void)s; return false; }
+static bool wc_fill_heading_locked(struct waffle_cl_client_heading *ch) { (void)ch; return false; }
+static void wc_orient_heading(id self, struct waffle_cl_client_heading *ch) { (void)self; (void)ch; }
+static id wc_alloc_heading_obj(const struct waffle_cl_client_heading *ch) { alloc_calls++; last_alloc_heading = ch->magneticHeading; return (id)0xcafe; }
+static id fake_msg_send(id obj, SEL s) { (void)s; return obj; }
+#define objc_msgSend fake_msg_send
+#define sel_registerName(x) ((SEL)(x))
+#define nil NULL
+''' + on_evt + "\n" + cl_get + r'''
+int main(void) {
+    id mgr = (id)0x1234;
+    /* Without bridge live or readable sensors, passthrough still works. */
+    wc_cl_on_evt(mgr, NULL, NULL);
+    assert(orig_evt_calls == 1);
+    assert(wc_cl_get(mgr, NULL) == (id)0xdead && orig_get_calls == 1);
+    /* Armed on readable sensors before first heading: suppress dummy 0.0 and return nil. */
+    g_cl_mgrs[0].key = (uintptr_t)mgr;
+    g_sensors_readable_cached = true;
+    wc_cl_on_evt(mgr, NULL, NULL);
+    assert(orig_evt_calls == 1);
+    assert(wc_cl_get(mgr, NULL) == NULL && orig_get_calls == 1 && alloc_calls == 0);
+    /* Bridge live with cached heading: suppress dummy 0.0 and return cached real heading. */
+    g_sensors_readable_cached = false;
+    g_heading_bridge_live = true;
+    g_cl_mgrs[0].has_heading = true;
+    g_cl_mgrs[0].latest.magneticHeading = 123.5;
+    wc_cl_on_evt(mgr, NULL, NULL);
+    assert(orig_evt_calls == 1);
+    assert(wc_cl_get(mgr, NULL) == (id)0xcafe && orig_get_calls == 1 && alloc_calls == 1 && last_alloc_heading == 123.5);
+    return 0;
+}
+''')
+
 if __name__=="__main__":
     unittest.main(verbosity=2)

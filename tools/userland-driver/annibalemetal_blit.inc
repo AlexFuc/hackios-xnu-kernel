@@ -315,6 +315,30 @@ rw_run_copy(AnnibaleMetalWork *work, char *why, size_t why_size)
 			work->copySlices[1], work->copyOrigins[1], work->copySize,
 			bytes ? bytes + work->copyOffsets[0] : NULL, work->copyLength, why, why_size);
 	}
+	if (work->copyKind == RW_COPY_TEXTURE_BUFFER && mesa.texture_read) {
+		id tex = work->textures[0];
+		id buf = work->buffers[0];
+		char *bytes = [buf contents];
+		size_t buf_len = [buf length];
+		if (bytes == NULL || work->copyOffsets[0] > buf_len) {
+			snprintf(why, why_size, "texture-to-buffer copy destination is outside the buffer");
+			return -1;
+		}
+		size_t avail = buf_len - work->copyOffsets[0];
+		size_t h = work->copySize[1], d = work->copySize[2];
+		if (h > 0 && d > 0 && work->copyLength > 0) {
+			if (h > SIZE_MAX / d || work->copyLength > SIZE_MAX / (h * d) ||
+			    work->copyLength * h * d > avail) {
+				snprintf(why, why_size, "texture-to-buffer copy (%zu bytes/row x %zu x %zu) overflows destination buffer (%zu bytes)",
+					 work->copyLength, h, d, avail);
+				return -1;
+			}
+		}
+		rw_buf_mark_gpu_dirty(buf);
+		return mesa.texture_read([tex mesaTexture], work->copyLevels[0],
+			work->copySlices[0], work->copyOrigins[0], work->copySize,
+			bytes + work->copyOffsets[0], work->copyLength, why, why_size);
+	}
 	if (work->copyKind == RW_COPY_TEXTURE) {
 		if (mesa.texture_copy_nowait != NULL && !rw_sync_draws()) {
 			return mesa.texture_copy_nowait([work->textures[0] mesaTexture], work->copyLevels[0],
@@ -473,6 +497,60 @@ protocol_declares(const char *name, SEL selector, struct objc_method_description
 	[self copyFromBuffer:source sourceOffset:sourceOffset sourceBytesPerRow:bytesPerRow
 	 sourceBytesPerImage:bytesPerImage sourceSize:size toTexture:destination
 	    destinationSlice:slice destinationLevel:level destinationOrigin:origin];
+}
+
+- (void)copyFromTexture:(id)source sourceSlice:(NSUInteger)sourceSlice
+	   sourceLevel:(NSUInteger)sourceLevel sourceOrigin:(MTLOrigin)sourceOrigin
+	    sourceSize:(MTLSize)size toBuffer:(id)destination
+     destinationOffset:(NSUInteger)destinationOffset
+destinationBytesPerRow:(NSUInteger)bytesPerRow
+destinationBytesPerImage:(NSUInteger)bytesPerImage
+{
+	(void)bytesPerImage;   /* rwa_texture_read takes a 3D region's slices as packed rows */
+	if (_ended || ![source isKindOfClass:[AnnibaleMetalTexture class]] ||
+	    ![destination isKindOfClass:[AnnibaleMetalBuffer class]] ||
+	    [source device] != [self device] || [destination device] != [self device]) {
+		[self rejectCopy:"texture-to-buffer copy requires an active encoder and a texture and "
+				 "a buffer of its device"];
+		return;
+	}
+	if (sourceSlice > UINT32_MAX || sourceLevel > UINT32_MAX ||
+	    sourceOrigin.x > UINT32_MAX || sourceOrigin.y > UINT32_MAX || sourceOrigin.z > UINT32_MAX ||
+	    size.width > UINT32_MAX || size.height > UINT32_MAX || size.depth > UINT32_MAX) {
+		[self rejectCopy:"texture-to-buffer copy parameters exceed the 32-bit resource contract"];
+		return;
+	}
+	AnnibaleMetalWork *work = [[AnnibaleMetalWork alloc] init];
+	work->copyKind = RW_COPY_TEXTURE_BUFFER;
+	work->textureCount = 1;
+	work->textures[0] = source;
+	work->count = 1;
+	work->buffers[0] = destination;
+	work->copyOffsets[0] = destinationOffset;
+	work->copyLength = bytesPerRow;
+	work->copyLevels[0] = (unsigned)sourceLevel;
+	work->copySlices[0] = (unsigned)sourceSlice;
+	unsigned from[3] = { sourceOrigin.x, sourceOrigin.y, sourceOrigin.z };
+	unsigned extent[3] = { size.width, size.height, size.depth };
+	memcpy(work->copyOrigins[0], from, sizeof(from));
+	memcpy(work->copySize, extent, sizeof(extent));
+	[_commandBuffer recordWork:work];
+	[work release];
+}
+
+- (void)copyFromTexture:(id)source sourceSlice:(NSUInteger)sourceSlice
+	   sourceLevel:(NSUInteger)sourceLevel sourceOrigin:(MTLOrigin)sourceOrigin
+	    sourceSize:(MTLSize)size toBuffer:(id)destination
+     destinationOffset:(NSUInteger)destinationOffset
+destinationBytesPerRow:(NSUInteger)bytesPerRow
+destinationBytesPerImage:(NSUInteger)bytesPerImage
+	       options:(NSUInteger)options
+{
+	(void)options;
+	[self copyFromTexture:source sourceSlice:sourceSlice sourceLevel:sourceLevel
+		 sourceOrigin:sourceOrigin sourceSize:size toBuffer:destination
+	    destinationOffset:destinationOffset destinationBytesPerRow:bytesPerRow
+     destinationBytesPerImage:bytesPerImage];
 }
 
 - (void)copyFromTexture:(id)source sourceSlice:(NSUInteger)sourceSlice

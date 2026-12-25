@@ -207,6 +207,7 @@ static bool g_gyro_unmapped;
 static uint64_t g_stream_epoch[3];
 static double g_smooth_sin = 0.0, g_smooth_cos = 1.0;
 static bool g_heading_init, g_heading_pending;
+static bool g_heading_bridge_live, g_sensors_readable_cached;
 static bool g_reader_running;
 
 #define WC_MAX_MGRS 16
@@ -215,6 +216,7 @@ static bool g_reader_running;
 
 struct wc_cl_entry {
 	bool heading_queued;
+	bool has_heading;
 	uint64_t heading_epoch;
 	struct waffle_cl_client_heading latest;
 	uintptr_t key;
@@ -585,6 +587,7 @@ wc_fill_heading_locked(struct waffle_cl_client_heading *ch)
 	ch->inclination = incl;
 	ch->calibration = 3;
 	ch->headingMode = 0;
+	g_heading_bridge_live = true;
 	return true;
 }
 
@@ -1101,6 +1104,7 @@ wc_reader_thread(void *arg __unused)
 					for (unsigned i = 0; i < WC_MAX_MGRS; i++) {
 						if (g_cl_mgrs[i].key != 0 && g_cl_mgrs[i].mgr != nil) {
 							g_cl_mgrs[i].latest = ch;
+							g_cl_mgrs[i].has_heading = true;
 							g_cl_mgrs[i].heading_epoch = g_motion_epoch;
 							if (g_cl_mgrs[i].heading_queued) continue;
 							g_cl_mgrs[i].heading_queued = true;
@@ -1269,7 +1273,9 @@ wc_cl_start(id self, SEL cmd)
 {
 	if (g_orig_cl_start) ((void (*)(id, SEL))g_orig_cl_start)(self, cmd);
 	if (!g_heading_abi_ok || !self) return;
+	bool readable = access(ANNIBALE_SENSORS_DEVICE, R_OK) == 0;
 	os_unfair_lock_lock(&g_lock);
+	g_sensors_readable_cached = readable;
 	int slot = -1;
 	for (unsigned i = 0; i < WC_MAX_MGRS; i++) {
 		if (g_cl_mgrs[i].key == (uintptr_t)self) { slot = (int)i; break; }
@@ -1288,13 +1294,20 @@ static void
 wc_cl_detach(id self)
 {
 	os_unfair_lock_lock(&g_lock);
+	bool any = false;
 	for (unsigned i = 0; i < WC_MAX_MGRS; i++) {
 		if (g_cl_mgrs[i].key == (uintptr_t)self) {
 			g_cl_mgrs[i].key = 0;
 			g_cl_mgrs[i].heading_queued = false;
+			g_cl_mgrs[i].has_heading = false;
 			g_cl_mgrs[i].mgr = nil;
 			g_cl_mgrs[i].native_seen = false;
+		} else if (g_cl_mgrs[i].key != 0) {
+			any = true;
 		}
+	}
+	if (!any) {
+		g_heading_bridge_live = false;
 	}
 	os_unfair_lock_unlock(&g_lock);
 }
@@ -1478,12 +1491,22 @@ wc_cl_dealloc(id self, SEL cmd)
 static void
 wc_cl_on_evt(id self, SEL cmd, id evt)
 {
-	/* Suppress CoreLocation's frozen 0.0° dummy heading events once live magnetometer data is active. */
+	/* Suppress CoreLocation's frozen 0.0° dummy heading events whenever the
+	 * live sensor bridge is active or armed on readable sensor hardware, so
+	 * transient sample gaps/rebases never snap Compass back to due North. */
 	os_unfair_lock_lock(&g_lock);
-	bool have_mag = !g_gyro_unmapped && g_fused_ts && g_has_mag && g_vectors.valid &&
-	    wc_recent(wc_ticks_to_sec(g_mag_ts), 0.3) && wc_recent(g_vectors.magnetic, 0.3);
+	bool suppress = false;
+	if (g_heading_abi_ok) {
+		bool have_mag = !g_gyro_unmapped && g_fused_ts && g_has_mag && g_vectors.valid &&
+		    wc_recent(wc_ticks_to_sec(g_mag_ts), 0.3) && wc_recent(g_vectors.magnetic, 0.3);
+		bool mgr_tracked = false;
+		for (unsigned i = 0; i < WC_MAX_MGRS; i++) {
+			if (g_cl_mgrs[i].key != 0) { mgr_tracked = true; break; }
+		}
+		suppress = have_mag || g_heading_bridge_live || (mgr_tracked && g_sensors_readable_cached);
+	}
 	os_unfair_lock_unlock(&g_lock);
-	if (have_mag) return;
+	if (suppress) return;
 	if (g_orig_cl_on_evt) ((void (*)(id, SEL, id))g_orig_cl_on_evt)(self, cmd, evt);
 }
 
@@ -1492,14 +1515,26 @@ wc_cl_get(id self, SEL cmd)
 {
 	if (g_heading_abi_ok) {
 		struct waffle_cl_client_heading ch;
+		bool ok = false, block_dummy = false;
 		os_unfair_lock_lock(&g_lock);
-		bool ok = wc_fill_heading_locked(&ch);
+		ok = wc_fill_heading_locked(&ch);
+		if (!ok && (g_heading_bridge_live || g_sensors_readable_cached)) {
+			block_dummy = true;
+			for (unsigned i = 0; i < WC_MAX_MGRS; i++) {
+				if (g_cl_mgrs[i].key == (uintptr_t)self && g_cl_mgrs[i].has_heading) {
+					ch = g_cl_mgrs[i].latest;
+					ok = true;
+					break;
+				}
+			}
+		}
 		os_unfair_lock_unlock(&g_lock);
 		if (ok) {
 			wc_orient_heading(self, &ch);
 			id obj = wc_alloc_heading_obj(&ch);
 			if (obj) return ((id (*)(id, SEL))objc_msgSend)(obj, sel_registerName("autorelease"));
 		}
+		if (block_dummy) return nil;
 	}
 	return g_orig_cl_get ? ((id (*)(id, SEL))g_orig_cl_get)(self, cmd) : nil;
 }

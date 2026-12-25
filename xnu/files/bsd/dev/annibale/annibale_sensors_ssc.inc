@@ -78,7 +78,8 @@ static int32_t ssc_mag_bias_milli[3];
  * stores one value in each domain. Constants below are hardware ticks;
  * convert them to Mach units for an AP interval comparison. The 1s
  * envelope remains one second, not a guessed counter rollover width. */
-#define SSC_MOTION_AGE_TICKS 19200000ULL
+#define SSC_MOTION_AGE_TICKS 19200000ULL       /* 1.0s future / freshness threshold */
+#define SSC_MOTION_PAST_TICKS 192000000ULL     /* 10.0s causal past delivery tolerance */
 /* Recovery is not a guessed counter wrap or a single-packet fallback.
  * Require a quiet common clock and several independent, coherent forward
  * reports from one source. Convert all observation windows to AP units. */
@@ -759,8 +760,11 @@ static bool
 ssc_time_near(const struct ssc_time_anchor *a, uint64_t raw, uint64_t arrival)
 {
 	uint64_t t;
-	return ssc_time_map(a, raw, &t) &&
-	    (arrival >= t ? arrival - t : t - arrival) < ssc_ap_interval(SSC_MOTION_AGE_TICKS);
+	if (!ssc_time_map(a, raw, &t))
+		return false;
+	if (arrival >= t)
+		return arrival - t < ssc_ap_interval(SSC_MOTION_PAST_TICKS);
+	return t - arrival < ssc_ap_interval(SSC_MOTION_AGE_TICKS);
 }
 
 static bool
@@ -986,13 +990,14 @@ ssc_finish_motion_time(struct ssc_report_time *report)
 	    report->last_raw - report->first_raw < SSC_MOTION_AGE_TICKS;
 	if (candidate) {
 		uint64_t mapped;
+		struct ssc_time_anchor next_anchor = {
+			.raw = report->last_raw, .ap = report->arrival, .valid = true
+		};
 		if (!ssc_qtimer_anchor.valid ||
 		    (ssc_time_near(&ssc_qtimer_anchor, report->last_raw, report->arrival) &&
 		    ssc_time_map(&ssc_qtimer_anchor, report->last_raw, &mapped) &&
 		    mapped > report->arrival)) {
-			ssc_qtimer_anchor = (struct ssc_time_anchor){
-				.raw = report->last_raw, .ap = report->arrival, .valid = true
-			};
+			ssc_qtimer_anchor = next_anchor;
 			report->anchor_changed = true;
 			ssc_clock_anchors++;
 		}

@@ -248,6 +248,24 @@ didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer
 }
 @end
 
+static id
+probe_observe_runtime_error(AVCaptureSession *session, const char *label)
+{
+	NSString *tag = [NSString stringWithUTF8String:label];
+	return [[NSNotificationCenter defaultCenter]
+	    addObserverForName:AVCaptureSessionRuntimeErrorNotification
+	                object:session
+	                 queue:nil
+	            usingBlock:^(NSNotification *note) {
+		NSError *err = note.userInfo[AVCaptureSessionErrorKey];
+		printf("waffle_probe: %s runtime error domain=%s code=%ld desc=%s\n",
+		    tag.UTF8String,
+		    err.domain ? err.domain.UTF8String : "(nil)",
+		    (long)err.code,
+		    err.localizedDescription ? err.localizedDescription.UTF8String : "(nil)");
+	}];
+}
+
 static int
 probe_photo(AVCaptureSession *session)
 {
@@ -258,9 +276,11 @@ probe_photo(AVCaptureSession *session)
 	}
 	[session addOutput:out];
 	WafflePhotoSink *sink = [WafflePhotoSink new];
+	id obs = probe_observe_runtime_error(session, "photo");
 	[session startRunning];
 	if (!session.running) {
 		printf("waffle_probe: photo session did not start\n");
+		[[NSNotificationCenter defaultCenter] removeObserver:obs];
 		return 1;
 	}
 	[out capturePhotoWithSettings:[AVCapturePhotoSettings photoSettings] delegate:sink];
@@ -269,6 +289,7 @@ probe_photo(AVCaptureSession *session)
 		[[NSRunLoop currentRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
 	}
 	[session stopRunning];
+	[[NSNotificationCenter defaultCenter] removeObserver:obs];
 	printf("waffle_probe: photo complete=%d encoded_bytes=%lu error=%ld\n",
 	    sink.finished, (unsigned long)sink.bytes, (long)sink.failure);
 	return sink.finished && sink.bytes && !sink.failure ? 0 : 1;
@@ -465,9 +486,18 @@ cmd_video(bool front, bool photo)
 	vout.videoSettings = @{ (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) };
 	printf("waffle_probe: video (%s) starting session (audio_in=%d)...\n",
 	    front ? "front" : "back", withAudio);
+	id obs = probe_observe_runtime_error(session, front ? "video (front)" : "video (back)");
 	[session startRunning];
+	if (!session.running) {
+		printf("waffle_probe: video (%s) session did not start\n", front ? "front" : "back");
+		[[NSNotificationCenter defaultCenter] removeObserver:obs];
+		[vout setSampleBufferDelegate:nil queue:NULL];
+		dispatch_sync(q, ^{});
+		return 1;
+	}
 	usleep(2500000);
 	[session stopRunning];
+	[[NSNotificationCenter defaultCenter] removeObserver:obs];
 	[vout setSampleBufferDelegate:nil queue:NULL];
 	dispatch_sync(q, ^{});
 	printf("waffle_probe: video (%s) done: frames=%d nonBlack=%d dims=%dx%d luma=%.1f\n",

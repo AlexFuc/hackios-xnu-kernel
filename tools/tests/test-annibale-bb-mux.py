@@ -1533,9 +1533,17 @@ int main() {
         assert(bb_act.imsi2_known && bb_usage[1].want);
         b0 = sends;
         annibale_bb_poll();
+        /* Previous 0x33 completion closed uport1 to free MPSS NAS client slots; re-arming reopens and binds 0x45 first. */
+        assert(sends == b0 + 1 && sent[b0].port != uport1 && bbq_rd16(sent[b0].data + 3) == 0x45);
+        uport1 = sent[b0].port;
+        uport1->receive(uport1->context, 0, 41, bind_ok, sizeof(bind_ok));
+        b0 = sends;
+        annibale_bb_poll();
         assert(sends == b0 + 1 && sent[b0].port == uport1 && bbq_rd16(sent[b0].data + 3) == 0x33);
         uport1->receive(uport1->context, 0, 41, pref_ok, sizeof(pref_ok));
-        assert(bb_waffle_sub1_usage_ok);
+        assert(bb_waffle_sub1_usage_ok && bb_usage[1].close);
+        annibale_bb_poll();
+        assert(bb_usage_port[1] == NULL);
         /* Duplicate EF_IMSI read must NOT re-arm */
         send_uim_read(14, 2u, 0x6f07u, imsi_ef, sizeof(imsi_ef));
         assert(!bb_usage[1].want);
@@ -1549,9 +1557,14 @@ int main() {
         b0 = sends;
         annibale_bb_poll();
         assert(sends == b0 && bb_usage[1].want && bb_usage[1].send_tries == 1u);
+        uport1 = bb_usage_port[1];
         send_error = 0;
         annibale_bb_poll();
-        assert(sends == b0 + 1 && !bb_usage[1].want && bb_usage[1].send_tries == 0u);
+        assert(sends == b0 + 1 && bbq_rd16(sent[b0].data + 3) == 0x45);
+        uport1->receive(uport1->context, 0, 41, bind_ok, sizeof(bind_ok));
+        b0 = sends;
+        annibale_bb_poll();
+        assert(sends == b0 + 1 && bbq_rd16(sent[b0].data + 3) == 0x33 && !bb_usage[1].want && bb_usage[1].send_tries == 0u);
         /* Sustained EAGAIN stops after BB_USAGE_SEND_TRIES */
         IOLockLock(bb_lock);
         bb_waffle_sub1_usage_ok = false;
@@ -1580,13 +1593,38 @@ int main() {
             annibale_bb_poll();
             assert(sends == b0 + 1 && sent[b0].port == uport1 && bbq_rd16(sent[b0].data + 3) == 0x33);
         }
-        /* Next error exceeds BB_USAGE_QMI_RETRIES: does not re-arm */
+        /* Next error exceeds BB_USAGE_QMI_RETRIES: closes port and does not re-arm */
         uport1->receive(uport1->context, 0, 41, pref_err, sizeof(pref_err));
-        assert(!bb_usage[1].want && bb_usage[1].qmi_retries == BB_USAGE_QMI_RETRIES);
-        /* NO_EFFECT (0x001a) on 0x33 resets retries and does NOT retry */
+        assert(!bb_usage[1].want && bb_usage[1].qmi_retries == BB_USAGE_QMI_RETRIES && bb_usage[1].close);
+        annibale_bb_poll();
+        assert(bb_usage_port[1] == NULL);
+        /* QMI err=5 (CLIENT_IDS_EXHAUSTED) closes & unbinds before retry */
+        IOLockLock(bb_lock);
+        bb_usage[1].qmi_retries = 0u;
+        bb_waffle_sub1_usage_ok = false;
+        assert(bb_usage_arm_sub1("test-exh"));
+        IOLockUnlock(bb_lock);
+        b0 = sends;
+        annibale_bb_poll();
+        assert(bb_usage_port[1] != NULL && sends == b0 + 1 && bbq_rd16(sent[b0].data + 3) == 0x45);
+        uport1 = bb_usage_port[1];
+        uport1->receive(uport1->context, 0, 41, bind_ok, sizeof(bind_ok));
+        b0 = sends;
+        annibale_bb_poll();
+        assert(sends == b0 + 1 && bbq_rd16(sent[b0].data + 3) == 0x33);
+        uint8_t pref_exh[BBQ_SDU_HDR + 7] = { BBQ_RESPONSE, 2, 0, 0x33, 0, 7, 0, 0x02, 4, 0, 1, 0, 0x05, 0 };
+        uport1->receive(uport1->context, 0, 41, pref_exh, sizeof(pref_exh));
+        assert(bb_usage[1].want && bb_usage[1].close && !bb_usage[1].bound && bb_usage[1].qmi_retries == 1u);
+        b0 = sends;
+        annibale_bb_poll();
+        assert(bb_usage_port[1] != uport1 && sends == b0 + 1 && bbq_rd16(sent[b0].data + 3) == 0x45);
+        uport1 = bb_usage_port[1];
+        /* NO_EFFECT (0x001a) on 0x33 resets retries, closes port, and does NOT retry */
         uint8_t pref_noeff[BBQ_SDU_HDR + 7] = { BBQ_RESPONSE, 2, 0, 0x33, 0, 7, 0, 0x02, 4, 0, 1, 0, 0x1a, 0 };
         uport1->receive(uport1->context, 0, 41, pref_noeff, sizeof(pref_noeff));
-        assert(!bb_usage[1].want && bb_usage[1].qmi_retries == 0u);
+        assert(!bb_usage[1].want && bb_usage[1].qmi_retries == 0u && bb_usage[1].close);
+        annibale_bb_poll();
+        assert(bb_usage_port[1] == NULL);
         /* NO_EFFECT (0x001a) on 0x45 treats bind as success and queues 0x33 */
         IOLockLock(bb_lock);
         bb_usage[1].bound = false;
@@ -1596,7 +1634,48 @@ int main() {
         assert(bb_usage[1].bound && bb_usage[1].want && bb_usage[1].qmi_retries == 0u);
         b0 = sends;
         annibale_bb_poll();
+        /* Reopening closed port resets bound -> sends 0x45 first, then 0x33 after bind_ok */
+        assert(sends == b0 + 1 && bbq_rd16(sent[b0].data + 3) == 0x45);
+        uport1 = bb_usage_port[1];
+        uport1->receive(uport1->context, 0, 41, bind_ok, sizeof(bind_ok));
+        b0 = sends;
+        annibale_bb_poll();
         assert(sends == b0 + 1 && bbq_rd16(sent[b0].data + 3) == 0x33);
+        /* Scoped SIM2 (sub 1) NAS 0x0024 CS 2->1 normalization + negative controls */
+        {
+            uint8_t ss[BBQ_HDR + BBQ_SDU_HDR + 9] = {
+                1, 18, 0, 0, 0x03, 1,
+                BBQ_RESPONSE, 1, 0, 0x24, 0, 9, 0,
+                0x01, 6, 0, 1, 2, 1, 0, 1, 0x08,
+            };
+            bbq_result rr = {};
+            rr.channel = 0; rr.service = 0x03; rr.cid = 1; rr.len = sizeof(ss);
+            bb_waffle_nas_patch_sub1_cs_attach(1u, &rr, ss, true);
+            assert(ss[BBQ_HDR + BBQ_SDU_HDR + 4] == 1); /* LTE sub1: CS 2 -> 1 */
+            ss[BBQ_HDR + BBQ_SDU_HDR + 4] = 2;
+            ss[BBQ_HDR + BBQ_SDU_HDR + 8] = 0x0c;
+            bb_waffle_nas_patch_sub1_cs_attach(1u, &rr, ss, true);
+            assert(ss[BBQ_HDR + BBQ_SDU_HDR + 4] == 1); /* NR5G sub1: CS 2 -> 1 */
+            ss[BBQ_HDR + BBQ_SDU_HDR + 4] = 2;
+            bb_waffle_nas_patch_sub1_cs_attach(0u, &rr, ss, true);
+            assert(ss[BBQ_HDR + BBQ_SDU_HDR + 4] == 2); /* sub0 untouched */
+            ss[BBQ_HDR + BBQ_SDU_HDR + 8] = 0x04;
+            bb_waffle_nas_patch_sub1_cs_attach(1u, &rr, ss, true);
+            assert(ss[BBQ_HDR + BBQ_SDU_HDR + 4] == 2); /* non-LTE/NR RAT untouched */
+            ss[BBQ_HDR + BBQ_SDU_HDR + 8] = 0x08;
+            ss[BBQ_HDR + BBQ_SDU_HDR + 3] = 0;
+            bb_waffle_nas_patch_sub1_cs_attach(1u, &rr, ss, true);
+            assert(ss[BBQ_HDR + BBQ_SDU_HDR + 4] == 2); /* reg != 1 untouched */
+            uint8_t ims74[BBQ_HDR + BBQ_SDU_HDR + 4] = {
+                1, 13, 0, 0, 0x03, 1,
+                BBQ_INDICATION, 1, 0, 0x74, 0, 4, 0,
+                0x01, 1, 0, 0x00,
+            };
+            bbq_result r74 = {};
+            r74.channel = 0; r74.service = 0x03; r74.cid = 1; r74.len = sizeof(ims74);
+            bb_waffle_nas_patch_sub1_cs_attach(1u, &r74, ims74, true);
+            assert(ims74[sizeof(ims74) - 1] == 0x00); /* IMS 0x0074 untouched */
+        }
 
         bb_usage_arg = 0u;
         bb_act.extended = false;
@@ -2271,7 +2350,14 @@ int main() {
         ind_exact(sec_port,1,ind74_nosrv,sizeof(ind74_nosrv));
         uint8_t ind24_s1[BBQ_SDU_HDR+9]={BBQ_INDICATION,0,0,0x24,0,9,0,
             0x01,6,0,1,2,1,1,1,0x0c};
-        ind_exact(sec_port,1,ind24_s1,sizeof(ind24_s1));
+        /* Scoped SIM2 (sub 1) normalization sets forwarded CS attach 2->1 while raw telemetry keeps nas2_cs=2. */
+        sec_port->receive(sec_port->context,0,41,ind24_s1,sizeof(ind24_s1));
+        assert(drain_one_raw(1,raw,sizeof(raw),&raw_len));
+        assert(raw_len==BBQ_HDR+sizeof(ind24_s1)&&bbq_rd16(raw+1)==raw_len-1u);
+        uint8_t ind24_s1_exp[sizeof(ind24_s1)];
+        memcpy(ind24_s1_exp,ind24_s1,sizeof(ind24_s1));
+        ind24_s1_exp[BBQ_SDU_HDR+4]=1;
+        assert(memcmp(raw+BBQ_HDR,ind24_s1_exp,sizeof(ind24_s1_exp))==0&&drain(got)==0);
         annibale_bb_poll();
         std::string st=status();
         assert(st.find(" nas2_reg=1 nas2_cs=2 nas2_ps=1 nas2_radio=12 nas2_bound=1 nas_vops=0/0")!=std::string::npos);
@@ -2498,13 +2584,19 @@ int main() {
         unsigned b0 = sends;
         /* Mode 0 (ONLINE) forwarded */
         assert(send_dms_mode(500, 0u) == 0 && sends == b0 + 1u && bb_waffle_dms_online_req);
-        /* Mode 1 (LOW_POWER) forwarded */
-        assert(send_dms_mode(501, 1u) == 0 && sends == b0 + 2u && bb_dms_mode == 1);
+        /* Mode 1 (LOW_POWER) forwarded; bb_dms_mode tracks modem truth (pending until accepted 0x2e response). */
+        assert(send_dms_mode(501, 1u) == 0 && sends == b0 + 2u && bb_dms_pending_mode == 1);
+        {
+            uint8_t dms_ok[BBQ_SDU_HDR + 7] = { BBQ_RESPONSE, sent[b0 + 1u].data[1], sent[b0 + 1u].data[2], 0x2e, 0, 7, 0, 0x02, 4, 0, 0, 0, 0, 0 };
+            sent[b0 + 1u].port->receive(sent[b0 + 1u].port->context, 0, sent[b0 + 1u].to, dms_ok, sizeof(dms_ok));
+            drain(got);
+            assert(bb_dms_mode == 1 && bb_dms_pending_mode == -1);
+        }
         /* Modes 2..7 (FTM, OFFLINE, RESET, SHUTTING_DOWN, PERSISTENT_LPM, MODE_ONLY_LPM) intercepted locally with err=0 */
         for (uint8_t m = 2u; m <= 7u; m++) {
             assert(send_dms_mode((uint16_t)(500u + m), m) == 1);
             assert(got[0].service == 0x02u && got[0].message == 0x002eu && got[0].err == 0u);
-            assert(sends == b0 + 2u);
+            assert(sends == b0 + 2u && bb_dms_mode == 1 && bb_dms_pending_mode == -1);
         }
         /* K90 preservation: mode 5 is NOT intercepted on K90 */
         waffle_stub = false;

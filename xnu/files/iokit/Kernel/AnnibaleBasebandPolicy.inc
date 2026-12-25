@@ -1724,7 +1724,13 @@ bb_qrtr_usage_receive(void *context, uint32_t, uint32_t, const void *data, size_
 			bb_usage[sub].qmi_retries++;
 			bb_usage[sub].send_tries = 0u;
 			bb_usage[sub].want = true;
+			if (err == 5u) {
+				bb_usage[sub].close = true;
+				bb_usage[sub].bound = false;
+			}
 			clock_interval_to_deadline(1u, kSecondScale, &bb_usage[sub].retry_after);
+		} else if (annibale_platform_is_waffle()) {
+			bb_usage[sub].close = true;
 		}
 		IOLockUnlock(bb_lock);
 		return;
@@ -1737,6 +1743,7 @@ bb_qrtr_usage_receive(void *context, uint32_t, uint32_t, const void *data, size_
 				bb_usage[sub].send_tries = 0u;
 				bb_usage[sub].qmi_retries = 0u;
 				bb_usage[sub].retry_after = 0u;
+				bb_usage[sub].close = true;
 				if (sub == 1u) {
 					bb_waffle_sub1_usage_ok = true;
 				}
@@ -1745,7 +1752,13 @@ bb_qrtr_usage_receive(void *context, uint32_t, uint32_t, const void *data, size_
 				bb_usage[sub].qmi_retries++;
 				bb_usage[sub].send_tries = 0u;
 				bb_usage[sub].want = true;
+				if (err == 5u) {
+					bb_usage[sub].close = true;
+					bb_usage[sub].bound = false;
+				}
 				clock_interval_to_deadline(1u, kSecondScale, &bb_usage[sub].retry_after);
+			} else {
+				bb_usage[sub].close = true;
 			}
 			IOLockUnlock(bb_lock);
 		}
@@ -1782,8 +1795,10 @@ bb_usage_poll(void)
 		bb_usage[sub].retry_after = 0u;
 		if (close) {
 			bb_usage[sub].bound = false;
-			bb_usage[sub].send_tries = 0u;
-			bb_usage[sub].qmi_retries = 0u;
+			if (!want) {
+				bb_usage[sub].send_tries = 0u;
+				bb_usage[sub].qmi_retries = 0u;
+			}
 		}
 		IOLockUnlock(bb_lock);
 		if (close && bb_usage_port[sub] != NULL) {
