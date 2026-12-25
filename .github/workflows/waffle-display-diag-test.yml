@@ -1,0 +1,60 @@
+name: waffle-display-diag-test
+
+# Diagnostic-only artifact for this one independent branch. No dispatch/default/production/phone deployment.
+on:
+  push:
+    branches: ['dot/wave45-display-test-only-v3-20261225']
+    paths:
+      - '.github/workflows/waffle-display-diag-test.yml'
+      - 'tools/waffle/tests/display_diag_test/**'
+
+permissions:
+  contents: read
+
+jobs:
+  build-test-only:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/dot/wave45-display-test-only-v3-20261225' && github.repository == 'AlexFuc/hackios-xnu-kernel' && github.repository_id == '1499276348' && github.run_attempt == '1'
+    runs-on: macos-26-intel
+    timeout-minutes: 15
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - name: Verify exact committed test-only source
+        run: |
+          set -euo pipefail
+          python3 -B tools/waffle/tests/display_diag_test/display_diag_artifact.py verify-ci-source --repo "$GITHUB_WORKSPACE"
+      - name: Verify pinned Xcode and iOS SDK
+        run: |
+          set -euo pipefail
+          xcodebuild -version | grep -Fx 'Xcode 26.6'
+          xcodebuild -version | grep -Fx 'Build version 17F113'
+          test "$(xcrun --sdk iphoneos --show-sdk-version)" = 26.5
+          test "$(uname -m)" = x86_64
+      - name: Offline fixed receipt regression
+        run: |
+          set -euo pipefail
+          python3 tools/waffle/tests/display_diag_test/test_probe_summary.py
+          python3 tools/waffle/tests/display_diag_test/test_display_diag_artifact.py
+      - name: Build stand-alone signed diagnostic only
+        run: |
+          set -euo pipefail
+          bash tools/waffle/tests/display_diag_test/build_ios.sh "$RUNNER_TEMP/display-diag-build"
+          xcrun lipo -archs "$RUNNER_TEMP/display-diag-build/waffle_display_diag" | grep -Fx arm64e
+          xcrun vtool -show-build "$RUNNER_TEMP/display-diag-build/waffle_display_diag"
+          codesign --verify --strict "$RUNNER_TEMP/display-diag-build/waffle_display_diag"
+      - name: Verify artifact manifest and absent elevated entitlements
+        run: |
+          set -euo pipefail
+          python3 tools/waffle/tests/display_diag_test/display_diag_artifact.py create-ci-artifact --repo "$GITHUB_WORKSPACE" --build "$RUNNER_TEMP/display-diag-build" --out "$RUNNER_TEMP/display-diag-artifact"
+      - name: Upload display diagnostic test-only artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: waffle-display-diag-test
+          path: ${{ runner.temp }}/display-diag-artifact/
+          if-no-files-found: error
+          retention-days: 7
