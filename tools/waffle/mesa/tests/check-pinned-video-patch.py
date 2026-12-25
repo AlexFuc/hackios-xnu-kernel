@@ -9,7 +9,7 @@ import os
 import sys
 
 HERE=Path(__file__).resolve().parent
-PIN="3b33f37545ece83102a58a774d26643a8dde10ba"
+PIN="244fa89a4d30276fde0fdf285762d20eb5b4b221"
 FILES=("air_cfg.inc","air_instruction.inc","air_metal_reflect_vertex.inc","air_ptr_phi.inc","air_to_nir.c")
 def main():
     p=argparse.ArgumentParser(description=__doc__)

@@ -7,7 +7,7 @@ source venv/bin/activate
 pip install mako pyyaml packaging meson==1.12.1
 export PATH="$(brew --prefix bison)/bin:$PATH"
 git init -q upstream
-git -C upstream fetch --depth 1 https://github.com/iola1999/hackios-xnu-userland.git 3b33f37545ece83102a58a774d26643a8dde10ba
+git -C upstream fetch --depth 1 https://github.com/iola1999/hackios-xnu-userland.git 244fa89a4d30276fde0fdf285762d20eb5b4b221
 git -C upstream checkout -q FETCH_HEAD
 src=mesa-26.2.5
 curl -fSL --retry 3 "https://archive.mesa3d.org/$src.tar.xz" -o "$src.tar.xz"
@@ -28,6 +28,8 @@ ANNIBALE_AIR_DIR="$PWD/$src/src/compiler/air" python3 tools/waffle/mesa/tests/te
 ANNIBALE_AIR_DIR="$PWD/$src/src/compiler/air" python3 tools/waffle/mesa/tests/test-air-metal-primitive.py
 ANNIBALE_AIR_DIR="$PWD/$src/src/compiler/air" python3 tools/waffle/mesa/tests/test-air-sampler-phi.py
 grep -F 'sizeof(struct rwa_draw) == 344' "$src/src/compiler/air/air_metal_render_create.inc"
+test -f "$src/src/compiler/air/air_metal_texture_shape.inc"
+grep -Fq 'case nir_op_uclz:' "$src/src/freedreno/ir3/ir3_compiler_nir.c"
 sdk=$(xcrun --sdk iphoneos --show-sdk-path)
 cat > cross.ini <<EOF
 [binaries]
@@ -52,7 +54,7 @@ meson setup build "$src" --cross-file cross.ini --wrap-mode=nofallback \
     -Dplatforms= -Dgallium-drivers=softpipe,freedreno -Dfreedreno-kmds=msm \
     -Dvulkan-drivers= -Dglx=disabled -Degl=disabled -Dgbm=disabled -Dosmesa=true \
     -Dllvm=disabled -Dshared-glapi=enabled -Dgles1=disabled -Dgles2=enabled -Dopengl=true \
-    -Dzstd=disabled -Dxmlconfig=disabled -Dexpat=disabled -Dshader-cache=enabled \
+    -Dzstd=disabled -Dxmlconfig=disabled -Dexpat=disabled -Dshader-cache=disabled \
     -Dvalgrind=disabled -Dlibunwind=disabled -Dglvnd=disabled -Dvideo-codecs= -Dtools= \
     -Dgallium-va=disabled -Dlmsensors=disabled -Dbuild-tests=false
 lib=libannibaleair.dylib
@@ -76,5 +78,11 @@ required = set(re.findall('"([r]wa_[a-z0-9_]+)"', driver))
 exports = {line.split()[-1][1:] for line in Path('exports.txt').read_text().splitlines()}
 if not required or required - exports:
     raise SystemExit(f'Missing driver entry points: {sorted(required-exports)}')
-print(f'All {len(required)} AIR entry points present')
+lib_bytes = Path('libannibaleair.dylib').read_bytes()
+for forbidden in (b'MESA_DISK_CACHE_DATABASE\x00', b'mesa_shader_cache\x00'):
+    if forbidden in lib_bytes:
+        raise SystemExit(f'Unexpected shader-cache symbol/string in AIR dylib: {forbidden!r}')
+if b'RWA_NIR_CACHE\x00' not in lib_bytes:
+    raise SystemExit('Missing RWA_NIR_CACHE in AIR dylib')
+print(f'All {len(required)} AIR entry points present (shader-cache=disabled, RWA_NIR_CACHE=enabled)')
 CHECK

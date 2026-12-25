@@ -1,6 +1,6 @@
 --- a/src/compiler/air/air_metal_copy.inc
 +++ b/src/compiler/air/air_metal_copy.inc
-@@ -264,9 +264,10 @@
+@@ -289,9 +289,10 @@
     }
     if (buffer_texture_sync_aliases(src, why, why_size) != 0 ||
         buffer_texture_sync_aliases(dst, why, why_size) != 0)

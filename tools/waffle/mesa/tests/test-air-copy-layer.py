@@ -31,6 +31,7 @@ def extract(text, name):
 
 
 HARNESS = r"""
+#include <limits.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -40,10 +41,10 @@ HARNESS = r"""
 #include <stdarg.h>
 
 #define RWA_LOCKED ((void)0)
-enum { PIPE_TEXTURE_2D=1, PIPE_TEXTURE_2D_ARRAY, PIPE_TEXTURE_CUBE, PIPE_TEXTURE_3D };
+enum { PIPE_TEXTURE_2D=1, PIPE_TEXTURE_2D_ARRAY, PIPE_TEXTURE_CUBE, PIPE_TEXTURE_CUBE_ARRAY, PIPE_TEXTURE_3D };
 enum { PIPE_FORMAT_COLOR=1, PIPE_FORMAT_DEPTH, PIPE_FORMAT_COMPRESSED, PIPE_FORMAT_OTHER };
 enum { PIPE_BIND_SAMPLER_VIEW=1, PIPE_USAGE_DEFAULT=0 };
-enum { NLEVELS=2, NLAYERS=4, NXY=8 };
+enum { NLEVELS=2, NLAYERS=6, NXY=8 };
 struct pipe_box { int x,y,z,width,height,depth; };
 struct pipe_resource {
    unsigned target, format, nr_samples, last_level, width0, height0, depth0,
@@ -85,6 +86,8 @@ static void say(char *why,size_t n,const char *fmt,...) {
 }
 static bool format_is_depth_stencil(unsigned f) { return f==PIPE_FORMAT_DEPTH; }
 static bool util_format_is_compressed(unsigned f) { return f==PIPE_FORMAT_COMPRESSED; }
+static unsigned util_format_get_blockwidth(unsigned f) { return f==PIPE_FORMAT_COMPRESSED?4u:1u; }
+static unsigned util_format_get_blockheight(unsigned f) { return f==PIPE_FORMAT_COMPRESSED?4u:1u; }
 static bool pvrtc_format(unsigned f) { (void)f; return false; }
 static bool rgb2p_format(unsigned f) { (void)f; return false; }
 static bool texture_require_backing(struct rwa_texture *t,const char *name,char *why,size_t n) {
@@ -152,7 +155,7 @@ static void reset(const char *name) {
 typedef int (*copy_fn)(struct rwa_texture *, unsigned, unsigned,
    const unsigned [3], struct rwa_texture *, unsigned, unsigned,
    const unsigned [3], const unsigned [3], char *, size_t);
-static void check_copy(const char *name,unsigned target,bool same_res,
+static void check_copy_fmt(const char *name,unsigned target,unsigned format,bool same_res,
    unsigned slbase,unsigned slrel,unsigned dlbase,unsigned dlrel,
    unsigned szbase,unsigned szrel,unsigned dzbase,unsigned dzrel,
    unsigned sx,unsigned dx,unsigned sy,unsigned dy,unsigned w,unsigned h,
@@ -160,6 +163,7 @@ static void check_copy(const char *name,unsigned target,bool same_res,
 {
    struct pipe_resource source,other;
    init(&source,target,10000); init(&other,target,20000);
+   source.format=format; other.format=format;
    struct pipe_resource *dest=same_res?&source:&other;
    struct pipe_resource before_source=source, expected=*dest;
    struct rwa_texture s=wrapper(&source,slbase,NLEVELS-slbase,szbase,source.array_size-szbase);
@@ -187,28 +191,51 @@ static void check_copy(const char *name,unsigned target,bool same_res,
    CHECK(direct_overlap==0 && written==1 && finish_count==(unsigned)wait);
    CHECK(finish_flush==(unsigned)(wait && want_copies!=0));
 }
-static void reject(const char *name,unsigned target,unsigned format,unsigned samples,
-                   unsigned sl,unsigned slice,unsigned oz,unsigned depth,bool oom) {
+static void check_copy(const char *name,unsigned target,bool same_res,
+   unsigned slbase,unsigned slrel,unsigned dlbase,unsigned dlrel,
+   unsigned szbase,unsigned szrel,unsigned dzbase,unsigned dzrel,
+   unsigned sx,unsigned dx,unsigned sy,unsigned dy,unsigned w,unsigned h,
+   unsigned want_copies,unsigned want_stage,bool wait)
+{
+   check_copy_fmt(name,target,PIPE_FORMAT_COLOR,same_res,
+      slbase,slrel,dlbase,dlrel,szbase,szrel,dzbase,dzrel,
+      sx,dx,sy,dy,w,h,want_copies,want_stage,wait);
+}
+static void reject_box(const char *name,unsigned target,unsigned format,unsigned samples,
+                       unsigned sl,unsigned slice,unsigned fx,unsigned fy,unsigned oz,
+                       unsigned dx,unsigned dy,unsigned w,unsigned h,unsigned depth,bool oom) {
    struct pipe_resource r; init(&r,target,10000); r.format=format; r.nr_samples=samples;
    struct pipe_resource before=r;
    struct rwa_texture s=wrapper(&r,0,2,0,r.array_size);
    struct rwa_texture d=wrapper(&r,0,2,0,r.array_size);
-   unsigned from[3]={0,0,oz},to[3]={1,0,0},size[3]={3,2,depth};
+   unsigned from[3]={fx,fy,oz},to[3]={dx,dy,0},size[3]={w,h,depth};
    char why[160]={0};
    reset(name); fail_alloc=oom;
    CHECK(rwa_texture_copy_nowait(&s,sl,slice,from,&d,0,0,to,size,why,sizeof(why))<0);
    CHECK(why[0]!=0 && memcmp(r.data,before.data,sizeof(r.data))==0);
    CHECK(copies==0 && stage_alloc==0 && stage_free==0 && written==0 && finish_count==0);
 }
+static void reject(const char *name,unsigned target,unsigned format,unsigned samples,
+                   unsigned sl,unsigned slice,unsigned oz,unsigned depth,bool oom) {
+   reject_box(name,target,format,samples,sl,slice,0,0,oz,1,0,3,2,depth,oom);
+}
 static bool selected(const char *sel,const char *name) { return !strcmp(sel,"all") || !strcmp(sel,name); }
 int main(int argc,char **argv) {
    const char *sel=argc==2?argv[1]:"all";
    /* same relative slice 0, different physical layer, same xy: copy, not no-op */
-   if(selected(sel,"cross-layer")) check_copy("cross-layer",PIPE_TEXTURE_2D_ARRAY,true,
-      0,0,0,0,0,0,1,0,0,0,0,0,3,2,1,0,false);
+   if(selected(sel,"cross-layer")) {
+      check_copy("cross-layer",PIPE_TEXTURE_2D_ARRAY,true,
+         0,0,0,0,0,0,1,0,0,0,0,0,3,2,1,0,false);
+      check_copy("cube cross-face",PIPE_TEXTURE_CUBE,true,
+         0,0,0,0,0,0,1,0,0,0,0,0,3,2,1,0,false);
+   }
    /* different relative slices but same resource layer, overlap: must stage */
-   if(selected(sel,"overlap")) check_copy("overlap",PIPE_TEXTURE_2D_ARRAY,true,
-      0,0,0,0,0,1,1,0,0,1,0,0,4,2,2,1,false);
+   if(selected(sel,"overlap")) {
+      check_copy("overlap",PIPE_TEXTURE_2D_ARRAY,true,
+         0,0,0,0,0,1,1,0,0,1,0,0,4,2,2,1,false);
+      check_copy("cube overlap",PIPE_TEXTURE_CUBE,true,
+         0,0,0,0,0,1,1,0,0,1,0,0,4,2,2,1,false);
+   }
    if(selected(sel,"same-physical")) check_copy("same-physical",PIPE_TEXTURE_2D_ARRAY,true,
       0,0,0,0,0,2,2,0,1,1,1,1,3,2,0,0,true);
    if(selected(sel,"ordinary")) {
@@ -218,6 +245,10 @@ int main(int argc,char **argv) {
          0,0,0,0,0,0,0,0,0,0,0,0,4,2,0,0,false);
       check_copy("same-slice disjoint",PIPE_TEXTURE_2D_ARRAY,true,
          0,0,0,0,0,1,1,0,0,4,0,0,2,2,1,0,false);
+      check_copy("cube face-to-face",PIPE_TEXTURE_CUBE,false,
+         0,0,0,0,0,2,0,5,0,0,0,0,4,4,1,0,true);
+      check_copy_fmt("block-aligned compressed",PIPE_TEXTURE_2D,PIPE_FORMAT_COMPRESSED,true,
+         0,0,0,0,0,0,0,0,0,4,0,4,4,4,1,0,true);
       check_copy("separate resource",PIPE_TEXTURE_2D_ARRAY,false,
          0,0,0,0,0,1,1,0,0,0,0,0,3,2,1,0,true);
       check_copy("different physical-layer overlapping xy",PIPE_TEXTURE_2D_ARRAY,true,
@@ -230,11 +261,11 @@ int main(int argc,char **argv) {
          0,1,1,0,0,1,1,0,0,1,0,0,3,2,2,1,true);
    }
    if(selected(sel,"rejections")) {
-      reject("cube target",PIPE_TEXTURE_CUBE,PIPE_FORMAT_COLOR,1,0,0,0,1,false);
       reject("3D target",PIPE_TEXTURE_3D,PIPE_FORMAT_COLOR,1,0,0,0,1,false);
       reject("multisample",PIPE_TEXTURE_2D,PIPE_FORMAT_COLOR,4,0,0,0,1,false);
       reject("depth format",PIPE_TEXTURE_2D,PIPE_FORMAT_DEPTH,1,0,0,0,1,false);
-      reject("compressed",PIPE_TEXTURE_2D,PIPE_FORMAT_COMPRESSED,1,0,0,0,1,false);
+      reject_box("unaligned compressed origin",PIPE_TEXTURE_2D,PIPE_FORMAT_COMPRESSED,1,0,0,1,0,0,0,0,4,4,1,false);
+      reject_box("unaligned compressed size",PIPE_TEXTURE_2D,PIPE_FORMAT_COMPRESSED,1,0,0,0,0,0,0,0,3,4,1,false);
       reject("out of bounds mip",PIPE_TEXTURE_2D_ARRAY,PIPE_FORMAT_COLOR,1,2,0,0,1,false);
       reject("out of bounds slice",PIPE_TEXTURE_2D_ARRAY,PIPE_FORMAT_COLOR,1,0,NLAYERS,0,1,false);
       reject("nonzero z",PIPE_TEXTURE_2D_ARRAY,PIPE_FORMAT_COLOR,1,0,0,1,1,false);
