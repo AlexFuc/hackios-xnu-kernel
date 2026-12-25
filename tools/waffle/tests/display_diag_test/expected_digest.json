@@ -1,0 +1,26 @@
+{
+  "bgra_A": {
+    "pixels": 6144,
+    "sha256": "e92138fa559fb728ccbe03006faba9b3b288ddebbbf095d603cc0407df4c2fd8"
+  },
+  "bgra_B": {
+    "pixels": 6144,
+    "sha256": "f42d06cc10c2196c81e8813f1d672bc9baa9c03b23afca60bfebf5d7883f4873"
+  },
+  "clear": {
+    "pixels": 6144,
+    "sha256": "cdcc4a8df6eb3f65b85331c745c32dbdd77fe7dc0a8002735c5d1f3575cfb19a"
+  },
+  "l10r_buffer": {
+    "pixels": 8,
+    "sha256": "a8d93f5e859277ab847a6446aea0e021d4a9a1bfa68e20da770011526bb4d519"
+  },
+  "l10r_regular": {
+    "pixels": 8,
+    "sha256": "a8d93f5e859277ab847a6446aea0e021d4a9a1bfa68e20da770011526bb4d519"
+  },
+  "l10r_surface": {
+    "pixels": 8,
+    "sha256": "a8d93f5e859277ab847a6446aea0e021d4a9a1bfa68e20da770011526bb4d519"
+  }
+}
