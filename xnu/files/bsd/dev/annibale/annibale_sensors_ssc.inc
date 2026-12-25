@@ -20,6 +20,7 @@
  */
 
 #include <sys/annibale_qrtr.h>
+#include <arm/annibale_mach_timebase.h>
 
 #define QMI_SVC_SNS_CLIENT              400u    /* 0x0190 */
 #define QMI_SNS_CLIENT_REQ              0x0020u
@@ -72,13 +73,15 @@ static uint32_t ssc_resp_logs, ssc_als_logs, ssc_prox_logs, ssc_ind_count, ssc_r
 static uint32_t ssc_cfg_logs, ssc_als_rear_logs, ssc_wise_logs, ssc_mag_cal_logs;
 static bool ssc_front_als_seen, ssc_als_smooth_init, ssc_mag_cal_seen;
 static int32_t ssc_mag_bias_milli[3];
-/* A shared anchor of two unsigned counters avoids signed offset overflow.
- * The 1s envelope is the previous driver's accepted report-age limit,
- * not a guessed QTimer rollover width. */
+/* Raw SSC QTimer ticks are 19.2MHz, but the iOS26 ARM64E kernel can
+ * export Mach time at 24MHz (see annibale_mach_timebase.h). The anchor
+ * stores one value in each domain. Constants below are hardware ticks;
+ * convert them to Mach units for an AP interval comparison. The 1s
+ * envelope remains one second, not a guessed counter rollover width. */
 #define SSC_MOTION_AGE_TICKS 19200000ULL
 /* Recovery is not a guessed counter wrap or a single-packet fallback.
  * Require a quiet common clock and several independent, coherent forward
- * reports from one source. These are AP 19.2MHz observation windows. */
+ * reports from one source. Convert all observation windows to AP units. */
 #define SSC_CLOCK_RECOVERY_MIN_TICKS 1920000ULL  /* 100ms */
 #define SSC_CLOCK_RECOVERY_MAX_TICKS 192000000ULL /* 10s */
 #define SSC_CLOCK_RECOVERY_SKEW_TICKS 4800000ULL /* 250ms jitter allowance */
@@ -690,19 +693,47 @@ ssc_handle_physical_config(const struct ssc_suid *uid, const uint8_t *buf, size_
 	}
 }
 
+/* Convert only a forward raw interval, retaining the fractional phase of
+ * floor(5*raw/4). The kernel's existing platform helper determines whether
+ * Mach uses 24MHz or the native 19.2MHz. Keep the exported raw fields
+ * unscaled. Do not guess a rate from request latency, or convert an
+ * absolute raw counter that might overflow. */
+static bool
+ssc_raw_delta_mach(uint64_t from, uint64_t to, uint64_t *delta)
+{
+	if (to < from) return false;
+	uint64_t d = to - from;
+	if (annibale_mach_timebase_scaled()) {
+		uint64_t extra = (d >> 2) + (((from & 3u) + (d & 3u)) >> 2);
+		if (extra > UINT64_MAX - d) return false;
+		d += extra;
+	}
+	*delta = d;
+	return true;
+}
+
+/* The shared platform conversion is safe for these bounded hardware
+ * interval constants (at most ten seconds). */
+static inline uint64_t
+ssc_ap_interval(uint64_t hw_ticks)
+{
+	return annibale_hw_ticks_to_mach(hw_ticks);
+}
+
 /* Translate by a relative unsigned delta, never by a signed cast of the
  * entire counter. No implicit 32-bit rollover or clock reset is inferred. */
 static bool
 ssc_time_map(const struct ssc_time_anchor *a, uint64_t raw, uint64_t *mapped)
 {
 	if (!a->valid || !raw) return false;
+	uint64_t delta;
 	if (raw >= a->raw) {
-		uint64_t delta = raw - a->raw;
-		if (delta > UINT64_MAX - a->ap) return false;
+		if (!ssc_raw_delta_mach(a->raw, raw, &delta) ||
+		    delta > UINT64_MAX - a->ap) return false;
 		*mapped = a->ap + delta;
 	} else {
-		uint64_t delta = a->raw - raw;
-		if (delta >= a->ap) return false;
+		if (!ssc_raw_delta_mach(raw, a->raw, &delta) ||
+		    delta >= a->ap) return false;
 		*mapped = a->ap - delta;
 	}
 	return *mapped != 0;
@@ -713,7 +744,7 @@ ssc_time_near(const struct ssc_time_anchor *a, uint64_t raw, uint64_t arrival)
 {
 	uint64_t t;
 	return ssc_time_map(a, raw, &t) &&
-	    (arrival >= t ? arrival - t : t - arrival) < SSC_MOTION_AGE_TICKS;
+	    (arrival >= t ? arrival - t : t - arrival) < ssc_ap_interval(SSC_MOTION_AGE_TICKS);
 }
 
 static bool
@@ -770,24 +801,27 @@ ssc_clock_probe_observe(struct ssc_clock_probe *p, uint64_t raw, uint64_t ap)
 	if (!raw || !ap) return false;
 	if (p->reports && (raw <= p->raw || ap <= p->ap)) return false;
 	if (p->reports) {
-		uint64_t dr = raw - p->first_raw, da = ap - p->first_ap;
-		uint64_t step_raw = raw - p->raw, step_ap = ap - p->ap;
-		uint64_t skew = dr > da ? dr - da : da - dr;
-		uint64_t step_skew = step_raw > step_ap ? step_raw - step_ap : step_ap - step_raw;
-		/* Tighten total drift on a short observation; the absolute
-		 * 250ms cap alone could approve very different clock rates. */
-		uint64_t smaller = dr < da ? dr : da;
-		uint64_t tolerance = smaller / 4u + SSC_CLOCK_RECOVERY_MIN_TICKS / 5u;
-		if (tolerance > SSC_CLOCK_RECOVERY_SKEW_TICKS)
-			tolerance = SSC_CLOCK_RECOVERY_SKEW_TICKS;
-		if (da <= SSC_CLOCK_RECOVERY_MAX_TICKS && dr <= SSC_CLOCK_RECOVERY_MAX_TICKS &&
-		    skew <= tolerance &&
-		    step_skew <= SSC_CLOCK_RECOVERY_SKEW_TICKS) {
-			p->raw = raw;
-			p->ap = ap;
-			if (p->reports < SSC_CLOCK_RECOVERY_REPORTS) p->reports++;
-			return p->reports == SSC_CLOCK_RECOVERY_REPORTS &&
-			    da >= SSC_CLOCK_RECOVERY_MIN_TICKS && dr >= SSC_CLOCK_RECOVERY_MIN_TICKS;
+		uint64_t dr, step_raw, da = ap - p->first_ap, step_ap = ap - p->ap;
+		uint64_t min_ticks = ssc_ap_interval(SSC_CLOCK_RECOVERY_MIN_TICKS);
+		uint64_t max_ticks = ssc_ap_interval(SSC_CLOCK_RECOVERY_MAX_TICKS);
+		uint64_t max_skew = ssc_ap_interval(SSC_CLOCK_RECOVERY_SKEW_TICKS);
+		if (ssc_raw_delta_mach(p->first_raw, raw, &dr) &&
+		    ssc_raw_delta_mach(p->raw, raw, &step_raw) &&
+		    da <= max_ticks && dr <= max_ticks) {
+			uint64_t skew = dr > da ? dr - da : da - dr;
+			uint64_t step_skew = step_raw > step_ap ? step_raw - step_ap : step_ap - step_raw;
+			/* Compare durations in the same AP units. Tighten total
+			 * drift on short observations, retain the 250ms cap. */
+			uint64_t smaller = dr < da ? dr : da;
+			uint64_t tolerance = smaller / 4u + min_ticks / 5u;
+			if (tolerance > max_skew) tolerance = max_skew;
+			if (skew <= tolerance && step_skew <= max_skew) {
+				p->raw = raw;
+				p->ap = ap;
+				if (p->reports < SSC_CLOCK_RECOVERY_REPORTS) p->reports++;
+				return p->reports == SSC_CLOCK_RECOVERY_REPORTS &&
+				    da >= min_ticks && dr >= min_ticks;
+			}
 		}
 	}
 	*p = (struct ssc_clock_probe){ .first_raw = raw, .first_ap = ap,
@@ -849,7 +883,7 @@ ssc_finish_motion_time(struct ssc_report_time *report)
 			bzero(ssc_clock_probes, sizeof(ssc_clock_probes));
 	} else if (ssc_clock_last_mapped_arrival &&
 	    report->arrival >= ssc_clock_last_mapped_arrival &&
-	    report->arrival - ssc_clock_last_mapped_arrival >= SSC_MOTION_AGE_TICKS) {
+	    report->arrival - ssc_clock_last_mapped_arrival >= ssc_ap_interval(SSC_MOTION_AGE_TICKS)) {
 		struct ssc_motion_stream *const streams[] = { &ssc_accel, &ssc_gyro, &ssc_mag };
 		for (unsigned k = 0; k < 3; ++k) {
 			uint64_t raw = report->far_raw[k];
@@ -866,7 +900,7 @@ ssc_finish_motion_time(struct ssc_report_time *report)
 			 * window, before checking candidate raw ordering.
 			 * Expiry merely starts a new three-report hypothesis. */
 			if (p->reports && report->arrival > p->ap &&
-			    report->arrival - p->first_ap > SSC_CLOCK_RECOVERY_MAX_TICKS)
+			    report->arrival - p->first_ap > ssc_ap_interval(SSC_CLOCK_RECOVERY_MAX_TICKS))
 				bzero(p, sizeof(*p));
 			if (p->reports && (raw <= p->raw || report->arrival <= p->ap))
 				continue;

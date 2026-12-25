@@ -712,11 +712,11 @@ sensors_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, __unused int flag, _
 	case ANNIBALE_SENSORS_GET_COLOR_V1: {
 		if (!waffle) return ENOTTY;
 		lck_mtx_lock(&sensors_lck);
-		/* Waffle AP counter is 19.2 MHz. The explicit CCT stream is
-		 * requested at 2 Hz; after 4 missed periods do not reuse it. */
+		/* CCT stream uses a 2Hz request. Retire a value after four
+		 * missed periods in the actual Mach clock domain. */
 		uint64_t now = mach_absolute_time();
 		bool have = ssc_srv_up && ssc_color.received_at != 0 &&
-		    now >= ssc_color.received_at && now - ssc_color.received_at <= 38400000ULL;
+		    now >= ssc_color.received_at && now - ssc_color.received_at <= ssc_ap_interval(38400000ULL);
 		if (have) *(struct annibale_color_snapshot_v1 *)data = ssc_color;
 		lck_mtx_unlock(&sensors_lck);
 		return have ? 0 : EAGAIN;

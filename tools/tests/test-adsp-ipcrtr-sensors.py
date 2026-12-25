@@ -10,6 +10,7 @@ INTENTS_INC = ROOT / "xnu/files/bsd/dev/annibale/annibale_adsp_intents.inc"
 IPCRTR_INC = ROOT / "xnu/files/bsd/dev/annibale/annibale_adsp_ipcrtr.inc"
 SCAN_INC = ROOT / "xnu/files/bsd/dev/annibale/annibale_sensors_scan.inc"
 SSC_INC = ROOT / "xnu/files/bsd/dev/annibale/annibale_sensors_ssc.inc"
+TIMEBASE_H = ROOT / "xnu/files/osfmk/arm/annibale_mach_timebase.h"
 SENSORS_H = ROOT / "xnu/files/bsd/sys/annibale_sensors.h"
 SENSORS_C = ROOT / "xnu/files/bsd/dev/annibale/annibale_sensors.c"
 SPU_CPP = ROOT / "xnu/files/iokit/Kernel/AnnibaleSPU.cpp"
@@ -40,6 +41,14 @@ static void *kalloc_data(size_t n, int flags) { (void)flags; return malloc(n); }
 static void kfree_data(void *p, size_t n) { (void)n; free(p); }
 static uint64_t clock_ticks = 12345678ULL;
 static uint64_t mach_absolute_time(void) { return clock_ticks; }
+/* Inject the production ARM64E timebase helper, using the actual PE
+ * field values from the platform patch rather than a second algorithm. */
+#ifndef SSC_CLOCK_NATIVE_ONLY
+#define ANNIBALE_ARM64E_USERLAND 1
+static struct { uint32_t dec_clock_rate_hz, timebase_frequency_hz; }
+    gPEClockFrequencyInfo = {19200000, 19200000};
+#endif
+__TIMEBASE_H__
 
 typedef int lck_mtx_t;
 static lck_mtx_t sensors_lck;
@@ -604,6 +613,152 @@ static void test_clock_recovery_expiry(void) {
     waffle=false;
     puts("PASS: expired poisoned recovery candidate, AP reorder, no duplicate evidence, real fresh epoch");
 }
+
+
+#ifndef SSC_CLOCK_NATIVE_ONLY
+/* Real-parser 60s replay: SSC emits 19.2MHz raw ticks; AP Mach advances
+ * 24MHz under the existing iOS26 timebase scaling. At 200/200/50Hz this
+ * reproduces the otherwise periodic no-progress/rebase failure. */
+static void test_clock_scaled_mach_replay(void) {
+    gPEClockFrequencyInfo.timebase_frequency_hz=24000000;
+    assert(annibale_mach_timebase_scaled());
+    assert(annibale_hw_ticks_to_mach(96000)==120000&&annibale_mach_interval_to_hw(120000)==96000);
+    clock_restart();
+    uint64_t reject=ssc_clock_rejected, unmapped=ssc_clock_unmapped;
+    uint64_t considered=ssc_clock_recovery_reports, rebases=ssc_clock_rebases, anchors=ssc_clock_anchors;
+    uint64_t epoch=ssc_motion_generation;
+    uint32_t before[3]={ssc_accel.sample.sequence,ssc_gyro.sample.sequence,ssc_mag.sample.sequence};
+    const unsigned long io[3]={ANNIBALE_SENSORS_GET_ACCEL_V1,ANNIBALE_SENSORS_GET_GYRO_V1,ANNIBALE_SENSORS_GET_MAG_V1};
+    struct ssc_motion_stream *const ss[3]={&ssc_accel,&ssc_gyro,&ssc_mag};
+    annibale_motion_snapshot_v1 prior[3]={{0}};
+    unsigned stalled=0, all_stalled_700ms=0, missing=0, stuck=0;
+    uint64_t raw0=100000000ULL, ap0=200000000ULL, first_dt=0;
+    for(unsigned b=0;b<3000;b++) {
+        uint64_t ts[4],cur=raw0+(uint64_t)b*384000ULL;
+        for(unsigned i=0;i<4;i++)ts[i]=cur+(uint64_t)i*96000ULL;
+        uint64_t arr=ap0+(ts[3]-raw0)*5/4;
+        batch_rx(0,ts,4,arr,false,false,false);
+        batch_rx(1,ts,4,arr,false,false,false);
+        batch_rx(2,&ts[3],1,arr,false,false,false);
+        if(b==0){
+            struct annibale_motion_drain_v2 d=clock_drain(0,before[0],4,0);
+            first_dt=d.samples[1].sample.received_at-d.samples[0].sample.received_at;
+        }
+        bool same_all=b!=0, ordered_all=true;
+        for(unsigned k=0;k<3;k++){
+            annibale_motion_snapshot_v1 v={0};
+            mock_euid=501;int rc=accel_ioctl(io[k],&v);mock_euid=0;
+            if(rc){missing++;same_all=false;ordered_all=false;}
+            else{
+                if(b&&v.sequence==prior[k].sequence){stalled++;}
+                else same_all=false;
+                if(b&&(!v.received_at||v.received_at<=prior[k].received_at))ordered_all=false;
+                prior[k]=v;
+            }
+#ifndef SSC_CLOCK_SCALE_BASELINE
+            assert(rc==0&&v.received_at==arr&&v.sequence==before[k]+(b+1)*(k==2?1u:4u));
+            assert(ss[k]->ssc_ticks==ts[3]&&ss[k]->has_ssc_ticks);
+            struct annibale_motion_record_v2 *last=&ss[k]->history[(ss[k]->head+SSC_MOTION_HISTORY-1)%SSC_MOTION_HISTORY];
+            assert(last->generation==epoch&&last->ap_received_at==arr&&last->ssc_ticks==ts[3]);
+            assert((last->flags&(ANNIBALE_MOTION_AP_MAPPED|ANNIBALE_MOTION_RAW_VALID))==
+                (ANNIBALE_MOTION_AP_MAPPED|ANNIBALE_MOTION_RAW_VALID));
+#else
+            (void)ss;(void)epoch;
+#endif
+        }
+        if(same_all) stuck++; else stuck=0;
+        if(stuck>=35u)all_stalled_700ms++;
+#ifndef SSC_CLOCK_SCALE_BASELINE
+        assert(ordered_all);
+#else
+        (void)ordered_all;
+#endif
+    }
+    printf("CLOCK_SCALE 60s accepted=%u/%u/%u rejected=%llu unmapped=%llu recovery_reports=%llu rebases=%llu anchors=%llu first_ap_dt=%llu stale_samples=%u all_stale_700ms_windows=%u missing=%u\n",
+        ss[0]->sample.sequence-before[0],ss[1]->sample.sequence-before[1],ss[2]->sample.sequence-before[2],
+        (unsigned long long)(ssc_clock_rejected-reject),(unsigned long long)(ssc_clock_unmapped-unmapped),
+        (unsigned long long)(ssc_clock_recovery_reports-considered),(unsigned long long)(ssc_clock_rebases-rebases),
+        (unsigned long long)(ssc_clock_anchors-anchors),(unsigned long long)first_dt,
+        stalled,all_stalled_700ms,missing);
+#ifndef SSC_CLOCK_SCALE_BASELINE
+    assert(first_dt==120000ULL);
+    assert(!stalled&&!all_stalled_700ms&&!missing);
+    assert(ssc_clock_rejected==reject&&ssc_clock_unmapped==unmapped&&
+        ssc_clock_recovery_reports==considered&&ssc_clock_rebases==rebases&&ssc_clock_anchors==anchors+1);
+#else
+    assert(first_dt==96000ULL&&ssc_clock_rejected>reject&&ssc_clock_rebases>rebases&&all_stalled_700ms>0);
+#endif
+    ssc_qrtr_server(NULL,false,QMI_SVC_SNS_CLIENT,1,0,5,30);
+    gPEClockFrequencyInfo.timebase_frequency_hz=19200000;
+    waffle=false;
+}
+
+#ifndef SSC_CLOCK_SCALE_BASELINE
+static void test_clock_scaled_boundaries(void) {
+    gPEClockFrequencyInfo.timebase_frequency_hz=24000000;
+    assert(annibale_mach_timebase_scaled()&&ssc_ap_interval(19200000)==24000000);
+    uint64_t d=0,v=0;
+    assert(ssc_raw_delta_mach(1,4,&d)&&d==4);
+    assert(ssc_raw_delta_mach(UINT64_MAX-6,UINT64_MAX,&d)&&d==7);
+    assert(!ssc_raw_delta_mach(4,1,&d)&&!ssc_raw_delta_mach(1,UINT64_MAX,&d));
+    struct ssc_time_anchor a={.raw=UINT64_MAX-3,.ap=7,.valid=true};
+    assert(ssc_time_map(&a,UINT64_MAX,&v)&&v==10);
+    assert(ssc_time_map(&a,UINT64_MAX-5,&v)&&v==4);
+    a.ap=UINT64_MAX-2;assert(!ssc_time_map(&a,UINT64_MAX,&v));
+    a.ap=2;assert(!ssc_time_map(&a,UINT64_MAX-5,&v));
+    a=(struct ssc_time_anchor){.raw=100000000ULL,.ap=200000000ULL,.valid=true};
+    assert(ssc_time_near(&a,a.raw,a.ap+23999999ULL));
+    assert(!ssc_time_near(&a,a.raw,a.ap+24000000ULL));
+    /* A real offset step remains recoverable, but three corroborated
+     * reports must now compare durations in the correct Mach domain. */
+    clock_restart();
+    uint64_t raw=100000000ULL,arr=200000000ULL;
+    for(unsigned k=0;k<3;k++)batch_rx(k,&raw,1,arr,false,false,false);
+    annibale_motion_snapshot_v1 before=legacy_motion(1);
+    uint64_t epoch=ssc_motion_generation,rebases=ssc_clock_rebases;
+    uint64_t poison=UINT64_MAX-64ULL, quiet=arr+48000000ULL;
+    batch_rx(1,&poison,1,quiet,false,false,false);
+    assert(ssc_clock_probes[1].raw==poison);
+    /* Exactly ten physical seconds (240M Mach ticks) is inclusive. */
+    raw+=19200000ULL*10;arr=quiet+240000000ULL;
+    batch_rx(1,&raw,1,arr,false,false,false);
+    assert(ssc_clock_probes[1].raw==poison&&ssc_clock_rebases==rebases);
+    raw++;arr++;
+    batch_rx(1,&raw,1,arr,false,false,false);
+    assert(ssc_clock_probes[1].raw==raw&&ssc_clock_probes[1].reports==1);
+    /* A duplicated, malformed or backwards input does not corroborate. */
+    batch_rx(1,&raw,1,arr+1,false,false,false);
+    raw+=1920000ULL;arr+=2400000ULL;
+    batch_rx(1,&raw,1,arr,false,false,true);
+    assert(ssc_clock_probes[1].reports==1&&legacy_motion(1).sequence==before.sequence);
+    batch_rx(1,&raw,1,arr,false,false,false);
+    assert(ssc_clock_probes[1].reports==2&&ssc_clock_rebases==rebases);
+    raw+=1920000ULL;arr+=2400000ULL;
+    batch_rx(1,&raw,1,arr,false,false,false);
+    assert(ssc_clock_rebases==rebases+1&&ssc_motion_generation==epoch+1);
+    struct annibale_motion_drain_v2 g=clock_drain(1,before.sequence,1,0);
+    assert(g.samples[0].ssc_ticks==raw&&g.samples[0].sample.received_at==arr&&
+        (g.samples[0].flags&15u)==15u);
+    uint64_t next=raw+96000ULL;
+    for(unsigned k=0;k<3;k++)batch_rx(k,&next,1,arr+120000ULL,false,false,false);
+    assert(legacy_motion(0).received_at==arr+120000ULL&&legacy_motion(2).received_at==arr+120000ULL);
+    g=clock_drain(1,g.samples[0].sample.sequence,1,0);
+    assert(g.samples[0].ssc_ticks==next&&g.samples[0].sample.received_at==arr+120000ULL);
+    /* A new CCT value expires at 2s of AP time, not 1.6s. */
+    struct annibale_color_snapshot_v1 c;
+    ssc_color.received_at=arr;ssc_color.cct_kelvin=6500;ssc_color.flags=ANNIBALE_COLOR_HAS_CCT;
+    clock_ticks=arr+48000000ULL;
+    assert(accel_ioctl(ANNIBALE_SENSORS_GET_COLOR_V1,&c)==0&&c.cct_kelvin==6500);
+    clock_ticks++;
+    assert(accel_ioctl(ANNIBALE_SENSORS_GET_COLOR_V1,&c)==EAGAIN);
+    ssc_qrtr_server(NULL,false,QMI_SVC_SNS_CLIENT,1,0,5,30);
+    gPEClockFrequencyInfo.timebase_frequency_hz=19200000;
+    assert(!annibale_mach_timebase_scaled()&&ssc_raw_delta_mach(1,4,&d)&&d==3);
+    waffle=false;
+    puts("PASS: 24MHz mapping fractional phase, overflow, 1s and 10s/2s gates, valid offset epoch and reconnect");
+}
+#endif /* !SSC_CLOCK_SCALE_BASELINE */
+#endif /* !SSC_CLOCK_NATIVE_ONLY */
 
 int main(void) {
     /* 1. ADSP IPCRTR node 5 + bidirectional open + DTB intents */
@@ -1302,6 +1457,16 @@ int main(void) {
     test_clock_batch();
     test_clock_recovery();
     test_clock_recovery_expiry();
+#ifndef SSC_CLOCK_NATIVE_ONLY
+    test_clock_scaled_mach_replay();
+#ifndef SSC_CLOCK_SCALE_BASELINE
+    test_clock_scaled_boundaries();
+#endif
+#else
+    assert(!annibale_mach_timebase_scaled()&&
+        annibale_hw_ticks_to_mach(96000)==96000&&annibale_mach_interval_to_hw(96000)==96000);
+    puts("PASS: non-ARM64E compile uses native 19.2MHz Mach units");
+#endif
     printf("PASS: annibale_adsp_ipcrtr + sensors XPU guard + SNS_CLIENT SSC + SPU/V2 (ASan+UBSan)\n");
     return 0;
 }
@@ -1526,17 +1691,31 @@ int main(void) {
 
 
 def main() -> None:
-    ssc_text = SSC_INC.read_text().replace("#include <sys/annibale_qrtr.h>", "")
-    sensor_abi = SENSORS_H.read_text().replace("#include <sys/ioccom.h>", "#include <sys/ioctl.h>")
-    sensor_c = SENSORS_C.read_text()
+    # Optional source-faithful negative control: identical test input and
+    # platform helper against the actual Wave37 source. Default remains
+    # current checkout, including the complete prior regression suite.
+    baseline = sys.argv[1:] == ["--clock-scale-baseline"]
+    native_only = sys.argv[1:] == ["--clock-native-only"]
+    if sys.argv[1:] and not (baseline or native_only):
+        raise SystemExit("usage: test-adsp-ipcrtr-sensors.py [--clock-scale-baseline|--clock-native-only]")
+    def source(p: Path) -> str:
+        if baseline:
+            return subprocess.check_output(
+                ["git", "show", "14bae8efbd3c6d693e67f92f4c63a540821bc94a:" + p.relative_to(ROOT).as_posix()],
+                cwd=ROOT, text=True)
+        return p.read_text()
+    ssc_text = source(SSC_INC).replace("#include <sys/annibale_qrtr.h>", "").replace("#include <arm/annibale_mach_timebase.h>", "")
+    timebase = source(TIMEBASE_H).replace("#include <machine/config.h>", "").replace("#include <pexpert/pexpert.h>", "")
+    sensor_abi = source(SENSORS_H).replace("#include <sys/ioccom.h>", "#include <sys/ioctl.h>")
+    sensor_c = source(SENSORS_C)
     begin = sensor_c.index("\tcase ANNIBALE_SENSORS_GET_ACCEL_V1:")
     end = sensor_c.index("\tdefault:", begin)
     env_begin = sensor_c.index("enum environment_channel {")
     env_state = sensor_c[env_begin:sensor_c.index("static int say(", env_begin)]
     code = (
-        HARNESS.replace("__ENV_CHANNELS__", env_state).replace("__ENV_POLL__", sensor_c[sensor_c.index("static void\nupdate_proximity_from_raw_locked("):sensor_c.index("void\nannibale_sensors_report(")]).replace("__SYSCTL_ALS__", sensor_c[sensor_c.index("static int\nsysctl_als_lux("):sensor_c.index("static int\nsysctl_prox_near(")]).replace("__SENSORS_H__", sensor_abi).replace("__INTENTS_INC__", INTENTS_INC.read_text())
-        .replace("__IPCRTR_INC__", IPCRTR_INC.read_text())
-        .replace("__SCAN_FORBIDDEN__", extract_scan_forbidden(SCAN_INC.read_text()))
+        HARNESS.replace("__TIMEBASE_H__", timebase).replace("__ENV_CHANNELS__", env_state).replace("__ENV_POLL__", sensor_c[sensor_c.index("static void\nupdate_proximity_from_raw_locked("):sensor_c.index("void\nannibale_sensors_report(")]).replace("__SYSCTL_ALS__", sensor_c[sensor_c.index("static int\nsysctl_als_lux("):sensor_c.index("static int\nsysctl_prox_near(")]).replace("__SENSORS_H__", sensor_abi).replace("__INTENTS_INC__", source(INTENTS_INC))
+        .replace("__IPCRTR_INC__", source(IPCRTR_INC))
+        .replace("__SCAN_FORBIDDEN__", extract_scan_forbidden(source(SCAN_INC)))
         .replace("__SSC_INC__", ssc_text)
         .replace("__ACCEL_IOCTL_CASE__", sensor_c[begin:end])
     )
@@ -1549,6 +1728,8 @@ def main() -> None:
             [
                 "clang",
                 "-std=c11",
+                *(["-DSSC_CLOCK_SCALE_BASELINE"] if baseline else []),
+                *(["-DSSC_CLOCK_NATIVE_ONLY"] if native_only else []),
                 "-O1",
                 "-g",
                 "-Wall",
