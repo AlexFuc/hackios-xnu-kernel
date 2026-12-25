@@ -70,9 +70,9 @@ rw_blit_force_finish(void)
  * cleared on mesa.finish()) separate from encode-time non-stream render shader buffer marks
  * (sticky, never cleared by an unrelated command buffer's mesa.finish() to prevent races). */
 #define RW_BUF_EXEC_DIRTY_CAP 512u
-#define RW_BUF_EXEC_DIRTY_MAX 384u
+#define RW_BUF_EXEC_DIRTY_MAX 256u
 #define RW_BUF_RENDER_DIRTY_CAP 4096u
-#define RW_BUF_RENDER_DIRTY_MAX 3072u
+#define RW_BUF_RENDER_DIRTY_MAX 1024u
 static os_unfair_lock rw_buf_dirty_lock = OS_UNFAIR_LOCK_INIT;
 static uintptr_t rw_buf_exec_dirty_set[RW_BUF_EXEC_DIRTY_CAP];
 static unsigned rw_buf_exec_dirty_count;
