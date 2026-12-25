@@ -42,6 +42,7 @@ void annibale_bb_modem_reset(void);
 void annibale_bb_report(void);
 int annibale_bb_sahara_status(char *text, unsigned size);
 int annibale_bb_ims_status(char *text, unsigned size);
+int annibale_bb_tel_status(char *text, unsigned size);
 bool annibale_bb_pdp_is_blocked(uint32_t pdp_idx);
 bool annibale_ipa_data_ready(void);
 }
@@ -283,7 +284,7 @@ bb_trace(const char *dir, uint32_t channel, uint32_t service, uint32_t cid, cons
 
 /* ------------------------------------------------------------------ frame queues (bb_lock held) */
 
-static void
+static bool
 bb_push(uint32_t channel, const uint8_t *data, uint32_t len, int modem_slot = -1, void *owner = NULL)
 {
 	bb_channel *c = &bb_ch[channel];
@@ -297,7 +298,7 @@ bb_push(uint32_t channel, const uint8_t *data, uint32_t len, int modem_slot = -1
 			IOLog("annibale-bb: %s: frame for the host dropped (%s, %u queued, %u bytes)\n", bbb_channels[channel].name,
 			    copy != NULL ? "queue full" : "no memory", c->count, len);
 		}
-		return;
+		return false;
 	}
 	memcpy(copy, data, len);
 	uint64_t generation = modem_slot >= 0 ? bb_qmux.client[modem_slot].generation : 0;
@@ -308,6 +309,7 @@ bb_push(uint32_t channel, const uint8_t *data, uint32_t len, int modem_slot = -1
 	if (c->reads_waiting != 0) {
 		thread_call_enter(bb_complete_call);
 	}
+	return true;
 }
 
 static bb_frame
@@ -433,30 +435,47 @@ bb_find_loc(void *context, uint32_t service, uint32_t *node, uint32_t *port)
 	return service == BBQ_SERVICE_LOC ? annibale_qrtr_mpss_server_find(service, node, port) : 0u;
 }
 
+/* Per-boot aggregate route evidence. Under bb_lock; no subscriber/slot/CID,
+ * payload, number, address or message content is retained or exposed. */
+static const uint8_t bb_tel_services[] = { 0x05u, 0x09u, 0x12u, 0x14u, 0x21u, 0x28u };
+static struct bb_tel_route {
+	uint32_t alloc_req, alloc_ack, alloc_refused, alloc_drop;
+	uint32_t req_queued, send_try, send_ok;
+	uint32_t rx_resp, rx_ind, resp_queued, ind_queued;
+	uint32_t timeout_ack, timeout_drop, late_queued, reuse_block, late_suppressed;
+} bb_tel_routes[sizeof(bb_tel_services)];
+static uint32_t bb_imsa_requests[4]; /* Existing 0x20, 0x21, 0x22, 0x33 requests queued. */
+static uint32_t bb_ctl_version_requests;
+
+static struct bb_tel_route *
+bb_tel_stats(uint8_t service)
+{
+	if (!annibale_platform_is_waffle()) return NULL;
+	for (unsigned i = 0; i < sizeof(bb_tel_services); i++) {
+		if (service == bb_tel_services[i]) return &bb_tel_routes[i];
+	}
+	return NULL;
+}
+
 /*
  * These per-client standard QMI services do not rewrite message or transaction IDs
  * or update local WDS/NAS/UIM state on admission. A local failure BEFORE sending
  * must not be mistaken for modem silence or a real unsupported-service reply.
  * Do not use this for a request which may already have reached the modem.
  */
-static void
+static bool
 bb_telephony_unsent_error(unsigned slot, uint64_t generation, uint8_t service, uint8_t cid,
     const uint8_t *sdu, uint32_t len, void *owner = NULL)
 {
-	if (!annibale_platform_is_waffle() || (service != 0x05u && service != 0x09u && service != 0x12u &&
-	    service != 0x14u && service != 0x21u && service != 0x28u)) { /* WMS, VOICE, IMS, CSD, IMSA, IMSRTP */
-		return;
-	}
+	if (bb_tel_stats(service) == NULL) return false;
 	if (!bbq_queued_client_current(&bb_qmux, slot, generation) ||
 	    bb_qmux.client[slot].service != service || bb_qmux.client[slot].cid != cid ||
 	    len < BBQ_SDU_HDR || sdu[0] != BBQ_REQUEST || BBQ_SDU_HDR + bbq_rd16(sdu + 5) != len) {
-		return;
+		return false;
 	}
 	uint32_t n = bbq_service_message(BBQ_RESPONSE, bbq_rd16(sdu + 1), bbq_rd16(sdu + 3),
 	    service, cid, BBQ_ERR_INTERNAL, NULL, 0, bb_out, sizeof(bb_out));
-	if (n != 0) {
-		bb_push(bb_qmux_channel(bb_qmux.client[slot].channel), bb_out, n, (int)slot, owner);
-	}
+	return n != 0 && bb_push(bb_qmux_channel(bb_qmux.client[slot].channel), bb_out, n, (int)slot, owner);
 }
 
 static bool
@@ -878,8 +897,14 @@ bb_host_qmux(uint32_t channel, const uint8_t *data, uint32_t len, void *owner = 
 		bb_trace("host", qmux + 1u, data[4], data[5], data + BBQ_HDR, len - BBQ_HDR);
 	}
 	switch (r.action) {
-	case BBQ_REPLY:
-		if (data[4] == 0 && r.message == BBQ_CTL_GET_CLIENT_ID && r.slot >= 0 && r.slot < (int)BBQ_MAX_CLIENTS) {
+	case BBQ_REPLY: {
+		const bool allocate = data[4] == 0 && r.message == BBQ_CTL_GET_CLIENT_ID;
+		const bool new_client = allocate && r.slot >= 0 && r.slot < (int)BBQ_MAX_CLIENTS;
+		struct bb_tel_route *route = allocate ? bb_tel_stats(r.service) : NULL;
+		if (data[4] == 0 && r.message == 0x0021u && annibale_platform_is_waffle()) {
+			bb_ctl_version_requests++; /* observe, do not change the existing CTL policy */
+		}
+		if (new_client) {
 			bb_qmux.client[r.slot].owner = (uint64_t)(uintptr_t)owner;
 			if (bb_qmux.client[r.slot].pds_proxy) {
 				bb_qmux.client[r.slot].pds_service = 1;
@@ -900,12 +925,25 @@ bb_host_qmux(uint32_t channel, const uint8_t *data, uint32_t len, void *owner = 
 			}
 			IOLog("annibale-bb: svc 0x%x msg 0x%x from cid %u answered locally\n", r.service, r.message, r.cid);
 		}
-		bb_push(channel, bb_out, r.len, -1, owner);
+		const bool queued = bb_push(channel, bb_out, r.len, -1, owner);
+		if (route != NULL) {
+			route->alloc_req++;
+			if (!new_client) route->alloc_refused++;
+			else if (queued) route->alloc_ack++;
+			else route->alloc_drop++;
+		}
+		if (!queued && new_client && annibale_platform_is_waffle()) {
+			/* Allocation and enqueue held the same lock. This new ID has
+			 * never entered a host frame and cannot yet have a modem port.
+			 * Existing allocations, including already-queued ACKs, are untouched. */
+			bbq_slot_free(&bb_qmux, (unsigned)r.slot);
+		}
 		if (annibale_platform_is_waffle() && data[4] == 0 && r.message == BBQ_CTL_SYNC && qmux == 0u &&
 		    waffle_sync_active) {
 			bb_waffle_host_reset_locked(false, "BBQ_CTL_SYNC");
 		}
 		break;
+	}
 	case BBQ_FORWARD: {
 		int8_t nas_bind_sub = -1;
 		bool nas_cell_added = false;
@@ -916,7 +954,18 @@ bb_host_qmux(uint32_t channel, const uint8_t *data, uint32_t len, void *owner = 
 		}
 		bb_sim_request(qmux, r, data + BBQ_HDR);
 		const uint8_t *tx_sdu = (r.rewritten ? bb_out : data) + BBQ_HDR;
+		if (r.slot >= 0 && !r.rewritten &&
+		    bb_telephony_reuse_blocked((unsigned)r.slot, bb_qmux.client[r.slot].generation,
+		    r.service, r.cid, tx_sdu, r.len, owner)) break;
 		if (bb_queue_tx(r, tx_sdu)) {
+			struct bb_tel_route *route = bb_tel_stats(r.service);
+			if (route != NULL) {
+				route->req_queued++;
+				if (r.service == BB_IMSA_SERVICE) {
+					if (r.message >= 0x0020u && r.message <= 0x0022u) bb_imsa_requests[r.message - 0x0020u]++;
+					if (r.message == 0x0033u) bb_imsa_requests[3]++;
+				}
+			}
 			bb_waffle_dms_track_sub(r, data + BBQ_HDR);
 		} else if (annibale_platform_is_waffle() && r.service == 0x03u) {
 			if (nas_bind_sub >= 0) {
@@ -1070,8 +1119,14 @@ bb_qrtr_receive(void *context, uint32_t node, uint32_t port, const void *data, s
 	}
 	IOLockLock(bb_lock);
 	r = bbq_modem(&bb_qmux, slot, node, port, sdu, (uint32_t)length, bb_out, sizeof(bb_out));
+	struct bb_tel_route *route = r.action == BBQ_REPLY ? bb_tel_stats(r.service) : NULL;
+	struct bb_pending *late_delivery = NULL;
+	if (route != NULL) {
+		if (sdu[0] == BBQ_RESPONSE) route->rx_resp++;
+		else if (sdu[0] == BBQ_INDICATION) route->rx_ind++;
+	}
 	if (r.action == BBQ_REPLY && length >= BBQ_SDU_HDR && sdu[0] == BBQ_RESPONSE &&
-	    bb_pending_answered(r.slot, bbq_rd16(sdu + 1), r.message, r.service)) {
+	    bb_pending_answered(r.slot, bbq_rd16(sdu + 1), r.message, r.service, -1, 0, &late_delivery)) {
 		r.action = BBQ_DROP;
 	}
 	if (r.action == BBQ_REPLY) {
@@ -1125,7 +1180,15 @@ bb_qrtr_receive(void *context, uint32_t node, uint32_t port, const void *data, s
 			}
 		}
 		bb_trace("modem", r.channel + 1u, r.service, r.cid, bb_out + BBQ_HDR, r.len - BBQ_HDR);
-		bb_push(bb_qmux_channel(r.channel), bb_out, r.len, r.slot);
+		const bool queued = bb_push(bb_qmux_channel(r.channel), bb_out, r.len, r.slot);
+		if (route != NULL && queued) {
+			if (sdu[0] == BBQ_RESPONSE) route->resp_queued++;
+			else if (sdu[0] == BBQ_INDICATION) route->ind_queued++;
+			if (late_delivery != NULL) {
+				late_delivery->late_state = BB_LATE_RESOLVED;
+				route->late_queued++;
+			}
+		}
 		bb_sim_answer(r, sdu, (uint32_t)length);
 	}
 	IOLockUnlock(bb_lock);
@@ -1372,6 +1435,11 @@ annibale_bb_poll(void)
 		}
 		tx = bb_txq[bb_tx_head];
 		live = bbq_queued_client_current(&bb_qmux, tx.slot, tx.generation);
+		/* Recheck never-sent queued work in case the older timeout was
+		 * lost while this sat in the queue. Do not classify attempted
+		 * sends as definitely unsent. */
+		if (live && tx.tries == 0 && bb_telephony_reuse_blocked(tx.slot, tx.generation,
+		    tx.service, tx.cid, tx.data, tx.len)) live = false;
 		mux = tx.mux;
 		port = !live ? NULL : mux >= 0 ? bb_mux_port[mux] : bb_port[tx.slot];
 		IOLockUnlock(bb_lock);
@@ -1481,8 +1549,14 @@ annibale_bb_poll(void)
 				}
 			}
 		}
+		const bool attempted = live && port != NULL;
 		error = !live ? 0 : port == NULL ? ENOSPC : annibale_qrtr.send(port, tx.node, tx.port, tx.data, tx.len);
 		IOLockLock(bb_lock);
+		struct bb_tel_route *route = attempted ? bb_tel_stats(tx.service) : NULL;
+		if (route != NULL) {
+			route->send_try++;
+			if (error == 0) route->send_ok++;
+		}
 		if (mux_txn != 0) {
 			bbq_wr16(tx.data + 1, txn);
 			if (error != 0) {
@@ -1944,4 +2018,38 @@ annibale_bb_ims_status(char *text, unsigned size)
 	    have_svc ? (long long)svc_age : -1LL, have_svc ? (int)svc.value.qmi_error : -1);
 	IOLockUnlock(bb_lock);
 	return n;
+}
+
+/* Status is an aggregate snapshot of local bridge traffic, never a
+ * claim of network registration, bearer establishment, or SMS/voice readiness. */
+int
+annibale_bb_tel_status(char *text, unsigned size)
+{
+	if (!bb_published || !annibale_platform_is_waffle() || text == NULL || size == 0) return -1;
+	static const char *const names[] = { "wms", "voice", "ims", "csd", "imsa", "imsrtp" };
+	IOLockLock(bb_lock);
+	unsigned current[sizeof(bb_tel_services)] = {};
+	for (unsigned slot = 0; slot < BBQ_MAX_CLIENTS; slot++) {
+		const struct bbq_client &c = bb_qmux.client[slot];
+		if (c.state != BBQ_OPEN) continue;
+		for (unsigned i = 0; i < sizeof(bb_tel_services); i++) {
+			if (c.service == bb_tel_services[i] && bbq_queued_client_current(&bb_qmux, slot, c.generation)) current[i]++;
+		}
+	}
+	int n = snprintf(text, size, "schema=1 fields=current,alloc_req,alloc_ack,alloc_refused,alloc_drop,req_queued,"
+	    "send_try,send_ok,rx_resp,rx_ind,resp_queued,ind_queued,timeout_ack,timeout_drop,late_queued,reuse_block,late_suppressed "
+	    "ctl_version_req=%u imsa_reg_req=%u imsa_svc_req=%u imsa_ind_req=%u imsa_bind_req=%u",
+	    bb_ctl_version_requests, bb_imsa_requests[0], bb_imsa_requests[1], bb_imsa_requests[2], bb_imsa_requests[3]);
+	for (unsigned i = 0; i < sizeof(bb_tel_services) && n >= 0 && (unsigned)n < size; i++) {
+		const struct bb_tel_route &v = bb_tel_routes[i];
+		const int part = snprintf(text + n, size - (unsigned)n,
+		    " %s=%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u",
+		    names[i], current[i], v.alloc_req, v.alloc_ack, v.alloc_refused, v.alloc_drop,
+		    v.req_queued, v.send_try, v.send_ok, v.rx_resp, v.rx_ind, v.resp_queued, v.ind_queued,
+		    v.timeout_ack, v.timeout_drop, v.late_queued, v.reuse_block, v.late_suppressed);
+		if (part < 0 || (unsigned)part >= size - (unsigned)n) n = -1;
+		else n += part;
+	}
+	IOLockUnlock(bb_lock);
+	return n >= 0 && (unsigned)n < size ? n : -1;
 }

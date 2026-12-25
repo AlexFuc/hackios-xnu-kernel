@@ -265,6 +265,16 @@ static int modem_ims_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg
 SYSCTL_PROC(_kern_annibale, OID_AUTO, bb_ims, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, modem_ims_sysctl, "A", "Baseband IMS service discovery and raw passive status observations");
 
+extern int annibale_bb_tel_status(char *text, unsigned size);
+static int modem_tel_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+	char text[2048];
+	int length = annibale_bb_tel_status(text, sizeof(text));
+	return length < 0 ? ENXIO : SYSCTL_OUT(req, text, (size_t)length + 1);
+}
+SYSCTL_PROC(_kern_annibale, OID_AUTO, bb_tel_route, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, modem_tel_sysctl, "A", "Baseband telephony aggregate local route observations");
+
 static int sysctl_modem_state = MODEM_STATE_OFF;
 static int sysctl_cellular_bars = 0;
 static int sysctl_cellular_sim_state = 0;
