@@ -233,6 +233,8 @@ static uint32_t glink_our_read_at, glink_our_write_at, glink_their_read_at, glin
 static uint32_t glink_our_q, glink_their_q, glink_our_q_size, glink_their_q_size, glink_tx_write_pos;
 static uint64_t glink_last_rx_us;
 static uint32_t smp2p_our_val;
+static volatile uint32_t adsp_glink_invalid_rx, adsp_glink_tx_full;
+static volatile uint32_t adsp_ipcrtr_rx_pkts, adsp_gpr_rx_pkts, adsp_last_smp2p_val;
 
 static annibale_gpr_event_fn gpr_event_handler;
 static uint32_t waited_token, waited_opcode, waited_words[32], waited_word_count;
@@ -611,7 +613,14 @@ static bool glink_q_write(uint32_t q_off, uint32_t q_sz, uint32_t *write_at, con
 			if (used + aligned + 8u < q_sz) {
 				break;
 			}
+			if (wait == 100) {
+				ipcc_ring(IPCC_CLIENT_LPASS, IPCC_SIGNAL_GLINK);
+			}
 			if (wait == 199) {
+				uint32_t fc = __atomic_add_fetch(&adsp_glink_tx_full, 1u, __ATOMIC_RELAXED);
+				if (fc <= 16u) {
+					say("glink tx queue full: r=%u pos=%u aligned=%u q_sz=%u\n", r, pos, aligned, q_sz);
+				}
 				lck_mtx_unlock(&glink_tx_lock);
 				return false;
 			}
@@ -661,6 +670,7 @@ static void glink_queue_intents(uint16_t cid)
 
 static void handle_incoming_gpr(const uint8_t *data, uint32_t len)
 {
+	__atomic_add_fetch(&adsp_gpr_rx_pkts, 1u, __ATOMIC_RELAXED);
 	if (len < 24) {
 		return;
 	}
@@ -851,6 +861,10 @@ static void glink_poll_rx(void)
 	smem_peek(glink_their_write_at, &w, 4);
 
 	if (r >= glink_their_q_size || w >= glink_their_q_size) {
+		uint32_t ic = __atomic_add_fetch(&adsp_glink_invalid_rx, 1u, __ATOMIC_RELAXED);
+		if (ic <= 8u) {
+			say("glink rx cursor OOB: r=%u w=%u q_sz=%u\n", r, w, glink_their_q_size);
+		}
 		if (w < glink_their_q_size) {
 			smem_poke(glink_their_read_at, w);
 		}
@@ -1062,6 +1076,11 @@ static void glink_poll_rx(void)
 		}
 
 		if (invalid_len || step_bytes == 0 || step_bytes > (uint64_t)glink_their_q_size) {
+			uint32_t ic = __atomic_add_fetch(&adsp_glink_invalid_rx, 1u, __ATOMIC_RELAXED);
+			if (ic <= 8u) {
+				say("glink rx invalid frame: cmd=%u param=%u w1=%#x step=%llu r=%u w=%u\n",
+				    cmd, param, w1, (unsigned long long)step_bytes, r, w);
+			}
 			r = w;
 			smem_poke(glink_their_read_at, r);
 			break;
@@ -1081,6 +1100,7 @@ static void glink_poll_rx(void)
 		annibale_qrtr_attach_node(QRTR_NODE_ADSP, adsp_qrtr_send);
 	}
 	if (ipcrtr_pkt != NULL) {
+		__atomic_add_fetch(&adsp_ipcrtr_rx_pkts, 1u, __ATOMIC_RELAXED);
 		annibale_qrtr_input(ipcrtr_pkt, ipcrtr_len);
 		kfree_data(ipcrtr_pkt, ipcrtr_len);
 	}
@@ -1253,6 +1273,53 @@ bool annibale_adsp_gpr_ready(void)
 
 #include "annibale_adsp_smp2p.inc"
 
+static void
+adsp_read_crash_reason(char *out, size_t cap)
+{
+	if (out == NULL || cap == 0) {
+		return;
+	}
+	uint32_t sz = 0;
+	uint32_t at = smem_item(ITEM_CRASH_REASON, &sz);
+	if (at == 0) {
+		at = smem_item_in_partition(SMEM_GLOBAL, SMEM_GLOBAL, ITEM_CRASH_REASON, &sz);
+	}
+	if (at == 0 || sz == 0) {
+		strlcpy(out, "none", cap);
+		return;
+	}
+	uint32_t n = MIN(sz, (uint32_t)(cap - 1u));
+	uint8_t raw[128];
+	if (n > sizeof(raw)) {
+		n = sizeof(raw);
+	}
+	if (!smem_peek(at, raw, n)) {
+		strlcpy(out, "unreadable", cap);
+		return;
+	}
+	size_t pos = 0;
+	for (uint32_t i = 0; i < n && pos + 1u < cap; i++) {
+		uint8_t c = raw[i];
+		if (c == 0) {
+			break;
+		}
+		if (c == '\r' || c == '\n') {
+			out[pos++] = ' ';
+		} else if (c >= 0x20u && c <= 0x7eu) {
+			out[pos++] = (char)c;
+		} else {
+			out[pos++] = '.';
+		}
+	}
+	while (pos > 0 && out[pos - 1] == ' ') {
+		pos--;
+	}
+	out[pos] = '\0';
+	if (pos == 0) {
+		strlcpy(out, "none", cap);
+	}
+}
+
 static volatile uint32_t adsp_rung;     /* the ADSP's doorbells so far */
 
 static void annibale_adsp_boot_thread(void *arg __unused, wait_result_t w __unused)
@@ -1345,10 +1412,24 @@ static void annibale_adsp_boot_thread(void *arg __unused, wait_result_t w __unus
 		say("waffle: the ADSP is up; GLINK%s\n", adsp_fastrpc_wanted ? " and FastRPC (waffle_sensors=1)" : " only");
 		while (!adsp_stopped) {
 			uint32_t rung = __atomic_load_n(&adsp_rung, __ATOMIC_ACQUIRE);
+			uint32_t smp_val = 0;
 
-			if (rails_held && smp2p_adsp_has(DSP_HANDOVER)) {
-				rails_held = !vote_adsp_rails(0);
-				say("ADSP handover, rail votes %s\n", rails_held ? "not taken back" : "taken back");
+			if (smp2p_adsp_read_val(&smp_val)) {
+				uint32_t prev = __atomic_load_n(&adsp_last_smp2p_val, __ATOMIC_RELAXED);
+				if (smp_val != prev) {
+					say("SMP2P slave-kernel 0x%x -> 0x%x\n", prev, smp_val);
+					if (prev != 0 && ((smp_val & DSP_READY) == 0 ||
+					    ((smp_val ^ prev) & ~DSP_HANDOVER) != 0)) {
+						char cr[96];
+						adsp_read_crash_reason(cr, sizeof(cr));
+						say("ADSP state change crash_reason='%s'\n", cr);
+					}
+					__atomic_store_n(&adsp_last_smp2p_val, smp_val, __ATOMIC_RELEASE);
+				}
+				if (rails_held && (smp_val & DSP_HANDOVER) != 0) {
+					rails_held = !vote_adsp_rails(0);
+					say("ADSP handover, rail votes %s\n", rails_held ? "not taken back" : "taken back");
+				}
 			}
 			glink_poll_rx();
 			waffle_battmgr_poll();
@@ -1456,3 +1537,43 @@ void annibale_adsp_init(void)
 		thread_deallocate(th);
 	}
 }
+
+SYSCTL_DECL(_kern_annibale);
+
+static int
+adsp_status_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1,
+    __unused int arg2, struct sysctl_req *req)
+{
+	uint32_t our_r = 0, our_w = 0, their_r = 0, their_w = 0, smp_val = 0;
+	if (smem_base != NULL) {
+		if (glink_our_read_at != 0) smem_peek(glink_our_read_at, &our_r, 4);
+		if (glink_our_write_at != 0) smem_peek(glink_our_write_at, &our_w, 4);
+		if (glink_their_read_at != 0) smem_peek(glink_their_read_at, &their_r, 4);
+		if (glink_their_write_at != 0) smem_peek(glink_their_write_at, &their_w, 4);
+		(void)smp2p_adsp_read_val(&smp_val);
+	}
+	uint64_t lrx = glink_last_rx_us;
+	uint64_t tnow = now_us();
+	uint64_t last_rx_ms = (lrx != 0 && tnow >= lrx) ? (tnow - lrx) / 1000ULL : 0ULL;
+	char cr[96];
+	adsp_read_crash_reason(cr, sizeof(cr));
+	char text[384];
+	int n = snprintf(text, sizeof(text),
+	    "hw_up=%u stopped=%u smp2p=0x%x ours=0x%x rung=%u our=%u/%u their=%u/%u last_rx_ms=%llu "
+	    "gpr_cid=%u/%u ipcrtr_cid=%u/%u gpr_rx=%u ipcrtr_rx=%u inv=%u tx_full=%u "
+	    "fastrpc_root=%d fastrpc_sns=%d crash=%s",
+	    adsp_hw_up ? 1u : 0u, adsp_stopped ? 1u : 0u, smp_val, smp2p_our_val,
+	    __atomic_load_n(&adsp_rung, __ATOMIC_ACQUIRE),
+	    our_r, our_w, their_r, their_w, (unsigned long long)last_rx_ms,
+	    glink_gpr_our_cid, glink_gpr_their_cid,
+	    adsp_ipcrtr_our_cid, adsp_ipcrtr_their_cid,
+	    __atomic_load_n(&adsp_gpr_rx_pkts, __ATOMIC_ACQUIRE),
+	    __atomic_load_n(&adsp_ipcrtr_rx_pkts, __ATOMIC_ACQUIRE),
+	    __atomic_load_n(&adsp_glink_invalid_rx, __ATOMIC_ACQUIRE),
+	    __atomic_load_n(&adsp_glink_tx_full, __ATOMIC_ACQUIRE),
+	    (int)adsp_fastrpc_root.stage, (int)adsp_fastrpc_sns.stage, cr);
+	return SYSCTL_OUT(req, text, MIN((size_t)n + 1u, sizeof(text)));
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, adsp_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, adsp_status_sysctl, "A", "ADSP GLINK/SMP2P/FastRPC status and SMEM crash reason");

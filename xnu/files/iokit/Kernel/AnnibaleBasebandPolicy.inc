@@ -1478,11 +1478,24 @@ bb_waffle_nas33_rearm_sub1(void)
 }
 
 /*
- * Emit a NAS 0x0074 (IpPrefInfo) indication on LTE/NR5G registration with SMS (0x02)
- * enabled so CommCenter stays registered on CS-detached 5G SA/LTE subscriptions
- * (e.g. CTCC SIM 2) without spoofing IMS Voice (0x01) when no IMS PDN/SIP stack exists.
+ * True if any WDS PDN (cellular data or IMS) is currently active in the bridge.
+ * On Waffle, only set IMS Voice (bit 0 = 0x01) in NAS 0x0073/0x0074 once a WDS PDN
+ * is up (pdp_ip1 / IMS IPv6 PDN + rd0 + avconferenced carry SIP/RTP VoNR calls);
+ * before a PDN is up, keep SMS (bit 1 = 0x02) so CommCenter can fall back cleanly.
  * Caller holds bb_lock.
  */
+static bool
+bb_waffle_wds_pdn_up(void)
+{
+	for (unsigned i = 0; i < BBQ_MAX_CLIENTS; i++) {
+		const struct bbq_client *c = &bb_qmux.client[i];
+		if (c->state == BBQ_OPEN && c->service == BBQ_SERVICE_WDS && c->wds_up != 0u) {
+			return true;
+		}
+	}
+	return false;
+}
+
 static void
 bb_waffle_send_ims_ind(unsigned sub, uint8_t rat)
 {
@@ -1490,7 +1503,7 @@ bb_waffle_send_ims_ind(unsigned sub, uint8_t rat)
 	    (rat != 0x08u && rat != 0x0cu)) {
 		return;
 	}
-	uint8_t mask = 0x02u;
+	uint8_t mask = bb_waffle_wds_pdn_up() ? 0x03u : 0x02u;
 	uint8_t pref9[9] = { rat, mask, 0, 0, 0, 0, 0, 0, 0 };
 	uint8_t tlv[12];
 	uint8_t ind_frame[64];
@@ -1511,8 +1524,26 @@ bb_waffle_send_ims_ind(unsigned sub, uint8_t rat)
 	if (sent_cids > 0) {
 		bb_serving[sub].ims_ind_sent = true;
 		bb_waffle_ims_ind_mask[sub] = mask;
-		IOLog("annibale-bb: waffle NAS 0x0074 sub=%u synthesized IMS SMS ind (rat=0x%x, mask=0x%02x, cids=%u)\n",
-		    sub, rat, mask, sent_cids);
+		IOLog("annibale-bb: waffle NAS 0x0074 sub=%u synthesized IMS %s ind (rat=0x%x, mask=0x%02x, cids=%u)\n",
+		    sub, (mask & 0x01u) ? "Voice|SMS" : "SMS", rat, mask, sent_cids);
+	}
+}
+
+static void
+bb_waffle_refresh_ims_ind(void)
+{
+	if (!annibale_platform_is_waffle()) {
+		return;
+	}
+	uint8_t want_mask = bb_waffle_wds_pdn_up() ? 0x03u : 0x02u;
+	for (unsigned sub = 0; sub < 2u; sub++) {
+		if (bb_serving[sub].reg == 1u &&
+		    (bb_serving[sub].rat == 0x08u || bb_serving[sub].rat == 0x0cu) &&
+		    bb_serving[sub].ims_ind_sent && bb_waffle_ims_ind_mask[sub] != want_mask) {
+			bb_serving[sub].ims_ind_sent = false;
+			bb_waffle_ims_ind_mask[sub] = 0u;
+			bb_waffle_send_ims_ind(sub, bb_serving[sub].rat);
+		}
 	}
 }
 static void

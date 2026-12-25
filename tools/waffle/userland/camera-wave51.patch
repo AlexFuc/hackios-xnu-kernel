@@ -63,8 +63,8 @@
  		CFArrayAppendValue(head_arr, hd);
  		CFRelease(hd);
  
---- a/userland/src/inject/inject_media.c	2026-12-25 22:28:35.086325379 +0800
-+++ b/userland/src/inject/inject_media.c	2026-12-25 22:28:35.086379526 +0800
+--- a/userland/src/inject/inject_media.c
++++ b/userland/src/inject/inject_media.c
 @@ -197,6 +197,8 @@
  	{ watched_IOSurfaceGetBaseAddressOfPlane, IOSurfaceGetBaseAddressOfPlane },
  };
@@ -117,7 +117,18 @@
  	} else {
  		say("annibale: media: -[BWMultiStreamCameraSourceNode allocateOrReuseBufferPoolsFromSourceNode:] -> 0\n");
  	}
-@@ -1108,6 +1130,7 @@
+@@ -935,6 +957,10 @@
+ 	{ "FigCaptureSourceConfiguration", "centerStageEnabled", 0UL, (IMP)v57_feature_disabled, NULL, true, false },
+ 	{ "FigCaptureSourceConfiguration", "gazeCorrectionEnabled", 0UL, (IMP)v57_feature_disabled, NULL, true, false },
+ 	{ "FigCaptureSourceConfiguration", "videoHDREnabled", 0UL, (IMP)v57_feature_disabled, NULL, true, false },
++	{ "FigCaptureSourceConfiguration", "cinematicAudioCaptureEnabled", 0UL, (IMP)v57_feature_disabled, NULL, true, false },
++	{ "FigCaptureSourceConfiguration", "isCinematicAudioCaptureEnabled", 0UL, (IMP)v57_feature_disabled, NULL, true, false },
++	{ "FigCaptureSourceConfiguration", "spatialAudioCaptureEnabled", 0UL, (IMP)v57_feature_disabled, NULL, true, false },
++	{ "BWFigCaptureDevice", "cinematicAudioCaptureSupported", 0UL, (IMP)v57_feature_disabled, NULL, true, false },
+ };
+ 
+ /* ---- the Metal device leaves this process on iOS 16.5 when cvadepth-iOS.metallib is absent -------- */
+@@ -1108,6 +1134,7 @@
  		return;
  	}
  	if (strcmp(name, "deferredmediad") == 0) {

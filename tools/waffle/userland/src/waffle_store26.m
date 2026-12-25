@@ -5411,20 +5411,22 @@ ws_align_cpd_dict(NSMutableDictionary *mCpd, NSDictionary *hdrs, NSString *gsaCi
 		@"X-Apple-I-MD", @"X-Apple-I-MD-M",
 		@"X-Apple-I-MD-RINFO", @"X-Apple-I-MD-LU",
 		@"X-Apple-I-SRL-NO",
+		@"X-Apple-I-Client-Time",
 	};
 	ws_dict_set_key_ci(mCpd, @"X-Mme-Device-Id", gsaDevId);
-	if (mCpd[@"X-MMe-Client-Info"] != nil) {
+	if (ws_dict_get_key_ci(mCpd, @"X-MMe-Client-Info") != nil) {
 		ws_dict_set_key_ci(mCpd, @"X-MMe-Client-Info", gsaCi);
 	}
-	if (mCpd[@"X-Apple-I-Provisioning-Device-Id"] != nil) {
+	if (ws_dict_get_key_ci(mCpd, @"X-Apple-I-Provisioning-Device-Id") != nil) {
 		ws_dict_set_key_ci(mCpd, @"X-Apple-I-Provisioning-Device-Id", gsaDevId);
 	}
+	ws_dict_remove_key_ci(mCpd, @"X-MMe-Nas-E");
 	for (size_t i = 0u; i < sizeof(kGsaAniKeys) / sizeof(kGsaAniKeys[0]); i++) {
 		NSString *k = kGsaAniKeys[i];
 		id v = hdrs[k];
 		if (!ws_nonempty_str(v)) continue;
 		if ([k isEqualToString:@"X-Apple-I-MD-RINFO"] &&
-		    [mCpd[k] isKindOfClass:[NSNumber class]]) {
+		    [ws_dict_get_key_ci(mCpd, k) isKindOfClass:[NSNumber class]]) {
 			uint64_t rv = ws_anisette_parse_rinfo([(NSString *)v UTF8String]);
 			ws_dict_set_key_ci(mCpd, k, @(rv));
 		} else {
@@ -5886,9 +5888,35 @@ ws_gsa_read_request_body(NSURLRequest *req)
 	}
 	NSString *method = req.HTTPMethod.length > 0 ? req.HTTPMethod : @"GET";
 	if ([method isEqualToString:@"POST"] && reqBody.length > 0 &&
-	    [urlStr rangeOfString:@"GsService2"].location != NSNotFound && !g_is_webkit_auth_proc) {
+	    [urlStr rangeOfString:@"GsService2"].location != NSNotFound &&
+	    [urlStr rangeOfString:@"/lookup" options:NSCaseInsensitiveSearch].location == NSNotFound &&
+	    !g_is_webkit_auth_proc) {
+		/* Align both HTTP headers AND Request.cpd from one atomic Anisette snapshot
+		 * so X-Apple-I-MD / X-Mme-Device-Id / X-MMe-Client-Info never diverge on the wire. */
 		NSDictionary *aniHdrs = ws_fetch_anisette_headers_ex(true);
 		if (aniHdrs != nil) {
+			id gsaCi = aniHdrs[@"X-Waffle-GSA-Client-Info"];
+			id gsaDevId = aniHdrs[@"X-Waffle-GSA-Device-Id"];
+			if (ws_nonempty_str(gsaCi) && ws_nonempty_str(gsaDevId)) {
+				ws_dict_set_key_ci(hdrs, @"X-MMe-Client-Info", (NSString *)gsaCi);
+				ws_dict_set_key_ci(hdrs, @"X-Mme-Device-Id", (NSString *)gsaDevId);
+				if (ws_dict_get_key_ci(hdrs, @"X-Apple-I-Provisioning-Device-Id") != nil) {
+					ws_dict_set_key_ci(hdrs, @"X-Apple-I-Provisioning-Device-Id", (NSString *)gsaDevId);
+				}
+				static NSString *const kWireAniKeys[] = {
+					@"X-Apple-I-MD", @"X-Apple-I-MD-M",
+					@"X-Apple-I-MD-RINFO", @"X-Apple-I-MD-LU",
+					@"X-Apple-I-SRL-NO",
+					@"X-Apple-I-Client-Time",
+				};
+				for (size_t i = 0u; i < sizeof(kWireAniKeys) / sizeof(kWireAniKeys[0]); i++) {
+					id v = aniHdrs[kWireAniKeys[i]];
+					if (ws_nonempty_str(v)) {
+						ws_dict_set_key_ci(hdrs, kWireAniKeys[i], (NSString *)v);
+					}
+				}
+				ws_dict_remove_key_ci(hdrs, @"X-MMe-Nas-E");
+			}
 			reqBody = ws_align_gsa_plist_body(reqBody, aniHdrs);
 		}
 	}

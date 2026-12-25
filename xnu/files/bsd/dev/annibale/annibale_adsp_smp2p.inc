@@ -26,8 +26,8 @@ static void smp2p_init_ours(void)
 	}
 }
 
-/* Has the ADSP raised this bit of its "slave-kernel" entry? A restart is acknowledged on the way. */
-static bool smp2p_adsp_has(uint32_t bit)
+/* Read the ADSP's "slave-kernel" entry value. A restart is acknowledged on the way. */
+static bool smp2p_adsp_read_val(uint32_t *val_out)
 {
 	uint32_t sz = 0, at = smem_item(ITEM_SMP2P_THEIRS, &sz);
 	struct smp2p_item item;
@@ -46,8 +46,18 @@ static bool smp2p_adsp_has(uint32_t bit)
 					ipcc_ring(IPCC_CLIENT_LPASS, IPCC_SIGNAL_SMP2P);
 				}
 			}
-			return (val & bit) != 0;
+			if (val_out != NULL) {
+				*val_out = val;
+			}
+			return true;
 		}
 	}
 	return false;
+}
+
+/* Has the ADSP raised this bit of its "slave-kernel" entry? A restart is acknowledged on the way. */
+static bool smp2p_adsp_has(uint32_t bit)
+{
+	uint32_t val = 0;
+	return smp2p_adsp_read_val(&val) && (val & bit) != 0;
 }

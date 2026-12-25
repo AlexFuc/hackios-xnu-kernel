@@ -1220,6 +1220,10 @@ bb_qrtr_receive(void *context, uint32_t node, uint32_t port, const void *data, s
 			}
 		}
 		bb_sim_answer(r, sdu, (uint32_t)length);
+		if (annibale_platform_is_waffle() &&
+		    (r.wds_event & (BBQ_WDS_EVT_START_OK | BBQ_WDS_EVT_DOWN)) != 0u) {
+			bb_waffle_refresh_ims_ind();
+		}
 	}
 	IOLockUnlock(bb_lock);
 	if (r.action == BBQ_REPLY && r.wds_event != 0) {
@@ -1264,7 +1268,7 @@ bb_nas_patch_ims_voice_pref(unsigned sub, struct bbq_result *r, uint8_t *frame, 
 	if (BBQ_SDU_HDR + (uint32_t)tlen > len) {
 		return;
 	}
-	uint8_t want_mask = 0x02u;
+	uint8_t want_mask = bb_waffle_wds_pdn_up() ? 0x03u : 0x02u;
 	uint8_t *tlvs = sdu + BBQ_SDU_HDR;
 	if (type == BBQ_RESPONSE && msg == 0x0073u) {
 		uint32_t rlen = 0;
@@ -1325,12 +1329,12 @@ bb_nas_patch_ims_voice_pref(unsigned sub, struct bbq_result *r, uint8_t *frame, 
 					IOLog("annibale-bb: NAS 0x0074 sub=%u IpPrefInfo NO_SRV->0x%x patched IMS sms (m64=0x%llx -> 0x%02x)\n",
 					    sub, v[0], (unsigned long long)m64, v[1]);
 				}
-			} else if ((sm == 0x08u || sm == 0x0cu) && (m64 & 0x02ULL) == 0ULL) {
+			} else if ((sm == 0x08u || sm == 0x0cu) && (m64 & (uint64_t)want_mask) != (uint64_t)want_mask) {
 				v[1] |= want_mask;
 				if (log_once && logged_patch < 32u) {
 					logged_patch++;
-					IOLog("annibale-bb: NAS 0x%x sub=%u IpPrefInfo sys_mode=0x%x patched IMS sms (m64=0x%llx -> 0x%02x)\n",
-					    msg, sub, sm, (unsigned long long)m64, v[1]);
+					IOLog("annibale-bb: NAS 0x%x sub=%u IpPrefInfo sys_mode=0x%x patched IMS %s (m64=0x%llx -> 0x%02x)\n",
+					    msg, sub, sm, (want_mask & 0x01u) ? "Voice|SMS" : "SMS", (unsigned long long)m64, v[1]);
 				}
 			}
 			return;

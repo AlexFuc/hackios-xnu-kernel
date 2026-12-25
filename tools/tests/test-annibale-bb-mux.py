@@ -2402,9 +2402,51 @@ int main() {
             const uint8_t *v01=bbq_tlv(raw+BBQ_HDR+BBQ_SDU_HDR,bbq_rd16(raw+11),0x01u,&vl);
             assert(v01&&vl==9u&&v01[0]==0x0cu&&v01[1]==0x03u);
         }
+        /* When a WDS PDN comes up on Waffle, bb_waffle_refresh_ims_ind() upgrades synthesized
+         * NAS 0x0074 from SMS-only (0x02) to Voice|SMS (0x03) for registered LTE/NR5G subs,
+         * and drops back to SMS-only (0x02) when the last WDS PDN goes down. */
+        {
+            client wds_u = open_client(0, BBQ_SERVICE_WDS);
+            int wds_slot = -1;
+            for (unsigned i = 0; i < BBQ_MAX_CLIENTS; i++) {
+                if (bb_qmux.client[i].state == BBQ_OPEN &&
+                    bb_qmux.client[i].channel == wds_u.channel &&
+                    bb_qmux.client[i].service == wds_u.service &&
+                    bb_qmux.client[i].cid == wds_u.cid) {
+                    wds_slot = (int)i;
+                    break;
+                }
+            }
+            assert(wds_slot >= 0);
+            /* Only sub 1 has reg=1, rat=0x0c here (sub 0 only saw 0x004e, not 0x0024). */
+            IOLockLock(bb_lock);
+            bb_qmux.client[wds_slot].wds_up = 1u;
+            bb_waffle_refresh_ims_ind();
+            IOLockUnlock(bb_lock);
+            unsigned up_n = drain(got);
+            assert(up_n == 1u);
+            assert(got[0].message == 0x0074u);
+            assert(bb_waffle_ims_ind_mask[0] == 0x02u && bb_waffle_ims_ind_mask[1] == 0x03u);
+            /* Repeated refresh with same PDN state does not spam duplicate indications. */
+            IOLockLock(bb_lock);
+            bb_waffle_refresh_ims_ind();
+            IOLockUnlock(bb_lock);
+            assert(drain(got) == 0u);
+            /* Going down drops sub 1 back to SMS-only (0x02). */
+            IOLockLock(bb_lock);
+            bb_qmux.client[wds_slot].wds_up = 0u;
+            bb_waffle_refresh_ims_ind();
+            IOLockUnlock(bb_lock);
+            unsigned dn_n = drain(got);
+            assert(dn_n == 1u);
+            assert(got[0].message == 0x0074u);
+            assert(bb_waffle_ims_ind_mask[0] == 0x02u && bb_waffle_ims_ind_mask[1] == 0x02u);
+            close_client(wds_u);
+            annibale_bb_poll();
+        }
 
-        /* A real WDS start/stop reply changes only data bearer state,
-         * never another channel's voice, SMS or IMS readiness. */
+        /* A real WDS start/stop reply updates Waffle IMS Voice|SMS (0x03 <-> 0x02)
+         * via bb_waffle_refresh_ims_ind() on registered LTE/NR5G subscriptions. */
         {
             client wds=open_client(0,BBQ_SERVICE_WDS);
             const int slot=bbq_find_client(&bb_qmux,wds.channel,wds.service,wds.cid);
@@ -2419,13 +2461,15 @@ int main() {
                 0x02,4,0,0,0,0,0,0x01,4,0,0x11,0x22,0x33,0x44};
             sent[sb].port->receive(sent[sb].port->context,0,40,st_ok,sizeof(st_ok));
             assert(bb_qmux.client[slot].wds_up);
-            assert(drain_one_raw(0,raw,sizeof(raw),&raw_len)&&bbq_rd16(raw+9)==0x0020u&&drain(got)==0);
+            assert(drain_one_raw(0,raw,sizeof(raw),&raw_len)&&bbq_rd16(raw+9)==0x0020u);
+            assert(drain(got)==1u&&got[0].message==0x0074u);
+            assert(bb_waffle_ims_ind_mask[0]==0x02u&&bb_waffle_ims_ind_mask[1]==0x03u);
             sec_port->receive(sec_port->context,0,41,ind74_nosrv,sizeof(ind74_nosrv));
             assert(drain_one_raw(1,raw,sizeof(raw),&raw_len));
             {
                 uint32_t vl=0;
                 const uint8_t *v01=bbq_tlv(raw+BBQ_HDR+BBQ_SDU_HDR,bbq_rd16(raw+11),0x01u,&vl);
-                assert(v01&&vl==9u&&v01[0]==0x0cu&&v01[1]==0x06u);
+                assert(v01&&vl==9u&&v01[0]==0x0cu&&v01[1]==0x07u);
             }
             assert(drain(got)==0);
             sb=sends;
@@ -2436,7 +2480,9 @@ int main() {
             uint8_t sp_ok[BBQ_SDU_HDR+7]={BBQ_RESPONSE,0xab,1,0x21,0,7,0,0x02,4,0,0,0,0,0};
             sent[sb].port->receive(sent[sb].port->context,0,40,sp_ok,sizeof(sp_ok));
             assert(!bb_qmux.client[slot].wds_up);
-            assert(drain_one_raw(0,raw,sizeof(raw),&raw_len)&&bbq_rd16(raw+9)==0x0021u&&drain(got)==0);
+            assert(drain_one_raw(0,raw,sizeof(raw),&raw_len)&&bbq_rd16(raw+9)==0x0021u);
+            assert(drain(got)==1u&&got[0].message==0x0074u);
+            assert(bb_waffle_ims_ind_mask[0]==0x02u&&bb_waffle_ims_ind_mask[1]==0x02u);
             close_client(wds);annibale_bb_poll();
         }
         /* Read-only IMSA observation from a genuinely handed-through

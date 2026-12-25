@@ -4668,6 +4668,8 @@ annibale_waffle_camera_return_quiesce(void)
 		return true;
 	}
 	if (wcam_dev_cap.state == ANNIBALE_CAM_CAPTURE_HELD || wcam_reset_failed || wcam_smmu_sync_failed) {
+		say("return quiesce fail: cap_state=%d reset_failed=%d smmu_sync_failed=%d\n",
+		    (int)wcam_dev_cap.state, wcam_reset_failed ? 1 : 0, wcam_smmu_sync_failed ? 1 : 0);
 		return false;
 	}
 	/* Hold active sensors in reset and gate sensor MCLKs before resetting CSID/WM0 so in-flight
@@ -4687,11 +4689,15 @@ annibale_waffle_camera_return_quiesce(void)
 	if (wcam_submitted || wcam_path_configured) {
 		wcam_spin_us(2000u);
 		if (wcam_csid == 0 || !wcam_csid_clks_on) {
+			say("return quiesce fail: csid_clks csid=%d clks_on=%d\n",
+			    wcam_csid != 0 ? 1 : 0, wcam_csid_clks_on ? 1 : 0);
 			return false;
 		}
 		wcam_wr(wcam_csid, WCAM_CSID_TOP_CLEAR, 1u);
 		wcam_wr(wcam_csid, WCAM_CSID_IRQ_CMD, 1u);
 		if (!wcam_spin_poll(wcam_csid, WCAM_CSID_TOP_STATUS, 1u, 0u, 5000u)) {
+			say("return quiesce fail: top_clear status=%#x\n",
+			    wcam_rd(wcam_csid, WCAM_CSID_TOP_STATUS));
 			return false;
 		}
 		wcam_wr(wcam_csid, WCAM_CSID_TOP_MASK, 1u);
@@ -4701,6 +4707,8 @@ annibale_waffle_camera_return_quiesce(void)
 		wcam_wr(wcam_csid, WCAM_CSID_RESET_CMD, 2u);
 		if (!wcam_spin_poll(wcam_csid, WCAM_CSID_TOP_STATUS, 1u, 1u, 50000u)) {
 			wcam_reset_failed = true;
+			say("return quiesce fail: csid_reset status=%#x\n",
+			    wcam_rd(wcam_csid, WCAM_CSID_TOP_STATUS));
 			return false;
 		}
 		wcam_wr(wcam_csid, WCAM_CSID_TOP_CLEAR, 1u);
@@ -4708,11 +4716,13 @@ annibale_waffle_camera_return_quiesce(void)
 		wcam_wr(wcam_csid, WCAM_CSID_PATH_CFG0, 0u);
 		wcam_wr(wcam_csid, WCAM_WM0_CFG, 0u);
 		bool pd_ok = wcam_pd_stop_and_drain(true);
-		if (!pd_ok ||
-		    wcam_rd(wcam_csid, WCAM_CSID_RX_CFG0) != 0u ||
-		    wcam_rd(wcam_csid, WCAM_CSID_PATH_CFG0) != 0u ||
-		    wcam_rd(wcam_csid, WCAM_WM0_CFG) != 0u ||
-		    !wcam_spin_poll(wcam_csid, WCAM_WM0_FIFO, UINT32_MAX, 0u, 50000u)) {
+		uint32_t rx0 = wcam_rd(wcam_csid, WCAM_CSID_RX_CFG0);
+		uint32_t path0 = wcam_rd(wcam_csid, WCAM_CSID_PATH_CFG0);
+		uint32_t wm0 = wcam_rd(wcam_csid, WCAM_WM0_CFG);
+		bool fifo_ok = wcam_spin_poll(wcam_csid, WCAM_WM0_FIFO, UINT32_MAX, 0u, 50000u);
+		if (!pd_ok || rx0 != 0u || path0 != 0u || wm0 != 0u || !fifo_ok) {
+			say("return quiesce fail: pd_or_wm0_fifo pd=%d rx0=%#x path0=%#x wm0=%#x fifo=%#x\n",
+			    pd_ok ? 1 : 0, rx0, path0, wm0, wcam_rd(wcam_csid, WCAM_WM0_FIFO));
 			return false;
 		}
 		wcam_submitted = false;
@@ -4720,25 +4730,34 @@ annibale_waffle_camera_return_quiesce(void)
 	}
 	if (wcam_smmu_slot != 0xffu) {
 		if (wcam_smmu == 0) {
+			say("return quiesce fail: smmu_unmapped slot=%u\n", wcam_smmu_slot);
 			return false;
 		}
 		uint32_t fault = WCAM_SMMU_NSH | WCAM_SMMU_FAULT;
 		wcam_wr(wcam_smmu, WCAM_SMMU_S2CR(wcam_smmu_slot), fault);
 		if (wcam_rd(wcam_smmu, WCAM_SMMU_S2CR(wcam_smmu_slot)) != fault) {
+			say("return quiesce fail: smmu_s2cr slot=%u val=%#x\n",
+			    wcam_smmu_slot, wcam_rd(wcam_smmu, WCAM_SMMU_S2CR(wcam_smmu_slot)));
 			return false;
 		}
 		wcam_wr(wcam_smmu, WCAM_SMMU_TLBGSYNC, 0u);
 		if (!wcam_spin_poll(wcam_smmu, WCAM_SMMU_TLBGSTATUS, 1u, 0u, 10000u)) {
 			wcam_smmu_sync_failed = true;
+			say("return quiesce fail: smmu_sync1 status=%#x\n",
+			    wcam_rd(wcam_smmu, WCAM_SMMU_TLBGSTATUS));
 			return false;
 		}
 		wcam_wr(wcam_smmu, WCAM_SMMU_SMR(wcam_smmu_slot), 0u);
 		if (wcam_rd(wcam_smmu, WCAM_SMMU_SMR(wcam_smmu_slot)) != 0u) {
+			say("return quiesce fail: smmu_smr slot=%u val=%#x\n",
+			    wcam_smmu_slot, wcam_rd(wcam_smmu, WCAM_SMMU_SMR(wcam_smmu_slot)));
 			return false;
 		}
 		wcam_wr(wcam_smmu, WCAM_SMMU_TLBGSYNC, 0u);
 		if (!wcam_spin_poll(wcam_smmu, WCAM_SMMU_TLBGSTATUS, 1u, 0u, 10000u)) {
 			wcam_smmu_sync_failed = true;
+			say("return quiesce fail: smmu_sync2 status=%#x\n",
+			    wcam_rd(wcam_smmu, WCAM_SMMU_TLBGSTATUS));
 			return false;
 		}
 		wcam_smmu_slot = 0xffu;
@@ -4747,12 +4766,16 @@ annibale_waffle_camera_return_quiesce(void)
 	if (wcam_smmu_bank != 0xffu && wcam_smmu != 0 && !wcam_smmu_bank_free(wcam_smmu_bank)) {
 		wcam_wr(wcam_smmu, wcam_smmu_cb_offset + WCAM_SMMU_SCTLR, 0u);
 		if ((wcam_rd(wcam_smmu, wcam_smmu_cb_offset + WCAM_SMMU_SCTLR) & 1u) != 0u) {
+			say("return quiesce fail: smmu_sctlr bank=%u val=%#x\n",
+			    wcam_smmu_bank, wcam_rd(wcam_smmu, wcam_smmu_cb_offset + WCAM_SMMU_SCTLR));
 			return false;
 		}
 		wcam_wr(wcam_smmu, wcam_smmu_cb_offset + WCAM_SMMU_TLBIASID, wcam_smmu_bank);
 		wcam_wr(wcam_smmu, wcam_smmu_cb_offset + WCAM_SMMU_TLBSYNC, 0u);
 		if (!wcam_spin_poll(wcam_smmu, wcam_smmu_cb_offset + WCAM_SMMU_TLBSTATUS, 1u, 0u, 10000u)) {
 			wcam_smmu_sync_failed = true;
+			say("return quiesce fail: smmu_cb_sync bank=%u status=%#x\n",
+			    wcam_smmu_bank, wcam_rd(wcam_smmu, wcam_smmu_cb_offset + WCAM_SMMU_TLBSTATUS));
 			return false;
 		}
 	}

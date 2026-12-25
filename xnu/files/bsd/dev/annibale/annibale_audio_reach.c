@@ -24,6 +24,9 @@
 #include <sys/annibale_audio.h>
 #include <sys/systm.h>
 #include <sys/uio.h>
+#if defined(KERNEL)
+#include <sys/sysctl.h>
+#endif
 #include "annibale_apps_smmu_private.h"
 
 extern kern_return_t thread_terminate(thread_t thread);
@@ -169,6 +172,8 @@ static volatile bool reach_recovering;
 static volatile bool reach_sound_wake;          /* a non-zero PCM frame arrived: keep/power the amplifiers */
 #if defined(KERNEL)
 static volatile uint32_t reach_recovery_count;
+static volatile bool reach_graphs_up;
+static volatile bool reach_amp_powered_stat;
 static uint32_t reach_extra_db = 3u;            /* extra digital attenuation under iOS volume (boot-arg reach_extra_db=) */
 #endif
 static uint32_t reach_sync_mode;
@@ -1324,6 +1329,9 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 	if (annibale_adsp_gpr_ready()) {
 		graphs_built_on_hw = build_audioreach_graphs();
 	}
+#if defined(KERNEL)
+	__atomic_store_n(&reach_graphs_up, graphs_built_on_hw, __ATOMIC_RELEASE);
+#endif
 	if (!graphs_built_on_hw) {
 		__atomic_store_n(&reach_write_failed, true, __ATOMIC_RELEASE);
 		__atomic_store_n(&reach_stream_active, false, __ATOMIC_RELAXED);
@@ -1504,24 +1512,9 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 				}
 
 				if (non_silent) {
-					/* Power the TFA9874 amps BEFORE queueing warmup periods so the ~70 ms
-					 * bit-banged I2C startup does not drain the ADSP DMA ring mid-warmup. */
-					if (annibale_audio_amp_power(true)) {
-						amp_powered = true;
-						quiet_count = 0;
-						/* Allow the amplifier to settle before consuming the first audio frames. */
-						post_start_silence = 1;
-						say("damp: smart amplifier powered on\n");
-					} else {
-						amp_retry_cooldown = 50;
-						static uint32_t amp_startup_errors = 0;
-						amp_startup_errors++;
-						say("amplifier startup failed (err=%u); continuing\n", amp_startup_errors);
-					}
-#if defined(KERNEL)
-					prev_active_loop_ns = 0;
-#endif
-					/* Pre-queue full ring of silence periods (160 ms) so SG_PLAY never underruns during start. */
+					/* Pre-queue silence periods first so I2S1 BCLK is running before powering up
+					 * OnePlus 12 TFA9874 amps (t74_start_pair polls T74_BF_CLKS; ~40 ms startup fits
+					 * inside the 160 ms warmup window without draining the ring). */
 					uint32_t warm_target = SLOTS;
 #if defined(KERNEL)
 					if (annibale_platform_is_waffle() && annibale_mic_is_active()) {
@@ -1549,6 +1542,9 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 							__atomic_store_n(&reach_write_failed, true, __ATOMIC_RELEASE);
 							__atomic_store_n(&reach_stream_active, false, __ATOMIC_RELAXED);
 							(void)annibale_audio_amp_power(false);
+#if defined(KERNEL)
+							__atomic_store_n(&reach_amp_powered_stat, false, __ATOMIC_RELEASE);
+#endif
 							say("PCM warmup submission failed; playback stopped\n");
 							thread_terminate(current_thread());
 							return;
@@ -1559,6 +1555,24 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 						slot_busy = (in_flight_mask & (1u << (next % SLOTS))) != 0;
 						lck_spin_unlock(audio_spin_lock);
 					}
+					if (annibale_audio_amp_power(true)) {
+						amp_powered = true;
+#if defined(KERNEL)
+						__atomic_store_n(&reach_amp_powered_stat, true, __ATOMIC_RELEASE);
+#endif
+						quiet_count = 0;
+						/* Allow the amplifier to settle before consuming the first audio frames. */
+						post_start_silence = 1;
+						say("damp: smart amplifier powered on\n");
+					} else {
+						amp_retry_cooldown = 50;
+						static uint32_t amp_startup_errors = 0;
+						amp_startup_errors++;
+						say("amplifier startup failed (err=%u); continuing\n", amp_startup_errors);
+					}
+#if defined(KERNEL)
+					prev_active_loop_ns = 0;
+#endif
 					report_drain = true;
 					lck_spin_lock(audio_spin_lock);
 					backlog = ring_head - ring_tail;
@@ -1591,6 +1605,9 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 			if (loud && !amp_powered && amp_retry_cooldown == 0) {
 				if (annibale_audio_amp_power(true)) {
 					amp_powered = true;
+#if defined(KERNEL)
+					__atomic_store_n(&reach_amp_powered_stat, true, __ATOMIC_RELEASE);
+#endif
 					quiet_count = 0;
 					say("damp: smart amplifier powered on\n");
 				} else {
@@ -1664,6 +1681,9 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 				say("amplifier powerdown failed; continuing\n");
 			}
 			amp_powered = false;
+#if defined(KERNEL)
+			__atomic_store_n(&reach_amp_powered_stat, false, __ATOMIC_RELEASE);
+#endif
 			__atomic_store_n(&reach_stream_active, false, __ATOMIC_RELAXED);
 		}
 
@@ -1887,3 +1907,29 @@ annibale_audio_reach_init(void)
 #endif
 	say("ADSP AudioReach initialization completed\n");
 }
+
+#if defined(KERNEL)
+SYSCTL_DECL(_kern_annibale);
+
+static int
+audio_reach_status_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1,
+    __unused int arg2, struct sysctl_req *req)
+{
+	char text[192];
+	uint32_t mask = __atomic_load_n(&in_flight_mask, __ATOMIC_ACQUIRE);
+	int n = snprintf(text, sizeof(text),
+	    "graphs=%u write_failed=%u active=%u amp=%u sent=%u done=%u inflight=%u recoveries=%u",
+	    __atomic_load_n(&reach_graphs_up, __ATOMIC_ACQUIRE) ? 1u : 0u,
+	    __atomic_load_n(&reach_write_failed, __ATOMIC_ACQUIRE) ? 1u : 0u,
+	    __atomic_load_n(&reach_stream_active, __ATOMIC_ACQUIRE) ? 1u : 0u,
+	    __atomic_load_n(&reach_amp_powered_stat, __ATOMIC_ACQUIRE) ? 1u : 0u,
+	    __atomic_load_n(&reach_sent_count, __ATOMIC_ACQUIRE),
+	    __atomic_load_n(&reach_done_count, __ATOMIC_ACQUIRE),
+	    (uint32_t)__builtin_popcount(mask),
+	    __atomic_load_n(&reach_recovery_count, __ATOMIC_ACQUIRE));
+	return SYSCTL_OUT(req, text, MIN((size_t)n + 1u, sizeof(text)));
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, audio_reach_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, audio_reach_status_sysctl, "A", "AudioReach playback status");
+#endif

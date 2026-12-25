@@ -1572,6 +1572,17 @@ wf_local_timezone_name(void)
 static NSString *
 wf_current_locale_id(void)
 {
+	NSDictionary *prefs = [NSDictionary dictionaryWithContentsOfFile:
+	    @"/private/var/mobile/Library/Preferences/.GlobalPreferences.plist"];
+	id val = [prefs isKindOfClass:[NSDictionary class]] ? prefs[@"AppleLocale"] : nil;
+	if ([val isKindOfClass:[NSString class]] && [(NSString *)val length] > 0) {
+		NSString *s = (NSString *)val;
+		NSRange at = [s rangeOfString:@"@"];
+		if (at.location != NSNotFound && at.location > 0) {
+			s = [s substringToIndex:at.location];
+		}
+		if (s.length > 0) return s;
+	}
 	NSString *loc = [NSLocale currentLocale].localeIdentifier;
 	return loc.length > 0 ? loc : @"en_US";
 }
@@ -2658,6 +2669,108 @@ handle_gsa_proxy_request(int cfd, const std::vector<uint8_t> &req_body)
 		    safePath, upStatus, (unsigned long)(respData != nil ? respData.length : 0u),
 		    (unsigned long)(setCookies != nil ? setCookies.count : 0u), (long long)elapsed);
 		if (respData.length > 0 && strstr(safePath, "GsService2") != NULL) {
+			/* Zero-PII request/response diagnostics: redact any token containing '@' or >=5 consecutive digits. */
+			auto sanitize_diag = [](NSString *src, char *dst, size_t cap, bool single_tok) {
+				if (dst == NULL || cap == 0u) return;
+				dst[0] = '\0';
+				if (![src isKindOfClass:[NSString class]] || src.length == 0) {
+					if (cap > 1u) { dst[0] = '-'; dst[1] = '\0'; }
+					return;
+				}
+				const char *s = src.UTF8String;
+				if (s == NULL) {
+					if (cap > 1u) { dst[0] = '-'; dst[1] = '\0'; }
+					return;
+				}
+				size_t pos = 0u;
+				const char *p = s;
+				while (*p != '\0' && pos + 1u < cap) {
+					while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+						if (!single_tok && pos > 0u && dst[pos - 1u] != ' ' && pos + 1u < cap) {
+							dst[pos++] = ' ';
+						}
+						p++;
+					}
+					if (*p == '\0') break;
+					const char *ts = p;
+					unsigned digits = 0u;
+					unsigned max_digits = 0u;
+					bool has_at = false;
+					while (*p != '\0' && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') {
+						if (*p == '@') has_at = true;
+						if (*p >= '0' && *p <= '9') {
+							digits++;
+							if (digits > max_digits) max_digits = digits;
+						} else {
+							digits = 0u;
+						}
+						p++;
+					}
+					size_t tlen = (size_t)(p - ts);
+					if (has_at || max_digits >= 5u) {
+						static const char kRed[] = "[R]";
+						for (size_t ri = 0u; ri < 3u && pos + 1u < cap; ri++) dst[pos++] = kRed[ri];
+					} else {
+						for (size_t ti = 0u; ti < tlen && pos + 1u < cap; ti++) {
+							unsigned char c = (unsigned char)ts[ti];
+							if (c == '"' || c == '\\') continue;
+							if (c >= 0x20u && c <= 0x7eu) dst[pos++] = (char)c;
+						}
+					}
+					if (single_tok) break;
+				}
+				while (pos > 0u && dst[pos - 1u] == ' ') pos--;
+				dst[pos] = '\0';
+				if (pos == 0u && cap > 1u) { dst[0] = '-'; dst[1] = '\0'; }
+			};
+			auto hdr_val_ci = [](NSDictionary *hd, NSString *key) -> NSString * {
+				if (hd == nil || key == nil) return nil;
+				for (id k in hd) {
+					if ([k isKindOfClass:[NSString class]] &&
+					    [(NSString *)k caseInsensitiveCompare:key] == NSOrderedSame) {
+						id v = hd[k];
+						return [v isKindOfClass:[NSString class]] ? (NSString *)v : nil;
+					}
+				}
+				return nil;
+			};
+			char reqO[28] = "-";
+			char reqLoc[20] = "-";
+			int devMatch = -1;
+			int otpMatch = -1;
+			NSString *hdrLoc = hdr_val_ci(cleanHdrs, @"X-Apple-Locale");
+			NSString *hdrDev = hdr_val_ci(cleanHdrs, @"X-Mme-Device-Id");
+			NSString *hdrOtp = hdr_val_ci(cleanHdrs, @"X-Apple-I-MD");
+			if (hdrLoc.length > 0) sanitize_diag(hdrLoc, reqLoc, sizeof(reqLoc), true);
+			if (upBody.length > 0) {
+				id rpl = [NSPropertyListSerialization propertyListWithData:upBody options:0 format:NULL error:nil];
+				if ([rpl isKindOfClass:[NSDictionary class]]) {
+					NSDictionary *rd = (NSDictionary *)rpl;
+					id reqD = [rd[@"Request"] isKindOfClass:[NSDictionary class]] ? rd[@"Request"] : rd;
+					if ([reqD isKindOfClass:[NSDictionary class]]) {
+						id oObj = ((NSDictionary *)reqD)[@"o"];
+						if ([oObj isKindOfClass:[NSString class]]) {
+							sanitize_diag((NSString *)oObj, reqO, sizeof(reqO), true);
+						}
+						id cpdObj = ((NSDictionary *)reqD)[@"cpd"];
+						if ([cpdObj isKindOfClass:[NSDictionary class]]) {
+							NSDictionary *cpd = (NSDictionary *)cpdObj;
+							if (strcmp(reqLoc, "-") == 0) {
+								NSString *cloc = hdr_val_ci(cpd, @"loc");
+								if (cloc.length > 0) sanitize_diag(cloc, reqLoc, sizeof(reqLoc), true);
+							}
+							NSString *cdev = hdr_val_ci(cpd, @"X-Mme-Device-Id");
+							if (cdev.length > 0 && hdrDev.length > 0) {
+								devMatch = [cdev isEqualToString:hdrDev] ? 1 : 0;
+							}
+							NSString *cotp = hdr_val_ci(cpd, @"X-Apple-I-MD");
+							if (cotp.length > 0 && hdrOtp.length > 0) {
+								otpMatch = [cotp isEqualToString:hdrOtp] ? 1 : 0;
+							}
+						}
+					}
+				}
+			}
 			id pl = [NSPropertyListSerialization propertyListWithData:respData options:0 format:NULL error:nil];
 			if ([pl isKindOfClass:[NSDictionary class]]) {
 				id r = ((NSDictionary *)pl)[@"Response"];
@@ -2666,8 +2779,17 @@ handle_gsa_proxy_request(int cfd, const std::vector<uint8_t> &req_body)
 					NSDictionary *sd = (NSDictionary *)st;
 					long long ec = [sd[@"ec"] respondsToSelector:@selector(longLongValue)] ? [sd[@"ec"] longLongValue] : 0LL;
 					long long hsc = [sd[@"hsc"] respondsToSelector:@selector(longLongValue)] ? [sd[@"hsc"] longLongValue] : 0LL;
-					fprintf(stderr, "[waffle_anisetted] gsa_status path=%s ec=%lld hsc=%lld\n",
-					    safePath, ec, hsc);
+					char auBuf[36] = "-";
+					char emBuf[96] = "-";
+					if ([sd[@"au"] isKindOfClass:[NSString class]]) {
+						sanitize_diag((NSString *)sd[@"au"], auBuf, sizeof(auBuf), true);
+					}
+					if ([sd[@"em"] isKindOfClass:[NSString class]]) {
+						sanitize_diag((NSString *)sd[@"em"], emBuf, sizeof(emBuf), false);
+					}
+					fprintf(stderr,
+					    "[waffle_anisetted] gsa_status path=%s req_o=%s ec=%lld hsc=%lld au=%s loc=%s dev_m=%d otp_m=%d em=\"%s\"\n",
+					    safePath, reqO, ec, hsc, auBuf, reqLoc, devMatch, otpMatch, emBuf);
 				}
 			}
 		}
