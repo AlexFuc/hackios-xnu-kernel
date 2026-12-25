@@ -242,6 +242,10 @@ SYSCTL_QUAD(_kern_annibale, OID_AUTO, motion_clock_unmapped, CTLFLAG_RD | CTLFLA
     &ssc_clock_unmapped, "raw-valid motion samples without a safe AP estimate");
 SYSCTL_QUAD(_kern_annibale, OID_AUTO, motion_clock_untimed, CTLFLAG_RD | CTLFLAG_LOCKED,
     &ssc_clock_untimed, "motion samples without a nonzero source timestamp");
+SYSCTL_QUAD(_kern_annibale, OID_AUTO, motion_clock_recovery_reports, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &ssc_clock_recovery_reports, "distinct reports considered for a stalled motion clock recovery");
+SYSCTL_QUAD(_kern_annibale, OID_AUTO, motion_clock_rebases, CTLFLAG_RD | CTLFLAG_LOCKED,
+    &ssc_clock_rebases, "corroborated motion clock timing epoch recoveries");
 #include "annibale_waffle_periph.inc"
 
 /* ---- bitbang hardware driver ------------------------------------------------------------------------ */

@@ -89,7 +89,8 @@ struct annibale_motion_drain_v1 {
 #define ANNIBALE_SENSORS_DRAIN_MOTION_V1 _IOWR('S', 12, struct annibale_motion_drain_v1)
 
 /* Preserve the sample clock independently of the estimated AP sample time.
- * generation changes on SSC service replacement. A zero legacy received_at
+ * generation changes on SSC service replacement or corroborated timing
+ * epoch recovery. A zero legacy received_at
  * means an AP sample-time estimate would be absent or non-monotonic. */
 struct annibale_motion_record_v2 {
 	annibale_motion_snapshot_v1 sample;

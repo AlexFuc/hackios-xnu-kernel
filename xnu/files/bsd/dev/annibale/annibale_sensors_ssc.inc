@@ -76,15 +76,30 @@ static int32_t ssc_mag_bias_milli[3];
  * The 1s envelope is the previous driver's accepted report-age limit,
  * not a guessed QTimer rollover width. */
 #define SSC_MOTION_AGE_TICKS 19200000ULL
+/* Recovery is not a guessed counter wrap or a single-packet fallback.
+ * Require a quiet common clock and several independent, coherent forward
+ * reports from one source. These are AP 19.2MHz observation windows. */
+#define SSC_CLOCK_RECOVERY_MIN_TICKS 1920000ULL  /* 100ms */
+#define SSC_CLOCK_RECOVERY_MAX_TICKS 192000000ULL /* 10s */
+#define SSC_CLOCK_RECOVERY_SKEW_TICKS 4800000ULL /* 250ms jitter allowance */
+#define SSC_CLOCK_RECOVERY_REPORTS 3u
+static uint64_t ssc_motion_generation, ssc_clock_last_mapped_arrival;
+struct ssc_clock_probe {
+	uint64_t first_raw, first_ap, raw, ap;
+	uint32_t reports;
+};
+static struct ssc_clock_probe ssc_clock_probes[3];
 struct ssc_time_anchor {
 	uint64_t raw, ap;
 	bool valid;
 };
 static struct ssc_time_anchor ssc_qtimer_anchor;
 static uint64_t ssc_clock_anchors, ssc_clock_late, ssc_clock_duplicates,
-    ssc_clock_rejected, ssc_clock_unmapped, ssc_clock_untimed;
+    ssc_clock_rejected, ssc_clock_unmapped, ssc_clock_untimed,
+    ssc_clock_recovery_reports, ssc_clock_rebases;
 struct ssc_report_time {
-	uint64_t arrival, generation, first_raw, last_raw;
+	uint64_t arrival, generation, motion_generation, first_raw, last_raw;
+	uint64_t far_raw[3];
 	struct ssc_time_anchor anchor;
 	bool anchor_changed;
 };
@@ -732,11 +747,70 @@ ssc_collect_motion_time(struct ssc_report_time *report, const struct ssc_suid *u
 	}
 	lck_mtx_unlock(&sensors_lck);
 	int32_t xyz[3];
-	if (!stream || !ssc_motion_xyz(stream, f32, n, xyz) ||
-	    (report->anchor.valid &&
-	    !ssc_time_near(&report->anchor, *ticks, report->arrival))) return;
+	if (!stream || !ssc_motion_xyz(stream, f32, n, xyz)) return;
+	if (report->anchor.valid &&
+	    !ssc_time_near(&report->anchor, *ticks, report->arrival)) {
+		/* Only the newest eligible raw tick per source per indication
+		 * is evidence. Side effects are deferred until full validation. */
+		unsigned k = stream == &ssc_accel ? 0u : stream == &ssc_gyro ? 1u : 2u;
+		if (*ticks > report->far_raw[k]) report->far_raw[k] = *ticks;
+		return;
+	}
 	if (!report->first_raw || *ticks < report->first_raw) report->first_raw = *ticks;
 	if (*ticks > report->last_raw) report->last_raw = *ticks;
+}
+
+/* Caller holds sensors_lck. A sustained offset step (e.g. delivery stalls
+ * or an AP/SSC clock-domain discontinuity) must not lock every sensor out
+ * forever. Corroborate the new rate over separate reports from one source
+ * instead of silently moving the anchor on arbitrary old/backward samples. */
+static bool
+ssc_clock_probe_observe(struct ssc_clock_probe *p, uint64_t raw, uint64_t ap)
+{
+	if (!raw || !ap) return false;
+	if (p->reports && (raw <= p->raw || ap <= p->ap)) return false;
+	if (p->reports) {
+		uint64_t dr = raw - p->first_raw, da = ap - p->first_ap;
+		uint64_t step_raw = raw - p->raw, step_ap = ap - p->ap;
+		uint64_t skew = dr > da ? dr - da : da - dr;
+		uint64_t step_skew = step_raw > step_ap ? step_raw - step_ap : step_ap - step_raw;
+		/* Tighten total drift on a short observation; the absolute
+		 * 250ms cap alone could approve very different clock rates. */
+		uint64_t smaller = dr < da ? dr : da;
+		uint64_t tolerance = smaller / 4u + SSC_CLOCK_RECOVERY_MIN_TICKS / 5u;
+		if (tolerance > SSC_CLOCK_RECOVERY_SKEW_TICKS)
+			tolerance = SSC_CLOCK_RECOVERY_SKEW_TICKS;
+		if (da <= SSC_CLOCK_RECOVERY_MAX_TICKS && dr <= SSC_CLOCK_RECOVERY_MAX_TICKS &&
+		    skew <= tolerance &&
+		    step_skew <= SSC_CLOCK_RECOVERY_SKEW_TICKS) {
+			p->raw = raw;
+			p->ap = ap;
+			if (p->reports < SSC_CLOCK_RECOVERY_REPORTS) p->reports++;
+			return p->reports == SSC_CLOCK_RECOVERY_REPORTS &&
+			    da >= SSC_CLOCK_RECOVERY_MIN_TICKS && dr >= SSC_CLOCK_RECOVERY_MIN_TICKS;
+		}
+	}
+	*p = (struct ssc_clock_probe){ .first_raw = raw, .first_ap = ap,
+	    .raw = raw, .ap = ap, .reports = 1 };
+	return false;
+}
+
+static void
+ssc_clock_rebase_locked(uint64_t raw, uint64_t ap)
+{
+	ssc_qtimer_anchor = (struct ssc_time_anchor){ .raw = raw, .ap = ap, .valid = true };
+	ssc_motion_generation++;
+	/* Older FIFO entries no longer belong to the usable timing epoch.
+	 * Preserve sequence and AP watermarks; neither a stale report nor
+	 * a rebase is allowed to make published samples move backwards. */
+	struct ssc_motion_stream *const streams[] = { &ssc_accel, &ssc_gyro, &ssc_mag };
+	for (unsigned k = 0; k < 3; ++k) {
+		streams[k]->used = 0;
+		streams[k]->sample.received_at = 0;
+		streams[k]->pending_gap = true;
+	}
+	bzero(ssc_clock_probes, sizeof(ssc_clock_probes));
+	ssc_clock_rebases++;
 }
 
 /* Calibrate once per complete indication, against the newest eligible
@@ -748,7 +822,8 @@ static bool
 ssc_finish_motion_time(struct ssc_report_time *report)
 {
 	lck_mtx_lock(&sensors_lck);
-	if (!ssc_srv_up || ssc_service_generation != report->generation) {
+	if (!ssc_srv_up || ssc_service_generation != report->generation ||
+	    ssc_motion_generation != report->motion_generation) {
 		lck_mtx_unlock(&sensors_lck);
 		return false;
 	}
@@ -767,6 +842,34 @@ ssc_finish_motion_time(struct ssc_report_time *report)
 			ssc_clock_anchors++;
 		}
 	}
+	if (report->last_raw || !ssc_qtimer_anchor.valid) {
+		/* A normal report (or absence of a trustworthy anchor) is
+		 * not evidence the established common timing stopped. */
+		if (ssc_clock_probes[0].reports || ssc_clock_probes[1].reports || ssc_clock_probes[2].reports)
+			bzero(ssc_clock_probes, sizeof(ssc_clock_probes));
+	} else if (ssc_clock_last_mapped_arrival &&
+	    report->arrival >= ssc_clock_last_mapped_arrival &&
+	    report->arrival - ssc_clock_last_mapped_arrival >= SSC_MOTION_AGE_TICKS) {
+		struct ssc_motion_stream *const streams[] = { &ssc_accel, &ssc_gyro, &ssc_mag };
+		for (unsigned k = 0; k < 3; ++k) {
+			uint64_t raw = report->far_raw[k];
+			struct ssc_clock_probe *p = &ssc_clock_probes[k];
+			/* Another report may have legitimately advanced the anchor
+			 * or sample watermark during this indication's preflight. */
+			if (!streams[k]->suid.valid || raw <= streams[k]->last_raw ||
+			    ssc_time_near(&ssc_qtimer_anchor, raw, report->arrival) ||
+			    (p->reports && (raw <= p->raw || report->arrival <= p->ap)))
+				continue;
+			ssc_clock_recovery_reports++;
+			if (ssc_clock_probe_observe(p, raw, report->arrival)) {
+				ssc_clock_rebase_locked(raw, report->arrival);
+				report->motion_generation = ssc_motion_generation;
+				report->anchor_changed = true;
+				ssc_clock_anchors++;
+				break;
+			}
+		}
+	}
 	report->anchor = ssc_qtimer_anchor;
 	lck_mtx_unlock(&sensors_lck);
 	return true;
@@ -781,7 +884,8 @@ ssc_handle_motion_sample(struct ssc_motion_stream *stream, const struct ssc_suid
 	if (!ssc_motion_xyz(stream, f32, n, raw_xyz)) return;
 	lck_mtx_lock(&sensors_lck);
 	if (!ssc_srv_up || !ssc_suid_is(uid, &stream->suid) ||
-	    (report != NULL && ssc_service_generation != report->generation)) {
+	    (report != NULL && (ssc_service_generation != report->generation ||
+	    ssc_motion_generation != report->motion_generation))) {
 		lck_mtx_unlock(&sensors_lck);
 		return;
 	}
@@ -829,6 +933,9 @@ ssc_handle_motion_sample(struct ssc_motion_stream *stream, const struct ssc_suid
 			time_flags |= ANNIBALE_MOTION_DISCONTINUITY;
 		stream->pending_gap = !raw;
 		if (ts_abs) stream->last_mapped = ts_abs;
+		if ((time_flags & ANNIBALE_MOTION_AP_MAPPED) &&
+		    now_abs > ssc_clock_last_mapped_arrival)
+			ssc_clock_last_mapped_arrival = now_abs;
 	}
 	if (waffle && stream == &ssc_mag) {
 		/* Use one bias for the entire rotation. */
@@ -847,7 +954,7 @@ ssc_handle_motion_sample(struct ssc_motion_stream *stream, const struct ssc_suid
 		if (!count) count = ++stream->sample.sequence;
 		stream->history[stream->head] = (struct annibale_motion_record_v2){
 			.sample = stream->sample, .ssc_ticks = stream->ssc_ticks,
-			.ap_received_at = now_abs, .generation = ssc_service_generation,
+			.ap_received_at = now_abs, .generation = ssc_motion_generation,
 			.flags = time_flags
 		};
 		stream->head = (stream->head + 1u) % SSC_MOTION_HISTORY;
@@ -1267,7 +1374,7 @@ ssc_qrtr_rx(void *context __unused, uint32_t node, uint32_t port,
 	bool current = ssc_srv_up && node == ssc_srv_node && port == ssc_srv_port;
 	struct ssc_report_time report = {
 		.arrival = mach_absolute_time(), .generation = ssc_service_generation,
-		.anchor = ssc_qtimer_anchor
+		.motion_generation = ssc_motion_generation, .anchor = ssc_qtimer_anchor
 	};
 	lck_mtx_unlock(&sensors_lck);
 	if (!current) {
@@ -1388,6 +1495,9 @@ ssc_qrtr_server(void *context __unused, bool arrived, uint32_t service, uint32_t
 	ssc_als_smooth_init = false;
 	ssc_mag_cal_seen = false;
 	ssc_qtimer_anchor.valid = false;
+	ssc_clock_last_mapped_arrival = 0;
+	bzero(ssc_clock_probes, sizeof(ssc_clock_probes));
+	ssc_motion_generation++;
 	ssc_accel.last_raw = ssc_gyro.last_raw = ssc_mag.last_raw = 0;
 	ssc_accel.last_mapped = ssc_gyro.last_mapped = ssc_mag.last_mapped = 0;
 	ssc_accel.pending_gap = ssc_gyro.pending_gap = ssc_mag.pending_gap = true;

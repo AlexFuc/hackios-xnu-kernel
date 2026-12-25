@@ -284,7 +284,7 @@ static size_t batch_pb(uint8_t *pkt,size_t cap,const struct ssc_suid *uid,
 static void batch_rx(unsigned sensor,const uint64_t *ts,unsigned n,uint64_t arrival,
     bool nan,bool missing,bool trunc) {
     uint8_t pkt[512],q[560];
-    const struct ssc_suid *uid=sensor?&ssc_gyro.suid:&ssc_accel.suid;
+    const struct ssc_suid *uid=sensor==2?&ssc_mag.suid:sensor?&ssc_gyro.suid:&ssc_accel.suid;
     size_t len=batch_pb(pkt,sizeof(pkt),uid,ts,n,nan,missing);
     if(trunc) pkt[len++]=0x80u;
     clock_ticks=arrival;
@@ -296,6 +296,8 @@ static void clock_restart(void) {
     ssc_qrtr_server(NULL,true,QMI_SVC_SNS_CLIENT,1,0,5,30);
     ssc_accel.suid=(struct ssc_suid){0x71001,0x72001,true};
     ssc_gyro.suid=(struct ssc_suid){0x71004,0x72004,true};
+    ssc_mag.suid=(struct ssc_suid){0x71003,0x72003,true};
+    if(!ssc_mag.sample.sequence)ssc_mag.sample.sequence=1;
     if(!ssc_accel.sample.sequence)ssc_accel.sample.sequence=1;
     if(!ssc_gyro.sample.sequence)ssc_gyro.sample.sequence=1;
 }
@@ -416,6 +418,132 @@ static void test_clock_batch(void){
     assert(d.samples[31].ssc_ticks==200000000ULL+71*96000ULL);
     ssc_qrtr_server(NULL,false,QMI_SVC_SNS_CLIENT,1,0,5,30);waffle=false;
     puts("PASS: report-clock batches, cross-stream, wrap/reset, invalid/overflow, S/12 and S/14");
+}
+
+
+/* Regression: the former near()/collect() double gate permanently rejected
+ * every subsequent report after a >1s offset change, even coherent forward
+ * samples. Exercise genuine QMI ingress and exactly the 3 legacy snapshots
+ * used by waffle_probe as well as S/12 and S/14. */
+static annibale_motion_snapshot_v1 legacy_motion(unsigned k) {
+    const unsigned long io[]={ANNIBALE_SENSORS_GET_ACCEL_V1,ANNIBALE_SENSORS_GET_GYRO_V1,ANNIBALE_SENSORS_GET_MAG_V1};
+    annibale_motion_snapshot_v1 s={0};
+    mock_euid=501;assert(accel_ioctl(io[k],&s)==0);mock_euid=0;
+    return s;
+}
+
+static void test_clock_recovery(void) {
+    clock_restart();
+    uint64_t raw=100000000ULL,arr=100096000ULL;
+    for(unsigned k=0;k<3;k++)batch_rx(k,&raw,1,arr,false,false,false);
+    annibale_motion_snapshot_v1 before[3];
+    for(unsigned k=0;k<3;k++)before[k]=legacy_motion(k);
+    uint64_t epoch=ssc_motion_generation,service=ssc_service_generation,rebases=ssc_clock_rebases;
+    uint64_t considered=ssc_clock_recovery_reports;
+    /* One outlier from gyro while accel still demonstrates the old clock
+     * is live may not influence the shared anchor. */
+    raw=1000000000ULL;batch_rx(1,&raw,1,arr+1000ULL,false,false,false);
+    raw=100192000ULL;batch_rx(0,&raw,1,arr+192000ULL,false,false,false);
+    assert(ssc_clock_rebases==rebases&&ssc_clock_recovery_reports==considered);
+    before[0]=legacy_motion(0);
+    /* Delay step: source remains monotone and same-rate, but the old
+     * estimate is now over 2s from report arrival. */
+    raw=104000000ULL;arr=150000000ULL;
+    uint64_t ts[5]={raw,raw+96000ULL,raw+192000ULL,raw+288000ULL,raw+384000ULL};
+    batch_rx(1,ts,5,arr,false,false,false);
+    assert(ssc_clock_rebases==rebases&&ssc_clock_recovery_reports==considered+1);
+    assert(ssc_clock_probes[1].reports==1); /* 5 events, 1 indication */
+    raw=ts[4];batch_rx(1,&raw,1,arr+1000ULL,false,false,false);
+    raw+=96000ULL;batch_rx(1,&raw,1,arr+96000ULL,false,false,true);
+    assert(ssc_clock_rebases==rebases&&ssc_clock_recovery_reports==considered+1);
+    /* All three legacy snapshots still expose the last actually accepted
+     * record rather than inventing sequence or arrival time. */
+    for(unsigned k=0;k<3;k++){
+        annibale_motion_snapshot_v1 s=legacy_motion(k);
+        assert(s.sequence==before[k].sequence&&s.received_at==before[k].received_at);
+    }
+    raw=ts[4]+1920000ULL;arr+=1920000ULL;
+    batch_rx(1,&raw,1,arr,false,false,false);
+    assert(ssc_clock_rebases==rebases&&ssc_clock_probes[1].reports==2);
+    raw+=1920000ULL;arr+=1920000ULL;
+    batch_rx(1,&raw,1,arr,false,false,false);
+    assert(ssc_clock_rebases==rebases+1&&ssc_service_generation==service);
+    assert(ssc_motion_generation==epoch+1&&ssc_qtimer_anchor.raw==raw&&ssc_qtimer_anchor.ap==arr);
+    struct annibale_motion_drain_v2 g=clock_drain(1,before[1].sequence,1,0);
+    assert(g.samples[0].generation==epoch+1&&g.samples[0].ssc_ticks==raw&&
+        g.samples[0].sample.received_at==arr&&(g.samples[0].flags&15)==15);
+    struct annibale_motion_drain_v1 old={.sensor=1,.since_sequence=before[1].sequence};
+    assert(accel_ioctl(ANNIBALE_SENSORS_DRAIN_MOTION_V1,&old)==0&&old.count==1);
+    assert(!memcmp(&old.samples[0],&g.samples[0].sample,sizeof(old.samples[0])));
+    annibale_motion_snapshot_v1 fresh=legacy_motion(1);
+    assert(fresh.sequence>before[1].sequence&&fresh.received_at>before[1].received_at);
+    /* Other streams' old records were invalidated on the new common
+     * clock epoch. Real fresh measurements restore their legacy API. */
+    struct annibale_motion_drain_v2 a={.sensor=0,.since_sequence=before[0].sequence};
+    assert(accel_ioctl(ANNIBALE_SENSORS_DRAIN_MOTION_V2,&a)==EAGAIN);
+    assert(accel_ioctl(ANNIBALE_SENSORS_GET_ACCEL_V1,&fresh)==EAGAIN);
+    uint64_t next=raw+96000ULL,arr2=arr+96000ULL;
+    for(unsigned k=0;k<3;k++)batch_rx(k,&next,1,arr2,false,false,false);
+    for(unsigned k=0;k<3;k++){
+        fresh=legacy_motion(k);
+        assert(fresh.sequence>before[k].sequence&&fresh.received_at>before[k].received_at);
+        assert(fresh.received_at==arr2);
+    }
+    g=clock_drain(1,g.samples[0].sample.sequence,1,0);
+    assert(g.samples[0].ssc_ticks==next&&g.samples[0].sample.received_at==arr2&&
+        g.samples[0].generation==epoch+1&&!(g.samples[0].flags&ANNIBALE_MOTION_DISCONTINUITY));
+    a=clock_drain(0,before[0].sequence,1,0);
+    assert(a.samples[0].generation==epoch+1&&(a.samples[0].flags&ANNIBALE_MOTION_DISCONTINUITY));
+    /* A wildly increasing timestamp must not accidentally pass as
+     * a coherent clock. Explicit backward resets are still not inferred. */
+    rebases=ssc_clock_rebases;
+    for(unsigned i=0;i<4;i++){
+        uint64_t bogus=next+1000000000ULL*(i+1);
+        batch_rx(1,&bogus,1,arr2+50000000ULL+(uint64_t)i*1920000ULL,false,false,false);
+    }
+    assert(ssc_clock_rebases==rebases);
+    uint64_t prev=next-96000ULL;
+    batch_rx(1,&prev,1,arr2+70000000ULL,false,false,false);
+    assert(ssc_clock_rebases==rebases);
+    /* Normal timestamp after the rejected anomalies still works. */
+    uint64_t good=next+72000000ULL;
+    batch_rx(1,&good,1,arr2+72000000ULL,false,false,false);
+    fresh=legacy_motion(1);assert(fresh.received_at==arr2+72000000ULL);
+    /* Two coherent distant reports alone cannot establish a new clock,
+     * and an intervening trustworthy report from another stream revokes
+     * the quiet-clock evidence. */
+    uint64_t healthy_ap=arr2+72000000ULL, far=good+1000000ULL, far_ap=healthy_ap+50000000ULL;
+    batch_rx(1,&far,1,far_ap,false,false,false);
+    far+=1920000ULL;far_ap+=1920000ULL;
+    batch_rx(1,&far,1,far_ap,false,false,false);
+    assert(ssc_clock_probes[1].reports==2&&ssc_clock_rebases==rebases);
+    uint64_t alive=good+52016000ULL, alive_ap=healthy_ap+52016000ULL;
+    batch_rx(0,&alive,1,alive_ap,false,false,false);
+    assert(legacy_motion(0).received_at==alive_ap&&!ssc_clock_probes[1].reports);
+    far+=1920000ULL;far_ap+=1920000ULL;
+    batch_rx(1,&far,1,far_ap,false,false,false);
+    assert(ssc_clock_rebases==rebases&&!ssc_clock_probes[1].reports);
+    /* Very different rates on a short observation cannot satisfy the
+     * drift bound, even if each absolute error is under 250ms. */
+    struct ssc_clock_probe probe={0};
+    assert(!ssc_clock_probe_observe(&probe,10000000ULL,10000000ULL));
+    assert(!ssc_clock_probe_observe(&probe,10960000ULL,12880000ULL));
+    assert(!ssc_clock_probe_observe(&probe,11920000ULL,15760000ULL));
+    assert(probe.reports==1);
+    /* A subsequent actual reconnect still creates a strictly newer
+     * public S/14 epoch even after in-service clock recovery. */
+    epoch=ssc_motion_generation;service=ssc_service_generation;
+    clock_restart();
+    assert(ssc_motion_generation>epoch&&ssc_service_generation>service&&!ssc_clock_probes[1].reports);
+    raw=96000ULL;arr=alive_ap+100000000ULL;
+    uint32_t cur=ssc_gyro.sample.sequence;
+    batch_rx(1,&raw,1,arr,false,false,false);
+    g=clock_drain(1,cur,1,0);
+    assert(g.samples[0].generation>epoch&&(g.samples[0].flags&ANNIBALE_MOTION_DISCONTINUITY));
+    ssc_qrtr_server(NULL,false,QMI_SVC_SNS_CLIENT,1,0,5,30);
+    assert(!ssc_clock_probes[1].reports);
+    waffle=false;
+    puts("PASS: stalled shared clock, coherent forward recovery, all three legacy probes, S/12+S/14 epoch and rejection gates");
 }
 
 int main(void) {
@@ -1113,6 +1241,7 @@ int main(void) {
     }
 
     test_clock_batch();
+    test_clock_recovery();
     printf("PASS: annibale_adsp_ipcrtr + sensors XPU guard + SNS_CLIENT SSC + SPU/V2 (ASan+UBSan)\n");
     return 0;
 }
