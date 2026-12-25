@@ -97,6 +97,15 @@
 	return _mesa;
 }
 
+/* Only actual zero-copy imports, not a caller-owned buffer that had to be
+ * copied into an independent allocation. Another wrapper or an IOSurface
+ * texture can address the same backing without sharing this ObjC identity. */
+- (BOOL)annibaleHasSharedBacking
+{
+	return _mesa != NULL && (_iosurface != NULL ||
+	    (_callerBytes != NULL && _contents == _callerBytes));
+}
+
 /* Memory the caller owns: the GPU's own if the kernel takes the pages (rwa_buffer_from_memory), else a
  * copy, whose textures read and write back the caller's memory (rwa_buffer_set_mirror) and whose -contents does not. */
 - (instancetype)initWithDevice:(AnnibaleMetalDevice *)device

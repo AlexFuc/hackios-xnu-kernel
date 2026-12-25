@@ -304,10 +304,29 @@ rw_run_copy(AnnibaleMetalWork *work, char *why, size_t why_size)
 		    __atomic_load_n(&rw_compute_ever_created, __ATOMIC_ACQUIRE) != 0 ||
 		    __atomic_load_n(&rw_argbuf_ever_created, __ATOMIC_ACQUIRE) != 0 ||
 		    rw_buf_is_gpu_dirty(work->buffers[0]);
-		if (need_finish && mesa.finish != NULL) {
+		/* The CPU fallback must not infer that an imported backing is idle
+		 * from this wrapper's identity. Other buffer/texture wrappers can
+		 * name the same IOSurface or caller-owned pages. Wait the actual
+		 * same-device context before even obtaining -contents. This does
+		 * not establish ordering against writers on other devices/queues. */
+		id source = work->buffers[0];
+		bool shared_backing = [source isKindOfClass:[AnnibaleMetalBuffer class]] &&
+		    [(AnnibaleMetalBuffer *)source annibaleHasSharedBacking];
+		if (shared_backing) {
+			struct rwa_device *source_device = [[source device] mesaDevice];
+			struct rwa_device *target_device = [[work->textures[0] device] mesaDevice];
+			if (source_device == NULL || source_device != target_device || mesa.finish == NULL) {
+				snprintf(why, why_size, "shared buffer CPU upload requires same-device AIR completion");
+				return -1;
+			}
+		}
+		if ((need_finish || shared_backing) && mesa.finish != NULL) {
 			if (mesa.finish([[owner device] mesaDevice], why, why_size) != 0)
 				return -1;
-			rw_buf_gpu_dirty_clear();
+			/* The execute dirty set is process-wide. Do not introduce an
+			 * extra global clear for a finish done solely for this import. */
+			if (need_finish)
+				rw_buf_gpu_dirty_clear();
 		}
 		const char *bytes = [work->buffers[0] contents];
 

@@ -1137,6 +1137,7 @@ struct rw_g32_vattr_meta;
 	CFTypeRef _iosurface;     /* retained when backed by an IOSurface (-newBufferWithIOSurface:) */
 }
 @property (readonly) struct rwa_buffer *mesaBuffer;
+- (BOOL)annibaleHasSharedBacking;
 - (instancetype)initWithDevice:(AnnibaleMetalDevice *)device
 			   gpu:(io_connect_t)gpu
 			length:(NSUInteger)length;
