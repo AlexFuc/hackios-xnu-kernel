@@ -88,7 +88,8 @@ static struct {
 struct ipa_pdp_ctx {
 	uint8_t mux_id;
 	ifnet_t ifp;
-	uint32_t mtu;
+	uint32_t mtu; /* effective requested MTU for the shared interface */
+	uint32_t v4_mtu, v6_mtu;
 	uint32_t ipv4_addr, ipv4_gw, ipv4_mask, dns1, dns2;
 	bool v4_up, v6_up, link_up, publishing;
 };
@@ -834,6 +835,57 @@ annibale_ipa_set_tx_mbuf_handler(ipa_tx_mbuf_fn_t mbuf_fn)
 	lck_mtx_unlock(&ipa_lock);
 }
 
+/* Shared per-family MTU policy; caller holds ipa_lock.
+ * Both families use one ifnet. A larger update or removal for one family
+ * must not replace a smaller MTU of the other active family. */
+static void
+ipa_pdp_update_mtu_locked(struct ipa_pdp_ctx *ctx, uint8_t ip_ver, bool up, uint32_t mtu)
+{
+	uint32_t *family = ip_ver == 4 ? &ctx->v4_mtu : &ctx->v6_mtu;
+	if (!up) {
+		*family = 0;
+	} else if (mtu >= IF_MINMTU && mtu <= IPA_DEFAULT_MTU) {
+		*family = mtu;
+	} else if (*family == 0) {
+		*family = IPA_DEFAULT_MTU;
+	}
+	uint32_t effective = IPA_DEFAULT_MTU;
+	if (ctx->v4_mtu != 0 && ctx->v4_mtu < effective) {
+		effective = ctx->v4_mtu;
+	}
+	if (ctx->v6_mtu != 0 && ctx->v6_mtu < effective) {
+		effective = ctx->v6_mtu;
+	}
+	ctx->mtu = effective;
+	ifnet_t ifp = ctx->ifp;
+	if (ifp == NULL) {
+		if (ctx == &ipa_pdp[0]) {
+			ipa_state.mtu = effective;
+		}
+		return;
+	}
+	/* Interface operations run without ipa_lock. If another runtime update
+	 * changes the desired MTU during that interval, reconcile to the latest. */
+	for (;;) {
+		uint32_t requested = ctx->mtu;
+		lck_mtx_unlock(&ipa_lock);
+		errno_t error = ifnet_mtu(ifp) == requested ? 0 : ifnet_set_mtu(ifp, requested);
+		uint32_t actual = ifnet_mtu(ifp);
+		lck_mtx_lock(&ipa_lock);
+		if (ctx->mtu != requested) {
+			continue;
+		}
+		if (ctx == &ipa_pdp[0]) {
+			ipa_state.mtu = actual;
+		}
+		if (error != 0 || actual != requested) {
+			printf("annibale-ipa: pdp_ip%u mtu requested=%u actual=%u error=%d\n",
+			    (unsigned)(ctx - ipa_pdp), requested, actual, error);
+		}
+		break;
+	}
+}
+
 void
 annibale_ipa_configure_v4(uint32_t ipv4_addr, uint32_t ipv4_gw, uint32_t ipv4_mask,
     uint32_t dns1, uint32_t dns2, uint32_t mtu)
@@ -841,18 +893,12 @@ annibale_ipa_configure_v4(uint32_t ipv4_addr, uint32_t ipv4_gw, uint32_t ipv4_ma
 	char dns1_str[24], dns2_str[24];
 	uint32_t log_mtu;
 	bool log_link_up;
-	bool update_mtu = mtu >= IF_MINMTU && mtu <= IPA_DEFAULT_MTU;
-	/* QRTR serializes WDS runtime updates. Set MTU and administrative UP before publishing carrier. */
+	/* QRTR serializes WDS runtime updates. Set shared MTU and administrative
+	 * UP before publishing carrier. */
 	ifnet_t ifp = ipa_ifp;
-	if (ifp != NULL) {
-		if (update_mtu) {
-			ifnet_set_mtu(ifp, mtu);
-		}
-		if (ipv4_addr != 0 && (ifnet_flags(ifp) & IFF_UP) == 0) {
-			ifnet_set_flags(ifp, IFF_UP, IFF_UP);
-		}
-	}
 	lck_mtx_lock(&ipa_lock);
+	/* Do not expose a new IP/link before the matching MTU has been applied. */
+	ipa_pdp_update_mtu_locked(&ipa_pdp[0], 4, ipv4_addr != 0, mtu);
 	ipa_state.ipv4_addr = ipv4_addr;
 	ipa_state.ipv4_gw = ipv4_gw;
 	ipa_state.ipv4_mask = ipv4_mask ? ipv4_mask : 0xfffffffcU;
@@ -864,10 +910,6 @@ annibale_ipa_configure_v4(uint32_t ipv4_addr, uint32_t ipv4_gw, uint32_t ipv4_ma
 	ipa_pdp[0].dns1 = dns1;
 	ipa_pdp[0].dns2 = dns2;
 	ipa_pdp[0].v4_up = ipv4_addr != 0;
-	if (update_mtu) {
-		ipa_state.mtu = mtu;
-		ipa_pdp[0].mtu = mtu;
-	}
 	ipa_format_ip(ipv4_addr, sysctl_cellular_ipv4, sizeof(sysctl_cellular_ipv4));
 	ipa_format_ip(ipv4_gw, sysctl_cellular_gw, sizeof(sysctl_cellular_gw));
 	ipa_format_ip(dns1, dns1_str, sizeof(dns1_str));
@@ -877,6 +919,11 @@ annibale_ipa_configure_v4(uint32_t ipv4_addr, uint32_t ipv4_gw, uint32_t ipv4_ma
 	} else {
 		strlcpy(sysctl_cellular_dns, dns1_str, sizeof(sysctl_cellular_dns));
 	}
+	lck_mtx_unlock(&ipa_lock);
+	if (ifp != NULL && ipv4_addr != 0 && (ifnet_flags(ifp) & IFF_UP) == 0) {
+		ifnet_set_flags(ifp, IFF_UP, IFF_UP);
+	}
+	lck_mtx_lock(&ipa_lock);
 	ipa_publish_link();
 	log_mtu = ipa_state.mtu;
 	log_link_up = ipa_link_up;
@@ -889,27 +936,20 @@ void
 annibale_ipa_set_pdp_family_up(uint8_t mux_id, uint8_t ip_ver, bool up, uint32_t mtu)
 {
 	struct ipa_pdp_ctx *ctx = ipa_pdp_from_mux(mux_id);
-	uint32_t eff_mtu = 0;
 	bool eff_up;
 	if (ctx == NULL || (ip_ver != 4 && ip_ver != 6)) {
 		return;
 	}
 	lck_mtx_lock(&ipa_lock);
+	ipa_pdp_update_mtu_locked(ctx, ip_ver, up, mtu);
 	if (ip_ver == 4) {
 		ctx->v4_up = up;
 	} else {
 		ctx->v6_up = up;
 	}
-	if (mtu != 0 && mtu >= IF_MINMTU && mtu <= IPA_DEFAULT_MTU) {
-		ctx->mtu = mtu;
-		eff_mtu = mtu;
-	}
 	eff_up = ctx->v4_up || ctx->v6_up;
 	lck_mtx_unlock(&ipa_lock);
 	if (ctx->ifp != NULL) {
-		if (eff_mtu != 0) {
-			(void)ifnet_set_mtu(ctx->ifp, eff_mtu);
-		}
 		ifnet_set_flags(ctx->ifp, eff_up ? IFF_UP : 0, IFF_UP);
 	}
 	lck_mtx_lock(&ipa_lock);
@@ -922,8 +962,6 @@ annibale_ipa_configure_pdp(uint8_t mux_id, uint32_t ipv4_addr, uint32_t ipv4_gw,
     uint32_t dns1, uint32_t dns2, uint32_t mtu)
 {
 	struct ipa_pdp_ctx *ctx;
-	bool update_mtu = mtu >= IF_MINMTU && mtu <= IPA_DEFAULT_MTU;
-	uint32_t eff_mtu = 0;
 	if (mux_id == ipa_pdp[0].mux_id) {
 		annibale_ipa_configure_v4(ipv4_addr, ipv4_gw, ipv4_mask, dns1, dns2, mtu);
 		return;
@@ -933,33 +971,27 @@ annibale_ipa_configure_pdp(uint8_t mux_id, uint32_t ipv4_addr, uint32_t ipv4_gw,
 		return;
 	}
 	lck_mtx_lock(&ipa_lock);
+	ipa_pdp_update_mtu_locked(ctx, 4, ipv4_addr != 0, mtu);
 	ctx->ipv4_addr = ipv4_addr;
 	ctx->ipv4_gw = ipv4_gw;
 	ctx->ipv4_mask = ipv4_mask ? ipv4_mask : 0xfffffffcU;
 	ctx->dns1 = dns1;
 	ctx->dns2 = dns2;
 	ctx->v4_up = ipv4_addr != 0;
-	if (update_mtu) {
-		ctx->mtu = mtu;
-		eff_mtu = mtu;
-	} else {
-		eff_mtu = ctx->mtu;
-	}
 	lck_mtx_unlock(&ipa_lock);
 	if (ctx->ifp != NULL) {
 		bool log_up;
-		if (update_mtu) {
-			(void)ifnet_set_mtu(ctx->ifp, eff_mtu);
-		}
+		uint32_t log_mtu;
 		if (ipv4_addr != 0) {
 			ifnet_set_flags(ctx->ifp, IFF_UP, IFF_UP);
 		}
+		log_mtu = ifnet_mtu(ctx->ifp);
 		lck_mtx_lock(&ipa_lock);
 		ipa_pdp_publish(ctx);
 		log_up = ctx->link_up;
 		lck_mtx_unlock(&ipa_lock);
 		printf("annibale-ipa: pdp_ip%u runtime configured=%s mtu=%u link=%s\n",
-		    (unsigned)(ctx - ipa_pdp), ipv4_addr != 0 ? "yes" : "no", eff_mtu, log_up ? "up" : "down");
+		    (unsigned)(ctx - ipa_pdp), ipv4_addr != 0 ? "yes" : "no", log_mtu, log_up ? "up" : "down");
 	}
 }
 

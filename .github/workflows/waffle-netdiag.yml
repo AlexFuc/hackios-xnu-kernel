@@ -11,6 +11,8 @@ on:
       - 'tools/waffle/netdiag_report.py'
       - 'tools/tests/test-annibale-net-output.py'
       - 'xnu/files/bsd/dev/annibale/annibale_net.c'
+      - 'xnu/files/bsd/dev/annibale/annibale_ipa.c'
+      - 'tools/tests/test-annibale-pdp-mtu.py'
       - '.github/workflows/waffle-netdiag.yml'
 
 permissions:
@@ -26,6 +28,10 @@ jobs:
         run: |
           set -euo pipefail
           python3 tools/tests/test-annibale-net-output.py
+          python3 tools/tests/test-annibale-pdp-mtu.py
+          python3 tools/tests/test-annibale-ipa-qmap.py
+          python3 tools/tests/test-annibale-ipa-tx.py
+          python3 tools/tests/test-annibale-ipa-rx-poll.py
           python3 tools/tests/test-annibale-wifi-disconnect.py
           python3 tools/tests/test-annibale-wifi-join-retry.py
           python3 tools/tests/test-annibale-wifi-worker.py
