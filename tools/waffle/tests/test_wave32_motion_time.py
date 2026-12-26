@@ -454,6 +454,325 @@ int main(void) {
 }
 ''')
 
+    def test_motion_polling_reads_completed_drain_only(self):
+        # Exercise the actual publication and snapshot-copy helpers, not a
+        # reference implementation. Verify the production getter/callback
+        # callsites are wired to those helpers.
+        full=(SRC/"waffle_compass26.c").read_text(encoding="utf8")
+        cm=full[full.index("static id\nwc_cm_dm("):full.index("static id\nwc_cm_acc_data(")]
+        reader=full[full.index("static void *\nwc_reader_thread("):full.index("static void\nwc_maybe_spawn_reader(")]
+        cl=full[full.index("static id\nwc_cl_get("):full.index("/* ---- CoreMotion 9-DoF")]
+        self.assertIn("tracked && wc_copy_published_dm_locked(&dm, &dmi, &ts)",cm)
+        self.assertNotIn("wc_fill_dm_locked",cm)
+        self.assertIn("have_h = wc_publish_motion_locked(&ch)",reader)
+        self.assertIn("bool have_dm = wc_copy_published_dm_locked(&dm, &dmi, &dm_ts)",reader)
+        self.assertIn("if (!tracked) ok = wc_copy_published_heading_locked(&ch)",cl)
+        source=self._compass_fixture().replace("int main(void) {", "int previous_cases(void) {")
+        self.c("#define TEST_ID 1\n"+source+r'''
+static void poll(unsigned times, uint64_t committed_ts, double committed_h) {
+    struct wc_vectors before=g_vectors;
+    bool pending=g_heading_pending;
+    unsigned i;
+    for(i=0;i<times;++i){
+        struct waffle_cl_client_heading h;
+        struct waffle_cm_device_motion_arg dm;
+        struct waffle_cm_device_motion_internal_arg info;
+        uint64_t ts=0;
+        if(i%2==0){
+            assert(wc_copy_published_dm_locked(&dm,&info,&ts));
+            assert(wc_copy_published_heading_locked(&h));
+        } else {
+            assert(wc_copy_published_heading_locked(&h));
+            assert(wc_copy_published_dm_locked(&dm,&info,&ts));
+        }
+        assert(ts==committed_ts);
+        assert(diff(dm.heading,committed_h)<.0001 && diff(h.magneticHeading,committed_h)<.0001);
+        struct waffle_cm_quat q=dm.quaternion;
+        double north=2*(q.x*q.y-q.w*q.z), west=1-2*(q.x*q.x+q.z*q.z);
+        assert(diff(atan2(-west,north)*180/M_PI,dm.heading)<.0001);
+    }
+    assert(!memcmp(&before,&g_vectors,sizeof before));
+    assert(g_heading_pending==pending);
+}
+
+static void run(unsigned reads, double results[80]) {
+    wc_invalidate_motion_locked(7);
+    setup();
+    struct waffle_cl_client_heading ch;
+    struct waffle_cm_device_motion_arg dm;
+    struct waffle_cm_device_motion_internal_arg info;
+    assert(wc_publish_motion_locked(&ch));
+    for(unsigned i=0;i<80;++i){
+        uint64_t old_ts=g_motion_publication.fused_ts;
+        double old_h=ch.magneticHeading;
+        const double w[3]={0,0,.4};
+        fake_now+=5000;
+        emit(1,w,true,.005);
+        assert(g_vectors.travel>0);
+        poll(reads,old_ts,old_h);
+        emit(0,a,true,.005);
+        poll(reads,old_ts,old_h);
+        if(i%4==0){
+            double m[3]; rotate_field(m,.4*.005*(i+1)+.17);
+            emit(2,m,true,.02);
+            poll(reads,old_ts,old_h);
+        }
+        assert(wc_publish_motion_locked(&ch));
+        poll(3,g_motion_publication.fused_ts,ch.magneticHeading);
+        results[i]=ch.magneticHeading;
+    }
+    // Callback and several poll-only managers consume the same committed
+    // timestamp/value, but a gap, expiry or reset cannot create fresh data.
+    fake_now+=300000;
+    assert(!wc_copy_published_dm_locked(&dm,&info,NULL));
+    assert(!wc_copy_published_heading_locked(&ch));
+    wc_invalidate_motion_locked(1);
+    assert(!wc_copy_published_dm_locked(&dm,&info,NULL));
+    assert(!wc_publish_motion_locked(&ch));
+    assert(!wc_copy_published_heading_locked(&ch));
+    // Recover on genuine remapping; no stale pre-epoch snapshot is revived.
+    fake_now+=10000;
+    emit(0,a,true,0);
+    emit(1,desk,true,.01);
+    emit(2,m0,true,.01);
+    assert(!wc_copy_published_dm_locked(&dm,&info,NULL));
+    assert(wc_publish_motion_locked(&ch));
+    assert(wc_copy_published_dm_locked(&dm,&info,NULL));
+    uint64_t committed=g_motion_publication.fused_ts;
+    fake_now+=5000;
+    emit(1,desk,false,.005);
+    assert(!wc_copy_published_dm_locked(&dm,&info,NULL));
+    assert(!wc_copy_published_heading_locked(&ch));
+    assert(g_motion_publication.fused_ts==committed);
+}
+
+int main(void){
+    double baseline[80], one[80], many[80];
+    run(0,baseline);
+    run(1,one);
+    run(17,many);
+    for(unsigned i=0;i<80;++i){
+        assert(diff(baseline[i],one[i])<1e-8);
+        assert(diff(baseline[i],many[i])<1e-8);
+    }
+    assert(diff(baseline[0],baseline[79])>2.0);
+    fprintf(stderr,"80 completed drains; 0/1/17 interleaved reads produce identical headings; actual rotation retained\n");
+    return 0;
+}
+''')
+
+    def test_polling_manager_actual_getter(self):
+        full=(SRC/"waffle_compass26.c").read_text(encoding="utf8")
+        cm=full[full.index("static id\nwc_cm_dm("):full.index("static id\nwc_cm_acc_data(")]
+        source=self._compass_fixture().replace("int main(void) {", "int previous_cases(void) {")
+        self.c("#define TEST_ID 1\n"+source+r'''
+typedef void *id;
+typedef void *SEL;
+#define nil NULL
+#define WC_MAX_MGRS 2
+enum { WC_DM_GET, WC_DM_NATIVE_GET };
+static bool g_dm_abi_ok=true;
+static int g_lock;
+static void os_unfair_lock_lock(int *lock){assert(*lock==0); *lock=1;}
+static void os_unfair_lock_unlock(int *lock){assert(*lock==1); *lock=0;}
+static struct {uintptr_t key;} g_cm_mgrs[WC_MAX_MGRS];
+static struct waffle_cm_device_motion_arg returned_dm;
+static uint64_t returned_ts;
+static unsigned routes[2], native_calls;
+static void wc_note_route(unsigned route,id obj){if(obj) ++routes[route];}
+static SEL sel_registerName(const char *s){return (SEL)s;}
+static id objc_msgSend(id obj,SEL sel){assert(!strcmp((const char *)sel,"autorelease")); return obj;}
+static id wc_alloc_dm_obj(const struct waffle_cm_device_motion_arg *dm,
+    const struct waffle_cm_device_motion_internal_arg *info,uint64_t ts){
+    assert(g_lock==0 && info->headingAccuracy>0);
+    returned_dm=*dm; returned_ts=ts; return &returned_dm;
+}
+static id native_obj(id self,SEL cmd){(void)self;(void)cmd;++native_calls;return (id)0x33;}
+static id (*g_orig_cm_dm)(id,SEL)=native_obj;
+'''+cm+r'''
+int main(void){
+    id mgr1=(id)0x11,mgr2=(id)0x22,untracked=(id)0x44;
+    g_cm_mgrs[0].key=(uintptr_t)mgr1;g_cm_mgrs[1].key=(uintptr_t)mgr2;
+    // Before first full drain, tracked getter retains ordinary fallback.
+    assert(wc_cm_dm(mgr1,NULL)==(id)0x33 && native_calls==1);
+    setup();
+    struct waffle_cl_client_heading ch;
+    assert(wc_publish_motion_locked(&ch));
+    uint64_t prior=g_motion_publication.fused_ts;
+    double angle=ch.magneticHeading;
+    const double w[3]={0,0,.4};
+    fake_now+=5000;
+    emit(1,w,true,.005);
+    double travel=g_vectors.travel;
+    assert(travel>0);
+    for(unsigned i=0;i<10;++i){
+        assert(wc_cm_dm(i%2?mgr1:mgr2,NULL)==&returned_dm);
+        assert(returned_ts==prior && diff(returned_dm.heading,angle)<.0001);
+        assert(g_vectors.travel==travel);
+    }
+    emit(0,a,true,.005);
+    assert(wc_publish_motion_locked(&ch));
+    assert(wc_cm_dm(mgr1,NULL)==&returned_dm && returned_ts==fake_now);
+    assert(wc_cm_dm(untracked,NULL)==(id)0x33 && native_calls==2);
+    wc_invalidate_motion_locked(2);
+    assert(wc_cm_dm(mgr2,NULL)==(id)0x33 && native_calls==3);
+    assert(routes[WC_DM_GET]==11 && routes[WC_DM_NATIVE_GET]==3);
+    return 0;
+}
+''')
+
+    def test_motion_publication_152s_gapped_poll_stress(self):
+        source=self._compass_fixture().replace("int main(void) {", "int previous_cases(void) {")
+        self.c("#define TEST_ID 1\n"+source+r'''
+#define STEPS 30400
+static void try_poll(unsigned n){
+    struct wc_vectors before=g_vectors;
+    for(unsigned i=0;i<n;++i){
+        struct waffle_cl_client_heading h;
+        struct waffle_cm_device_motion_arg dm;
+        struct waffle_cm_device_motion_internal_arg info;
+        uint64_t ts=0;
+        bool hc=wc_copy_published_heading_locked(&h);
+        bool dc=wc_copy_published_dm_locked(&dm,&info,&ts);
+        if(dc){
+            assert(hc && ts==g_motion_publication.fused_ts && diff(dm.heading,h.magneticHeading)<.0001);
+        }
+    }
+    assert(!memcmp(&before,&g_vectors,sizeof before));
+}
+static void stress(unsigned polls,const char *label,double result[STEPS]){
+    wc_invalidate_motion_locked(7);
+    setup();
+    struct waffle_cl_client_heading ch;
+    assert(wc_publish_motion_locked(&ch));
+    double prev=ch.magneticHeading,unwrapped=prev,lo=prev,hi=prev,maxstep=0;
+    unsigned pub=0,suppressed=0,jump=0;
+    for(unsigned i=1;i<=STEPS;++i){
+        fake_now+=5000;
+        bool am=((i+17)%149)>=20, gm=((i+41)%137)>=19, mm=((i+69)%163)>=24;
+        double av[3]={-.05+.06*sin(i*.013),.24+.08*cos(i*.029),9.89+.06*sin(i*.047)};
+        double gv[3]={.001*sin(i*.04),.002+.001*sin(i*.057),-.003+.001*cos(i*.09)};
+        if(i%131==0) gv[2]=-.009;
+        double mv[3]={17.6+sin(i*.17),-18.9+cos(i*.11),-34.4+.7*sin(i*.03)};
+        emit(0,av,am,.005); try_poll(polls);
+        emit(1,gv,gm,.005); try_poll(polls);
+        if(i%4==0){emit(2,mv,mm,.02); try_poll(polls);}
+        if(!wc_publish_motion_locked(&ch)){++suppressed;result[i-1]=-1;continue;}
+        ++pub; result[i-1]=ch.magneticHeading;
+        double d=remainder(ch.magneticHeading-prev,360.);
+        unwrapped+=d; lo=fmin(lo,unwrapped); hi=fmax(hi,unwrapped);
+        maxstep=fmax(maxstep,fabs(d)); if(fabs(d)>=1) ++jump;
+        prev=ch.magneticHeading;
+    }
+    assert(pub>15000 && suppressed>10000 && jump==0 && hi-lo<1.0);
+    fprintf(stderr,"%s 152s: pub=%u suppressed=%u span=%.3f maxstep=%.3f jumps=%u\n",
+            label,pub,suppressed,hi-lo,maxstep,jump);
+}
+int main(void){
+    static double a[STEPS],b[STEPS];
+    stress(0,"no poll",a);
+    stress(17,"interleaved polls",b);
+    for(unsigned i=0;i<STEPS;++i) assert(a[i]==b[i]);
+    return 0;
+}
+''')
+
+    def test_motion_publication_independent_pose_and_wrap(self):
+        source=self._compass_fixture().replace("int main(void) {", "int previous_cases(void) {")
+        self.c("#define TEST_ID 1\n"+source+r'''
+static void cross3(const double a[3], const double b[3], double c[3]){
+    c[0]=a[1]*b[2]-a[2]*b[1]; c[1]=a[2]*b[0]-a[0]*b[2]; c[2]=a[0]*b[1]-a[1]*b[0];
+}
+static void rotate3(struct waffle_cm_quat q,const double b[3],double result[3]){
+    // Independent Hamilton active rotation q*(0,b)*q^-1.
+    const double xyz[3]={q.x,q.y,q.z};
+    double c[3], d[3]; cross3(xyz,b,c); cross3(xyz,c,d);
+    for(unsigned k=0;k<3;++k) result[k]=b[k]+2*(q.w*c[k]+d[k]);
+}
+static void geom(double pitch,double roll,double theta,bool camera,
+                 double up[3],double north[3],double east[3]){
+    up[0]=sin(roll); up[1]=sin(pitch)*cos(roll); up[2]=cos(pitch)*cos(roll);
+    // Build a horizontal unit vector in the direction of the selected
+    // physical edge, not by reversing the implementation's quaternion code.
+    const double axis[3]={0,camera?0.:1.,camera?-1.:0.};
+    const double d=axis[0]*up[0]+axis[1]*up[1]+axis[2]*up[2];
+    double front[3], right[3];
+    for(unsigned k=0;k<3;++k) front[k]=(axis[k]-d*up[k])/sqrt(1-d*d);
+    cross3(front,up,right);
+    for(unsigned k=0;k<3;++k) north[k]=cos(theta)*front[k]-sin(theta)*right[k];
+    cross3(north,up,east);
+}
+static void deliver_pose(const double up[3], const double north[3],
+                         const double gyro[3], double dt){
+    double acc[3], mag[3];
+    for(unsigned k=0;k<3;++k){acc[k]=9.80665*up[k]; mag[k]=42*north[k]-20*up[k];}
+    emit(0,acc,true,dt); emit(1,gyro,true,dt); emit(2,mag,true,dt);
+}
+static void test_pose(double pitch,double roll,double degrees,bool camera) {
+    wc_invalidate_motion_locked(7);
+    fake_now+=1000000;
+    const double w[3]={0,0,0};
+    double up[3], north[3], east[3];
+    geom(pitch*M_PI/180.,roll*M_PI/180.,degrees*M_PI/180.,camera,up,north,east);
+    deliver_pose(up,north,w,0);
+    struct waffle_cl_client_heading heading;
+    struct waffle_cm_device_motion_arg dm;
+    struct waffle_cm_device_motion_internal_arg info;
+    uint64_t ts;
+    assert(wc_publish_motion_locked(&heading));
+    assert(wc_copy_published_dm_locked(&dm,&info,&ts) && ts==fake_now);
+    assert(diff(heading.magneticHeading,degrees)<.0001);
+    assert(diff(dm.heading,degrees)<.0001);
+    // Actual world coordinates of known physical North/East/Up vectors.
+    // NWU convention means that East maps to negative second axis.
+    const double *v[3]={north,east,up};
+    const double expect[3][3]={{1,0,0},{0,-1,0},{0,0,1}};
+    struct waffle_cm_quat q=dm.quaternion, neg={.w=-q.w,.x=-q.x,.y=-q.y,.z=-q.z};
+    for(unsigned i=0;i<3;++i){
+        double actual[3], neg_actual[3];
+        rotate3(q,v[i],actual); rotate3(neg,v[i],neg_actual);
+        for(unsigned k=0;k<3;++k){
+            assert(fabs(actual[k]-expect[i][k])<1e-8);
+            assert(fabs(neg_actual[k]-actual[k])<1e-8);
+        }
+    }
+}
+
+int main(void){
+    const double angles[]={0.,90.,179.9,180.,270.,359.9};
+    for(unsigned i=0;i<sizeof angles/sizeof angles[0];++i){
+        test_pose(0.,0.,angles[i],false);
+        test_pose(30.,-23.,angles[i],false);
+        test_pose(80.,15.,angles[i],true);
+    }
+    // Continuous true turn across 359->0, not a per-epoch reset test.
+    wc_invalidate_motion_locked(7);
+    fake_now+=1000000;
+    double degree=359., last=degree;
+    double up[3],north[3],east[3];
+    const double still[3]={0,0,0}, turn[3]={0,0,-.1};
+    geom(0,0,degree*M_PI/180.,false,up,north,east);
+    deliver_pose(up,north,still,0);
+    struct waffle_cl_client_heading heading;
+    assert(wc_publish_motion_locked(&heading));
+    bool wrapped=false;
+    for(unsigned i=1;i<=120;++i){
+        fake_now+=5000;
+        degree+=.005*.1*180/M_PI;
+        geom(0,0,degree*M_PI/180.,false,up,north,east);
+        deliver_pose(up,north,turn,.005);
+        assert(wc_publish_motion_locked(&heading));
+        double h=heading.magneticHeading;
+        assert(h>=0 && h<360 && diff(last,h)<.1);
+        if(last>359 && h<1) wrapped=true;
+        last=h;
+    }
+    assert(wrapped && diff(last,degree)<.2);
+    fprintf(stderr,"18 known pose/azimuth combinations incl. upright and combined tilt; q/-q world-vector projections and live 359->0 turn pass\n");
+    return 0;
+}
+''')
+
     def test_kernel_reader_pause_recovery(self):
         """Exercise the actual SSC drain, shared production reader, and compass consumer.
 
@@ -795,7 +1114,7 @@ static bool wc_recent(double t, double s) { (void)t; (void)s; return false; }
 enum { WC_CL_GET, WC_CL_NATIVE };
 static unsigned routes[2], reads;
 static void wc_note_route(unsigned route,id data) { if(data) routes[route]++; }
-static bool wc_fill_heading_locked(struct waffle_cl_client_heading *ch) {
+static bool wc_copy_published_heading_locked(struct waffle_cl_client_heading *ch) {
     ++reads;
     if (reads==1) return false;
     ch->magneticHeading=89.;

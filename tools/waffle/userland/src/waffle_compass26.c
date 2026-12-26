@@ -813,6 +813,75 @@ wc_fill_dm_locked(struct waffle_cm_device_motion_arg *dm, struct waffle_cm_devic
 	return true;
 }
 
+/* The reader is the only publisher of fused state. Polling managers and
+ * callback delivery use immutable values from the last completed drain,
+ * never run the display filter over a partially consumed gyro/accel/mag
+ * batch. Timestamps in this record belong to the source samples. */
+struct wc_motion_publication {
+	uint64_t epoch, fused_ts, accel_ts, gyro_ts, mag_ts;
+	double last_gyro, magnetic;
+	bool have_heading, have_dm;
+	struct waffle_cl_client_heading heading;
+	struct waffle_cm_device_motion_arg dm;
+	struct waffle_cm_device_motion_internal_arg dmi;
+};
+static struct wc_motion_publication g_motion_publication;
+
+static inline bool
+wc_publish_motion_locked(struct waffle_cl_client_heading *heading)
+{
+	struct wc_motion_publication next = {0};
+	g_heading_pending = true;
+	next.have_heading = wc_fill_heading_locked(&next.heading);
+	if (next.have_heading) {
+		next.have_dm = wc_fill_dm_locked(&next.dm, &next.dmi, &next.fused_ts);
+		next.fused_ts = g_fused_ts;
+		next.accel_ts = g_accel_ts;
+		next.gyro_ts = g_gyro_ts;
+		next.mag_ts = g_mag_ts;
+		next.last_gyro = g_vectors.last_gyro;
+		next.magnetic = g_vectors.magnetic;
+		next.epoch = g_motion_epoch;
+		*heading = next.heading;
+	}
+	g_motion_publication = next;
+	return next.have_heading;
+}
+
+static inline bool
+wc_publication_recent_locked(const struct wc_motion_publication *published)
+{
+	const double max_age = g_heading_bridge_live ? 5.0 : 2.0;
+	return published->have_heading && published->epoch == g_motion_epoch &&
+		!g_gyro_unmapped && wc_recent(wc_ticks_to_sec(published->fused_ts), max_age) &&
+		wc_recent(wc_ticks_to_sec(published->accel_ts), max_age) &&
+		wc_recent(wc_ticks_to_sec(published->mag_ts), max_age) &&
+		wc_recent(published->magnetic, max_age) &&
+		(!(published->last_gyro > 0) ||
+		 (published->gyro_ts && wc_recent(published->last_gyro, 0.25)));
+}
+
+static inline bool
+wc_copy_published_heading_locked(struct waffle_cl_client_heading *heading)
+{
+	if (!wc_publication_recent_locked(&g_motion_publication)) return false;
+	*heading = g_motion_publication.heading;
+	return true;
+}
+
+static inline bool
+wc_copy_published_dm_locked(struct waffle_cm_device_motion_arg *dm,
+	struct waffle_cm_device_motion_internal_arg *dmi, uint64_t *ts_out)
+{
+	if (!g_motion_publication.have_dm ||
+		!wc_publication_recent_locked(&g_motion_publication) ||
+		!wc_recent(wc_ticks_to_sec(g_motion_publication.gyro_ts), 0.25)) return false;
+	*dm = g_motion_publication.dm;
+	*dmi = g_motion_publication.dmi;
+	if (ts_out) *ts_out = g_motion_publication.fused_ts;
+	return true;
+}
+
 static void
 wc_orient_heading(id manager, struct waffle_cl_client_heading *ch)
 {
@@ -1379,8 +1448,7 @@ wc_reader_thread(void *arg __unused)
 				bool have_h = false;
 
 				os_unfair_lock_lock(&g_lock);
-				g_heading_pending = true;
-				have_h = wc_fill_heading_locked(&ch);
+				have_h = wc_publish_motion_locked(&ch);
 				if (have_h && g_heading_abi_ok) {
 					for (unsigned i = 0; i < WC_MAX_MGRS; i++) {
 						if (g_cl_mgrs[i].key != 0 && g_cl_mgrs[i].mgr != nil) {
@@ -1465,7 +1533,7 @@ wc_reader_thread(void *arg __unused)
 			struct waffle_cm_device_motion_internal_arg dmi;
 			uint64_t dm_ts = 0;
 			os_unfair_lock_lock(&g_lock);
-			bool have_dm = wc_fill_dm_locked(&dm, &dmi, &dm_ts);
+			bool have_dm = wc_copy_published_dm_locked(&dm, &dmi, &dm_ts);
 			os_unfair_lock_unlock(&g_lock);
 			if (have_dm && dm_ts > delivered_ts) {
 				delivered_ts = dm_ts;
@@ -1827,7 +1895,7 @@ wc_cl_get(id self, SEL cmd)
 			break;
 		}
 		block_dummy = g_heading_bridge_live || g_sensors_readable_cached;
-		if (!tracked) ok = wc_fill_heading_locked(&ch);
+		if (!tracked) ok = wc_copy_published_heading_locked(&ch);
 		os_unfair_lock_unlock(&g_lock);
 		if (ok) {
 			wc_orient_heading(self, &ch);
@@ -2095,7 +2163,7 @@ wc_cm_dm(id self, SEL cmd)
 		bool tracked = false;
 		for (unsigned i = 0; i < WC_MAX_MGRS; ++i)
 			if (g_cm_mgrs[i].key == (uintptr_t)self) { tracked = true; break; }
-		bool ok = tracked && wc_fill_dm_locked(&dm, &dmi, &ts);
+		bool ok = tracked && wc_copy_published_dm_locked(&dm, &dmi, &ts);
 		os_unfair_lock_unlock(&g_lock);
 		if (ok) {
 			id obj = wc_alloc_dm_obj(&dm, &dmi, ts);
