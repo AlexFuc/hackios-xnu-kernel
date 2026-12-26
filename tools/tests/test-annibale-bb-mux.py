@@ -1921,6 +1921,30 @@ int main() {
         uint8_t bad45[BBQ_SDU_HDR + 2] = { BBQ_RESPONSE, (uint8_t)bind_mtxn, (uint8_t)(bind_mtxn >> 8), 0x45, 0, 99, 0, 0x02, 4 };
         sec_port->receive(sec_port->context, 0, 41, bad45, sizeof(bad45));
         assert(bb_nas_port_bound[1] == 1u && drain(got) == 0);
+        /* A structurally valid but wrong-endpoint, unmatched, or stale
+         * BindSubscription response must not advance the real mux cache.
+         * Such a false transition would make later clients receive local OK
+         * despite an unconfirmed modem subscription. */
+        uint8_t unrelated45[BBQ_SDU_HDR + 7] = { BBQ_RESPONSE, (uint8_t)bind_mtxn, (uint8_t)(bind_mtxn >> 8), 0x45, 0, 7, 0,
+            0x02, 4, 0, 0, 0, 0, 0 };
+        sec_port->receive(sec_port->context, 1, 41, unrelated45, sizeof(unrelated45));
+        assert(bb_nas_port_bound[1] == 1u && bbq_mux_find(&bb_qmux.mux[1], bind_mtxn) != BBQ_NULL && drain(got) == 0);
+        sec_port->receive(sec_port->context, 0, 42, unrelated45, sizeof(unrelated45));
+        assert(bb_nas_port_bound[1] == 1u && bbq_mux_find(&bb_qmux.mux[1], bind_mtxn) != BBQ_NULL && drain(got) == 0);
+        uint16_t stray = 0xc001u;
+        assert(bbq_mux_find(&bb_qmux.mux[1], stray) == BBQ_NULL);
+        bbq_wr16(unrelated45+1,stray);
+        sec_port->receive(sec_port->context, 0, 41, unrelated45, sizeof(unrelated45));
+        assert(bb_nas_port_bound[1] == 1u && drain(got)==0);
+        bbq_wr16(unrelated45+1,0xfff1u);
+        sec_port->receive(sec_port->context, 0, 41, unrelated45, sizeof(unrelated45));
+        assert(bb_nas_port_bound[1] == 1u && !bb_nas_port_rebind_inflight[1] && drain(got)==0);
+        /* Duplicate result TLVs are malformed and must not confirm or
+         * consume the genuine pending request. */
+        uint8_t duplicate45[BBQ_SDU_HDR+14] = { BBQ_RESPONSE,(uint8_t)bind_mtxn,(uint8_t)(bind_mtxn>>8),0x45,0,14,0,
+            0x02,4,0,0,0,0,0,0x02,4,0,1,0,3,0 };
+        sec_port->receive(sec_port->context,0,41,duplicate45,sizeof(duplicate45));
+        assert(bb_nas_port_bound[1]==1u && bbq_mux_find(&bb_qmux.mux[1],bind_mtxn)!=BBQ_NULL && drain(got)==0);
         /* QMI error on first 0x45 resets bb_nas_port_bound[1] = 0u so next 0x45 forwards */
         uint8_t err45[BBQ_SDU_HDR + 7] = { BBQ_RESPONSE, (uint8_t)bind_mtxn, (uint8_t)(bind_mtxn >> 8), 0x45, 0, 7, 0,
             0x02, 4, 0, 1, 0, 0x03, 0 };
@@ -1975,6 +1999,70 @@ int main() {
         assert(!sec_port->open && bb_nas_port_bound[1] == 0u);
         assert(bb_nas_radio[1][BB_NAS_SIGNAL].ok==0u&&!bb_nas_radio[1][BB_NAS_SIGNAL].have_last);
         waffle_stub = false;
+    }
+
+    /* A selected-endpoint late bind result whose old host request already
+     * received a timeout must not confirm a newer pending binding. */
+    {
+        waffle_stub=true;
+        annibale_bb_modem_reset();drain(got);annibale_bb_poll();
+        client oldc=open_client(0,0x03), fresh=open_client(0,0x03);
+        unsigned before=sends;
+        assert(bind(oldc,93,0x45,1)==0&&sends==before+1&&bb_nas_port_bound[1]==1u);
+        annibale_qrtr_port *nasport=sent[before].port;
+        const uint16_t oldwire=(uint16_t)bbq_rd16(sent[before].data+1);
+        now_abs+=(BB_ANSWER_SECONDS+1ull)*kSecondScale;
+        annibale_bb_poll();
+        assert(bb_nas_port_bound[1]==0u&&drain(got)==1&&got[0].txn==93&&got[0].err==BBQ_ERR_NOT_SUPPORTED);
+        assert(bind(fresh,94,0x45,1)==0&&sends==before+2&&bb_nas_port_bound[1]==1u);
+        const uint16_t newwire=(uint16_t)bbq_rd16(sent[before+1].data+1);
+        assert(oldwire!=newwire&&sent[before+1].port==nasport);
+        uint8_t reply[]={BBQ_RESPONSE,(uint8_t)oldwire,(uint8_t)(oldwire>>8),0x45,0,7,0,
+            0x02,4,0,0,0,0,0};
+        nasport->receive(nasport->context,0,41,reply,sizeof(reply));
+        assert(bb_nas_port_bound[1]==1u&&drain(got)==0&&bbq_mux_find(&bb_qmux.mux[1],newwire)!=BBQ_NULL);
+        bbq_wr16(reply+1,newwire);
+        nasport->receive(nasport->context,0,41,reply,sizeof(reply));
+        assert(bb_nas_port_bound[1]==2u&&drain(got)==1&&got[0].txn==94&&got[0].err==0);
+        close_client(oldc);close_client(fresh);annibale_bb_poll();
+        assert(!nasport->open&&bb_nas_port_bound[1]==0u);
+        waffle_stub=false;
+    }
+
+    /* Pending-record capacity: deliberately saturate the host fixture's
+     * bounded table around one real worker bind, then let the production
+     * worker allocate its next record. An evicted exact bind cannot leave
+     * a permanent unconfirmable pending cache or promote on a late reply. */
+    {
+        waffle_stub=true;
+        annibale_bb_modem_reset();drain(got);annibale_bb_poll();
+        client sec=open_client(0,0x03), primary=open_client(1,0x03);
+        unsigned sb=sends;
+        assert(bind(sec,95,0x45,1)==0 && sends==sb+1 && bb_nas_port_bound[1]==1u);
+        annibale_qrtr_port *port=sent[sb].port;
+        const uint16_t wire=(uint16_t)bbq_rd16(sent[sb].data+1);
+        const int ps=bbq_find_client(&bb_qmux,primary.channel,primary.service,primary.cid);assert(ps>=0);
+        unsigned fill=0;
+        IOLockLock(bb_lock);
+        for (unsigned i=0;i<BB_PENDING;i++){
+            struct bb_pending &e=bb_pending[i];
+            if(e.generation)continue;
+            e.generation=bb_qmux.client[ps].generation;e.due=now_abs+(BB_ANSWER_SECONDS+10ull)*kSecondScale;
+            e.slot=(uint32_t)ps;e.txn=(uint16_t)(0x8000u+i);e.message=0x4du;e.mux_txn=0;e.service=0x03u;
+            e.cid=primary.cid;e.nas_sub=0;e.mux=0;e.answered=false;e.late_state=BB_LATE_NORMAL;
+            fill++;
+        }
+        IOLockUnlock(bb_lock);
+        assert(fill==BB_PENDING-1u);
+        request(primary,96);annibale_bb_poll();
+        assert(bb_nas_port_bound[1]==0u&&sends==sb+2);
+        uint8_t reply[]={BBQ_RESPONSE,(uint8_t)wire,(uint8_t)(wire>>8),0x45,0,7,0,
+            0x02,4,0,0,0,0,0};
+        port->receive(port->context,0,41,reply,sizeof(reply));
+        assert(bb_nas_port_bound[1]==0u&&drain(got)==1&&got[0].err==0u);
+        close_client(sec);close_client(primary);annibale_bb_poll();
+        annibale_bb_modem_reset();drain(got);annibale_bb_poll();
+        waffle_stub=false;
     }
 
     /* Problem 1 Part A: Apple QMI NAS 0x5556 <-> 0x0043 translation + 0x5557 OK (Waffle) vs NOT_SUPPORTED (K90) */
@@ -2269,6 +2357,10 @@ int main() {
         assert(bb_nas_port_bound[1] == 1u && bb_nas_port_rebind_tries[1] == 2u);
         /* MPSS answers OK to recovery 0x0045: promotes bound=2u, clears dedup/tries, zero client frames, zero drops */
         uint8_t rok[BBQ_SDU_HDR + 7] = { BBQ_RESPONSE, 0xf1, 0xff, 0x45, 0, 7, 0, 0x02, 4, 0, 0, 0, 0, 0 };
+        sec_port->receive(sec_port->context, 1, 41, rok, sizeof(rok));
+        assert(bb_nas_port_bound[1]==1u && bb_nas_port_rebind_inflight[1] && drain(got)==0);
+        sec_port->receive(sec_port->context, 0, 42, rok, sizeof(rok));
+        assert(bb_nas_port_bound[1]==1u && bb_nas_port_rebind_inflight[1] && drain(got)==0);
         sec_port->receive(sec_port->context, 0, 41, rok, sizeof(rok));
         assert(bb_nas_port_bound[1] == 2u && !bb_nas_port_bind_dedup[1] && !bb_nas_port_rebind_want[1] &&
                bb_nas_port_rebind_tries[1] == 0u);
@@ -3175,6 +3267,11 @@ FLAGS = ["-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-type-limit
 
 # Each of these breaks one part of the design; the tests must reject every one.
 MUTATIONS = (
+    ("AnnibaleBaseband.cpp", "c.node != node || c.port != port) return false;", "(false && (c.node != node || c.port != port))) return false;"),
+    ("AnnibaleBaseband.cpp", "bb_nas_port_bound[m] == 1u && bb_nas_rebind_endpoint_current(m, node, port);", "bb_nas_port_bound[m] == 1u && (true || bb_nas_rebind_endpoint_current(m, node, port));"),
+    ("AnnibaleBaseband.cpp", "if (seen || n != 4u) return false;", "if (n != 4u) return false;"),
+    ("AnnibaleBaseband.cpp", "e.mux_txn == rx_txn && e.txn == q->client_txn && !e.answered &&", "e.mux_txn == rx_txn && e.txn == q->client_txn &&"),
+    ("AnnibaleBaseband.cpp", "bind->message == e->message && bind->client_txn == e->txn) bb_nas_port_bind_failed(e->nas_sub);", "bind->message == e->message && bind->client_txn == e->txn) (void)e;"),
     ("annibale_bb_qmux.h", "\tbbq_wr16(out + BBQ_HDR + 1, txn);\n\tr.action = BBQ_REPLY;", "\tr.action = BBQ_REPLY;"),
     ("annibale_bb_qmux.h", "\tbbq_mux_forget(b, slot);\n\tc->state =", "\tc->state ="),
     ("annibale_bb_qmux.h", "\t\tb->mux[m].reopen = 1;", "\t\t(void)b->mux[m].reopen;"),

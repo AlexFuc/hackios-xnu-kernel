@@ -1352,6 +1352,70 @@ bb_qrtr_receive(void *context, uint32_t node, uint32_t port, const void *data, s
  * A message on the shared port of table entry `context` - 1: a response for the client that asked, an indication for all.
  * An indication is traced once, under its first client: one line per copy would spend the trace budget some 19 times faster.
  */
+/* Accept no bind-cache transition on a foreign/reused wire transaction.
+ * The shared port's actual subscription is routing state, not an app signal
+ * estimate. A structurally valid result alone does not identify its request. */
+static bool
+bb_nas_bind_result(const uint8_t *sdu, uint32_t len, bool *success)
+{
+    if (len < BBQ_SDU_HDR || BBQ_SDU_HDR + bbq_rd16(sdu + 5) != len) return false;
+    bool seen = false;
+    uint16_t result = 0, error = 0;
+    for (uint32_t at = BBQ_SDU_HDR; at < len;) {
+        if (len - at < 3u) return false;
+        const uint8_t tag = sdu[at];
+        const uint32_t n = bbq_rd16(sdu + at + 1u);
+        at += 3u;
+        if (n > len - at) return false;
+        if (tag == 0x02u) {
+            if (seen || n != 4u) return false;
+            seen = true;
+            result = (uint16_t)bbq_rd16(sdu + at);
+            error = (uint16_t)bbq_rd16(sdu + at + 2u);
+            if (result > 1u || ((result == 0u) != (error == 0u))) return false;
+        }
+        at += n;
+    }
+    if (!seen) return false;
+    /* Preserve the existing modem-specific idempotent NO_EFFECT policy
+     * only for a correctly correlated response, not arbitrary frames. */
+    *success = result == 0u || error == 0x001au;
+    return true;
+}
+
+static bool
+bb_nas_host_bind_pending(unsigned m, uint32_t node, uint32_t port, uint16_t rx_txn)
+{
+    const struct bbq_mux_request *q = bbq_mux_find(&bb_qmux.mux[m], rx_txn);
+    if (!q || q->message != 0x0045u || q->slot >= BBQ_MAX_CLIENTS) return false;
+    const struct bbq_client &c = bb_qmux.client[q->slot];
+    if (c.service != 0x03u || c.generation != q->generation || !bbq_client_current(&bb_qmux, &c) ||
+        c.node != node || c.port != port) return false;
+    /* A mux record can outlive a local timeout or pending-record retirement.
+     * Confirm the existing pending request additionally before altering cache. */
+    for (unsigned i = 0; i < BB_PENDING; i++) {
+        const struct bb_pending &e = bb_pending[i];
+        if (e.generation == q->generation && e.slot == q->slot && e.service == 0x03u &&
+            e.message == 0x0045u && e.nas_sub == m && e.mux == (int)m &&
+            e.mux_txn == rx_txn && e.txn == q->client_txn && !e.answered &&
+            e.late_state == BB_LATE_NORMAL) return true;
+    }
+    return false;
+}
+
+static bool
+bb_nas_rebind_endpoint_current(unsigned m, uint32_t node, uint32_t port)
+{
+    /* Recovery uses the same selected modem server as its still-open NAS
+     * clients. Compare the live generation/endpoint, not just reserved txn. */
+    for (unsigned i = 0; i < BBQ_MAX_CLIENTS; i++) {
+        const struct bbq_client &c = bb_qmux.client[i];
+        if (c.state == BBQ_OPEN && c.service == 0x03u && bbq_client_mux_index(&c) == (int)m &&
+            c.node == node && c.port == port && bbq_client_current(&bb_qmux, &c)) return true;
+    }
+    return false;
+}
+
 /* Preserve the modem's real NAS IMS preference, VoPS and CS state.
  * A packet bearer does not prove voice or SMS registration. */
 static void
@@ -1367,33 +1431,44 @@ bb_qrtr_mux_receive(void *context, uint32_t node, uint32_t port, const void *dat
 	if (annibale_platform_is_waffle() && m < 2u && length >= BBQ_SDU_HDR &&
 	    BBQ_SDU_HDR + bbq_rd16(sdu + 5) == length &&
 	    sdu[0] == BBQ_RESPONSE && bbq_rd16(sdu + 3) == 0x0045u) {
-		uint16_t rx_txn = (uint16_t)bbq_rd16(sdu + 1);
-		bool bridge_rebind = bb_nas_port_rebind_inflight[m] && rx_txn == (uint16_t)(0xfff0u | m) &&
-		    bbq_mux_find(&bb_qmux.mux[m], rx_txn) == BBQ_NULL;
-		bool stale_rebind = !bridge_rebind && rx_txn == (uint16_t)(0xfff0u | m) &&
-		    bbq_mux_find(&bb_qmux.mux[m], rx_txn) == BBQ_NULL;
-		uint32_t rlen = 0;
-		const uint8_t *res = bbq_tlv(sdu + BBQ_SDU_HDR, bbq_rd16(sdu + 5), 0x02u, &rlen);
-		if (bridge_rebind) {
-			bb_nas_port_rebind_inflight[m] = false;
-			bb_nas_port_rebind_due[m] = 0u;
-		}
-		if (res != NULL && rlen == 4u &&
-		    ((bbq_rd16(res) == 0u && bbq_rd16(res + 2u) == 0u) || bbq_rd16(res + 2u) == 0x001au)) {
-			bb_nas_port_bound[m] = 2u;
-			bb_nas_port_bind_dedup[m] = false;
-			bb_nas_port_rebind_want[m] = false;
-			bb_nas_port_rebind_tries[m] = 0u;
-			bb_nas_port_rebind_inflight[m] = false;
-			bb_nas_port_rebind_due[m] = 0u;
-		} else if (bb_nas_port_bound[m] == 1u && !stale_rebind &&
-		    (bridge_rebind || !bb_nas_port_rebind_inflight[m])) {
-			bb_nas_port_bind_failed((uint8_t)m);
-		}
-		if (bridge_rebind || stale_rebind) {
-			IOLockUnlock(bb_lock);
-			return;
-		}
+		const uint16_t rx_txn = (uint16_t)bbq_rd16(sdu + 1);
+        const bool reserved = rx_txn == (uint16_t)(0xfff0u | m) &&
+            bbq_mux_find(&bb_qmux.mux[m], rx_txn) == BBQ_NULL;
+        const bool bridge_rebind = reserved && bb_nas_port_rebind_inflight[m] &&
+            bb_nas_port_bound[m] == 1u && bb_nas_rebind_endpoint_current(m, node, port);
+        const bool host_bind = !reserved && bb_nas_port_bound[m] == 1u &&
+            !bb_nas_port_rebind_inflight[m] && bb_nas_host_bind_pending(m, node, port, rx_txn);
+        if (bridge_rebind || host_bind) {
+            bool success = false;
+            if (!bb_nas_bind_result(sdu, (uint32_t)length, &success)) {
+                /* Malformed result is neither success nor a trustworthy
+                 * modem rejection. Retain the real outstanding request. */
+                bb_qmux.mux[m].dropped++;
+                IOLockUnlock(bb_lock);
+                return;
+            }
+            if (bridge_rebind) {
+                bb_nas_port_rebind_inflight[m] = false;
+                bb_nas_port_rebind_due[m] = 0u;
+            }
+            if (success) {
+                bb_nas_port_bound[m] = 2u;
+                bb_nas_port_bind_dedup[m] = false;
+                bb_nas_port_rebind_want[m] = false;
+                bb_nas_port_rebind_tries[m] = 0u;
+                bb_nas_port_rebind_inflight[m] = false;
+                bb_nas_port_rebind_due[m] = 0u;
+            } else {
+                bb_nas_port_bind_failed((uint8_t)m);
+            }
+        }
+        /* A bridge-originated reserved reply never enters a host queue;
+         * stale stray replies cannot set the mux cache. Ordinary
+         * host replies still pass the existing mux and timeout gates. */
+        if (reserved) {
+            IOLockUnlock(bb_lock);
+            return;
+        }
 	}
 	int serving_slot = -1;
 	bool radio_observed = false;

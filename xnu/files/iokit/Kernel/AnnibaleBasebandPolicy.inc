@@ -1284,6 +1284,16 @@ bb_pending_add(const bb_tx &tx)
 	}
     if (e->generation && !e->answered && e->late_state == BB_LATE_NORMAL) {
         bb_wms_assoc_retire(e->slot, e->generation, e->service, e->message, (uint16_t)e->txn, true);
+        /* A bind whose timeout/correlation record is evicted cannot leave
+         * an unconfirmable pending cache forever. Only retire the exact
+         * current shared-wire request; a newer port/client is unaffected. */
+        if (annibale_platform_is_waffle() && e->service == 0x03u && e->message == 0x0045u &&
+            e->nas_sub < 2u && e->mux == (int)e->nas_sub && bb_nas_port_bound[e->nas_sub] == 1u &&
+            !bb_nas_port_rebind_inflight[e->nas_sub]) {
+            const struct bbq_mux_request *bind = bbq_mux_find(&bb_qmux.mux[e->nas_sub], e->mux_txn);
+            if (bind && bind->slot == e->slot && bind->generation == e->generation &&
+                bind->message == e->message && bind->client_txn == e->txn) bb_nas_port_bind_failed(e->nas_sub);
+        }
     }
 	clock_interval_to_deadline(BB_ANSWER_SECONDS, kSecondScale, &e->due);
 	e->generation = tx.generation;
