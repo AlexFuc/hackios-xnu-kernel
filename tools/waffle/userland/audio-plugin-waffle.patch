@@ -1,40 +1,78 @@
 --- a/userland/src/services/audio_plugin.c
 +++ b/userland/src/services/audio_plugin.c
-@@ -906,20 +906,24 @@
+@@ -902,12 +902,34 @@
+ start_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unused UInt32 client)
+ {
+ 	struct device *d = device_of(object);
+-
  	if (d == NULL || object != d->object) {
  		return kAudioHardwareBadObjectError;
  	}
-+	bool need_codec_open = false;
++	bool codec = d->object == OBJECT_CODEC;
++	if (codec) {
++		pthread_mutex_lock(&codec_lifecycle_lock);
++	}
  	pthread_mutex_lock(&lock);
- 	if (d->running++ == 0) {
+-	if (d->running++ == 0) {
++	bool first = d->running == 0;
++	int fd = -1;
++	if (codec && first) {
++		pthread_mutex_unlock(&lock);
++		fd = codec_open();
++		if (fd < 0) {
++			pthread_mutex_unlock(&codec_lifecycle_lock);
++			return kAudioHardwareUnspecifiedError;
++		}
++		pthread_mutex_lock(&lock);
++	}
++	d->running++;
++	if (fd >= 0 && !codec_publish(fd)) {
++		d->running--;
++		pthread_mutex_unlock(&lock);
++		close(fd);
++		pthread_mutex_unlock(&codec_lifecycle_lock);
++		return kAudioHardwareUnspecifiedError;
++	}
++	if (first) {
  		d->anchor = mach_absolute_time();
  		d->periods = 0;
  		d->seed++;
- 		if (d->object == OBJECT_SPEAKER) {
+@@ -915,11 +937,11 @@
  			written = refused = 0;
  			say("annibale: audio: playing\n");
  		}
- 		if (d->object == OBJECT_CODEC) {
+-		if (d->object == OBJECT_CODEC) {
 -			codec_open();
-+			need_codec_open = true;
- 		}
+-		}
  	}
  	pthread_mutex_unlock(&lock);
-+	if (need_codec_open) {
-+		codec_open();
++	if (codec) {
++		pthread_mutex_unlock(&codec_lifecycle_lock);
 +	}
  	return 0;
  }
  
-@@ -931,15 +935,19 @@
+@@ -927,20 +949,33 @@
+ stop_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unused UInt32 client)
+ {
+ 	struct device *d = device_of(object);
+-
  	if (d == NULL || object != d->object) {
  		return kAudioHardwareBadObjectError;
  	}
++	bool codec = d->object == OBJECT_CODEC;
 +	bool need_codec_close = false;
++	if (codec) {
++		pthread_mutex_lock(&codec_lifecycle_lock);
++	}
  	pthread_mutex_lock(&lock);
++	if (codec && d->running == 1) {
++		codec_begin_close();
++	}
  	if (d->running != 0 && --d->running == 0) {
- 		if (d->object == OBJECT_CODEC) {
+-		if (d->object == OBJECT_CODEC) {
 -			codec_close();
++		if (codec) {
 +			need_codec_close = true;
  		} else if (d->object == OBJECT_SPEAKER) {
  			say("annibale: audio: stopped after %llu.%02llu s (%llu frames not taken by %s)\n", written / ANNIBALE_AUDIO_RATE,
@@ -45,53 +83,71 @@
 +	if (need_codec_close) {
 +		codec_close();
 +	}
++	if (codec) {
++		pthread_mutex_unlock(&codec_lifecycle_lock);
++	}
  	return 0;
  }
+ 
 --- a/userland/src/services/audio_plugin_codec.inc
 +++ b/userland/src/services/audio_plugin_codec.inc
-@@ -194,29 +194,59 @@
+@@ -194,68 +194,129 @@
   * is open. A read gives what has come and never waits; what it does not give is silence. Said when it
   * starts and stops, with how much came.
   */
+-static void
++/* Serializes only ordinary StartIO/StopIO resource transitions; no
++ * realtime input callback takes this lock or waits for open/close. */
++static pthread_mutex_t codec_lifecycle_lock = PTHREAD_MUTEX_INITIALIZER;
 +static pthread_mutex_t mic_lock = PTHREAD_MUTEX_INITIALIZER;
 +static pthread_cond_t mic_drain_cond = PTHREAD_COND_INITIALIZER;
 +static unsigned mic_active_readers;
 +static bool mic_closing;
 +
- static void
++/* Resource opening is done without the device/global or mic state lock. */
++static int
  codec_open(void)
  {
  	const char *dev_path = "/dev/annibale-mic";
 -	mic = open(dev_path, O_RDONLY | O_NONBLOCK);
 -	if (mic < 0) {
 +	int fd = open(dev_path, O_RDONLY | O_NONBLOCK);
-+	int old_fd = -1;
-+
 +	if (fd < 0) {
  		dev_path = ANNIBALE_AUDIO_DEVICE;
 -		mic = open(dev_path, O_RDONLY | O_NONBLOCK);
 -	}
 +		fd = open(dev_path, O_RDONLY | O_NONBLOCK);
 +	}
++	int open_error = fd < 0 ? errno : 0;
++	say("annibale: audio: the microphone is listened to (%s: %s)\n", dev_path,
++	    fd < 0 ? strerror(open_error) : "open");
++	return fd;
++}
++
++/* Called only by the first StartIO, under its lifecycle/global lock. */
++static bool
++codec_publish(int fd)
++{
 +	pthread_mutex_lock(&mic_lock);
-+	if (mic >= 0) {
-+		mic_closing = true;
-+		while (mic_active_readers > 0) {
-+			pthread_cond_wait(&mic_drain_cond, &mic_lock);
-+		}
-+		old_fd = mic;
-+		mic = -1;
++	if (mic >= 0 || mic_closing || mic_active_readers != 0) {
++		pthread_mutex_unlock(&mic_lock);
++		return false;
 +	}
 +	mic = fd;
-+	mic_closing = false;
  	mic_frames = mic_heard = mic_short = 0;
  	mic_peak = 0;
 -	say("annibale: audio: the microphone is listened to (%s: %s)\n", dev_path, mic < 0 ? strerror(errno) : "open");
 +	pthread_mutex_unlock(&mic_lock);
-+	if (old_fd >= 0) {
-+		close(old_fd);
-+	}
-+	say("annibale: audio: the microphone is listened to (%s: %s)\n", dev_path, fd < 0 ? strerror(errno) : "open");
++	return true;
++}
++
++/* Reject new reads before last StopIO publishes running == 0. */
++static void
++codec_begin_close(void)
++{
++	pthread_mutex_lock(&mic_lock);
++	mic_closing = true;
++	pthread_mutex_unlock(&mic_lock);
  }
  
  static void
@@ -117,53 +173,86 @@
  	if (old_mic >= 0) {
  		close(old_mic);
  	}
-@@ -226,14 +256,24 @@
+ }
+ 
+-/* `frames` frames of CODEC_CHANNELS channels: the kernel's one channel, read into the front, spread backwards */
++/* frames are mono from the kernel, expanded backwards into codec channels. */
  static void
  codec_read(int16_t *samples, UInt32 frames)
  {
 -	int fd;
 -	ssize_t got;
-+	int fd = -1;
-+	ssize_t got = -1;
- 	UInt32 have;
- 
+-	UInt32 have;
+-
 -	pthread_mutex_lock(&lock);
 -	fd = mic;
 -	got = fd >= 0 ? read(fd, samples, (size_t)frames * 2) : -1;
 -	pthread_mutex_unlock(&lock);
+-	have = got > 0 ? (UInt32)got / 2 : 0;
+-
+-	if (have > 0 && mic_heard == 0) {
+-		say("annibale: audio: the microphone's first samples, %llu.%02llu s after the input started\n",
+-		    mic_frames / ANNIBALE_AUDIO_RATE, mic_frames % ANNIBALE_AUDIO_RATE * 100 / ANNIBALE_AUDIO_RATE);
+-	}
++	int fd = -1;
++	ssize_t got = -1;
 +	pthread_mutex_lock(&mic_lock);
 +	if (mic >= 0 && !mic_closing) {
 +		fd = mic;
 +		mic_active_readers++;
 +	}
 +	pthread_mutex_unlock(&mic_lock);
++
 +	if (fd >= 0) {
-+		got = read(fd, samples, (size_t)frames * 2);
++		got = read(fd, samples, (size_t)frames * sizeof(*samples));
++	}
++	UInt32 have = got > 0 ? (UInt32)((size_t)got / sizeof(*samples)) : 0;
++	have = have < frames ? have : frames;
++	int peak = 0;
+ 	for (UInt32 i = 0; i < have; i++) {
+ 		int v = samples[i] < 0 ? -samples[i] : samples[i];
+-
+-		mic_peak = v > mic_peak ? v : mic_peak;
++		peak = v > peak ? v : peak;
+ 	}
+ 	if (have < frames) {
+-		memset(samples + have, 0, (size_t)(frames - have) * 2);
+-		mic_short += mic_heard > 0;
++		memset(samples + have, 0, (size_t)(frames - have) * sizeof(*samples));
+ 	}
+ 	for (UInt32 i = frames; i-- > 0;) {
+ 		int16_t sample = samples[i];
+-
++		int16_t fmic = (int16_t)(sample / 4);
++		int16_t *dst = samples + (size_t)i * CODEC_CHANNELS;
+ 		for (unsigned c = 0; c < CODEC_CHANNELS; c++) {
+-			samples[(size_t)i * CODEC_CHANNELS + c] = sample;
+-		}
+-	}
+-	mic_frames += frames;
+-	mic_heard += have;
+-}
++			dst[c] = (c == 2u) ? fmic : sample;
++		}
++	}
++
++	/* Finish the captured session's statistics before releasing the reader.
++	 * No-fd silence during a transition does not belong to a new session. */
++	if (fd >= 0) {
 +		pthread_mutex_lock(&mic_lock);
++		bool first = have > 0 && mic_heard == 0;
++		UInt64 first_frames = mic_frames;
++		mic_peak = peak > mic_peak ? peak : mic_peak;
++		mic_short += have < frames && mic_heard > 0;
++		mic_frames += frames;
++		mic_heard += have;
 +		if (--mic_active_readers == 0 && mic_closing) {
 +			pthread_cond_broadcast(&mic_drain_cond);
 +		}
 +		pthread_mutex_unlock(&mic_lock);
++		if (first) {
++			say("annibale: audio: the microphone's first samples, %llu.%02llu s after the input started\n",
++			    first_frames / ANNIBALE_AUDIO_RATE, first_frames % ANNIBALE_AUDIO_RATE * 100 / ANNIBALE_AUDIO_RATE);
++		}
 +	}
- 	have = got > 0 ? (UInt32)got / 2 : 0;
- 
- 	if (have > 0 && mic_heard == 0) {
-@@ -249,13 +289,16 @@
- 		memset(samples + have, 0, (size_t)(frames - have) * 2);
- 		mic_short += mic_heard > 0;
- 	}
- 	for (UInt32 i = frames; i-- > 0;) {
- 		int16_t sample = samples[i];
-+		int16_t fmic = (int16_t)(sample / 4);
-+		int16_t *dst = samples + (size_t)i * CODEC_CHANNELS;
- 
--		for (unsigned c = 0; c < CODEC_CHANNELS; c++) {
--			samples[(size_t)i * CODEC_CHANNELS + c] = sample;
-+		/* Full-scale on imic(0)/smic(1)/lmic(3), -12 dB only on fmic(2) for +14 dB beamformer diff. */
-+		for (unsigned c = 0; c < CODEC_CHANNELS; c++) {
-+			dst[c] = (c == 2u) ? fmic : sample;
- 		}
- 	}
- 	mic_frames += frames;
- 	mic_heard += have;
- }
++}
