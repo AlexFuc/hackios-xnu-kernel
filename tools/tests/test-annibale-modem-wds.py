@@ -20,9 +20,9 @@ wds_start = modem.index("\tcase SLOT_WDS: {")
 wds_case = modem[wds_start:modem.index("\tcase SLOT_VOICE:", wds_start)]
 uim_start = modem.index("\tcase SLOT_UIM: {")
 uim_case = modem[uim_start:modem.index("\tcase SLOT_DMS:", uim_start)]
-rx = modem[modem.index("static void\nmodem_qmi_rx_cb("):modem.index("static void\nmodem_qmi_server_cb(")]
+rx = modem[modem.index("static void modem_qmi_rx_cb("):modem.index("static void modem_qmi_server_cb(")]
 wds_uim_rx = rx[:rx.index("\tcase SLOT_UIM:")] + uim_case + wds_case + rx[rx.rindex("\t}\n\tbool clear_wds_ipv4"):]
-server_cb = modem[modem.index("static void\nmodem_qmi_server_cb("):modem.index("static void\nmodem_open_qmi_clients(")]
+server_cb = modem[modem.index("static void modem_qmi_server_cb("):modem.index("static void modem_open_qmi_clients(")]
 find_tlv = QMI[QMI.index("const uint8_t *\nannibale_qmi_find_tlv("):QMI.index("bool\nannibale_qmi_check_result(")]
 SVC = (ANN / "annibale_modem_svc.inc").read_text()
 VOICE = (ANN / "annibale_modem_voice.inc").read_text()
@@ -46,7 +46,7 @@ enum {
     QMI_UIM_EVENT_REG = 1, QMI_UIM_GET_SLOTS_STATUS, QMI_UIM_GET_CARD_STATUS = 0x002f,
     QMI_NAS_GET_SERVING_SYSTEM, QMI_NAS_GET_SIG_INFO,
     QMI_WMS_EVENT_REPORT, QMI_LOC_GET_SUPPORTED_MSGS, QMI_LOC_GET_SUPPORTED_FIELDS,
-    QMI_LOC_INFORM_CLIENT_REV, QMI_LOC_START, QMI_NAS_SIG_INFO_IND, QMI_NAS_GET_SIGNAL_STRENGTH, QMI_NAS_GET_SYSTEM_INFO
+    QMI_LOC_INFORM_CLIENT_REV, QMI_LOC_START, QMI_LOC_STOP, QMI_NAS_SIG_INFO_IND, QMI_NAS_GET_SIGNAL_STRENGTH, QMI_NAS_GET_SYSTEM_INFO
 };
 #define QMI_DMS_GET_OPERATING_MODE 0x2du
 #define QMI_DMS_SET_OPERATING_MODE 0x2eu
@@ -147,7 +147,11 @@ static struct modem_wds_pdp wds_pdp[MODEM_WDS_PDP_COUNT] = {
 static uint16_t wds_pending_txn, wds_pending_message, nas_serving_txn;
 static uint8_t wds_pending_mux, wds_last_rx_mux;
 static uint64_t wds_pending_deadline, now;
-static bool loc_reg_ok, loc_probe_started;
+static bool loc_reg_ok, loc_probe_started, loc_probe_stopped, loc_demand_started;
+static unsigned loc_demand_until_tick;
+static const uint8_t loc_stop_tlvs[] = { 0 };
+static int modem_is_waffle(void) { return 0; }
+static const uint8_t loc_start_tlvs_high[] = { 1 };
 static const uint8_t loc_start_tlvs[] = { 0 };
 static uint16_t sent[16];
 static uint8_t sent_tlvs[16];
