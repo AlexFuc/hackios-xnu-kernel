@@ -19,6 +19,7 @@ for p in upstream/tools/mesa/*.patch upstream/tools/mesa/rebase-26/*.patch; do
 done
 cp -R upstream/tools/mesa/annibale-drm "$src/src/"
 cp -R upstream/tools/mesa/air "$src/src/compiler/"
+gpatch -N --fuzz=0 --batch -d "$src" -p1 < tools/waffle/mesa/a750-quirks.patch
 gpatch -N --fuzz=0 --batch -d "$src" -p1 < tools/waffle/mesa/fast-pow.patch
 gpatch -N --fuzz=0 --batch -d "$src" -p1 < tools/waffle/mesa/barriers.patch
 # Localized upstream Bilibili compatibility fixes; no Mesa or draw-ABI bump.
@@ -31,6 +32,15 @@ ANNIBALE_AIR_DIR="$PWD/$src/src/compiler/air" python3 tools/waffle/mesa/tests/te
 grep -F 'sizeof(struct rwa_draw) == 344' "$src/src/compiler/air/air_metal_render_create.inc"
 test -f "$src/src/compiler/air/air_metal_texture_shape.inc"
 grep -Fq 'case nir_op_uclz:' "$src/src/freedreno/ir3/ir3_compiler_nir.c"
+python3 - "$src/src/freedreno/common/freedreno_devices.py" <<'PY'
+import sys
+lines = open(sys.argv[1]).read().splitlines()
+hits = [i for i, l in enumerate(lines) if "0x43051401" in l]
+assert hits, "FD750 entry not found"
+block = "\n".join(lines[hits[0]:hits[0] + 10])
+assert "has_early_preamble = False" in block and "has_fs_tex_prefetch = False" in block, block
+print("Verified FD750 quirks patched")
+PY
 sdk=$(xcrun --sdk iphoneos --show-sdk-path)
 cat > cross.ini <<EOF
 [binaries]

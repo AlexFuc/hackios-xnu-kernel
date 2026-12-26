@@ -1,0 +1,194 @@
+diff --git a/userland/src/inject/oslogwatch.c b/userland/src/inject/oslogwatch.c
+index dd5777b..9d0907a 100644
+--- a/userland/src/inject/oslogwatch.c
++++ b/userland/src/inject/oslogwatch.c
+@@ -26,6 +26,14 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <sys/sysctl.h>
++#ifdef OSLOG_FILE
++#include <errno.h>
++#include <fcntl.h>
++#include <pthread.h>
++#include <sys/stat.h>
++#include <time.h>
++#include <unistd.h>
++#endif
+ 
+ /* libsystem_trace's private interface (exported, not in the SDK's headers) */
+ typedef struct os_log_message_s *os_log_message_t;
+@@ -38,6 +46,12 @@ extern char *os_log_copy_decorated_message(os_log_type_t type, os_log_message_t
+ #define OSLOG_LINES 4000
+ #endif
+ 
++#ifdef OSLOG_FILE
++#ifndef OSLOG_FILE_MAX_BYTES
++#define OSLOG_FILE_MAX_BYTES (4u * 1024u * 1024u)
++#endif
++#endif
++
+ /*
+  * libsystem_trace decides per message whether the private payloads of an os_log message
+  * serialize or mask as <private>, and the process-level override is one byte in its __data:
+@@ -62,6 +76,13 @@ extern const void *_dyld_get_shared_cache_range(size_t *length);
+ 
+ static _Atomic unsigned said;
+ static os_log_hook_t previous;
++#ifdef OSLOG_FILE
++static pthread_mutex_t log_mu = PTHREAD_MUTEX_INITIALIZER;
++static int log_fd = -1;
++static int log_init;
++static int log_full_said;
++static size_t log_written;
++#endif
+ 
+ static void
+ say(const char *text)
+@@ -69,6 +90,107 @@ say(const char *text)
+ 	(void)sysctlbyname("kern.annibale.say", NULL, NULL, (void *)text, strlen(text) + 1);
+ }
+ 
++#ifdef OSLOG_FILE
++static int
++file_sink_open_locked(char *msg, size_t msg_cap)
++{
++	if (log_init)
++		return 0;
++	log_init = 1;
++	const char *opened_path = OSLOG_FILE;
++	int first_errno = 0;
++	int second_errno = 0;
++
++	log_fd = open(OSLOG_FILE, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
++	if (log_fd < 0) {
++		first_errno = errno;
++#ifdef OSLOG_FALLBACK_FILE
++		opened_path = OSLOG_FALLBACK_FILE;
++		log_fd = open(OSLOG_FALLBACK_FILE, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
++		if (log_fd < 0)
++			second_errno = errno;
++#endif
++	}
++	if (log_fd >= 0) {
++		(void)fchmod(log_fd, 0644);
++		off_t sz = lseek(log_fd, 0, SEEK_END);
++		if (sz > 0)
++			log_written = (size_t)sz;
++		snprintf(msg, msg_cap, "oslog: file sink ready %s (bytes=%zu)", opened_path, log_written);
++		return 1;
++	}
++	snprintf(msg, msg_cap, "oslog: file sink open failed path=%s errno=%d fallback_errno=%d",
++	    OSLOG_FILE, first_errno, second_errno);
++	return 1;
++}
++
++static void
++file_sink_init(void)
++{
++	char msg[256];
++	int announce;
++
++	msg[0] = '\0';
++	pthread_mutex_lock(&log_mu);
++	announce = file_sink_open_locked(msg, sizeof(msg));
++	pthread_mutex_unlock(&log_mu);
++	if (announce && msg[0] != '\0')
++		say(msg);
++}
++
++static void
++file_sink_write(const char *tag, const char *text)
++{
++	char msg[256];
++	char fbuf[512];
++	struct timespec ts;
++	int announce = 0;
++	int announce_full = 0;
++	int fn;
++	size_t flen;
++	size_t off = 0;
++
++	msg[0] = '\0';
++	if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
++		ts.tv_sec = 0;
++		ts.tv_nsec = 0;
++	}
++	fn = snprintf(fbuf, sizeof(fbuf), "[%lld.%03ld] %s: %s\n",
++	    (long long)ts.tv_sec, (long)(ts.tv_nsec / 1000000L), tag, text);
++	if (fn <= 0)
++		return;
++	flen = (size_t)fn;
++	if (flen >= sizeof(fbuf)) {
++		flen = sizeof(fbuf) - 1;
++		fbuf[flen - 1] = '\n';
++	}
++	pthread_mutex_lock(&log_mu);
++	announce = file_sink_open_locked(msg, sizeof(msg));
++	if (log_fd >= 0 && log_written < OSLOG_FILE_MAX_BYTES) {
++		while (off < flen) {
++			ssize_t w = write(log_fd, fbuf + off, flen - off);
++			if (w < 0) {
++				if (errno == EINTR)
++					continue;
++				break;
++			}
++			if (w == 0)
++				break;
++			off += (size_t)w;
++			log_written += (size_t)w;
++		}
++	} else if (log_fd >= 0 && !log_full_said) {
++		log_full_said = 1;
++		announce_full = 1;
++	}
++	pthread_mutex_unlock(&log_mu);
++	if (announce && msg[0] != '\0')
++		say(msg);
++	if (announce_full)
++		say("oslog: file sink cap reached, later messages are not written to file");
++}
++#endif
++
+ static const char *
+ type_name(os_log_type_t type)
+ {
+@@ -106,19 +228,23 @@ static void
+ emit(const char *tag, char *text)
+ {
+ 	char line[256];
+-	unsigned n = atomic_fetch_add(&said, 1);
++	unsigned n;
+ 
++	/* one kernel log line per message: say cuts a line at its end of line */
++	for (char *c = text; *c != '\0'; c++) {
++		if (*c == '\n' || *c == '\r')
++			*c = ' ';
++	}
++#ifdef OSLOG_FILE
++	file_sink_write(tag, text);
++#endif
++	n = atomic_fetch_add(&said, 1);
+ 	if (n >= OSLOG_LINES) {
+ 		if (n == OSLOG_LINES)
+ 			say("oslog: line limit reached, later messages are not forwarded");
+ 		free(text);
+ 		return;
+ 	}
+-	/* one kernel log line per message: say cuts a line at its end of line */
+-	for (char *c = text; *c != '\0'; c++) {
+-		if (*c == '\n' || *c == '\r')
+-			*c = ' ';
+-	}
+ 	snprintf(line, sizeof(line), "%s: %s", tag, text);
+ 	free(text);
+ 	say(line);
+@@ -203,6 +329,9 @@ oslog_start(void)
+ {
+ #ifndef OSLOG_MASK_PRIVATE
+ 	unlock_private_log();
++#endif
++#ifdef OSLOG_FILE
++	file_sink_init();
+ #endif
+ 	previous = os_log_set_hook(OSLOG_LEVEL, ^(os_log_type_t type, os_log_message_t message) {
+ 		if (previous != NULL)

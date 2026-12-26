@@ -253,11 +253,14 @@ jobs:
             xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 \
               -dynamiclib -install_name /annibale/lib/libannibale-oslog.dylib \
               -Os -fblocks -Wall -Wextra -Werror \
-              -DOSLOG_LINES=12000 \
-              '-DOSLOG_MATCH="data.sub|sub.eval|Evaluator|VinylCapability|subscription_configuration|basebandProvisionedState|card provisioning|Baseband activation|sim is |kSimStateReady|kSimStateDetected|StartNetwork|handleActivate|qmiOnline|kDataNot|kDataAttached|kDataSupported|CarrierBundleChange|File transfer|Final file|RFS sync|Resetting baseband|cp.l.list|DATA.QMIContext|handleRegistrationStatusChanged|Internal event|pdp_ip|isDataAllowed|activation_gemini|Data is not|DataMode|InHomeCountry|5wi.|IPTelephony|bambi|ipsec|IPSec|ImsStatus|IMSReg|SIP/|REGISTER|401 |403 |408 |503 |P-CSCF|pcscf|VoLTE|VoNR|TransportFallback|WMS|QMI.Voice|qmi.wms|qmi.voice|CallFailed|cs.call|ims.reg|ims.sip|Entitlement"' \
+              -DOSLOG_LINES=2000 \
+              '-DOSLOG_FILE="/private/var/tmp/cc_oslog.log"' \
+              '-DOSLOG_FALLBACK_FILE="/private/var/db/annibale-nircache/cc_oslog.log"' \
+              '-DOSLOG_MATCH="ImsStatus|IMSReg|ims.reg|ims.sip|IPTelephony|bambi|ipsec|IPSec|IKE|ike|P-CSCF|pcscf|SIP/|REGISTER|INVITE|BYE|CANCEL|401 |403 |404 |408 |480 |486 |488 |500 |503 |504 |VoLTE|VoNR|TransportFallback|WMS|wms|QMI.Voice|qmi.wms|qmi.voice|CallFailed|cs.call|call.ctrl|5wi.ctr|5wi.ims|5wi.reg|5wi.sip|5wi.call|5wi.sms|5wi.sec|5wi.net|5wi.ipsec|nw_path_evaluator|pdp_ip1|rd0|Entitlement|kSimStateReady|kSimStateDetected|StartNetwork|handleActivate|qmiOnline|kDataNot|kDataAttached|CarrierBundleChange|Resetting baseband|isDataAllowed|activation_gemini|Data is not"' \
               userland/userland/src/inject/oslogwatch.c -o out/libannibale-oslog.dylib
             codesign --force --sign - out/libannibale-oslog.dylib
             codesign --verify --strict out/libannibale-oslog.dylib
+            strings out/libannibale-oslog.dylib | grep -q "cc_oslog.log"
             shasum -a 256 out/libannibale-oslog.dylib | tee out/libannibale-oslog.dylib.sha256
 
             xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 \

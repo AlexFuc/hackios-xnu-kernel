@@ -6390,7 +6390,7 @@ hook_aa_base_req_url_req(id self, SEL cmd)
 		return reqObj;
 	}
 	NSString *reqUrlStr = [(NSURLRequest *)reqObj URL].absoluteString;
-	if (reqUrlStr == nil || !ws_url_is_icloud_host(reqUrlStr.UTF8String)) return reqObj;
+	if (reqUrlStr == nil || !ws_url_wants_aligned_identity(reqUrlStr.UTF8String)) return reqObj;
 	NSMutableURLRequest *mreq = [reqObj isKindOfClass:[NSMutableURLRequest class]]
 	    ? (NSMutableURLRequest *)reqObj
 	    : [(NSURLRequest *)reqObj mutableCopy];
@@ -6456,7 +6456,7 @@ hook_aa_ctx_appleid_hdrs(id self, SEL cmd, id session, id task, id response,
 			hasClientUdid = ([ureq valueForHTTPHeaderField:@"X-Client-UDID"] != nil);
 		}
 	}
-	if (taskUrlStr == nil || !ws_url_is_icloud_host(taskUrlStr.UTF8String)) {
+	if (taskUrlStr == nil || !ws_url_wants_aligned_identity(taskUrlStr.UTF8String)) {
 		orig(self, cmd, session, task, response, completionHandler);
 		return;
 	}
@@ -10161,6 +10161,7 @@ hook_c2_copy_decorate_req(id self, SEL cmd, id req)
 			NSMutableURLRequest *mreq = (NSMutableURLRequest *)decorated;
 			NSString *uStr = mreq.URL.absoluteString;
 			if (uStr != nil && ws_url_is_icloud_host(uStr.UTF8String) &&
+			    strstr(uStr.UTF8String, "/configurations/init") == NULL &&
 			    ws_anisette_configured_url() != nil) {
 				NSString *gsaCi = nil;
 				NSString *gsaDevId = nil;
