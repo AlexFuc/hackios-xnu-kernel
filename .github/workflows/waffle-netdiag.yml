@@ -14,7 +14,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 10
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
@@ -24,7 +24,33 @@ jobs:
         run: |
           set -euo pipefail
           python3 tools/waffle/tests/test_network_diag.py
+          python3 tools/waffle/tests/test_netdiag_report.py
           python3 tools/waffle/tests/test_setup_route.py
+      - name: Compile and exercise actual host CLI without networking
+        run: |
+          set -euo pipefail
+          mkdir -p out/netdiag-host
+          xcrun --sdk macosx clang -Os -fobjc-arc -fblocks -Wall -Wextra -Werror \
+            -framework Foundation -framework Network \
+            tools/waffle/userland/src/waffle_netdiag.m -o out/netdiag-host/waffle_netdiag
+          python3 - <<'PY'
+          import json
+          import subprocess
+          import time
+          program = "out/netdiag-host/waffle_netdiag"
+          checker = ["python3", "tools/waffle/netdiag_report.py"]
+          for ref, expected in ((str(int(time.time())), 0), ("1577836800", 1)):
+              p = subprocess.run([program, "--clock-only", ref], capture_output=True)
+              assert p.returncode == expected and not p.stderr
+              row = json.loads(p.stdout)
+              assert row["path"] == row["dns"] == row["https"] == "not_run"
+              result = subprocess.run(checker, input=p.stdout, capture_output=True)
+              assert result.returncode == expected and not result.stderr
+          for args in ([], ["--network"], ["--network", "invalid"], ["--unknown", str(int(time.time()))]):
+              p = subprocess.run([program] + args, capture_output=True, timeout=2)
+              assert p.returncode == 2 and not p.stdout
+          print("Actual clock-only and rejected argument CLI cases passed; no network probe run")
+          PY
       - name: Compile standalone iOS diagnostic (no execution)
         run: |
           set -euo pipefail
