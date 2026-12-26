@@ -400,19 +400,45 @@ m2ScalePlane(const uint8_t * srcBase, uint32_t srcW, uint32_t srcH, uint32_t src
 				uint32_t ux = flipH ? (dw - 1 - x) : x;
 				uint32_t tx = rot90 ? uy : ux;
 				uint32_t ty = rot90 ? (dw - 1 - ux) : uy;
-				uint32_t ix = (uint32_t) ((sx16 + tx * stepX) >> 16);
-				uint32_t iy = (uint32_t) ((sy16 + ty * stepY) >> 16);
-				if (ix >= srcW) ix = srcW - 1;
-				if (iy >= srcH) iy = srcH - 1;
-				const uint8_t * srow = srcBase + (size_t) iy * srcBPR;
+				/* Map to the unrotated output grid, then apply the same sampling
+				 * contract as the no-transform path (including pixel centers for nearest). */
+				uint64_t fx = sx16 + tx * stepX + (nearest ? (stepX >> 1) : 0);
+				uint64_t fy = sy16 + ty * stepY + (nearest ? (stepY >> 1) : 0);
+				uint32_t x0 = (uint32_t) (fx >> 16);
+				uint32_t y0 = (uint32_t) (fy >> 16);
+				if (x0 >= srcW) x0 = srcW - 1;
+				if (y0 >= srcH) y0 = srcH - 1;
+				uint32_t x1 = (!nearest && x0 + 1 < srcW) ? x0 + 1 : x0;
+				uint32_t y1 = (!nearest && y0 + 1 < srcH) ? y0 + 1 : y0;
+				uint32_t wx = nearest ? 0 : (uint32_t) ((fx >> 8) & 0xffu);
+				uint32_t wy = nearest ? 0 : (uint32_t) ((fy >> 8) & 0xffu);
+				const uint8_t * srow0 = srcBase + (size_t) y0 * srcBPR;
+				const uint8_t * srow1 = srcBase + (size_t) y1 * srcBPR;
 				for (uint32_t c = 0; c < channels; c++) {
 					uint32_t val16 = srcWide ?
-					    ((const uint16_t *) srow)[ix * channels + c] :
-					    ((uint32_t) srow[ix * channels + c] << 8);
+					    ((const uint16_t *) srow0)[x0 * channels + c] :
+					    ((uint32_t) srow0[x0 * channels + c] << 8);
+					if (!nearest) {
+						uint32_t v10, v01, v11;
+						if (srcWide) {
+							v10 = ((const uint16_t *) srow0)[x1 * channels + c];
+							v01 = ((const uint16_t *) srow1)[x0 * channels + c];
+							v11 = ((const uint16_t *) srow1)[x1 * channels + c];
+						} else {
+							v10 = (uint32_t) srow0[x1 * channels + c] << 8;
+							v01 = (uint32_t) srow1[x0 * channels + c] << 8;
+							v11 = (uint32_t) srow1[x1 * channels + c] << 8;
+						}
+						uint32_t upper = (int32_t)(val16 << 8)
+						    + ((int32_t)v10 - (int32_t)val16) * (int32_t)wx;
+						uint32_t lower = (int32_t)(v01 << 8)
+						    + ((int32_t)v11 - (int32_t)v01) * (int32_t)wx;
+						val16 = (upper * (256u - wy) + lower * wy + 32768u) >> 16;
+					}
 					if (dstWide) {
 						((uint16_t *) drow)[(dx0 + x) * channels + c] = (uint16_t) val16;
 					} else {
-						drow[(dx0 + x) * channels + c] = (uint8_t) (val16 >> 8);
+						drow[(dx0 + x) * channels + c] = m2RoundedByte(val16);
 					}
 				}
 			}
