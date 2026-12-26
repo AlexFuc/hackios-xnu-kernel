@@ -327,6 +327,8 @@ static struct button {
 	bool            usable;         /* its input is what it was taken for */
 	bool            live;           /* it has been seen released */
 	bool            last;           /* the look before this one */
+	bool            read_missed;    /* the previous look could not be read */
+	bool            settled;       /* two consecutive successful equal looks */
 	bool            down;           /* as reported */
 	uint64_t        since;          /* when it went down */
 	uint32_t        presses;
@@ -352,10 +354,12 @@ static void
 button_look(struct button *b, bool pressed)
 {
 	uint64_t now = mach_absolute_time(), held;
-	bool steady = pressed == b->last;
+	bool steady = !b->read_missed && pressed == b->last;
 	char when[64];
 
 	b->last = pressed;
+	b->read_missed = false;
+	b->settled = steady;
 	if (!b->usable || !steady) {
 		return;
 	}
@@ -395,18 +399,27 @@ buttons_poll(void)
 		if (problem == NULL) {
 			button_look(&power, status & PON_KPDPWR);
 			button_look(&volume_down, status & PON_RESIN);
-		} else if (said < 8) {
-			said++;
-			printf("buttons: reading %s: %s\n", pon.name, problem);
+		} else {
+			/* A failed shared observation cannot confirm either key. */
+			power.read_missed = volume_down.read_missed = true;
+			power.settled = volume_down.settled = false;
+			if (said < 8) {
+				said++;
+				printf("buttons: reading %s: %s\n", pon.name, problem);
+			}
 		}
 	}
 	if (volume_up.usable) {
 		problem = spmi_read(&pin, REG_RT_STATUS, &status, 1);
 		if (problem == NULL) {
 			button_look(&volume_up, !(status & GPIO_LEVEL));       /* the key is active low */
-		} else if (said < 8) {
-			said++;
-			printf("buttons: reading %s: %s\n", pin.name, problem);
+		} else {
+			volume_up.read_missed = true;
+			volume_up.settled = false;
+			if (said < 8) {
+				said++;
+				printf("buttons: reading %s: %s\n", pin.name, problem);
+			}
 		}
 	}
 }
@@ -500,7 +513,7 @@ pin_input(void)
 static bool
 button_rests(const struct button *b)
 {
-	return !b->usable || (b->live && !b->down && !b->last);
+	return !b->usable || (b->live && b->settled && !b->down && !b->last);
 }
 
 static void
