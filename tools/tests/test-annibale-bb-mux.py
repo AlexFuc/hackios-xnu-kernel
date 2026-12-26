@@ -354,6 +354,7 @@ extern "C" {
 #include "annibale_bb_board.h"
 #include "annibale_bb_qmux.h"
 #include "annibale_bb_imsa_observe.h"
+#include "annibale_bb_wms_observe.h"
 #include "annibale_bb_activation.h"
 #include "annibale_bb_sahara.h"
 using IOReturn = int;
@@ -590,6 +591,126 @@ static void radio_diagnostics() {
     assert(logged.find("PHONE", start) == std::string::npos);
     bb_radio_diag_arg = 0;
     IOLockUnlock(bb_lock);
+}
+
+/* Existing WMS messages only: fake endpoint and inert zero-body frame.
+ * No call/message recipient, content, phone, or network is used. */
+static void wms_observation() {
+    got_t got[128];
+    uint8_t f[80], raw[80]; uint32_t raw_len=0;
+    annibale_bb_modem_reset(); (void)drain(got); annibale_bb_poll(); (void)drain(got);
+    waffle_stub=true; telephony_available=true;
+    client a=open_client(0,BB_WMS_SERVICE), b=open_client(1,BB_WMS_SERVICE);
+    uint32_t before[2][BB_WMS_COUNT];
+    memcpy(before,bb_wms_events,sizeof(before));
+    auto counts=[&](unsigned ch,enum bb_wms_event e) { return bb_wms_events[ch][e]-before[ch][e]; };
+    auto request=[&](const client &c,uint16_t txn,uint16_t msg,const uint8_t *tlv,unsigned len) {
+        f[0]=1; bbq_wr16(f+1,BBQ_HDR+BBQ_SDU_HDR+len-1u); f[3]=0;f[4]=c.service;f[5]=c.cid;
+        f[BBQ_HDR]=BBQ_REQUEST; bbq_wr16(f+BBQ_HDR+1,txn); bbq_wr16(f+BBQ_HDR+3,msg);
+        bbq_wr16(f+BBQ_HDR+5,len); if(len)memcpy(f+BBQ_HDR+BBQ_SDU_HDR,tlv,len);
+        unsigned sb=sends;
+        host(c.channel,f,BBQ_HDR+BBQ_SDU_HDR+len);annibale_bb_poll();
+        assert(sends==sb+1&&sent[sb].to==60+BB_WMS_SERVICE);
+        assert(sent[sb].len==BBQ_SDU_HDR+len&&memcmp(sent[sb].data,f+BBQ_HDR,sent[sb].len)==0);
+        return sent[sb].port;
+    };
+    auto receive=[&](const client &c,annibale_qrtr_port *port,uint8_t type,uint16_t txn,uint16_t msg,
+                     const uint8_t *tlv,unsigned len,bool good=true) {
+        uint8_t sdu[80];sdu[0]=type;bbq_wr16(sdu+1,txn);bbq_wr16(sdu+3,msg);bbq_wr16(sdu+5,len);
+        if(len)memcpy(sdu+BBQ_SDU_HDR,tlv,len);
+        port->receive(port->context,0,60+BB_WMS_SERVICE,sdu,BBQ_SDU_HDR+len);
+        if (good) {
+            assert(drain_one_raw(c.channel,raw,sizeof(raw),&raw_len));
+            assert(raw_len==BBQ_HDR+BBQ_SDU_HDR+len&&raw[4]==c.service&&raw[5]==c.cid);
+            assert(memcmp(raw+BBQ_HDR,sdu,BBQ_SDU_HDR+len)==0);
+        }
+        assert(drain(got)==0);
+    };
+    const uint8_t on[]={0x01,3,0,0x06,0,0,0x13,1,0,1};
+    const uint8_t off[]={0x01,3,0,0x06,0,0,0x13,1,0,0};
+    const uint8_t unspecified[]={0x01,3,0,0x06,0,0};
+    const uint8_t duplicate[]={0x01,3,0,0x06,0,0,0x13,1,0,1,0x13,1,0,0};
+    const uint8_t network_err[]={0x02,4,0,1,0,0x35,0};
+    const uint8_t ok[]={0x02,4,0,0,0,0,0};
+    const uint8_t other_err[]={0x02,4,0,1,0,3,0};
+    const uint8_t contradictory[]={0x02,4,0,0,0,0x35,0};
+    // Narrow parser: byte preservation, full frame bounds, absent vs unknown.
+    uint8_t frame[80]{}, orig[80]{};
+    frame[0]=BBQ_REQUEST; bbq_wr16(frame+1,1); bbq_wr16(frame+3,0x20);
+    bbq_wr16(frame+5,sizeof(on)); memcpy(frame+7,on,sizeof(on)); memcpy(orig,frame,7+sizeof(on));
+    assert(bb_wms_observe(frame,7+sizeof(on))==BB_WMS_REQ_IMS);
+    for (unsigned n=0;n<7+sizeof(on);n++)
+        assert(bb_wms_observe(frame,n)==(n<7u?BB_WMS_COUNT:BB_WMS_REQ_INVALID));
+    assert(memcmp(frame,orig,7+sizeof(on))==0);
+    frame[7+sizeof(on)-1]=2; // unknown boolean is not either route
+    assert(bb_wms_observe(frame,7+sizeof(on))==BB_WMS_REQ_INVALID);
+    frame[7+sizeof(on)-1]=1; frame[7+1]=4; // malformed width
+    assert(bb_wms_observe(frame,7+sizeof(on))==BB_WMS_REQ_INVALID);
+    bbq_wr16(frame+3,0x21);
+    assert(bb_wms_observe(frame,7+sizeof(on))==BB_WMS_COUNT);
+
+    auto pa=request(a,560,0x20,on,sizeof(on));
+    auto pb=request(b,560,0x20,off,sizeof(off));
+    assert(pa!=pb&&counts(0,BB_WMS_REQ_IMS)==1u&&counts(1,BB_WMS_REQ_NONIMS)==1u);
+    // Responses on different logical channels may arrive in either order.
+    receive(b,pb,BBQ_RESPONSE,560,0x20,ok,sizeof(ok));
+    receive(a,pa,BBQ_RESPONSE,560,0x20,network_err,sizeof(network_err));
+    assert(counts(0,BB_WMS_RSP_NETWORK_NOT_READY)==1u&&counts(1,BB_WMS_RSP_OK)==1u);
+    assert(!counts(1,BB_WMS_RSP_NETWORK_NOT_READY)&&!counts(0,BB_WMS_RSP_OK));
+    request(a,561,0x20,unspecified,sizeof(unspecified));
+    request(b,562,0x20,duplicate,sizeof(duplicate));
+    assert(counts(0,BB_WMS_REQ_MISSING)==1u&&counts(1,BB_WMS_REQ_INVALID)==1u);
+    // We record and forward, never decide or alter the host's route.
+    receive(a,pa,BBQ_RESPONSE,561,0x20,other_err,sizeof(other_err));
+    receive(b,pb,BBQ_RESPONSE,562,0x20,contradictory,sizeof(contradictory));
+    assert(counts(0,BB_WMS_RSP_ERROR)==1u&&counts(1,BB_WMS_RSP_INVALID)==1u);
+    // Status query and unsolicited indications are independent witnesses.
+    const uint8_t full[]={0x02,4,0,0,0,0,0,0x10,1,0,4};
+    request(a,563,0x4a,nullptr,0);
+    receive(a,pa,BBQ_RESPONSE,563,0x4a,full,sizeof(full));
+    for (uint8_t st=0;st<5;st++) {
+        uint8_t tlv[]={0x01,1,0,st};
+        receive(b,pb,BBQ_INDICATION,0,0x4b,tlv,sizeof(tlv));
+    }
+    assert(counts(0,BB_WMS_REG_FULL)==1u);
+    for (unsigned i=BB_WMS_REG_NO_SERVICE;i<=BB_WMS_REG_FULL;i++)
+        assert(counts(1,(enum bb_wms_event)i)==1u);
+    request(a,564,0x4a,nullptr,0);
+    receive(a,pa,BBQ_RESPONSE,564,0x4a,network_err,sizeof(network_err));
+    request(a,565,0x4a,nullptr,0);
+    receive(a,pa,BBQ_RESPONSE,565,0x4a,ok,sizeof(ok));  // absent status
+    const uint8_t malformed_status[]={0x01,1,0,4,0x01,1,0,4};
+    receive(b,pb,BBQ_INDICATION,0,0x4b,malformed_status,sizeof(malformed_status));
+    const uint8_t unknown_status[]={0x01,1,0,0xff};
+    receive(b,pb,BBQ_INDICATION,0,0x4b,unknown_status,sizeof(unknown_status));
+    assert(counts(0,BB_WMS_REG_ERROR)==1u&&counts(0,BB_WMS_REG_UNKNOWN)==1u);
+    assert(counts(1,BB_WMS_REG_INVALID)==1u&&counts(1,BB_WMS_REG_UNKNOWN)==1u);
+    // Loss of the selected endpoint rejects old indication; not a registration observation.
+    telephony_available=false;
+    const uint8_t valid_ind[]={0x01,1,0,4};
+    receive(b,pb,BBQ_INDICATION,0,0x4b,valid_ind,sizeof(valid_ind),false);
+    assert(counts(1,BB_WMS_REG_FULL)==1u);
+    telephony_available=true;
+    char diag[2048];
+    const unsigned sb=sends;
+    assert(annibale_bb_tel_status(diag,sizeof(diag))>0);
+    assert(std::string(diag).find("wms_obs_schema=1 wms_obs_fields=rawq_ims,rawq_nonims,rawq_missing,rawq_invalid")!=std::string::npos);
+    assert(std::string(diag).find(" wms_obs0=")!=std::string::npos&&std::string(diag).find(" wms_obs1=")!=std::string::npos);
+    assert(sends==sb); // No status query by observation.
+    char small[10]; assert(annibale_bb_tel_status(small,sizeof(small))==-1);
+    // Sysctl allocation is fixed at 2048: even saturated count widths must fit.
+    struct bb_tel_route saved_routes[sizeof(bb_tel_routes)/sizeof(bb_tel_routes[0])];
+    uint32_t saved_wms[2][BB_WMS_COUNT], saved_imsa[4];
+    memcpy(saved_routes,bb_tel_routes,sizeof(saved_routes)); memcpy(saved_wms,bb_wms_events,sizeof(saved_wms));
+    memcpy(saved_imsa,bb_imsa_requests,sizeof(saved_imsa)); const uint32_t saved_ctl=bb_ctl_version_requests;
+    memset(bb_tel_routes,0xff,sizeof(bb_tel_routes)); memset(bb_wms_events,0xff,sizeof(bb_wms_events));
+    memset(bb_imsa_requests,0xff,sizeof(bb_imsa_requests)); bb_ctl_version_requests=UINT32_MAX;
+    assert(annibale_bb_tel_status(diag,sizeof(diag))>0);
+    memcpy(bb_tel_routes,saved_routes,sizeof(saved_routes)); memcpy(bb_wms_events,saved_wms,sizeof(saved_wms));
+    memcpy(bb_imsa_requests,saved_imsa,sizeof(saved_imsa)); bb_ctl_version_requests=saved_ctl;
+    close_client(a);close_client(b);annibale_bb_poll();
+    telephony_available=false;waffle_stub=false;
+    puts("WMS true route and registration observations, real replies and async channel isolation: PASS");
 }
 
 /* Transport regressions use only synthetic message IDs, inert TLVs and fake routing.
@@ -1641,43 +1762,6 @@ int main() {
         b0 = sends;
         annibale_bb_poll();
         assert(sends == b0 + 1 && bbq_rd16(sent[b0].data + 3) == 0x33);
-        /* Scoped SIM2 (sub 1) NAS 0x0024 CS 2->1 normalization + negative controls */
-        {
-            uint8_t ss[BBQ_HDR + BBQ_SDU_HDR + 9] = {
-                1, 18, 0, 0, 0x03, 1,
-                BBQ_RESPONSE, 1, 0, 0x24, 0, 9, 0,
-                0x01, 6, 0, 1, 2, 1, 0, 1, 0x08,
-            };
-            bbq_result rr = {};
-            rr.channel = 0; rr.service = 0x03; rr.cid = 1; rr.len = sizeof(ss);
-            bb_waffle_nas_patch_sub1_cs_attach(1u, &rr, ss, true);
-            assert(ss[BBQ_HDR + BBQ_SDU_HDR + 4] == 1); /* LTE sub1: CS 2 -> 1 */
-            ss[BBQ_HDR + BBQ_SDU_HDR + 4] = 2;
-            ss[BBQ_HDR + BBQ_SDU_HDR + 8] = 0x0c;
-            bb_waffle_nas_patch_sub1_cs_attach(1u, &rr, ss, true);
-            assert(ss[BBQ_HDR + BBQ_SDU_HDR + 4] == 1); /* NR5G sub1: CS 2 -> 1 */
-            ss[BBQ_HDR + BBQ_SDU_HDR + 4] = 2;
-            bb_waffle_nas_patch_sub1_cs_attach(0u, &rr, ss, true);
-            assert(ss[BBQ_HDR + BBQ_SDU_HDR + 4] == 1); /* NR5G sub0: CS 2 -> 1 */
-            ss[BBQ_HDR + BBQ_SDU_HDR + 4] = 2;
-            ss[BBQ_HDR + BBQ_SDU_HDR + 8] = 0x04;
-            bb_waffle_nas_patch_sub1_cs_attach(1u, &rr, ss, true);
-            assert(ss[BBQ_HDR + BBQ_SDU_HDR + 4] == 2); /* non-LTE/NR RAT untouched */
-            ss[BBQ_HDR + BBQ_SDU_HDR + 8] = 0x08;
-            ss[BBQ_HDR + BBQ_SDU_HDR + 3] = 0;
-            bb_waffle_nas_patch_sub1_cs_attach(1u, &rr, ss, true);
-            assert(ss[BBQ_HDR + BBQ_SDU_HDR + 4] == 2); /* reg != 1 untouched */
-            uint8_t ims74[BBQ_HDR + BBQ_SDU_HDR + 4] = {
-                1, 13, 0, 0, 0x03, 1,
-                BBQ_INDICATION, 1, 0, 0x74, 0, 4, 0,
-                0x01, 1, 0, 0x00,
-            };
-            bbq_result r74 = {};
-            r74.channel = 0; r74.service = 0x03; r74.cid = 1; r74.len = sizeof(ims74);
-            bb_waffle_nas_patch_sub1_cs_attach(1u, &r74, ims74, true);
-            assert(ims74[sizeof(ims74) - 1] == 0x00); /* IMS 0x0074 untouched */
-        }
-
         bb_usage_arg = 0u;
         bb_act.extended = false;
         waffle_stub = false;
@@ -1725,17 +1809,16 @@ int main() {
         assert(bind(s1, 92, 0x45, 1) == 1 && got[0].err == 0u && sends == b0 + 2);
 
         /* NAS 0x0024 (reg=1, rat=0x0c) on sec_port with 2 open sub 1 clients:
-         * fan out 0x0024 plus synthesized SMS-only 0x0074 (mask=0x02, never fake IMS Voice 0x01). */
+         * fan out exactly the actual indication, never synthesize 0x0074. */
         uint8_t ind24[BBQ_SDU_HDR + 9] = {
             BBQ_INDICATION, 0, 0, 0x24, 0, 9, 0,
             0x01, 6, 0, 1, 0, 1, 1, 1, 0x0c,
         };
         sec_port->receive(sec_port->context, 0, 41, ind24, sizeof(ind24));
         unsigned dn = drain(got);
-        assert(dn == 4);
+        assert(dn == 2);
         assert(got[0].message == 0x0024u && got[1].message == 0x0024u);
         assert(got[0].cid == s1.cid && got[1].cid == s2.cid);
-        assert(got[2].message == 0x0074u && got[3].message == 0x0074u);
 
         close_client(s1);
         close_client(s2);
@@ -2286,8 +2369,8 @@ int main() {
         assert(sent[s_before].data[BBQ_SDU_HDR] == 0x33u && sent[s_before].data[BBQ_SDU_HDR + 3] == 0x00u);
 
 
-        /* Waffle restores SMS-only IMS pref (0x02, never fake IMS Voice 0x01) on 0x0073 error 0x4a
-         * while preserving the bridge transaction translation. */
+        /* Real NAS IMS preference failure must stay a failure, byte
+         * for byte apart from the correct bridge transaction translation. */
         s_before=sends;
         uint8_t q73[32];
         host(1,q73,qmi_request(q73,0x03,s1.cid,410,0x0073u));
@@ -2298,16 +2381,33 @@ int main() {
             0x02,4,0,1,0,0x4a,0};
         sec_port->receive(sec_port->context,0,41,r73,sizeof(r73));
         assert(drain_one_raw(1,raw,sizeof(raw),&raw_len));
-        assert(bbq_rd16(raw+7)==410u);
-        uint32_t v73l=0;
-        const uint8_t *v73r=bbq_tlv(raw+BBQ_HDR+BBQ_SDU_HDR,bbq_rd16(raw+11),0x02u,&v73l);
-        assert(v73r&&v73l==4u&&bbq_rd16(v73r)==0u&&bbq_rd16(v73r+2)==0u);
-        const uint8_t *v73p=bbq_tlv(raw+BBQ_HDR+BBQ_SDU_HDR,bbq_rd16(raw+11),0x10u,&v73l);
-        assert(v73p&&v73l==9u&&v73p[0]==0x0cu&&v73p[1]==0x02u);
-        assert(drain(got)==0);
+        assert(raw_len==BBQ_HDR+sizeof(r73)&&bbq_rd16(raw+7)==410u);
+        assert(memcmp(raw+BBQ_HDR+3,r73+3,sizeof(r73)-3)==0&&drain(got)==0);
 
-        /* Waffle NAS 0x004d/0x004e restores VoPS 0->1, appends absent VoPS=1, and upgrades
-         * PS_ONLY (2) -> CS_PS (3) for both sub 0 and sub 1. */
+        for (uint8_t mask : { 0u, 2u, 3u }) {
+            uint8_t q[32];
+            unsigned sb=sends;
+            host(1,q,qmi_request(q,0x03,s1.cid,420+mask,0x0073u));
+            annibale_bb_poll();
+            assert(sends==sb+1&&sent[sb].port==sec_port);
+            uint16_t mt=(uint16_t)bbq_rd16(sent[sb].data+1);
+            uint8_t r[BBQ_SDU_HDR+19]={BBQ_RESPONSE,(uint8_t)mt,(uint8_t)(mt>>8),0x73,0,19,0,
+                0x02,4,0,0,0,0,0,0x10,9,0,0x0c,mask,0,0,0,0,0,0,0};
+            sec_port->receive(sec_port->context,0,41,r,sizeof(r));
+            assert(drain_one_raw(1,raw,sizeof(raw),&raw_len));
+            assert(raw_len==BBQ_HDR+sizeof(r)&&bbq_rd16(raw+7)==420u+mask);
+            assert(memcmp(raw+BBQ_HDR+3,r+3,sizeof(r)-3)==0&&drain(got)==0);
+        }
+
+        /* Test actual mux ingress, such that positive/negative/absent
+         * and partial VoPS/domain fields remain exactly as received. */
+        auto ind_exact=[&](annibale_qrtr_port *port,unsigned ch,const uint8_t *sdu,uint32_t len) {
+            port->receive(port->context,0,41,sdu,len);
+            assert(drain_one_raw(ch,raw,sizeof(raw),&raw_len));
+            assert(raw_len==BBQ_HDR+len&&bbq_rd16(raw+1)==raw_len-1u);
+            assert(memcmp(raw+BBQ_HDR,sdu,len)==0);
+            assert(drain(got)==0);
+        };
         auto check_sys_resp=[&](uint16_t txn,uint8_t tag,uint8_t value) {
             uint8_t q[32];
             unsigned sb=sends;
@@ -2318,135 +2418,52 @@ int main() {
                 0x02,4,0,0,0,0,0,0x4a,3,0,2,2,1,tag,1,0,value};
             sec_port->receive(sec_port->context,0,41,r,sizeof(r));
             assert(drain_one_raw(1,raw,sizeof(raw),&raw_len));
-            assert(bbq_rd16(raw+7)==txn);
-            uint32_t vl=0;
-            const uint8_t *vn=bbq_tlv(raw+BBQ_HDR+BBQ_SDU_HDR,bbq_rd16(raw+11),0x58u,&vl);
-            assert(vn&&vl==1u&&vn[0]==1u);
-            assert(drain(got)==0);
+            assert(raw_len==BBQ_HDR+sizeof(r)&&bbq_rd16(raw+7)==txn);
+            assert(memcmp(raw+BBQ_HDR+3,r+3,sizeof(r)-3)==0&&drain(got)==0);
         };
         check_sys_resp(411,0x58u,0u);
         check_sys_resp(412,0x21u,0u);
         check_sys_resp(413,0x58u,1u);
         uint8_t ind4e[BBQ_SDU_HDR+10]={BBQ_INDICATION,0,0,0x4e,0,10,0,
             0x4c,3,0,2,2,1,0x5a,1,0,0};
-        sec_port->receive(sec_port->context,0,41,ind4e,sizeof(ind4e));
-        assert(drain_one_raw(1,raw,sizeof(raw),&raw_len));
-        {
-            uint32_t vl=0;
-            const uint8_t *vn=bbq_tlv(raw+BBQ_HDR+BBQ_SDU_HDR,bbq_rd16(raw+11),0x5au,&vl);
-            assert(vn&&vl==1u&&vn[0]==1u);
-        }
-        /* First NR5G full-service 0x004e synthesizes one SMS-only 0x0074 indication for sub 1. */
-        assert(drain(got)==1&&got[0].message==0x0074u);
+        ind_exact(sec_port,1,ind4e,sizeof(ind4e));
+        ind4e[sizeof(ind4e)-1]=1;
+        ind_exact(sec_port,1,ind4e,sizeof(ind4e));
+        uint8_t absent[BBQ_SDU_HDR+12]={BBQ_INDICATION,0,0,0x4e,0,12,0,
+            0x14,3,0,2,2,1,0x4c,3,0,2,2,1};
+        ind_exact(sec_port,1,absent,sizeof(absent));
+        uint8_t lte_l1[BBQ_SDU_HDR+8]={BBQ_INDICATION,0,0,0x4e,0,8,0,
+            0x14,1,0,2,0x21,1,0,0};
+        ind_exact(pri_port,0,lte_l1,sizeof(lte_l1));
+        lte_l1[BBQ_SDU_HDR+3]=1;
+        ind_exact(pri_port,0,lte_l1,sizeof(lte_l1));
+        uint8_t nr_l0[BBQ_SDU_HDR+7]={BBQ_INDICATION,0,0,0x4e,0,7,0,
+            0x4c,0,0,0x5a,1,0,0};
+        ind_exact(sec_port,1,nr_l0,sizeof(nr_l0));
         uint8_t ps_only[BBQ_SDU_HDR+16]={BBQ_INDICATION,0,0,0x4e,0,16,0,
             0x14,3,0,2,2,1,0x18,2,0,1,2,0x4d,2,0,1,2};
-        sec_port->receive(sec_port->context,0,41,ps_only,sizeof(ps_only));
-        assert(drain_one_raw(1,raw,sizeof(raw),&raw_len));
-        {
-            uint32_t vl=0;
-            const uint8_t *dl=bbq_tlv(raw+BBQ_HDR+BBQ_SDU_HDR,bbq_rd16(raw+11),0x18u,&vl);
-            const uint8_t *dn2=bbq_tlv(raw+BBQ_HDR+BBQ_SDU_HDR,bbq_rd16(raw+11),0x4du,&vl);
-            assert(dl&&dl[1]==3u&&dn2&&dn2[1]==2u);
-        }
-        assert(drain(got)==0);
-        /* Primary SIM (sub 0) also upgrades PS_ONLY (2) -> CS_PS (3) and synthesizes one SMS-only 0x0074. */
-        pri_port->receive(pri_port->context,0,41,ps_only,sizeof(ps_only));
-        assert(drain_one_raw(0,raw,sizeof(raw),&raw_len));
-        {
-            uint32_t vl=0;
-            const uint8_t *dl=bbq_tlv(raw+BBQ_HDR+BBQ_SDU_HDR,bbq_rd16(raw+11),0x18u,&vl);
-            const uint8_t *dn2=bbq_tlv(raw+BBQ_HDR+BBQ_SDU_HDR,bbq_rd16(raw+11),0x4du,&vl);
-            assert(dl&&dl[1]==3u&&dn2&&dn2[1]==2u);
-        }
-        assert(drain(got)==1&&got[0].message==0x0074u);
+        ind_exact(sec_port,1,ps_only,sizeof(ps_only));
 
-        /* NAS 0x0024 normalization sets forwarded CS attach 2->1 while raw telemetry keeps nas2_cs=2. */
-        uint8_t ind24_s1[BBQ_SDU_HDR+9]={BBQ_INDICATION,0,0,0x24,0,9,0,
-            0x01,6,0,1,2,1,1,1,0x0c};
-        sec_port->receive(sec_port->context,0,41,ind24_s1,sizeof(ind24_s1));
-        assert(drain_one_raw(1,raw,sizeof(raw),&raw_len));
-        assert(raw_len==BBQ_HDR+sizeof(ind24_s1)&&bbq_rd16(raw+1)==raw_len-1u);
-        uint8_t ind24_s1_exp[sizeof(ind24_s1)];
-        memcpy(ind24_s1_exp,ind24_s1,sizeof(ind24_s1));
-        ind24_s1_exp[BBQ_SDU_HDR+4]=1;
-        assert(memcmp(raw+BBQ_HDR,ind24_s1_exp,sizeof(ind24_s1_exp))==0);
-        assert(drain(got)==0);
-        annibale_bb_poll();
-        std::string st=status();
-        assert(st.find(" nas2_reg=1 nas2_cs=2 nas2_ps=1 nas2_radio=12 nas2_bound=1 nas_vops=")!=std::string::npos);
-        assert(st.find(" nas_vops=0/0")==std::string::npos);
-        /* 0x0074 NO_SRV->NR5G & mask |= 0x02 (preserving any modem bits already set). */
+        /* No false IMS status before or after true PS-only attachment. */
         uint8_t ind74_nosrv[BBQ_SDU_HDR+12]={BBQ_INDICATION,0,0,0x74,0,12,0,
             0x01,9,0,0x00,0x04,0,0,0,0,0,0,0};
-        sec_port->receive(sec_port->context,0,41,ind74_nosrv,sizeof(ind74_nosrv));
-        assert(drain_one_raw(1,raw,sizeof(raw),&raw_len));
-        {
-            uint32_t vl=0;
-            const uint8_t *v01=bbq_tlv(raw+BBQ_HDR+BBQ_SDU_HDR,bbq_rd16(raw+11),0x01u,&vl);
-            assert(v01&&vl==9u&&v01[0]==0x0cu&&v01[1]==0x06u);
-        }
+        ind_exact(sec_port,1,ind74_nosrv,sizeof(ind74_nosrv));
+        uint8_t ind24_s1[BBQ_SDU_HDR+9]={BBQ_INDICATION,0,0,0x24,0,9,0,
+            0x01,6,0,1,2,1,1,1,0x0c};
+        ind_exact(sec_port,1,ind24_s1,sizeof(ind24_s1));
+        annibale_bb_poll();
+        std::string st=status();
+        assert(st.find(" nas2_reg=1 nas2_cs=2 nas2_ps=1 nas2_radio=12 nas2_bound=1 nas_vops=0/0")!=std::string::npos);
+        ind_exact(sec_port,1,ind74_nosrv,sizeof(ind74_nosrv));
         uint8_t ind74_nr0[BBQ_SDU_HDR+12]={BBQ_INDICATION,0,0,0x74,0,12,0,
             0x01,9,0,0x0c,0x00,0,0,0,0,0,0,0};
-        sec_port->receive(sec_port->context,0,41,ind74_nr0,sizeof(ind74_nr0));
-        assert(drain_one_raw(1,raw,sizeof(raw),&raw_len));
-        {
-            uint32_t vl=0;
-            const uint8_t *v01=bbq_tlv(raw+BBQ_HDR+BBQ_SDU_HDR,bbq_rd16(raw+11),0x01u,&vl);
-            assert(v01&&vl==9u&&v01[0]==0x0cu&&v01[1]==0x02u);
-        }
+        ind_exact(sec_port,1,ind74_nr0,sizeof(ind74_nr0));
+        /* Preserve the genuine reported bits (no inference from RAT). */
         ind74_nr0[BBQ_SDU_HDR+4]=3;
-        sec_port->receive(sec_port->context,0,41,ind74_nr0,sizeof(ind74_nr0));
-        assert(drain_one_raw(1,raw,sizeof(raw),&raw_len));
-        {
-            uint32_t vl=0;
-            const uint8_t *v01=bbq_tlv(raw+BBQ_HDR+BBQ_SDU_HDR,bbq_rd16(raw+11),0x01u,&vl);
-            assert(v01&&vl==9u&&v01[0]==0x0cu&&v01[1]==0x03u);
-        }
-        /* When a WDS PDN comes up on Waffle, bb_waffle_refresh_ims_ind() upgrades synthesized
-         * NAS 0x0074 from SMS-only (0x02) to Voice|SMS (0x03) for registered LTE/NR5G subs,
-         * and drops back to SMS-only (0x02) when the last WDS PDN goes down. */
-        {
-            client wds_u = open_client(0, BBQ_SERVICE_WDS);
-            int wds_slot = -1;
-            for (unsigned i = 0; i < BBQ_MAX_CLIENTS; i++) {
-                if (bb_qmux.client[i].state == BBQ_OPEN &&
-                    bb_qmux.client[i].channel == wds_u.channel &&
-                    bb_qmux.client[i].service == wds_u.service &&
-                    bb_qmux.client[i].cid == wds_u.cid) {
-                    wds_slot = (int)i;
-                    break;
-                }
-            }
-            assert(wds_slot >= 0);
-            /* Only sub 1 has reg=1, rat=0x0c here (sub 0 only saw 0x004e, not 0x0024). */
-            IOLockLock(bb_lock);
-            bb_qmux.client[wds_slot].wds_up = 1u;
-            bb_waffle_refresh_ims_ind();
-            IOLockUnlock(bb_lock);
-            unsigned up_n = drain(got);
-            assert(up_n == 1u);
-            assert(got[0].message == 0x0074u);
-            assert(bb_waffle_ims_ind_mask[0] == 0x02u && bb_waffle_ims_ind_mask[1] == 0x03u);
-            /* Repeated refresh with same PDN state does not spam duplicate indications. */
-            IOLockLock(bb_lock);
-            bb_waffle_refresh_ims_ind();
-            IOLockUnlock(bb_lock);
-            assert(drain(got) == 0u);
-            /* Going down drops sub 1 back to SMS-only (0x02). */
-            IOLockLock(bb_lock);
-            bb_qmux.client[wds_slot].wds_up = 0u;
-            bb_waffle_refresh_ims_ind();
-            IOLockUnlock(bb_lock);
-            unsigned dn_n = drain(got);
-            assert(dn_n == 1u);
-            assert(got[0].message == 0x0074u);
-            assert(bb_waffle_ims_ind_mask[0] == 0x02u && bb_waffle_ims_ind_mask[1] == 0x02u);
-            close_client(wds_u);
-            annibale_bb_poll();
-        }
+        ind_exact(sec_port,1,ind74_nr0,sizeof(ind74_nr0));
 
-        /* A real WDS start/stop reply updates Waffle IMS Voice|SMS (0x03 <-> 0x02)
-         * via bb_waffle_refresh_ims_ind() on registered LTE/NR5G subscriptions. */
+        /* A real WDS start/stop reply changes only data bearer state,
+         * never another channel's voice, SMS or IMS readiness. */
         {
             client wds=open_client(0,BBQ_SERVICE_WDS);
             const int slot=bbq_find_client(&bb_qmux,wds.channel,wds.service,wds.cid);
@@ -2461,17 +2478,8 @@ int main() {
                 0x02,4,0,0,0,0,0,0x01,4,0,0x11,0x22,0x33,0x44};
             sent[sb].port->receive(sent[sb].port->context,0,40,st_ok,sizeof(st_ok));
             assert(bb_qmux.client[slot].wds_up);
-            assert(drain_one_raw(0,raw,sizeof(raw),&raw_len)&&bbq_rd16(raw+9)==0x0020u);
-            assert(drain(got)==1u&&got[0].message==0x0074u);
-            assert(bb_waffle_ims_ind_mask[0]==0x02u&&bb_waffle_ims_ind_mask[1]==0x03u);
-            sec_port->receive(sec_port->context,0,41,ind74_nosrv,sizeof(ind74_nosrv));
-            assert(drain_one_raw(1,raw,sizeof(raw),&raw_len));
-            {
-                uint32_t vl=0;
-                const uint8_t *v01=bbq_tlv(raw+BBQ_HDR+BBQ_SDU_HDR,bbq_rd16(raw+11),0x01u,&vl);
-                assert(v01&&vl==9u&&v01[0]==0x0cu&&v01[1]==0x07u);
-            }
-            assert(drain(got)==0);
+            assert(drain_one_raw(0,raw,sizeof(raw),&raw_len)&&bbq_rd16(raw+9)==0x0020u&&drain(got)==0);
+            ind_exact(sec_port,1,ind74_nosrv,sizeof(ind74_nosrv));
             sb=sends;
             uint8_t sp_q[BBQ_HDR+BBQ_SDU_HDR+7]={
                 1,19,0,0,BBQ_SERVICE_WDS,wds.cid,
@@ -2480,9 +2488,7 @@ int main() {
             uint8_t sp_ok[BBQ_SDU_HDR+7]={BBQ_RESPONSE,0xab,1,0x21,0,7,0,0x02,4,0,0,0,0,0};
             sent[sb].port->receive(sent[sb].port->context,0,40,sp_ok,sizeof(sp_ok));
             assert(!bb_qmux.client[slot].wds_up);
-            assert(drain_one_raw(0,raw,sizeof(raw),&raw_len)&&bbq_rd16(raw+9)==0x0021u);
-            assert(drain(got)==1u&&got[0].message==0x0074u);
-            assert(bb_waffle_ims_ind_mask[0]==0x02u&&bb_waffle_ims_ind_mask[1]==0x02u);
+            assert(drain_one_raw(0,raw,sizeof(raw),&raw_len)&&bbq_rd16(raw+9)==0x0021u&&drain(got)==0);
             close_client(wds);annibale_bb_poll();
         }
         /* Read-only IMSA observation from a genuinely handed-through
@@ -2837,10 +2843,10 @@ int main() {
         annibale_qrtr_port *r_pri = sent[b0].port;
         assert(bind(rs1, 531, 0x45, 1) == 0 && sends >= b0 + 2u);
         annibale_qrtr_port *r_sec = sent[b0 + 1u].port;
-        /* Mark both subs registered + IMS ind sent + BSP registered + LPM dms_mode=1 */
+        /* Mark both subs registered + BSP registered + LPM dms_mode=1 */
         IOLockLock(bb_lock);
-        bb_serving[0] = { true, true, false, true, 1, 1, 1, 0x0c };
-        bb_serving[1] = { true, true, true, true, 1, 2, 1, 0x0c };
+        bb_serving[0] = { true, true, false, 1, 1, 1, 0x0c };
+        bb_serving[1] = { true, true, true, 1, 2, 1, 0x0c };
         bb_nas_port_bound[1] = 2u;
         bb_act.registered = true;
         bb_dms_mode = 1;
@@ -3001,6 +3007,7 @@ int main() {
         waffle_stub = false;
     }
     telephony_transport();
+    wms_observation();
     telephony_client_ack_delivery();
     telephony_timeout_delivery();
     puts("bb shared port worker path: PASS");
@@ -3031,7 +3038,8 @@ MUTATIONS = (
     ("AnnibaleBaseband.cpp", "\tbb_pending_expire();\n", "\n"),
     ("AnnibaleBaseband.cpp", "\t\tif (pending != NULL && (error != 0 || !live)) {", "\t\tif (pending != NULL && !live) {"),
     ("AnnibaleBaseband.cpp", "\tif (v[0] != 1u) {\n\t\tbb_serving[sub].usage_sent = false;", "\tif (v[0] != 1u) {\n\t\t;"),
-    ("AnnibaleBaseband.cpp", "\t\tbb_usage[sub].close = true;\n", "\n"),
+    ("AnnibaleBaseband.cpp", "\n\t\t\t\tbb_usage[sub].close = true;\n\t\t\t\tif (sub == 1u) {",
+     "\n\t\t\t\tif (sub == 1u) {"),
     ("AnnibaleBaseband.cpp", "message != 0x55u && message != 0x58u", "message != 0x58u"),
     ("AnnibaleBaseband.cpp", "\t\tif (v[0] == 0) {\n\t\t\treturn false;\n\t\t}\n", "\n"),
     ("AnnibaleBaseband.cpp", "if (tlvs[i] < 0xa0u ||", "if (tlvs[i] < 0x10u ||"),
@@ -3049,6 +3057,13 @@ MUTATIONS = (
     ("AnnibaleBaseband.cpp", "e->late_state = BB_LATE_UNDELIVERED;", "e->late_state = BB_LATE_RESOLVED;"),
     ("AnnibaleBaseband.cpp", "late_delivery->late_state = BB_LATE_RESOLVED;", "(void)late_delivery;"),
     ("AnnibaleBaseband.cpp", "if (route != NULL && queued) {", "if (route != NULL) {"),
+    ("AnnibaleBaseband.cpp", "bb_waffle_nas_translate_0043_to_5556(&r, bb_out, sizeof(bb_out));",
+     "bb_waffle_nas_translate_0043_to_5556(&r, bb_out, sizeof(bb_out));\n"
+     "\t\t\tif (annibale_platform_is_waffle() && bbq_rd16(bb_out + BBQ_HDR + 3) == 0x0073u && r.len >= BBQ_HDR + BBQ_SDU_HDR + 7u)"
+     " memset(bb_out + BBQ_HDR + BBQ_SDU_HDR + 3u, 0, 4u);"),
+    ("annibale_bb_wms_observe.h", "return route ? BB_WMS_REQ_IMS : BB_WMS_REQ_NONIMS;", "return route ? BB_WMS_REQ_NONIMS : BB_WMS_REQ_IMS;"),
+    ("annibale_bb_wms_observe.h", "error == 0x0035u ? BB_WMS_RSP_NETWORK_NOT_READY", "error == 0x0003u ? BB_WMS_RSP_NETWORK_NOT_READY"),
+    ("annibale_bb_wms_observe.h", "if (route_seen || width != 1u || sdu[at] > 1u)", "if (width != 1u || sdu[at] > 1u)"),
     ("AnnibaleBaseband.cpp", "if (r.slot >= 0 && !r.rewritten &&\n\t\t    bb_telephony_reuse_blocked", "if (false && r.slot >= 0 && !r.rewritten &&\n\t\t    bb_telephony_reuse_blocked"),
     ("AnnibaleBaseband.cpp", "if (live && tx.tries == 0 && bb_telephony_reuse_blocked", "if (false && live && tx.tries == 0 && bb_telephony_reuse_blocked"),
     ("AnnibaleBaseband.cpp", "if (bb_telephony_unsent_error(slot, generation, service, cid, sdu, len, owner)) {", "if ((bb_telephony_unsent_error(slot, generation, service, cid, sdu, len, owner), true)) {"),

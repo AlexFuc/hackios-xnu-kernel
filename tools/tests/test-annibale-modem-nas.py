@@ -19,7 +19,7 @@ def section(text, first, last):
     return text[start:text.index(last, start)]
 
 
-rx = section(modem, "static void\nmodem_qmi_rx_cb(", "static void\nmodem_qmi_server_cb(")
+rx = section(modem, "static void modem_qmi_rx_cb(", "static void modem_qmi_server_cb(")
 # Only omit the unrelated service branches; retain framing, lock and UIM/NAS dispatch.
 rx = (rx[:rx.index("\tcase SLOT_DMS:")] + section(rx, "\tcase SLOT_DMS:", "\tcase SLOT_WDS:")
       + rx[rx.rindex("\t}\n\tbool clear_wds_ipv4"):])
@@ -44,17 +44,22 @@ static int modem_uim_query_status(void);
     + section(poll, "#define UIM_EVENT_ATTEMPTS", "#define WDS_RESPONSE_SECONDS")
     + section(poll, "#define WDS_RESPONSE_SECONDS", "static void\nmodem_uim_change_endpoint(")
     + section(poll, "static void\nmodem_uim_apply_status(", "static void\nmodem_wds_log_start_failure(")
-    + section(poll, "static void\nmodem_wds_poll(", "#endif")
+    + section(poll, "static void\nmodem_wds_poll(", "#endif /* _ANNIBALE_MODEM_POLL_INC_ */")
     + '#include "annibale_modem_uim_config.inc"\n'
     + '#include "annibale-modem-nas-subscription.fixture.c"\n'
     + rx
     + 'static void modem_wds_diag_cancel(const char *status) { (void)status; }\n'
-    + section(modem, "static void\nmodem_qmi_server_cb(", "static void\nmodem_open_qmi_clients(")
+    + section(modem, "static void modem_qmi_server_cb(", "static void modem_open_qmi_clients(")
     + section(ssr, "static void\nmodem_ssr_forget_clients(", "static void\nmodem_ssr_handle_crash(")
     + section(dev, "static int\nmodem_dev_ioctl(", "static const struct cdevsw")
 )
 
 preface = r'''
+#ifndef __APPLE__
+#include <stdint.h>
+typedef uint64_t user_addr_t;
+#define USER_ADDR_NULL ((user_addr_t)0)
+#endif
 #include "annibale-modem-nas-sysctl.fixture.h"
 #include <assert.h>
 #include <errno.h>
@@ -66,6 +71,13 @@ static int modem_wds_route_start(uint32_t destination) { (void)destination; retu
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
+#ifndef __APPLE__
+typedef int64_t user_ssize_t;
+#define __unused __attribute__((unused))
+#define FREAD 1
+#define FWRITE 2
+static int memset_s(void *dst, size_t max, int ch, size_t n) { assert(n <= max); volatile unsigned char *p = dst; while (n--) *p++ = (unsigned char)ch; return 0; }
+#endif
 #include <sys/fcntl.h>
 #include <sys/ioctl.h>
 #include <sys/types.h>
@@ -81,7 +93,7 @@ enum { QMI_NAS_GET_SERVING_SYSTEM = 0x24, QMI_NAS_GET_SIGNAL_STRENGTH = 0x20,
        QMI_WMS_RAW_SEND = 0x20, QMI_WMS_EVENT_REPORT = 0x01,
        QMI_DMS_GET_OPERATING_MODE = 0x2d, QMI_DMS_SET_OPERATING_MODE = 0x2e, QMI_LOC_GET_SUPPORTED_FIELDS = 0x1f,
        QMI_LOC_INFORM_CLIENT_REV = 0x20, QMI_LOC_GET_SUPPORTED_MSGS = 0x1e,
-       QMI_LOC_REG_EVENTS = 0x21, QMI_LOC_START = 0x22 };
+       QMI_LOC_REG_EVENTS = 0x21, QMI_LOC_START = 0x22, QMI_LOC_STOP = 0x23 };
 struct qmi_svc_slot { uint32_t node, port; bool online, queried; uint16_t next_txn; void *qrtr_port; };
 static struct qmi_svc_slot qmi_slots[SLOT_COUNT];
 static struct annibale_modem_status modem_status;
@@ -95,8 +107,8 @@ struct proc;
 static uint16_t nas_serving_txn, wds_pending_txn, wds_pending_message;
 static uint8_t wds_pending_mux;
 static uint32_t modem_bb_arg, dms_retry_at_tick;
-static uint32_t modem_tick, loc_stop_tick, modem_loc_probe_arg;
-static const uint8_t loc_start_tlvs[] = {0};
+static uint32_t modem_tick, loc_stop_tick, modem_loc_probe_arg, loc_demand_until_tick;
+static const uint8_t loc_start_tlvs[] = {0}, loc_start_tlvs_high[] = {1}, loc_stop_tlvs[] = {0};
 static uint16_t dms_pending_txn, dms_pending_message;
 static uint8_t dms_retry_count;
 static void modem_format_loc_status(char *out, size_t cap, bool loc_reg, bool loc_fb);
@@ -104,7 +116,8 @@ static uint8_t rmtfs_callers[1];
 static void rmtfs_diag_reset(void) {}
 static bool rmtfs_diag_waiting_for_card(void) { return false; }
 static void rmtfs_diag_first_card(uint16_t message) { (void)message; }
-static bool loc_rev_done, loc_reg_sent, loc_reg_ok, loc_min_retried, loc_probe_started, loc_probe_stopped;
+static bool loc_rev_done, loc_reg_sent, loc_reg_ok, loc_min_retried, loc_probe_started, loc_probe_stopped, loc_demand_started, loc_waffle_inited;
+static bool modem_is_waffle(void) { return false; }
 static uint64_t wds_pending_deadline;
 static void annibale_ipa_configure_v4(uint32_t ip, uint32_t gw, uint32_t mask,
     uint32_t dns1, uint32_t dns2, uint32_t mtu) {
@@ -1036,11 +1049,16 @@ int main(void) {
 '''
 
 with tempfile.TemporaryDirectory() as directory:
+    import sys
+    if sys.platform != "darwin":
+        sysdir = Path(directory) / "sys"
+        sysdir.mkdir()
+        (sysdir / "ioccom.h").write_text("#include <sys/ioctl.h>\n")
     src = Path(directory) / "nas.c"
     exe = src.with_suffix("")
     src.write_text(preface + production + cases)
     subprocess.run(["clang", "-std=gnu11", "-D_DARWIN_C_SOURCE", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
-                    "-I", str(ann), "-I", str(ann.parents[1]), "-I", str(Path(__file__).parent),
+                    "-I", directory, "-I", str(ann), "-I", str(ann.parents[1]), "-I", str(Path(__file__).parent),
                     str(src), "-o", str(exe)], check=True)
     result = subprocess.run([str(exe)], capture_output=True, text=True)
     print(result.stdout, end="")

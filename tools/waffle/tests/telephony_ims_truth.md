@@ -125,3 +125,40 @@ No emergency test calls. Carrier-specific IMS/APN/P-CSCF/SIP authentication,
 profile and provisioning, actual modem firmware, e.g. China carrier IMS
 and fallback availability need real authorized evidence. No setting changes
 to those mechanisms are warranted by this host-only result.
+
+
+## Restoring truth after the Wave51/52 regression
+
+The later Waffle bridge reintroduced the synthetic NAS IMS preference,
+VoPS, CS-attach and CS/PS-domain changes described above. It also used any
+WDS client with an active packet bearer to set IMS voice/SMS availability,
+including on the other logical transport channel. Remove that behavior
+again while retaining later admission, reply-delivery, correlation and
+data-centric usage/retry improvements. This does not change real carrier
+configuration, actual IMS registration, native SMS routing or bearer
+establishment. The legacy nas_vops counter remains 0/0 because the
+fabricated patches it counted have been removed; it is not measured
+network VoPS.
+
+The appended wms_obs_schema=1 extension of kern.annibale.bb_tel_route
+reports per-boot aggregate categories for existing WMS frames. The two
+rows, wms_obs0 and wms_obs1, correspond to QMUX logical transport channels,
+not SIM IDs, and are not current registration states. rawq_ counts an
+existing RAW_SEND request admitted to the local transmit queue, not modem
+or network delivery; the optional SMS-on-IMS flag can be true, false,
+missing, or invalid. rawr_ counts an actual routed response admitted to
+the host-output queue; a QMI success is not proof of delivery to another
+phone. Separate reg_ categories record actual WMS transport network
+registration status responses/indications admitted to the host queue,
+not IMS registration. No status is inferred from another service or
+channel and no new transaction is created. Malformed frames are counted
+only if the existing transport admitted the recognized message, and
+unrecognized frames are ignored. Subscriber/phone addresses and SMS
+bodies are never decoded, retained, or emitted by this observer.
+
+The definitions follow libqmi 1.38 WMS message schema. The mux fixture
+exercises real worker paths, including negative/positive/absent
+readiness fields, actual WDS data transitions across channels, real
+WMS route choices, error/registration statuses, malformed frames,
+out-of-order channel responses, endpoint loss, and the bounded sysctl
+report. All frames are inert host fixtures; no actual phone operation.

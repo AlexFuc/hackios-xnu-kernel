@@ -20,10 +20,11 @@ voice = (ANN / "annibale_modem_voice.inc").read_text()
 voice_actions = voice.index("static int\nmodem_voice_send_call_id(")
 handlers = (ANN / "annibale_modem_wms.inc").read_text() + voice[:voice_actions]
 actions = (voice[voice_actions:]
-           + section("annibale_modem.c", "static int\nmodem_sms_send(", "/* ---- Background bringup"))
+           + section("annibale_modem.c", "static int modem_sms_send(", "/* ---- Background bringup"))
 send = (ANN / "annibale_modem_send.inc").read_text()
 device = section("annibale_modem_dev.inc", "static int\nmodem_dev_open(", "static const struct cdevsw modem_cdevsw")
-ssr = section("annibale_modem_ssr.inc", "static void\nmodem_ssr_forget_clients(", "static void\nmodem_ssr_handle_crash(")
+loc_decl = section("annibale_modem_svc.inc", "static struct {\n\tuint32_t valid;\n\tuint32_t seq;", "static void\nmodem_format_loc_status(")
+ssr = loc_decl + section("annibale_modem_ssr.inc", "static void\nmodem_ssr_forget_clients(", "static void\nmodem_ssr_handle_crash(")
 wds_refresh_decl = section("annibale_modem_uim.inc", "enum modem_wds_refresh {", "enum modem_uim_rx_result {")
 wds_request = section("annibale_modem_poll.inc", "static int\nmodem_wds_request(", "#endif")
 poll = section("annibale_modem_poll.inc", "static void\nmodem_qmi_poll_services(", "static int\nmodem_wds_request(")
@@ -31,10 +32,10 @@ poll = section("annibale_modem_poll.inc", "static void\nmodem_qmi_poll_services(
 declarations = section("annibale_modem.c", "enum annibale_modem_state_enum {", "/* ---- Sysctls")
 ids = section("annibale_modem.c", "#define QMI_DMS_GET_OPERATING_MODE", "/* ---- Public ioctl")
 
-rx = section("annibale_modem.c", "static void\nmodem_qmi_rx_cb(", "static void\nmodem_qmi_server_cb(")
+rx = section("annibale_modem.c", "static void modem_qmi_rx_cb(", "static void modem_qmi_server_cb(")
 rx = (rx[:rx.index("\tcase SLOT_UIM:")] + rx[rx.index("\tcase SLOT_VOICE:"):rx.index("\tcase SLOT_LOC:")]
       + rx[rx.rindex("\t}\n\tbool clear_wds_ipv4"):])
-server = section("annibale_modem.c", "static void\nmodem_qmi_server_cb(", "static void\nmodem_open_qmi_clients(")
+server = section("annibale_modem.c", "static void modem_qmi_server_cb(", "static void modem_open_qmi_clients(")
 encoder = section("annibale_qmi.c", "static inline void put_16(", "static inline uint16_t get_16(") + section(
     "annibale_qmi.c", "size_t\nannibale_qmi_encode_msg(", "const uint8_t *\nannibale_qmi_find_tlv(")
 
@@ -49,6 +50,13 @@ static int modem_wds_route_start(uint32_t destination) { (void)destination; retu
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
+#ifndef __APPLE__
+typedef int64_t user_ssize_t;
+#define __unused __attribute__((unused))
+#define FREAD 1
+#define FWRITE 2
+static int memset_s(void *dst, size_t max, int ch, size_t n) { assert(n <= max); volatile unsigned char *p = dst; while (n--) *p++ = (unsigned char)ch; return 0; }
+#endif
 #include <sys/fcntl.h>
 #include <sys/ioctl.h>
 #include <sys/annibale_modem_observation.h>
@@ -77,15 +85,16 @@ static void clock_interval_to_deadline(uint32_t interval, uint32_t scale, uint64
 static uint16_t modem_uim_status_txn, wds_pending_txn, nas_serving_txn;
 static uint8_t wds_pending_mux;
 static uint32_t dms_retry_at_tick, modem_wds_manual_arg, modem_no_wds_arg, modem_bb_arg;
-static uint32_t modem_tick, loc_stop_tick, modem_loc_probe_arg;
+static uint32_t modem_tick, loc_stop_tick, modem_loc_probe_arg, loc_demand_until_tick;
 static uint16_t dms_pending_txn, dms_pending_message;
 static uint8_t dms_retry_count, rmtfs_callers[1];
 static void rmtfs_diag_reset(void) {}
-static bool loc_rev_done, loc_reg_sent, loc_reg_ok, loc_min_retried, loc_probe_started, loc_probe_stopped;
+static bool loc_rev_done, loc_reg_sent, loc_reg_ok, loc_min_retried, loc_probe_started, loc_probe_stopped, loc_demand_started, loc_waffle_inited;
+static bool modem_is_waffle(void) { return false; }
 #define MODEM_WDS_PDP_COUNT 4u
 struct modem_wds_pdp { uint32_t pkt_handle; uint8_t profile; bool wanted; bool queried; bool bound; bool failed; };
 static struct modem_wds_pdp wds_pdp[MODEM_WDS_PDP_COUNT];
-static const uint8_t loc_start_tlvs[] = { 1 }, loc_stop_tlvs[] = { 1 };
+static const uint8_t loc_start_tlvs[] = { 1 }, loc_stop_tlvs[] = { 1 }, loc_start_tlvs_high[] = { 1 };
 static uint64_t wds_pending_deadline;
 static void lck_mtx_lock(bool *lock) { assert(!*lock); *lock = true; }
 static void lck_mtx_unlock(bool *lock) { assert(*lock); *lock = false; }
@@ -725,9 +734,16 @@ int main(void)
 '''
 
 with tempfile.TemporaryDirectory() as directory:
+    # Host Linux lacks the Darwin ioctl header; use the platform's equivalent
+    # ioctl encoding solely for fixture dispatch. macOS uses the native header.
+    import sys
+    if sys.platform != "darwin":
+        sysdir = Path(directory) / "sys"
+        sysdir.mkdir()
+        (sysdir / "ioccom.h").write_text("#include <sys/ioctl.h>\n")
     source = Path(directory) / "test.c"
     exe = source.with_suffix("")
     source.write_text(test)
     subprocess.run(["clang", "-D_DARWIN_C_SOURCE", "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-fsanitize=address,undefined",
-                    "-I", str(ANN.parents[1]), str(source), "-o", str(exe)], check=True)
+                    "-I", directory, "-I", str(ANN.parents[1]), str(source), "-o", str(exe)], check=True)
     subprocess.run([str(exe)], check=True)
