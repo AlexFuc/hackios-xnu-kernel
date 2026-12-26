@@ -766,8 +766,11 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	int32_t dx = dst[0], dy = dst[1], dw = dst[2], dh = dst[3];
 	int32_t px0, py0, px1, py1, cx0, cx1;
 	unsigned targetBuf = (unsigned) flip_target_slot();
-	/* fb_filter=2's nearest frames + delayed settle redraw are retired: always filter. */
-	bool filter = gFilter != 0;
+	/* fb_filter=2's nearest frames + delayed settle redraw are retired.
+	 * Packed BGR10A2 has no component-aware software bilinear routine:
+	 * use the same nearest-neighbour geometry on both axes, not a
+	 * filtered column table with an unfiltered row. DPU is separate. */
+	bool filter = gFilter != 0 && s->info.pixelFormat != FOURCC('l', '1', '0', 'r');
 	RowJob job = {};
 
 	if (sw <= 0 || sh <= 0) {
