@@ -280,7 +280,7 @@ sound_poll(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 
 /* The sink: see sys/annibale_audio.h. */
 static uint32_t
-sound_play(const int16_t *frames, uint32_t count)
+sound_play(const int16_t *frames, uint32_t count, __unused uint64_t submission)
 {
 	uint32_t room, taken;
 	uint64_t deadline;

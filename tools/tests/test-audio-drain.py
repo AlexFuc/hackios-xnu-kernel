@@ -65,7 +65,7 @@ static unsigned warm_silence_count, silent_after_start;
 static int16_t ring_data[2*RING_FRAMES];
 static int16_t *ring_storage=ring_data;
 static jmp_buf finished;
-static struct { uint32_t gaps, joint_at, written; bool playing, joint; uint64_t written_at; } stream;
+static struct { uint32_t gaps, joint_at, written, last_chunk_frames; bool playing, joint; uint64_t written_at, last_chunk_at, submission; } stream;
 #define RATE 48000u
 #define RESTART_MS 25u
 #define NSEC_PER_SEC 1000000000u
@@ -157,12 +157,12 @@ int main(int argc,char **argv) {
     if(failed) {
         uint32_t head=ring_head,pending=in_flight_mask;
         const int16_t frames[2]={100,-100};
-        assert(reach_audio_sink(frames,1)==0 && ring_head==head);
+        assert(reach_audio_sink(frames,1,1)==0 && ring_head==head);
         assert(in_flight_mask==pending && ring_storage==ring_data);
         assert(annibale_audio_reach_is_active()==(pending!=0));
     } else if(fail_start || fail_stop) {
         const int16_t frames[2]={100,-100};
-        assert(reach_audio_sink(frames,1)==1);
+        assert(reach_audio_sink(frames,1,2)==1);
     }
     puts("PASS: feeder drain and amplifier failure contract");
 }

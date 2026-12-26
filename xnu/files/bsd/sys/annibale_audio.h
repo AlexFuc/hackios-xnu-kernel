@@ -43,8 +43,10 @@ struct annibale_audio_volume {
 /*
  * For drivers. A sink is offered frames as they are written and says how many it took (the
  * rest are lost); it is called from the writer's thread and must not wait.
+ * Adjacent chunks carrying the same submission belong to one logical write().
+ * The sequence is unique per write; a sink must not group non-adjacent chunks.
  */
-typedef uint32_t (*annibale_audio_sink_t)(const int16_t *frames, uint32_t count);
+typedef uint32_t (*annibale_audio_sink_t)(const int16_t *frames, uint32_t count, uint64_t submission);
 
 void annibale_audio_set_sink(const char *name, annibale_audio_sink_t sink);
 /* The volume iOS has set last (ANNIBALE_AUDIO_SET_VOLUME): false if it has set none; *generation counts the settings. */

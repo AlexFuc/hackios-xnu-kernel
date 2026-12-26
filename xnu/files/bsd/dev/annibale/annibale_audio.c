@@ -69,6 +69,7 @@ static LCK_GRP_DECLARE(audio_lck_grp, "annibale-audio");
 static LCK_MTX_DECLARE(audio_lock, &audio_lck_grp);
 
 static annibale_audio_sink_t audio_sink;
+static uint64_t audio_write_sequence;
 
 static uint8_t *rec_base;
 static bool rec_fed;                    /* boot-arg rec_sound_fed=1: what the guard let through is recorded, not what was written */
@@ -205,7 +206,7 @@ annibale_audio_record_fed(const int16_t *frames, uint32_t count)
 }
 
 static void
-audio_play(const int16_t *frames, uint32_t count)
+audio_play(const int16_t *frames, uint32_t count, uint64_t submission)
 {
 	uint32_t loudest = 0, taken = 0;
 	uint64_t deadline;
@@ -222,7 +223,7 @@ audio_play(const int16_t *frames, uint32_t count)
 		audio_record(frames, count);
 	}
 	if (audio_sink != NULL) {
-		taken = audio_sink(frames, count);
+		taken = audio_sink(frames, count, submission);
 		stretch_lost += count - taken;
 	}
 	stretch_last = mach_absolute_time();
@@ -270,6 +271,7 @@ static int
 audio_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 {
 	int16_t frames[CHUNK_FRAMES * ANNIBALE_AUDIO_CHANNELS];
+	uint64_t submission = __atomic_add_fetch(&audio_write_sequence, 1, __ATOMIC_RELAXED);
 	int error = 0;
 
 	while (uio_resid(uio) >= ANNIBALE_AUDIO_FRAME) {
@@ -283,7 +285,7 @@ audio_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		if (error) {
 			break;
 		}
-		audio_play(frames, (uint32_t)(bytes / ANNIBALE_AUDIO_FRAME));
+		audio_play(frames, (uint32_t)(bytes / ANNIBALE_AUDIO_FRAME), submission);
 	}
 	return error;
 }

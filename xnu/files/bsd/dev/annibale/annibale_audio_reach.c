@@ -1153,8 +1153,11 @@ static struct {
 	uint32_t gaps;                  /* how often a stream ended or ran dry */
 	bool joint;                     /* a new stream starts in the ring at joint_at, behind the rest of another */
 	uint32_t joint_at;
-	uint64_t written_at;            /* mach_absolute_time() of the last write, and its frames */
-	uint32_t written;
+	uint64_t submission;            /* identity of the last adjacent logical write segment */
+	uint64_t written_at;            /* first successful chunk of that segment */
+	uint32_t written;               /* total frames offered in that segment */
+	uint64_t last_chunk_at;         /* last successful chunk, in case copying was delayed */
+	uint32_t last_chunk_frames;
 } stream;
 
 static bool
@@ -1748,7 +1751,7 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 
 /* Annibale Audio sink implementation */
 static uint32_t
-reach_audio_sink(const int16_t *frames, uint32_t count)
+reach_audio_sink(const int16_t *frames, uint32_t count, uint64_t submission)
 {
 	uint32_t taken = 0;
 	if (__atomic_load_n(&reach_write_failed, __ATOMIC_ACQUIRE)) {
@@ -1757,7 +1760,7 @@ reach_audio_sink(const int16_t *frames, uint32_t count)
 	if (ring_storage == NULL) {
 		return 0;
 	}
-	uint64_t now = mach_absolute_time(), since = 0;
+	uint64_t now = mach_absolute_time(), since = 0, since_chunk = 0;
 	bool sound = false;
 
 	for (uint32_t i = 0; i < count * CHANNELS; i++) {
@@ -1767,15 +1770,26 @@ reach_audio_sink(const int16_t *frames, uint32_t count)
 		}
 	}
 	lck_spin_lock(audio_spin_lock);
-	/* a write this late is a stream started anew: it does not go on where the last one broke off */
-	absolutetime_to_nanoseconds(now - stream.written_at, &since);
-	if (ring_head != ring_tail && !stream.joint &&
-	    since > (uint64_t)stream.written * NSEC_PER_SEC / RATE + RESTART_MS * NSEC_PER_MSEC) {
-		stream.joint = true;
-		stream.joint_at = ring_head;
+	/* Chunks from the same adjacent write are one paced PCM submission, not
+	 * separate stream starts. Different/interleaved writes keep their own boundaries. */
+	if (stream.submission != submission) {
+		absolutetime_to_nanoseconds(now - stream.written_at, &since);
+		absolutetime_to_nanoseconds(now - stream.last_chunk_at, &since_chunk);
+		if (ring_head != ring_tail && !stream.joint &&
+		    since > (uint64_t)stream.written * NSEC_PER_SEC / RATE + RESTART_MS * NSEC_PER_MSEC &&
+		    since_chunk > (uint64_t)stream.last_chunk_frames * NSEC_PER_SEC / RATE + RESTART_MS * NSEC_PER_MSEC) {
+			stream.joint = true;
+			stream.joint_at = ring_head;
+		}
+		stream.submission = submission;
+		stream.written_at = now;
+		stream.written = 0;
 	}
-	stream.written_at = now;
-	stream.written = count;
+	/* Only successfully copied, offered frames contribute; the existing drop
+	 * policy is unchanged. Saturation keeps the duration arithmetic bounded. */
+	stream.written += count > UINT32_MAX - stream.written ? UINT32_MAX - stream.written : count;
+	stream.last_chunk_at = now;
+	stream.last_chunk_frames = count;
 	while (taken < count && (ring_head - ring_tail) < RING_FRAMES) {
 		uint32_t at = ring_head & RING_MASK;
 		ring_storage[2 * at] = frames[2 * taken];

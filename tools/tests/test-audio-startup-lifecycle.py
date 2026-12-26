@@ -57,10 +57,10 @@ static bool complete,thread_started,event_set;
 static unsigned allocations,threads,priority_threads,published,named,deallocated,prepared,wakeups;
 static uint64_t clock_now=100000;
 static void *audio_spin_lock;
-static struct { bool joint; uint32_t joint_at, written; uint64_t written_at; } stream;
+static struct { bool joint; uint32_t joint_at, written, last_chunk_frames; uint64_t written_at, last_chunk_at, submission; } stream;
 static uint32_t reach_extra_db __attribute__((unused));
-static uint32_t (*published_sink)(const int16_t *,uint32_t);
-static uint32_t reach_audio_sink(const int16_t *,uint32_t);
+static uint32_t (*published_sink)(const int16_t *,uint32_t,uint64_t);
+static uint32_t reach_audio_sink(const int16_t *,uint32_t,uint64_t);
 static void say(const char *fmt, ...) {
     if (strstr(fmt,"initialization completed") || strstr(fmt,"feeder launched"))
         complete=true;
@@ -79,7 +79,7 @@ static bool annibale_platform_is_waffle(void) {return waffle;}
 static void reach_gpr_event(void) {}
 static void reach_feeder_thread(void) {}
 static void annibale_adsp_set_gpr_event(void (*fn)(void)) {assert(fn==reach_gpr_event);event_set=true;}
-static void annibale_audio_set_sink(const char *n,uint32_t (*fn)(const int16_t *,uint32_t)) {
+static void annibale_audio_set_sink(const char *n,uint32_t (*fn)(const int16_t *,uint32_t,uint64_t)) {
     assert(!strcmp(n,"annibale-reach") && fn==reach_audio_sink);
     assert(thread_started && event_set && ring_storage!=NULL);
     published++;published_sink=fn;
@@ -111,7 +111,7 @@ int main(int argc,char **argv) {
     waffle=!strcmp(argv[1],"waffle");
     int16_t data[4]={123,-456,789,-12};
     if (!strcmp(argv[1],"no-ring")) {
-        assert(reach_audio_sink(data,2)==0);
+        assert(reach_audio_sink(data,2,1)==0);
         assert(!ring_head && !wakeups && !published);
         puts("no ring: no accepted PCM");return 0;
     }
@@ -120,20 +120,20 @@ int main(int argc,char **argv) {
     if (allocation_failure) {
         assert(!ring_storage && !prepared && !threads && !published && !complete);
         assert(reach_write_failed && !event_set);
-        assert(reach_audio_sink(data,2)==0 && !ring_head);
+        assert(reach_audio_sink(data,2,1)==0 && !ring_head);
     } else if(thread_failure) {
         assert(ring_storage && threads==1 && !thread_started && !published);
         assert(reach_write_failed && !named && !deallocated && !complete);
-        assert(reach_audio_sink(data,2)==0 && !ring_head);
+        assert(reach_audio_sink(data,2,1)==0 && !ring_head);
     } else {
         assert(ring_storage && threads==1 && published==1 && complete);
         assert(thread_started && named==1 && deallocated==1 && !reach_write_failed);
-        assert(published_sink(data,2)==2 && ring_head==2 && wakeups==1);
+        assert(published_sink(data,2,1)==2 && ring_head==2 && wakeups==1);
         assert(ring[0]==123 && ring[1]==-456 && ring[2]==789 && ring[3]==-12);
         ring_head=RING_FRAMES; ring_tail=0;
-        assert(published_sink(data,2)==0 && ring_head==RING_FRAMES);
+        assert(published_sink(data,2,1)==0 && ring_head==RING_FRAMES);
         reach_write_failed=true;
-        assert(published_sink(data,2)==0 && ring_head==RING_FRAMES);
+        assert(published_sink(data,2,1)==0 && ring_head==RING_FRAMES);
 #if defined(KERNEL)
         assert(priority_threads==(unsigned)waffle);
 #else
