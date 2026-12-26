@@ -1,0 +1,143 @@
+diff --git a/userland/src/inject/inject_media.c b/userland/src/inject/inject_media.c
+index ba713ff..a42346f 100644
+--- a/userland/src/inject/inject_media.c
++++ b/userland/src/inject/inject_media.c
+@@ -186,6 +186,50 @@ watched_IOSurfaceGetBaseAddressOfPlane(IOSurfaceRef buffer, size_t plane)
+ 	return IOSurfaceGetBaseAddressOfPlane(buffer, plane);
+ }
+ 
++static int g_comp_caps[4] = { -99, -99, -99, -99 };
++static _Thread_local bool g_in_alloc_pools;
++static _Thread_local unsigned g_cvpool_calls;
++static _Thread_local unsigned g_cvpool_fails;
++static _Thread_local int32_t g_cvpool_last_rc;
++static _Thread_local uint32_t g_cvpool_last_pf;
++static _Thread_local int32_t g_cvpool_last_w;
++static _Thread_local int32_t g_cvpool_last_h;
++
++static CVReturn
++watched_CVPixelBufferPoolCreate(CFAllocatorRef allocator, CFDictionaryRef poolAttributes,
++    CFDictionaryRef pixelBufferAttributes, CVPixelBufferPoolRef *poolOut)
++{
++	CVReturn rc = CVPixelBufferPoolCreate(allocator, poolAttributes, pixelBufferAttributes, poolOut);
++	if (g_in_alloc_pools) {
++		uint32_t pf = 0;
++		int32_t w = 0, h = 0;
++		if (pixelBufferAttributes != NULL) {
++			CFTypeRef v;
++			v = CFDictionaryGetValue(pixelBufferAttributes, kCVPixelBufferPixelFormatTypeKey);
++			if (v != NULL && CFGetTypeID(v) == CFNumberGetTypeID()) {
++				CFNumberGetValue(v, kCFNumberSInt32Type, &pf);
++			}
++			v = CFDictionaryGetValue(pixelBufferAttributes, kCVPixelBufferWidthKey);
++			if (v != NULL && CFGetTypeID(v) == CFNumberGetTypeID()) {
++				CFNumberGetValue(v, kCFNumberSInt32Type, &w);
++			}
++			v = CFDictionaryGetValue(pixelBufferAttributes, kCVPixelBufferHeightKey);
++			if (v != NULL && CFGetTypeID(v) == CFNumberGetTypeID()) {
++				CFNumberGetValue(v, kCFNumberSInt32Type, &h);
++			}
++		}
++		g_cvpool_calls++;
++		g_cvpool_last_rc = (int32_t)rc;
++		g_cvpool_last_pf = pf;
++		g_cvpool_last_w = w;
++		g_cvpool_last_h = h;
++		if (rc != kCVReturnSuccess) {
++			g_cvpool_fails++;
++		}
++	}
++	return rc;
++}
++
+ __attribute__((used)) static const struct {
+ 	const void *ours, *theirs;
+ } lock_interpose[] __attribute__((section("__DATA,__interpose"))) = {
+@@ -195,6 +239,7 @@ __attribute__((used)) static const struct {
+ 	{ watched_IOSurfaceLock, IOSurfaceLock },
+ 	{ watched_IOSurfaceGetBaseAddress, IOSurfaceGetBaseAddress },
+ 	{ watched_IOSurfaceGetBaseAddressOfPlane, IOSurfaceGetBaseAddressOfPlane },
++	{ watched_CVPixelBufferPoolCreate, CVPixelBufferPoolCreate },
+ };
+ 
+ static bool say_via_sysctl;
+@@ -716,15 +761,53 @@ log_node_outputs_diag(id self, unsigned count)
+ 		}
+ 		char fcc[5];
+ 		format_fourcc_safe(pf, fcc);
+-		say("annibale: media: pool-diag #%u out[%lu/%lu] name=%.24s pf=%s/%08x dims=%lux%lu csp=%d\n",
+-		    count, i, n, nm, fcc, pf, w, h, csp);
++		int mp_ok = 0;
++		unsigned long rw = 0, rh = 0;
++		uint32_t rpf = 0;
++		if (class_respondsToSelector(oc, s_mp)) {
++			id mp = ((id (*)(id, SEL))objc_msgSend)(o, s_mp);
++			mp_ok = (mp != nil) ? 1 : 0;
++		}
++		SEL s_freq = sel_registerName("formatRequirements");
++		if (vf == nil && class_respondsToSelector(oc, s_freq)) {
++			id fr = ((id (*)(id, SEL))objc_msgSend)(o, s_freq);
++			Class frc = fr != nil ? object_getClass(fr) : Nil;
++			if (frc != Nil) {
++				if (class_respondsToSelector(frc, s_w)) rw = ((unsigned long (*)(id, SEL))objc_msgSend)(fr, s_w);
++				if (class_respondsToSelector(frc, s_h)) rh = ((unsigned long (*)(id, SEL))objc_msgSend)(fr, s_h);
++				SEL s_spfs = sel_registerName("supportedPixelFormats");
++				if (class_respondsToSelector(frc, s_spfs)) {
++					id spfs = ((id (*)(id, SEL))objc_msgSend)(fr, s_spfs);
++					Class sc = spfs != nil ? object_getClass(spfs) : Nil;
++					if (sc != Nil && class_respondsToSelector(sc, s_count) && class_respondsToSelector(sc, s_obj_at) &&
++					    ((unsigned long (*)(id, SEL))objc_msgSend)(spfs, s_count) > 0ul) {
++						id n0 = ((id (*)(id, SEL, unsigned long))objc_msgSend)(spfs, s_obj_at, 0ul);
++						if (n0 != nil && class_respondsToSelector(object_getClass(n0), sel_registerName("unsignedIntValue"))) {
++							rpf = ((uint32_t (*)(id, SEL))objc_msgSend)(n0, sel_registerName("unsignedIntValue"));
++						}
++					}
++				}
++			}
++		}
++		char rfcc[5];
++		format_fourcc_safe(rpf, rfcc);
++		say("annibale: media: pool-diag #%u out[%lu/%lu] name=%.24s pf=%s/%08x dims=%lux%lu csp=%d mp=%d req=(%s/%08x,%lux%lu)\n",
++		    count, i, n, nm, fcc, pf, w, h, csp, mp_ok, rfcc, rpf, rw, rh);
+ 	}
+ }
+ 
+ static int
+ ms_allocate_pools(id self, SEL selector, id node)
+ {
++	g_cvpool_calls = 0;
++	g_cvpool_fails = 0;
++	g_cvpool_last_rc = 0;
++	g_cvpool_last_pf = 0;
++	g_cvpool_last_w = 0;
++	g_cvpool_last_h = 0;
++	g_in_alloc_pools = true;
+ 	int err = ((int (*)(id, SEL, id))original_ms_allocate_pools)(self, selector, node);
++	g_in_alloc_pools = false;
+ 	if (err != 0) {
+ 		static unsigned pool_err_count;
+ 		unsigned cnt = ++pool_err_count;
+@@ -748,6 +831,12 @@ ms_allocate_pools(id self, SEL selector, id node)
+ 			    f2, out_w[2], out_h[2], out_en[2], out_pool[2],
+ 			    f3, out_w[3], out_h[3], out_en[3], out_pool[3],
+ 			    f4, out_w[4], out_h[4], out_en[4], out_pool[4]);
++			char lfcc[5];
++			format_fourcc_safe(g_cvpool_last_pf, lfcc);
++			say("annibale: media: pool-diag #%u trace comp=(%d,%d,%d,%d) cvpool_calls=%u fails=%u last=(%s/%08x,%dx%d,rc=%d)\n",
++			    cnt, g_comp_caps[0], g_comp_caps[1], g_comp_caps[2], g_comp_caps[3],
++			    g_cvpool_calls, g_cvpool_fails, lfcc, g_cvpool_last_pf,
++			    g_cvpool_last_w, g_cvpool_last_h, g_cvpool_last_rc);
+ 			log_node_outputs_diag(self, cnt);
+ 		}
+ 		say("annibale: media: -[BWMultiStreamCameraSourceNode allocateOrReuseBufferPoolsFromSourceNode:] -> %d (sensor=%u fmt=%d cs=%d dims=%ux%u node=%p)\n",
+@@ -1210,6 +1299,10 @@ align_cmcapture_compression_caps(void)
+ 	int r_lossy = clear_cmcapture_compression_flag("FigCapturePlatformSupportsUniversalLossyCompression");
+ 	int r_h16 = clear_cmcapture_compression_flag("FigCapturePlatformSupportsHTPC16x8Compression");
+ 	int r_h32 = clear_cmcapture_compression_flag("FigCapturePlatformSupportsHTPC32x4Compression");
++	g_comp_caps[0] = r_univ;
++	g_comp_caps[1] = r_lossy;
++	g_comp_caps[2] = r_h16;
++	g_comp_caps[3] = r_h32;
+ 	const char *proc = getprogname();
+ 	char line[200];
+ 	int n = snprintf(line, sizeof(line),
