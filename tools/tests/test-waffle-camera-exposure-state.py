@@ -31,6 +31,8 @@ initial=capture[capture.rindex("	if (!wcam_dev_expose(t)) {"):]
 initial=initial[:initial.index("	wcam_sensor_streaming = true;")]
 switch=function("wcam_rear_switch_mode_locked")
 label=switch[switch.index("switch_fail:"):]
+queued=switch[switch.index("\tif (wcam_dev_cap.state != ANNIBALE_CAM_CAPTURE_STREAMING) {"):switch.index("\tconst struct wcam_rear_sensor *s =")]
+
 same=switch[switch.index("\tconst struct wcam_rear_sensor *s ="):switch.index("\t/* Height-changing switch")]
 # If the prior copy defines the off register pointer after this branch, the
 # isolated fixture can supply a harmless local placeholder. No reg I/O.
@@ -53,6 +55,7 @@ fixture=r'''
 #define ANNIBALE_CAM_CAPTURE_NO_PROFILE 3
 #define ANNIBALE_CAM_CAPTURE_STREAMING 4
 #define ANNIBALE_CAM_CAPTURE_FAILED 5
+#define ANNIBALE_CAM_CAPTURE_STOPPED 6
 #define ANNIBALE_CAMERA_NO_FOCUS 0xffffffffu
 struct wcam_tab {uint32_t init_count,mode_count,on_count,slave;};
 struct wcam_reg {uint32_t dummy;};
@@ -68,6 +71,7 @@ static uint32_t wcam_rear_vcm_pos=9,wcam_pd_ready_flags=7,wcam_pd_frame_flags=7;
 static uint32_t wcam_dev_fll=100,wcam_dev_exp_lines=40,wcam_dev_gain=12;
 static uint32_t wcam_dev_applied_fll=80,wcam_dev_applied_exp=30,wcam_dev_applied_gain=8,wcam_dev_shown[3][4];
 static uint32_t wcam_dev_rear_hw_mode;
+static uint32_t wcam_stride,wcam_dma_bytes,wcam_dev_prof_width=640,wcam_dev_prof_height=480,wcam_dev_prof_stride=800;
 static struct {uint32_t state,error,flags,width,height,stride,bytes;uint64_t sequence;} wcam_dev_cap={ANNIBALE_CAM_CAPTURE_STREAMING,0,3,1,1,1,1,17};
 static unsigned stop_calls,expose_calls,reached,started;
 static bool __attribute__((unused)) wcam_dev_stop(const struct wcam_tab *t,const struct wcam_reg *off,bool fifo) {
@@ -75,9 +79,9 @@ static bool __attribute__((unused)) wcam_dev_stop(const struct wcam_tab *t,const
 }
 static bool wcam_dev_expose(const struct wcam_tab *t) {assert(t==wcam_dev_tab);expose_calls++;return expose_ok;}
 static bool wcam_dev_held(void) {return wcam_dev_cap.state==ANNIBALE_CAM_CAPTURE_RUNNING || wcam_dev_cap.state==ANNIBALE_CAM_CAPTURE_HELD;}
-static uint32_t wcam_dev_out_width(void){return 640;}
-static uint32_t wcam_dev_out_height(void){return 480;}
-static uint32_t wcam_dev_out_stride(void){return 800;}
+static uint32_t wcam_dev_out_width(void){return wcam_dev_prof_width;}
+static uint32_t wcam_dev_out_height(void){return wcam_dev_prof_height;}
+static uint32_t wcam_dev_out_stride(void){return wcam_dev_prof_stride;}
 static bool wcam_rear_lyt808_write_delta(const struct wcam_rear_sensor *s,uint8_t sl,
    const struct wcam_lyt808_mode_spec *from,const struct wcam_lyt808_mode_spec *to,bool live,uint32_t exp){
     (void)s;(void)sl;(void)from;(void)to;(void)live;(void)exp;
@@ -95,6 +99,12 @@ static void initial_exposure(void) {
     bool rear=t==wcam_back_tab;
 INITIAL
     ++started;
+}
+static int queue_mode(void) {
+    const struct wcam_lyt808_mode_spec b={640,360,2,30000}, *to=&b;
+    uint32_t new_fll=120,new_exp=50,new_stride=800,new_dma=288000;
+QUEUED
+    assert(0);return EIO;
 }
 static int same_geometry(void) {
     const struct wcam_tab *base=wcam_dev_tab;
@@ -165,9 +175,20 @@ int main(int argc,char **argv) {
         expose_ok=false;stop_ok=false;assert(height_exposure()==EIO);assert_invalid();
     } else if(!strcmp(argv[1],"same-failure")) {
         expose_ok=false;assert(same_geometry()==EIO);assert_invalid();
+    } else if(!strcmp(argv[1],"queued-stopped")) {
+        wcam_dev_cap.state=ANNIBALE_CAM_CAPTURE_STOPPED;
+        assert(queue_mode()==0 && !stop_calls && !expose_calls);
+        assert(!wcam_dev_dma_verified && !wcam_dev_cap.flags && !wcam_pd_ready_flags && !wcam_pd_frame_flags);
+        assert(wcam_dev_cap.state==ANNIBALE_CAM_CAPTURE_STOPPED && wcam_dev_cap.sequence==17);
+        assert(wcam_dev_cap.width==640 && wcam_dev_cap.height==360 && wcam_dev_cap.bytes==288000);
+        assert(wcam_stride==800 && wcam_dma_bytes==288000 && !wcam_dev_applied_exp);
+        restart_prefix();initial_exposure();
+        assert(started==1 && expose_calls==1 && !stop_calls && !wcam_dev_dma_verified);
+        assert(wcam_dev_cap.height==360 && wcam_dev_shown[2][1]==50);
     } else if(!strcmp(argv[1],"same-success")) {
         assert(same_geometry()==0 && !stop_calls);
         assert(wcam_dev_applied_fll==120 && wcam_dev_applied_exp==50 && wcam_dev_rear_hw_mode==2);
+        assert(!wcam_dev_dma_verified && !wcam_dev_cap.flags && !wcam_pd_ready_flags);
     } else if(!strcmp(argv[1],"height-failure")) {
         expose_ok=false;assert(height_exposure()==EIO);assert_invalid();
     } else if(!strcmp(argv[1],"height-success")) {
@@ -186,10 +207,11 @@ def label_for(body):
 # Use non-overlapping sentinel names to avoid substitution collisions.
 fixture=fixture.replace("HELPERS",helpers).replace("STREAM\n",stream+"\n").replace("RESTART\n",restart+"\n")
 fixture=fixture.replace("INITIAL\n",initial+"\n")
+fixture=fixture.replace("QUEUED\n",queued+"\n")
 fixture=fixture.replace("SAME_LABEL",label_for(same)).replace("SAME\n",same+"\n")
 fixture=fixture.replace("HEIGHT_LABEL",label_for(height)).replace("HEIGHT\n",height+"\n")
 cc=os.environ.get("CC") or shutil.which("clang") or shutil.which("gcc") or "cc"
-cases=("stream-success","stream-failure","stream-front-failure","stream-held","restart","restart-recover","initial-failure","same-held","height-held","same-success","same-failure","height-success","height-failure")
+cases=("stream-success","stream-failure","stream-front-failure","stream-held","restart","restart-recover","initial-failure","same-held","height-held","queued-stopped","same-success","same-failure","height-success","height-failure")
 fails=[]
 with tempfile.TemporaryDirectory(prefix="camera-exposure-host-") as tmp:
     path=Path(tmp);src=path/"fixture.c";exe=path/"fixture.exe"

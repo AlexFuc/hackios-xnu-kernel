@@ -3920,6 +3920,12 @@ wcam_rear_switch_mode_locked(uint32_t target_mode)
 	}
 
 	if (wcam_dev_cap.state != ANNIBALE_CAM_CAPTURE_STREAMING) {
+		/* A stopped capture can still expose its last frame. Do not
+		 * describe those old pixels with the newly queued mode. */
+		wcam_dev_dma_verified = false;
+		wcam_dev_cap.flags = 0u;
+		wcam_pd_ready_flags = wcam_pd_frame_flags = 0u;
+		wcam_dev_invalidate_exposure();
 		wcam_dev_rear_hw_mode = to->mode;
 		wcam_stride = new_stride;
 		wcam_dma_bytes = new_dma;
@@ -3954,6 +3960,11 @@ wcam_rear_switch_mode_locked(uint32_t target_mode)
 		wcam_dev_exp_lines = new_exp;
 		wcam_dev_applied_fll = new_fll;
 		wcam_dev_applied_exp = new_exp;
+		/* Geometry matches, but the previous completed frame belongs
+		 * to the old timing mode. A fresh completion republishes it. */
+		wcam_dev_dma_verified = false;
+		wcam_dev_cap.flags = 0u;
+		wcam_pd_ready_flags = 0u;
 		say("rear: LYT-808 live delta %u->%u (%ux%u @ %u fps, 2 regs group-hold)\n",
 		    from->mode, to->mode, to->width, to->height, to->fps_milli / 1000u);
 		return 0;
