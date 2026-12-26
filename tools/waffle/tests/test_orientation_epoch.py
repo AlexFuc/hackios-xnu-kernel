@@ -208,6 +208,33 @@ int main(void){
     waffle_orientation_notify(6,now_ms);
     CHECK(sample_posts==before+1,"successful post is not repeated on heartbeat");
 
+    // Older successful A still visible while publication service is
+    // temporarily unavailable. A real local gap must advance the episode anyway.
+    assert(wo_read(&first));
+    before=sample_posts;
+    set_fail=true;
+    motion_invalidate(1);
+    CHECK(sample_posts==before,"failed state write cannot post new episode");
+    now_ms+=50;
+    set_fail=false;
+    waffle_orientation_notify(6,now_ms);
+    CHECK(wo_read(&latest) && latest.ms==now_ms && latest.epoch!=first.epoch &&
+          sample_posts==before+1,"same direction reobserved after failed gap write gets new episode");
+    CHECK(!delivered(12,first,&final),"old A rejected after failed gap write then recovery");
+    // A→B→A even if B could not update notification state.
+    assert(wo_read(&first));
+    before=sample_posts;
+    set_fail=true;
+    now_ms+=1;
+    waffle_orientation_notify(5,now_ms);
+    CHECK(sample_posts==before,"failed B write cannot publish B event");
+    set_fail=false;
+    now_ms+=1;
+    waffle_orientation_notify(6,now_ms);
+    CHECK(wo_read(&latest) && latest.ms==now_ms && latest.epoch!=first.epoch &&
+          sample_posts==before+1,"failed intermediate direction still changes A publication episode");
+    CHECK(!delivered(12,first,&final),"old A rejected after failed intermediate B write");
+
 #ifdef NEW_API
     uint64_t old_wire=waffle_orientation_pack(2,now_ms,12345), restarted=0;
     bool event=false;

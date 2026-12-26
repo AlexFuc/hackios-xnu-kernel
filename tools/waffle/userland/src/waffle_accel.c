@@ -838,28 +838,41 @@ static void
 waffle_orientation_notify(uint32_t orientation, uint64_t sample_ms)
 {
     static uint32_t last_legacy = UINT32_MAX;
-    static uint64_t last_wire;
-    static bool initial = true, pending_post;
-    /* The retained private state carries its publication generation even
-     * when invalid. Seed once from it to distinguish a publisher restart. */
-    if (initial && waffle_orient_sample_token >= 0)
-        (void)notify_get_state(waffle_orient_sample_token, &last_wire);
-    uint64_t next = last_wire;
+    /* desired_wire describes the observed direction episode, even when
+     * the notification service cannot publish it immediately. */
+    static uint64_t desired_wire;
+    static bool initial = true, pending_set, pending_event, pending_post;
+    bool ready = waffle_orient_sample_token >= 0;
+    if (initial && ready) {
+        uint64_t previous = 0;
+        if (notify_get_state(waffle_orient_sample_token, &previous) == NOTIFY_STATUS_OK)
+            desired_wire = previous;
+        else
+            ready = false; /* Do not reuse an unknown prior publication generation. */
+    }
+    uint64_t next = desired_wire;
     bool event = false;
-    bool due = waffle_orientation_next(last_wire, orientation, sample_ms, initial, &next, &event);
+    bool due = waffle_orientation_next(desired_wire, orientation, sample_ms, initial, &next, &event);
     uint32_t state = (uint32_t)(next & WO_DIRECTION_MASK);
     if (waffle_orient_token >= 0 && last_legacy != state &&
         notify_set_state(waffle_orient_token, state) == NOTIFY_STATUS_OK) {
         last_legacy = state;
         (void)notify_post(WAFFLE_ORIENTATION_NAME);
     }
-    if (waffle_orient_sample_token < 0) return;
-    if (due && notify_set_state(waffle_orient_sample_token, next) == NOTIFY_STATUS_OK) {
-        last_wire = next;
+    if (!ready) return;
+    if (due || pending_set) {
+        desired_wire = next;
         initial = false;
-        pending_post |= event;
+        pending_set = true;
+        pending_event |= event;
     }
-    if (pending_post && notify_post(WAFFLE_ORIENTATION_SAMPLE_NAME) == NOTIFY_STATUS_OK)
+    if (pending_set && notify_set_state(waffle_orient_sample_token, desired_wire) == NOTIFY_STATUS_OK) {
+        pending_set = false;
+        pending_post |= pending_event;
+        pending_event = false;
+    }
+    /* A callback must observe the new state before its new event. */
+    if (!pending_set && pending_post && notify_post(WAFFLE_ORIENTATION_SAMPLE_NAME) == NOTIFY_STATUS_OK)
         pending_post = false;
 }
 
