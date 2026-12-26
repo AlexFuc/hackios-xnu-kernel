@@ -355,6 +355,7 @@ extern "C" {
 #include "annibale_bb_qmux.h"
 #include "annibale_bb_imsa_observe.h"
 #include "annibale_bb_wms_observe.h"
+#include "annibale_bb_nas_observe.h"
 #include "annibale_bb_activation.h"
 #include "annibale_bb_sahara.h"
 using IOReturn = int;
@@ -601,8 +602,10 @@ static void wms_observation() {
     annibale_bb_modem_reset(); (void)drain(got); annibale_bb_poll(); (void)drain(got);
     waffle_stub=true; telephony_available=true;
     client a=open_client(0,BB_WMS_SERVICE), b=open_client(1,BB_WMS_SERVICE);
-    uint32_t before[2][BB_WMS_COUNT];
+    uint32_t before[2][BB_WMS_COUNT], ctl_before[2][BB_WMS_CTL_COUNT];
     memcpy(before,bb_wms_events,sizeof(before));
+    memcpy(ctl_before,bb_wms_controls,sizeof(ctl_before));
+    auto controls=[&](unsigned ch,enum bb_wms_ctl_event e) { return bb_wms_controls[ch][e]-ctl_before[ch][e]; };
     auto counts=[&](unsigned ch,enum bb_wms_event e) { return bb_wms_events[ch][e]-before[ch][e]; };
     auto request=[&](const client &c,uint16_t txn,uint16_t msg,const uint8_t *tlv,unsigned len) {
         f[0]=1; bbq_wr16(f+1,BBQ_HDR+BBQ_SDU_HDR+len-1u); f[3]=0;f[4]=c.service;f[5]=c.cid;
@@ -685,6 +688,14 @@ static void wms_observation() {
     receive(b,pb,BBQ_INDICATION,0,0x4b,unknown_status,sizeof(unknown_status));
     assert(counts(0,BB_WMS_REG_ERROR)==1u&&counts(0,BB_WMS_REG_UNKNOWN)==1u);
     assert(counts(1,BB_WMS_REG_INVALID)==1u&&counts(1,BB_WMS_REG_UNKNOWN)==1u);
+    assert(controls(0,BB_WMS_CTL_GET)==3u&&controls(1,BB_WMS_CTL_GET)==0u);
+    const uint8_t enable[]={0x11,1,0,1}, disable[]={0x11,1,0,0}, other[]={0x10,1,0,1};
+    request(a,566,0x47,enable,sizeof(enable)); receive(a,pa,BBQ_RESPONSE,566,0x47,ok,sizeof(ok));
+    request(b,567,0x47,disable,sizeof(disable)); receive(b,pb,BBQ_RESPONSE,567,0x47,network_err,sizeof(network_err));
+    request(b,568,0x47,other,sizeof(other)); receive(b,pb,BBQ_RESPONSE,568,0x47,ok,sizeof(ok));
+    assert(controls(0,BB_WMS_CTL_IND_ENABLE)==1u&&controls(0,BB_WMS_CTL_IND_ACK_OK)==1u);
+    assert(controls(1,BB_WMS_CTL_IND_DISABLE)==1u&&controls(1,BB_WMS_CTL_IND_ABSENT)==1u&&controls(1,BB_WMS_CTL_IND_ACK_OK)==1u&&controls(1,BB_WMS_CTL_IND_ACK_ERROR)==1u);
+    assert(controls(1,BB_WMS_CTL_IND_ENABLE)==0u&&controls(0,BB_WMS_CTL_IND_DISABLE)==0u);
     // Loss of the selected endpoint rejects old indication; not a registration observation.
     telephony_available=false;
     const uint8_t valid_ind[]={0x01,1,0,4};
@@ -697,7 +708,21 @@ static void wms_observation() {
     assert(std::string(diag).find("wms_obs_schema=1 wms_obs_fields=rawq_ims,rawq_nonims,rawq_missing,rawq_invalid")!=std::string::npos);
     assert(std::string(diag).find(" wms_obs0=")!=std::string::npos&&std::string(diag).find(" wms_obs1=")!=std::string::npos);
     assert(sends==sb); // No status query by observation.
+    char radio[1536]; assert(annibale_bb_radio_status(radio,sizeof(radio))>0);
+    assert(std::string(radio).find(" wms_ctl0=")!=std::string::npos&&std::string(radio).find(" wms_ctl1=")!=std::string::npos);
     char small[10]; assert(annibale_bb_tel_status(small,sizeof(small))==-1);
+    assert(annibale_bb_radio_status(small,sizeof(small))==-1&&sends==sb);
+    // New fixed 1536-byte schema: ensure worst-case counter widths fit.
+    struct bb_nas_radio_witness saved_radio[2][BB_NAS_KIND_COUNT];
+    uint32_t saved_control[2][BB_WMS_CTL_COUNT];
+    memcpy(saved_radio,bb_nas_radio,sizeof(saved_radio)); memcpy(saved_control,bb_wms_controls,sizeof(saved_control));
+    for (unsigned m=0;m<2u;m++) for(unsigned k=0;k<BB_NAS_KIND_COUNT;k++) {
+        bb_nas_radio[m][k].ok=bb_nas_radio[m][k].errors=bb_nas_radio[m][k].invalid=UINT32_MAX;
+        bb_nas_radio[m][k].have_last=false;
+    }
+    memset(bb_wms_controls,0xff,sizeof(bb_wms_controls));
+    assert(annibale_bb_radio_status(radio,sizeof(radio))>0&&sends==sb);
+    memcpy(bb_nas_radio,saved_radio,sizeof(saved_radio)); memcpy(bb_wms_controls,saved_control,sizeof(saved_control));
     // Sysctl allocation is fixed at 2048: even saturated count widths must fit.
     struct bb_tel_route saved_routes[sizeof(bb_tel_routes)/sizeof(bb_tel_routes[0])];
     uint32_t saved_wms[2][BB_WMS_COUNT], saved_imsa[4];
@@ -1820,10 +1845,32 @@ int main() {
         assert(got[0].message == 0x0024u && got[1].message == 0x0024u);
         assert(got[0].cid == s1.cid && got[1].cid == s2.cid);
 
+        /* Real NAS mux 1, two clients on the same QMUX channel 0:
+         * count each modem signal frame once, not as two SIM reports. */
+        uint8_t ind51[]={ BBQ_INDICATION,0,0,0x51,0,7,0,0x17,4,0,0xb7,0xff,0,0 };
+        uint8_t original51[sizeof(ind51)];memcpy(original51,ind51,sizeof(ind51));
+        sec_port->receive(sec_port->context,0,41,ind51,sizeof(ind51));
+        assert(drain(got)==2&&memcmp(ind51,original51,sizeof(ind51))==0);
+        assert(bb_nas_radio[1][BB_NAS_SIGNAL].ok==1u&&bb_nas_radio[1][BB_NAS_SIGNAL].value.nr_rsrp==-73);
+        assert(bb_nas_radio[0][BB_NAS_SIGNAL].ok==0u);
+        char radio[1536]; unsigned sent_before=sends;
+        assert(annibale_bb_radio_status(radio,sizeof(radio))>0&&sends==sent_before);
+        assert(std::string(radio).find(" nas1_sig=1,0,0,0,4,-1,-999,-73")!=std::string::npos);
+        now_abs+=10000000u;
+        assert(annibale_bb_radio_status(radio,sizeof(radio))>0&&std::string(radio).find(" nas1_sig=1,0,0,10,4,-1,-999,-73")!=std::string::npos);
+        uint8_t dup51[]={ BBQ_INDICATION,0,0,0x51,0,14,0,0x17,4,0,0xb7,0xff,0,0,0x17,4,0,0xb7,0xff,0,0 };
+        sec_port->receive(sec_port->context,0,41,dup51,sizeof(dup51));
+        assert(drain(got)==2&&bb_nas_radio[1][BB_NAS_SIGNAL].invalid==1u&&!bb_nas_radio[1][BB_NAS_SIGNAL].have_last);
+        assert(annibale_bb_radio_status(radio,sizeof(radio))>0&&std::string(radio).find(" nas1_sig=1,0,1,-1,-1,-1,-999,-999")!=std::string::npos);
+        /* A rejected node/endpoint must not count as a signal witness. */
+        sec_port->receive(sec_port->context,1,41,ind51,sizeof(ind51));
+        assert(drain(got)==0&&bb_nas_radio[1][BB_NAS_SIGNAL].ok==1u);
+
         close_client(s1);
         close_client(s2);
         annibale_bb_poll();
         assert(!sec_port->open && bb_nas_port_bound[1] == 0u);
+        assert(bb_nas_radio[1][BB_NAS_SIGNAL].ok==0u&&!bb_nas_radio[1][BB_NAS_SIGNAL].have_last);
         waffle_stub = false;
     }
 
@@ -3061,6 +3108,10 @@ MUTATIONS = (
      "bb_waffle_nas_translate_0043_to_5556(&r, bb_out, sizeof(bb_out));\n"
      "\t\t\tif (annibale_platform_is_waffle() && bbq_rd16(bb_out + BBQ_HDR + 3) == 0x0073u && r.len >= BBQ_HDR + BBQ_SDU_HDR + 7u)"
      " memset(bb_out + BBQ_HDR + BBQ_SDU_HDR + 3u, 0, 4u);"),
+    ("AnnibaleBaseband.cpp", "bb_nas_radio_count(m, sdu, (uint32_t)length);", "bb_nas_radio_count(0, sdu, (uint32_t)length);"),
+    ("AnnibaleBaseband.cpp", "if (queued && !radio_observed && annibale_platform_is_waffle()", "if (queued && (!radio_observed || radio_observed) && annibale_platform_is_waffle()"),
+    ("AnnibaleBaseband.cpp", "w.invalid++; w.have_last = false;", "w.invalid++; w.have_last = true;"),
+    ("annibale_bb_wms_observe.h", "report ? BB_WMS_CTL_IND_ENABLE : BB_WMS_CTL_IND_DISABLE;", "report ? BB_WMS_CTL_IND_DISABLE : BB_WMS_CTL_IND_ENABLE;"),
     ("annibale_bb_wms_observe.h", "return route ? BB_WMS_REQ_IMS : BB_WMS_REQ_NONIMS;", "return route ? BB_WMS_REQ_NONIMS : BB_WMS_REQ_IMS;"),
     ("annibale_bb_wms_observe.h", "error == 0x0035u ? BB_WMS_RSP_NETWORK_NOT_READY", "error == 0x0003u ? BB_WMS_RSP_NETWORK_NOT_READY"),
     ("annibale_bb_wms_observe.h", "if (route_seen || width != 1u || sdu[at] > 1u)", "if (width != 1u || sdu[at] > 1u)"),
@@ -3104,7 +3155,12 @@ def build(tmp, dev, bridge, quiet=False):
 
 def main():
     modem = (DEV / "annibale_modem.c").read_text()
-    guard = excerpt(modem, "static int modem_tel_sysctl(", "static int sysctl_modem_state")
+    guard = excerpt(modem, "static int modem_tel_sysctl(", "extern int annibale_bb_radio_status")
+    radio_guard = excerpt(modem, "static int modem_radio_sysctl(", "extern int annibale_qrtr_imsdcm_status")
+    dcm_guard = excerpt(modem, "static int modem_imsdcm_sysctl(", "static int sysctl_modem_state")
+    for block,oid in ((radio_guard,"bb_radio_truth"),(dcm_guard,"qrtr_imsdcm")):
+        assert f"SYSCTL_PROC(_kern_annibale, OID_AUTO, {oid}, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED," in block
+        assert "CTLFLAG_WR" not in block and "send(" not in block
     assert "annibale_bb_tel_status(text, sizeof(text))" in guard
     assert "SYSCTL_PROC(_kern_annibale, OID_AUTO, bb_tel_route, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED," in guard
     assert "CTLFLAG_WR" not in guard and "annibale_qrtr" not in guard and "send(" not in guard

@@ -105,6 +105,7 @@ bb_nas_port_state_reset(unsigned m)
 {
 	if (m < 2u) {
 		bb_nas_port_bound[m] = 0u;
+		memset(bb_nas_radio[m], 0, sizeof(bb_nas_radio[m]));
 		bb_nas_port_bind_dedup[m] = false;
 		bb_nas_port_rebind_want[m] = false;
 		bb_nas_port_rebind_tries[m] = 0u;

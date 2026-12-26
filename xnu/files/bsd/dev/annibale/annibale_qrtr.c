@@ -68,6 +68,13 @@ static struct {
 	uint32_t service, instance, port;
 	bool active;
 } qrtr_local_servers[QRTR_MAX_LOCAL_SERVERS];
+/* MPSS may request an AP IMS DCM server (libqmi IMSDCM, 32-bit 0x302).
+ * Keep aggregate evidence independent of the rolling kernel log. Never
+ * advertise a server, respond as DCM, alter lookup replies or send a query. */
+#define QRTR_SVC_IMSDCM 0x302u
+static uint32_t qrtr_imsdcm_lookups, qrtr_imsdcm_no_local, qrtr_imsdcm_matched;
+static uint32_t qrtr_imsdcm_answered, qrtr_imsdcm_answer_error;
+
 #define QRTR_NODE_NONE          (~0u)
 static uint32_t qrtr_peer = QRTR_NODE_NONE;      /* the other side's node; QRTR_NODE_NONE: unset */
 static uint32_t qrtr_next_port = QRTR_FIRST_PORT, qrtr_in, qrtr_out, qrtr_hellos, qrtr_dropped;
@@ -525,6 +532,7 @@ qrtr_control(const struct qrtr_header *header, const struct qrtr_control *contro
 		unsigned nmatch = 0;
 		uint32_t answer = 0;
 		bool should_answer;
+        const bool observe_dcm = header->from_node == 0u && control->words[0] == QRTR_SVC_IMSDCM;
 
 		(void)PE_parse_boot_argn("qrtr_answer", &answer, sizeof(answer));
 		lck_mtx_lock(&qrtr_lock);
@@ -538,6 +546,11 @@ qrtr_control(const struct qrtr_header *header, const struct qrtr_control *contro
 				nmatch++;
 			}
 		}
+        if (observe_dcm) {
+            qrtr_imsdcm_lookups++;
+            if (nmatch == 0u) qrtr_imsdcm_no_local++;
+            else qrtr_imsdcm_matched++;
+        }
 		lck_mtx_unlock(&qrtr_lock);
 		/* MPSS (node 0) and ADSP (node 5) send QRTR_NEW_LOOKUP during bringup and expect matching servers plus the zero terminator. */
 		should_answer = (answer != 0 || header->from_node == 0 || header->from_node == 5 || nmatch > 0);
@@ -556,6 +569,12 @@ qrtr_control(const struct qrtr_header *header, const struct qrtr_control *contro
 				    &end, sizeof(end));
 			}
 		}
+        if (observe_dcm) {
+            lck_mtx_lock(&qrtr_lock);
+            if (should_answer && error == 0) qrtr_imsdcm_answered++;
+            else qrtr_imsdcm_answer_error++;
+            lck_mtx_unlock(&qrtr_lock);
+        }
 		printf("qrtr: node %u port %u looks up service %u (%#x), instance %#x: %u local, %s\n",
 		    header->from_node, header->from_port, control->words[0], control->words[0], control->words[1],
 		    nmatch, !should_answer ? "not answered (qrtr_answer=1 answers it)" :
@@ -995,4 +1014,24 @@ annibale_qrtr_counts(struct annibale_qrtr_counts *counts)
 		counts->services += qrtr_servers[i].there;
 	}
 	lck_mtx_unlock(&qrtr_lock);
+}
+
+
+/* Snapshot only. A zero count is absence of observation, not proof the
+ * modem cannot host IMS. No route, endpoint number or IMS parameters. */
+int
+annibale_qrtr_imsdcm_status(char *text, unsigned size)
+{
+    if (!text || !size) return -1;
+    lck_mtx_lock(&qrtr_lock);
+    unsigned active = 0;
+    for (unsigned i = 0; i < QRTR_MAX_LOCAL_SERVERS; i++) {
+        if (qrtr_local_servers[i].active && qrtr_local_servers[i].service == QRTR_SVC_IMSDCM) active++;
+    }
+    int n = snprintf(text, size,
+        "schema=1 mp_lookups=%u no_local=%u matched=%u lookup_answered=%u lookup_answer_error=%u local_active=%u",
+        qrtr_imsdcm_lookups, qrtr_imsdcm_no_local, qrtr_imsdcm_matched,
+        qrtr_imsdcm_answered, qrtr_imsdcm_answer_error, active);
+    lck_mtx_unlock(&qrtr_lock);
+    return n >= 0 && (unsigned)n < size ? n : -1;
 }

@@ -77,4 +77,48 @@ bb_wms_observe(const uint8_t *sdu, uint32_t len)
 	return reg_seen && network <= 4u ?
 	    (enum bb_wms_event)(BB_WMS_REG_NO_SERVICE + network) : BB_WMS_REG_UNKNOWN;
 }
+/* Independent control observation; stays separate from historical schema=1.
+ * 0x47 request only observes the actual 0x11 status-report option and its
+ * response result, not a claim that the modem registered or subscribed. */
+enum bb_wms_ctl_event {
+    BB_WMS_CTL_GET, BB_WMS_CTL_IND_ENABLE, BB_WMS_CTL_IND_DISABLE,
+    BB_WMS_CTL_IND_ABSENT, BB_WMS_CTL_IND_ACK_OK, BB_WMS_CTL_IND_ACK_ERROR,
+    BB_WMS_CTL_INVALID, BB_WMS_CTL_COUNT
+};
+static inline enum bb_wms_ctl_event
+bb_wms_control_observe(const uint8_t *sdu, uint32_t len)
+{
+    if (!sdu || len < BBQ_SDU_HDR) return BB_WMS_CTL_COUNT;
+    const uint16_t msg = (uint16_t)bbq_rd16(sdu + 3);
+    const bool req = sdu[0] == BBQ_REQUEST, rsp = sdu[0] == BBQ_RESPONSE;
+    if (!(req && (msg == 0x4au || msg == 0x47u)) && !(rsp && msg == 0x47u)) return BB_WMS_CTL_COUNT;
+    if (bbq_rd16(sdu + 5) != len - BBQ_SDU_HDR) return BB_WMS_CTL_INVALID;
+    if (req && msg == 0x4au) return len == BBQ_SDU_HDR ? BB_WMS_CTL_GET : BB_WMS_CTL_INVALID;
+    bool report_seen = false, result_seen = false;
+    uint8_t report = 0;
+    uint16_t result = 0, error = 0;
+    for (uint32_t at = BBQ_SDU_HDR; at < len;) {
+        if (len - at < 3u) return BB_WMS_CTL_INVALID;
+        const uint8_t tag = sdu[at];
+        const uint32_t n = bbq_rd16(sdu + at + 1u);
+        at += 3u;
+        if (n > len - at) return BB_WMS_CTL_INVALID;
+        if (req && tag == 0x11u) {
+            if (report_seen || n != 1u || sdu[at] > 1u) return BB_WMS_CTL_INVALID;
+            report_seen = true;
+            report = sdu[at];
+        } else if (rsp && tag == 0x02u) {
+            if (result_seen || n != 4u) return BB_WMS_CTL_INVALID;
+            result_seen = true;
+            result = (uint16_t)bbq_rd16(sdu + at);
+            error = (uint16_t)bbq_rd16(sdu + at + 2u);
+            if (result > 1u || ((result == 0u) != (error == 0u))) return BB_WMS_CTL_INVALID;
+        }
+        at += n;
+    }
+    if (req) return !report_seen ? BB_WMS_CTL_IND_ABSENT :
+        report ? BB_WMS_CTL_IND_ENABLE : BB_WMS_CTL_IND_DISABLE;
+    if (!result_seen) return BB_WMS_CTL_INVALID;
+    return result ? BB_WMS_CTL_IND_ACK_ERROR : BB_WMS_CTL_IND_ACK_OK;
+}
 #endif

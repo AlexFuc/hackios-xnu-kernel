@@ -43,6 +43,7 @@ void annibale_bb_report(void);
 int annibale_bb_sahara_status(char *text, unsigned size);
 int annibale_bb_ims_status(char *text, unsigned size);
 int annibale_bb_tel_status(char *text, unsigned size);
+int annibale_bb_radio_status(char *text, unsigned size);
 bool annibale_bb_pdp_is_blocked(uint32_t pdp_idx);
 bool annibale_ipa_data_ready(void);
 }
@@ -51,6 +52,7 @@ bool annibale_ipa_data_ready(void);
 #include "../../bsd/dev/annibale/annibale_bb_qmux.h"
 #include "../../bsd/dev/annibale/annibale_bb_imsa_observe.h"
 #include "../../bsd/dev/annibale/annibale_bb_wms_observe.h"
+#include "../../bsd/dev/annibale/annibale_bb_nas_observe.h"
 #include "../../bsd/dev/annibale/annibale_bb_activation.h"
 #include "../../bsd/dev/annibale/annibale_bb_sahara.h"
 
@@ -474,12 +476,42 @@ static uint32_t bb_ctl_version_requests;
 /* Per-boot WMS event counters on logical transport channels, not SIM
  * bindings. Only accepted local queue admission is counted, not delivery. */
 static uint32_t bb_wms_events[2][BB_WMS_COUNT];
+static uint32_t bb_wms_controls[2][BB_WMS_CTL_COUNT];
+/* Observations are per real NAS mux port, not QMUX channel or physical
+ * SIM. Each port epoch is independent; closing/resetting clears it. */
+static struct bb_nas_radio_witness {
+    uint32_t ok, errors, invalid;
+    bool have_last;
+    uint64_t at;
+    struct bb_nas_observation value;
+} bb_nas_radio[2][BB_NAS_KIND_COUNT];
+
+static void
+bb_nas_radio_count(unsigned mux, const uint8_t *sdu, uint32_t len)
+{
+    if (mux >= 2u) return;
+    const enum bb_nas_obs_kind kind = bb_nas_obs_kind_for(sdu, len);
+    if (kind >= BB_NAS_KIND_COUNT) return;
+    struct bb_nas_radio_witness &w = bb_nas_radio[mux][kind];
+    struct bb_nas_observation value;
+    const enum bb_nas_obs_result result = bb_nas_observe(sdu, len, &value);
+    if (result == BB_NAS_OBS_INVALID) { w.invalid++; w.have_last = false; }
+    else if (result == BB_NAS_OBS_OK || result == BB_NAS_OBS_ERROR) {
+        if (result == BB_NAS_OBS_OK) w.ok++; else w.errors++;
+        w.have_last = true;
+        w.at = mach_absolute_time();
+        w.value = value;
+    }
+}
+
 static void
 bb_wms_count(unsigned channel, const uint8_t *sdu, uint32_t len)
 {
 	if (channel >= 2u) return;
 	const enum bb_wms_event kind = bb_wms_observe(sdu, len);
 	if (kind < BB_WMS_COUNT) bb_wms_events[channel][kind]++;
+	const enum bb_wms_ctl_event ctl = bb_wms_control_observe(sdu, len);
+	if (ctl < BB_WMS_CTL_COUNT) bb_wms_controls[channel][ctl]++;
 }
 
 static struct bb_tel_route *
@@ -1286,6 +1318,7 @@ bb_qrtr_mux_receive(void *context, uint32_t node, uint32_t port, const void *dat
 		}
 	}
 	int serving_slot = -1;
+	bool radio_observed = false;
 	for (unsigned next = 0, copies = 0;; copies++) {
 		struct bbq_result r = bbq_mux_modem(&bb_qmux, m, node, port, sdu, (uint32_t)length, &next, bb_out, sizeof(bb_out));
 		if (r.action != BBQ_REPLY) {
@@ -1315,7 +1348,13 @@ bb_qrtr_mux_receive(void *context, uint32_t node, uint32_t port, const void *dat
 				bb_nas_serving(0u, r.slot, sdu, (uint32_t)length);
 			}
 		}
-		bb_push(bb_qmux_channel(r.channel), bb_out, r.len, r.slot);
+		const bool queued = bb_push(bb_qmux_channel(r.channel), bb_out, r.len, r.slot);
+        if (queued && !radio_observed && annibale_platform_is_waffle() && m < 2u && r.service == 0x03u) {
+            /* Once per genuine modem frame admitted to at least one host
+             * queue. Never label fanout copies as independent observations. */
+            bb_nas_radio_count(m, sdu, (uint32_t)length);
+            radio_observed = true;
+        }
 	}
 	if (annibale_platform_is_waffle() && serving_slot >= 0) {
 		bb_nas_serving(m, serving_slot, sdu, (uint32_t)length);
@@ -2113,4 +2152,60 @@ annibale_bb_tel_status(char *text, unsigned size)
 	}
 	IOLockUnlock(bb_lock);
 	return n >= 0 && (unsigned)n < size ? n : -1;
+}
+
+
+/* Privacy-safe history of genuinely admitted radio frames, separate from
+ * existing schema=1. Last raw event is not authoritative current service. */
+int
+annibale_bb_radio_status(char *text, unsigned size)
+{
+    if (!bb_published || !annibale_platform_is_waffle() || !text || !size) return -1;
+    IOLockLock(bb_lock);
+    const uint64_t now = mach_absolute_time();
+    int n = snprintf(text, size, "schema=1 bind_cache=%u/%u "
+        "sig_fields=ok,error,invalid,age_ms,type,qmi_error,lte_rsrp,nr_rsrp "
+        "sys_fields=ok,error,invalid,age_ms,type,qmi_error,lte_service,nr_service,lte_domain,nr_domain,lte_voice_raw,ims_voice_raw,nr_vendor_bit_raw "
+        "pref_fields=ok,error,invalid,age_ms,type,qmi_error,pref_mode_raw,pref_low2_raw "
+        "wms_ctl_fields=get,ind_enable,ind_disable,ind_absent,ind_ack_ok,ind_ack_error,invalid "
+        "wds_fields=up_v4,up_v6,up_other", bb_nas_port_bound[0], bb_nas_port_bound[1]);
+    for (unsigned m = 0; m < 2u && n >= 0 && (unsigned)n < size; m++) {
+        for (unsigned k = 0; k < BB_NAS_KIND_COUNT && n >= 0 && (unsigned)n < size; k++) {
+            const struct bb_nas_radio_witness &w = bb_nas_radio[m][k];
+            uint64_t age = 0;
+            const bool have = w.have_last && now >= w.at;
+            if (have) absolutetime_to_nanoseconds(now - w.at, &age);
+            const struct bb_nas_observation v = have ? w.value : bb_nas_observation_unknown();
+            int part = snprintf(text + n, size - (unsigned)n,
+                " nas%u_%s=%u,%u,%u,%lld,%d,%d", m,
+                k == BB_NAS_SIGNAL ? "sig" : k == BB_NAS_SYSTEM ? "sys" : "pref",
+                w.ok, w.errors, w.invalid, have ? (long long)(age / 1000000u) : -1LL, v.type, v.qmi_error);
+            if (part < 0 || (unsigned)part >= size - (unsigned)n) { n = -1; break; }
+            n += part;
+            if (k == BB_NAS_SIGNAL) part = snprintf(text + n, size - (unsigned)n, ",%d,%d", v.lte_rsrp, v.nr_rsrp);
+            else if (k == BB_NAS_SYSTEM) part = snprintf(text + n, size - (unsigned)n,
+                ",%d,%d,%d,%d,%d,%d,%d", v.lte_service, v.nr_service, v.lte_domain, v.nr_domain,
+                v.lte_voice_raw, v.ims_voice_raw, v.nr_vendor_bit_raw);
+            else part = snprintf(text + n, size - (unsigned)n, ",%d,%d", v.pref_mode_raw, v.pref_low2_raw);
+            if (part < 0 || (unsigned)part >= size - (unsigned)n) { n = -1; break; }
+            n += part;
+        }
+        if (n < 0 || (unsigned)n >= size) break;
+        const uint32_t *c = bb_wms_controls[m];
+        unsigned wds[3] = {};
+        for (unsigned slot = 0; slot < BBQ_MAX_CLIENTS; slot++) {
+            const struct bbq_client &client = bb_qmux.client[slot];
+            if (client.state == BBQ_OPEN && client.service == BBQ_SERVICE_WDS && client.channel == m &&
+                client.wds_up && bbq_queued_client_current(&bb_qmux, slot, client.generation)) {
+                wds[client.wds_ip_ver == 4u ? 0u : client.wds_ip_ver == 6u ? 1u : 2u]++;
+            }
+        }
+        const int part = snprintf(text + n, size - (unsigned)n,
+            " wms_ctl%u=%u,%u,%u,%u,%u,%u,%u wds_ch%u=%u,%u,%u", m,
+            c[0], c[1], c[2], c[3], c[4], c[5], c[6], m, wds[0], wds[1], wds[2]);
+        if (part < 0 || (unsigned)part >= size - (unsigned)n) { n = -1; break; }
+        n += part;
+    }
+    IOLockUnlock(bb_lock);
+    return n >= 0 && (unsigned)n < size ? n : -1;
 }

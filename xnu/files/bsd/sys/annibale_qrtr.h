@@ -63,5 +63,7 @@ struct annibale_qrtr_counts {
 	uint32_t hellos, in, out, services;
 };
 void annibale_qrtr_counts(struct annibale_qrtr_counts *counts);
+/* Local read-only aggregate MPSS IMSDCM discovery evidence. */
+int annibale_qrtr_imsdcm_status(char *text, unsigned size);
 
 #endif /* _SYS_ANNIBALE_QRTR_H_ */

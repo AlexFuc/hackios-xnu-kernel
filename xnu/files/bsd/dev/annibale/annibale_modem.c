@@ -275,6 +275,26 @@ static int modem_tel_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg
 SYSCTL_PROC(_kern_annibale, OID_AUTO, bb_tel_route, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, modem_tel_sysctl, "A", "Baseband telephony aggregate local route observations");
 
+extern int annibale_bb_radio_status(char *text, unsigned size);
+static int modem_radio_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+    char text[1536];
+    int length = annibale_bb_radio_status(text, sizeof(text));
+    return length < 0 ? ENXIO : SYSCTL_OUT(req, text, (size_t)length + 1);
+}
+SYSCTL_PROC(_kern_annibale, OID_AUTO, bb_radio_truth, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, modem_radio_sysctl, "A", "Passive per-NAS-mux radio and WMS control observations");
+
+extern int annibale_qrtr_imsdcm_status(char *text, unsigned size);
+static int modem_imsdcm_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+    char text[256];
+    int length = annibale_qrtr_imsdcm_status(text, sizeof(text));
+    return length < 0 ? ENXIO : SYSCTL_OUT(req, text, (size_t)length + 1);
+}
+SYSCTL_PROC(_kern_annibale, OID_AUTO, qrtr_imsdcm, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, modem_imsdcm_sysctl, "A", "Passive MPSS IMS DCM lookup observations");
+
 static int sysctl_modem_state = MODEM_STATE_OFF;
 static int sysctl_cellular_bars = 0;
 static int sysctl_cellular_sim_state = 0;
