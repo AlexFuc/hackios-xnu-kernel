@@ -393,10 +393,6 @@ bl_commit(uint64_t v, uint64_t millinits, const char * tkey, uint64_t traw, cons
 	bl.last_millinits = millinits;
 	bl.initialized = true;
 	if (from_service) {
-		if (!bl.service_active && gBLArb != 0) {
-			IOLog("MiniAppleARMBacklight: the first service brightness (%llu.%03llu nits): "
-			    "the panel takes the service's alone from here\n", millinits / 1000, millinits % 1000);
-		}
 		bl.service_active = true;
 		bl.service_off = false;
 	}
@@ -650,6 +646,18 @@ bl_take(OSDictionary * dict, const char * value_key, const char * nits_key)
 			    from_service ? "svc" : "mfb", who, bl_micros(mach_absolute_time()));
 		}
 		return;
+	}
+	/* Take ownership at the first accepted positive service request,
+	 * including matching integer nits (no panel rewrite required) and
+	 * delayed integers. Otherwise an early framebuffer request can still
+	 * cancel the first authoritative pending request. The off state is
+	 * cleared only when a positive brightness actually commits. */
+	if (from_service && !bl.service_active) {
+		if (gBLArb != 0) {
+			IOLog("MiniAppleARMBacklight: the first service brightness (%llu.%03llu nits): "
+			    "the panel takes the service's alone from here\n", millinits / 1000, millinits % 1000);
+		}
+		bl.service_active = true;
 	}
 	/*
 	 * The request's brightness is in v and millinits. A 16.16 nits request applies at once and is

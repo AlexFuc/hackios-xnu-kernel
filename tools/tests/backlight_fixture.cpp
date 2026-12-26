@@ -636,6 +636,30 @@ static std::vector<Case> cases()
             check(dcs_values.back() != 0 && bl.last_millinits == 100000,
                 "legitimate relight not applied");
         }},
+        {"first_matching_service_request_takes_ownership", [] {
+            gBLArb = gBLDedup = 1;
+            framebuffer(fixed("IOMFBBrightnessLevel", fixed_nits(100000)));
+            check(!bl.service_active && dcs_values.size() == 1, "early framebuffer blocked");
+            backlight(nested("NitsPhysical", 100));
+            check(bl.service_active && !bl.def_pending && dcs_values.size() == 1,
+                "matching first request did not take ownership without unnecessary panel write");
+            framebuffer(fixed("IOMFBBrightnessLevel", fixed_nits(130000)));
+            check(dcs_values.size() == 1, "framebuffer overwrote service ownership");
+        }},
+        {"first_deferred_service_request_takes_ownership", [] {
+            gBLArb = gBLDedup = 1;
+            framebuffer(fixed("IOMFBBrightnessLevel", fixed_nits(100000)));
+            check(!bl.service_active && dcs_values.size() == 1, "early framebuffer blocked");
+            backlight(nested("NitsPhysical", 150));
+            check(bl.service_active && bl.def_pending && dcs_values.size() == 1,
+                "first deferred positive request did not reserve service ownership");
+            framebuffer(fixed("IOMFBBrightnessLevel", fixed_nits(130000)));
+            check(bl.def_pending && dcs_values.size() == 1, "framebuffer changed first pending service request");
+            host_now += kBLDedupUS * NSEC_PER_USEC;
+            bl_def_fire(nullptr, nullptr);
+            check(!bl.def_pending && dcs_values.size() == 2 && bl.last_millinits == 150000,
+                "first service request did not reach panel");
+        }},
         {"deferred_integer_commits_once", [] {
             gBLArb = gBLDedup = 1;
             backlight(nested("NitsPhysical", 140));
