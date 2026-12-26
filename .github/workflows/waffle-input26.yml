@@ -83,7 +83,7 @@ jobs:
         working-directory: userland/userland
         run: |
           set -x
-          cp ../../tools/waffle/userland/src/{waffle_accel.c,waffle_motion_fifo.h} src/services/
+          cp ../../tools/waffle/userland/src/{waffle_accel.c,waffle_motion_fifo.h,waffle_orientation_state.h} src/services/
           xcrun -sdk iphoneos clang --version
           xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 \
             -Isrc/boot -Isrc/inject -Isrc/gfx -Isrc/services -Isrc/apps -Isrc/tests \
@@ -105,7 +105,7 @@ jobs:
           # size from island_w/island_h/island_top, in SpringBoard (the K90 target's flags, plus that file)
           # src/waffle_fdenv.c, first: fd_debug=FLAGS as freedreno's FD_MESA_DEBUG in the injected processes
           # src/waffle_orient.m: the way the phone is held, to backboardd in CoreMotion's place
-          cp ../../tools/waffle/userland/src/waffle_{island.m,fdenv.c,orient.m} src/inject/
+          cp ../../tools/waffle/userland/src/waffle_{island.m,fdenv.c,orient.m,orientation_state.h} src/inject/
           xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 \
             -Isrc/boot -Isrc/inject -Isrc/gfx -Isrc/services -Isrc/apps -Isrc/tests \
             -dynamiclib -install_name /annibale/lib/libannibale-sbmetal-experiment.dylib \

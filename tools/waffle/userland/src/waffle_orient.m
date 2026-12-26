@@ -18,6 +18,8 @@
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <notify.h>
+#include <mach/mach_time.h>
+#include "waffle_orientation_state.h"
 #include <objc/runtime.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -25,7 +27,7 @@
 #include <string.h>
 #include <sys/sysctl.h>
 
-#define WO_NAME "com.annibale.waffle.orientation"       /* its state: 1..6, as UIDeviceOrientation; 0: not known yet */
+#define WO_NAME WAFFLE_ORIENTATION_SAMPLE_NAME /* timestamped, private v2 state */
 
 typedef void (^wo_handler)(id orientation, NSError *error);
 typedef void (*wo_start_function)(id, SEL, NSOperationQueue *, wo_handler);
@@ -41,6 +43,8 @@ static wo_start_function wo_start0;
 static wo_stop_function wo_stop0;
 static wo_blocking_function wo_blocking0;
 static int wo_token = -1;
+static mach_timebase_info_data_t wo_timebase;
+static uint64_t wo_delivery_generation; /* atomic; checked on the handler queue */
 
 static dispatch_queue_t wo_serial;      /* what follows is used on it alone */
 static id wo_owner;                     /* manager instance that owns the active handler */
@@ -59,23 +63,44 @@ wo_say(const char *format, ...)
 	sysctlbyname("kern.annibale.say", NULL, NULL, line, strlen(line) + 1);
 }
 
+static uint64_t
+wo_now_ms(void)
+{
+	if (!wo_timebase.denom || !wo_timebase.numer) return 0;
+	return (uint64_t)((double)mach_absolute_time() * wo_timebase.numer / wo_timebase.denom / 1e6);
+}
+
+static bool
+wo_read(struct waffle_orientation_sample *sample)
+{
+	uint64_t state = 0;
+	if (wo_token < 0 || notify_get_state(wo_token, &state) != NOTIFY_STATUS_OK) return false;
+	uint64_t now = wo_now_ms();
+	return now && waffle_orientation_unpack(state, now, sample);
+}
+
 static int
 wo_now(void)
 {
-	uint64_t state = 0;
+	struct waffle_orientation_sample sample;
+	return wo_read(&sample) ? (int)sample.orientation : 0;
+}
 
-	if (wo_token < 0 || notify_get_state(wo_token, &state) != NOTIFY_STATUS_OK || state > 6) {
-		return 0;
-	}
-	return (int)state;
+static bool
+wo_delivery_current(uint64_t generation, struct waffle_orientation_sample sample)
+{
+	if (__atomic_load_n(&wo_delivery_generation, __ATOMIC_ACQUIRE) != generation) return false;
+	struct waffle_orientation_sample latest, checked;
+	return wo_read(&latest) && latest.orientation == sample.orientation && latest.epoch == sample.epoch &&
+	    waffle_orientation_unpack(waffle_orientation_pack(sample.orientation, sample.ms, sample.epoch), wo_now_ms(), &checked);
 }
 
 static id
-wo_make(int orientation)
+wo_make(struct waffle_orientation_sample sample)
 {
-	/* CoreMotion timestamps are boot-relative uptime seconds, not CFAbsoluteTimeGetCurrent (since 2001). */
-	NSTimeInterval uptime = [[NSProcessInfo processInfo] systemUptime];
-	return [[[wo_class alloc] initWithOrientation:orientation andTimestamp:uptime] autorelease];
+	/* Preserve the actual boot-relative sample timestamp, not the time of
+	 * a later getter or scheduled operation. */
+	return [[[wo_class alloc] initWithOrientation:(int)sample.orientation andTimestamp:(double)sample.ms / 1000.0] autorelease];
 }
 
 /* On wo_serial: the orientation there is, to the block there is. */
@@ -83,25 +108,25 @@ static void
 wo_deliver(void)
 {
 	static unsigned said;
-	int orientation = wo_now();
-
-	if (orientation == 0 || wo_block == nil) {
+	struct waffle_orientation_sample sample;
+	if (!wo_read(&sample) || wo_block == nil) {
 		return;
 	}
 	@autoreleasepool {
 		wo_handler block = wo_block;
-		id what = wo_make(orientation);
+		uint64_t generation = __atomic_load_n(&wo_delivery_generation, __ATOMIC_RELAXED);
+		id what = wo_make(sample);
 
 		if (what == nil) {
 			return;
 		}
 		if (said++ < 24) {
-			wo_say("waffle_orient: %d is given to backboardd\n", orientation);
+			wo_say("waffle_orient: %d is given to backboardd\n", (int)sample.orientation);
 		}
 		if (wo_queue != nil) {
-			[wo_queue addOperationWithBlock:^{ block(what, nil); }];
+			[wo_queue addOperationWithBlock:^{ if (wo_delivery_current(generation, sample)) block(what, nil); }];
 		} else {
-			dispatch_async(dispatch_get_main_queue(), ^{ block(what, nil); });
+			dispatch_async(dispatch_get_main_queue(), ^{ if (wo_delivery_current(generation, sample)) block(what, nil); });
 		}
 	}
 }
@@ -111,6 +136,7 @@ wo_start(id self, SEL _cmd, NSOperationQueue *queue, wo_handler handler)
 {
 	wo_start0(self, _cmd, queue, handler);
 	dispatch_async(wo_serial, ^{
+		(void)__atomic_add_fetch(&wo_delivery_generation, 1u, __ATOMIC_RELEASE);
 		wo_owner = self;
 		if (wo_block != handler) {
 			[wo_block release];
@@ -134,6 +160,7 @@ wo_stop(id self, SEL _cmd)
 		if (wo_owner != self) {
 			return;
 		}
+		(void)__atomic_add_fetch(&wo_delivery_generation, 1u, __ATOMIC_RELEASE);
 		wo_owner = nil;
 		[wo_block release];
 		wo_block = nil;
@@ -145,8 +172,8 @@ wo_stop(id self, SEL _cmd)
 static id
 wo_blocking(id self, SEL _cmd)
 {
-	int orientation = wo_now();
-	id what = orientation != 0 ? wo_make(orientation) : nil;
+	struct waffle_orientation_sample sample;
+	id what = wo_read(&sample) ? wo_make(sample) : nil;
 
 	return what != nil ? what : wo_blocking0(self, _cmd);
 }
@@ -192,6 +219,7 @@ wo_install(void)
 			wo_say("waffle_orient: CoreMotion's orientation manager is not the one known here: nothing is changed\n");
 			return;
 		}
+		if (mach_timebase_info(&wo_timebase) != KERN_SUCCESS || !wo_timebase.numer || !wo_timebase.denom) return;
 		wo_serial = dispatch_queue_create("com.annibale.waffle.orientation", DISPATCH_QUEUE_SERIAL);
 		if (notify_register_dispatch(WO_NAME, &wo_token, wo_serial, ^(__unused int token) { wo_deliver(); }) !=
 		    NOTIFY_STATUS_OK) {

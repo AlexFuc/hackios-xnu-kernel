@@ -35,6 +35,7 @@
 #include <sys/ioctl.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
+#include "waffle_orientation_state.h"
 
 typedef struct __IOHIDEvent *IOHIDEventRef;
 typedef struct __IOHIDEventSystemClient *IOHIDEventSystemClientRef;
@@ -150,7 +151,8 @@ static bool opt_notify_fallback;
 static bool opt_swap_xy;
 static int opt_sign_x = 1, opt_sign_y = 1, opt_sign_z = 1;
 static int raw_orient_token = -1;
-static int waffle_orient_token = -1;    /* waffle_orient.m's WO_NAME */
+static int waffle_orient_token = -1;    /* legacy numeric orientation */
+static int waffle_orient_sample_token = -1; /* timestamped project-private notification */
 
 static void
 accel_say(const char *fmt, ...)
@@ -830,6 +832,33 @@ hid_due(unsigned sensor, uint64_t ts)
 	return waffle_gate_due(&gate[sensor], us, atomic_load(&poll_us[sensor]));
 }
 
+/* Called on the sensor queue, never with accel_state_lock held. A cached
+ * orientation is refreshed only by an actual newly mapped sample. */
+static void
+waffle_orientation_notify(uint32_t orientation, uint64_t sample_ms)
+{
+	static uint32_t last_legacy = UINT32_MAX;
+	static uint64_t last_wire = UINT64_MAX;
+	static uint32_t epoch;
+	/* Bump on actual validity loss, but not on repeated unknown polls. */
+	if (!orientation && last_wire != 0 && last_wire != UINT64_MAX) ++epoch;
+	uint64_t next = waffle_orientation_pack(orientation, sample_ms, epoch);
+	uint32_t state = (uint32_t)(next & 7u);
+	bool event = false;
+	bool due = waffle_orientation_refresh_due(last_wire, next, &event);
+	if (last_wire != UINT64_MAX && next && (next >> 11) < (last_wire >> 11)) return;
+	if (waffle_orient_token >= 0 && last_legacy != state &&
+		notify_set_state(waffle_orient_token, state) == NOTIFY_STATUS_OK) {
+		last_legacy = state;
+		(void)notify_post(WAFFLE_ORIENTATION_NAME);
+	}
+	if (waffle_orient_sample_token >= 0 && due &&
+		notify_set_state(waffle_orient_sample_token, next) == NOTIFY_STATUS_OK) {
+		last_wire = next;
+		if (event) (void)notify_post(WAFFLE_ORIENTATION_SAMPLE_NAME);
+	}
+}
+
 static void
 publish_accel(IOHIDEventSystemClientRef client, const struct wc_timed_event *sample)
 {
@@ -890,7 +919,9 @@ publish_accel(IOHIDEventSystemClientRef client, const struct wc_timed_event *sam
 	}
 
 	uint32_t want = classify_orientation(gx, gy, gz, prev);
+	uint64_t sample_ms = (uint64_t)((double)ts * g_timebase.numer / g_timebase.denom / 1e6);
 	if (want == 0 || want == prev) {
+		if (want != 0) waffle_orientation_notify(want, sample_ms);
 		candidate_orient = 0;
 		candidate_streak = 0;
 		return;
@@ -916,10 +947,7 @@ publish_accel(IOHIDEventSystemClientRef client, const struct wc_timed_event *sam
 		ok = IOHIDVirtualServiceClientDispatchEvent(g_accel_service, oev);
 		CFRelease(oev);
 	}
-	if (waffle_orient_token >= 0) {
-		(void)notify_set_state(waffle_orient_token, (uint64_t)want);
-		(void)notify_post("com.annibale.waffle.orientation");
-	}
+	waffle_orientation_notify(want, sample_ms);
 	uint64_t raw_state = 0;
 	if (raw_orient_token >= 0) {
 		(void)notify_get_state(raw_orient_token, &raw_state);
@@ -1096,6 +1124,7 @@ motion_invalidate(unsigned mask)
 		g_fusion_clock_unmapped = false;
 	}
 	pthread_mutex_unlock(&accel_state_lock);
+	if (mask & 1u) waffle_orientation_notify(0u, 0u);
 }
 
 /* Serial ownership; no fabricated sample timestamps when AP mapping fails. */
@@ -1132,7 +1161,9 @@ waffle_accel_start(IOHIDEventSystemClientRef client, dispatch_queue_t sensor_que
 	    !g_timebase.numer || !g_timebase.denom) return;
 	waffle_fusion6_init(&g_fusion6);
 	(void)notify_register_check("com.apple.backboardd.rawOrientation", &raw_orient_token);
-	(void)notify_register_check("com.annibale.waffle.orientation", &waffle_orient_token);
+	(void)notify_register_check(WAFFLE_ORIENTATION_NAME, &waffle_orient_token);
+	(void)notify_register_check(WAFFLE_ORIENTATION_SAMPLE_NAME, &waffle_orient_sample_token);
+	waffle_orientation_notify(0u, 0u);
 
 	/* Register all IMU virtual HID services eagerly so backboardd/CoreMotion find them at boot
 	 * instead of giving up while ADSP SSC is still loading registry files. */
