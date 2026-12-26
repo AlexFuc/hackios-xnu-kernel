@@ -3837,6 +3837,30 @@ wcam_dev_stop(const struct wcam_tab *t, const struct wcam_reg *off, bool fifo)
 	return t == wcam_back_tab && t ? wcam_rear_end(t, off) : wcam_pipeline_stop(t, off, fifo);
 }
 
+/* Software metadata is not proof of sensor state after an incomplete
+ * exposure update or a stopped/restarted capture. Keep requested controls. */
+static void
+wcam_dev_invalidate_exposure(void)
+{
+	wcam_dev_applied_fll = wcam_dev_applied_exp = wcam_dev_applied_gain = 0u;
+	bzero(wcam_dev_shown, sizeof(wcam_dev_shown));
+}
+
+/* A partly applied exposure cannot label a frame with trusted old values.
+ * Use the normal camera stop contract and retain HELD on stop failure. */
+static void
+wcam_dev_exposure_failed_locked(const struct wcam_tab *t, const struct wcam_reg *off)
+{
+	wcam_dev_dma_verified = false;
+	wcam_dev_cap.flags = 0u;
+	wcam_dev_cap.error = EIO;
+	wcam_dev_invalidate_exposure();
+	wcam_dev_cap.state = wcam_dev_stop(t, off, true) ?
+	    ANNIBALE_CAM_CAPTURE_FAILED : ANNIBALE_CAM_CAPTURE_HELD;
+	wcam_pd_ready_flags = 0u;
+	wcam_pd_frame_flags = 0u;
+}
+
 /* Build an effective wcam_tab reflecting any active LYT-808 same-link delta mode (2/3/4/26/21). */
 static void
 wcam_dev_effective_tab(const struct wcam_tab *base, struct wcam_tab *out)
@@ -3915,11 +3939,15 @@ wcam_rear_switch_mode_locked(uint32_t target_mode)
 
 	const struct wcam_rear_sensor *s = &wcam_rear_sensors[WCAM_REAR_SLOT_MAIN_LYT808];
 	uint8_t slave = (uint8_t)base->slave;
+	const struct wcam_reg *init = wcam_dev_regs;
+	const struct wcam_reg *mode = init + base->init_count;
+	const struct wcam_reg *on = mode + base->mode_count;
+	const struct wcam_reg *off = on + base->on_count;
 	/* Same-geometry 30fps <-> 60fps switch (Mode 21 <-> Mode 2 or Mode 3 <-> Mode 4/26): 2-reg group-hold! */
 	if (from->width == to->width && from->height == to->height) {
 		if (!wcam_rear_lyt808_write_delta(s, slave, from, to, true, new_exp)) {
 			say("rear: LYT-808 live FPS delta %u->%u failed\n", from->mode, to->mode);
-			return EIO;
+			goto switch_fail;
 		}
 		wcam_dev_rear_hw_mode = to->mode;
 		wcam_dev_fll = new_fll;
@@ -3932,10 +3960,6 @@ wcam_rear_switch_mode_locked(uint32_t target_mode)
 	}
 
 	/* Height-changing switch (4:3 3072 <-> 16:9 2304) on identical 2003.2 Msps C-PHY link. */
-	const struct wcam_reg *init = wcam_dev_regs;
-	const struct wcam_reg *mode = init + base->init_count;
-	const struct wcam_reg *on = mode + base->mode_count;
-	const struct wcam_reg *off = on + base->on_count;
 
 	if (wcam_sensor_streaming) {
 		if (!wcam_rear_tab_write(s, wcam_rear_cci, slave, off, base->off_count, "mode-switch off")) {
@@ -3971,10 +3995,10 @@ wcam_rear_switch_mode_locked(uint32_t target_mode)
 	wcam_dev_cap.stride = new_stride;
 	wcam_dev_cap.bytes = new_stride * to->height;
 	wcam_dev_cap.flags = 0u;
+	wcam_dev_dma_verified = false;
 	wcam_dev_fll = new_fll;
 	wcam_dev_exp_lines = new_exp;
-	wcam_dev_applied_fll = 0u;
-	wcam_dev_applied_exp = 0u;
+	wcam_dev_invalidate_exposure();
 
 	struct wcam_tab eff;
 	wcam_dev_effective_tab(base, &eff);
@@ -4002,17 +4026,18 @@ wcam_rear_switch_mode_locked(uint32_t target_mode)
 	ml_set_interrupts_enabled(istate);
 #endif
 
-	if (wcam_dev_expose(base)) {
-		wcam_dev_applied_fll = wcam_dev_fll;
-		wcam_dev_applied_exp = wcam_dev_exp_lines;
-		wcam_dev_applied_gain = wcam_dev_gain;
-		uint32_t cur_focus = wcam_rear_vcm_active ? wcam_rear_vcm_pos : ANNIBALE_CAMERA_NO_FOCUS;
-		for (int sl = 0; sl < 3; sl++) {
-			wcam_dev_shown[sl][0] = wcam_dev_applied_fll;
-			wcam_dev_shown[sl][1] = wcam_dev_applied_exp;
-			wcam_dev_shown[sl][2] = wcam_dev_applied_gain;
-			wcam_dev_shown[sl][3] = cur_focus;
-		}
+	if (!wcam_dev_expose(base)) {
+		goto switch_fail;
+	}
+	wcam_dev_applied_fll = wcam_dev_fll;
+	wcam_dev_applied_exp = wcam_dev_exp_lines;
+	wcam_dev_applied_gain = wcam_dev_gain;
+	uint32_t cur_focus = wcam_rear_vcm_active ? wcam_rear_vcm_pos : ANNIBALE_CAMERA_NO_FOCUS;
+	for (int sl = 0; sl < 3; sl++) {
+		wcam_dev_shown[sl][0] = wcam_dev_applied_fll;
+		wcam_dev_shown[sl][1] = wcam_dev_applied_exp;
+		wcam_dev_shown[sl][2] = wcam_dev_applied_gain;
+		wcam_dev_shown[sl][3] = cur_focus;
 	}
 	wcam_sensor_streaming = true;
 	if (!wcam_rear_tab_write(s, wcam_rear_cci, slave, on, base->on_count, "mode-switch on")) {
@@ -4024,10 +4049,7 @@ wcam_rear_switch_mode_locked(uint32_t target_mode)
 	return 0;
 
 switch_fail:
-	wcam_dev_dma_verified = false;
-	wcam_dev_cap.error = EIO;
-	wcam_dev_cap.state = wcam_dev_stop(base, off, true) ?
-	    ANNIBALE_CAM_CAPTURE_FAILED : ANNIBALE_CAM_CAPTURE_HELD;
+	wcam_dev_exposure_failed_locked(base, off);
 	say("rear: LYT-808 fast delta %u->%u failed (state=%u)\n", from->mode, to->mode, wcam_dev_cap.state);
 	return EIO;
 }
@@ -4127,11 +4149,13 @@ wcam_dev_capture_locked(void)
 		if (wcam_dev_applied_exp != wcam_dev_exp_lines ||
 		    wcam_dev_applied_gain != wcam_dev_gain ||
 		    wcam_dev_applied_fll != wcam_dev_fll) {
-			if (wcam_dev_expose(t)) {
-				wcam_dev_applied_fll = wcam_dev_fll;
-				wcam_dev_applied_exp = wcam_dev_exp_lines;
-				wcam_dev_applied_gain = wcam_dev_gain;
+			if (!wcam_dev_expose(t)) {
+				wcam_dev_exposure_failed_locked(t, off);
+				return;
 			}
+			wcam_dev_applied_fll = wcam_dev_fll;
+			wcam_dev_applied_exp = wcam_dev_exp_lines;
+			wcam_dev_applied_gain = wcam_dev_gain;
 		}
 		for (int s = 2; s > 0; s--) {
 			for (int k = 0; k < 4; k++) {
@@ -4198,6 +4222,9 @@ wcam_dev_capture_locked(void)
 	wcam_dev_cap.bytes = out_s * out_h;
 	wcam_dev_cap.sequence = seq;
 	wcam_dev_dma_verified = false;
+	/* A sensor startup can reset registers even if the control target is
+	 * unchanged. Re-apply them and rebuild the frame-lag history. */
+	wcam_dev_invalidate_exposure();
 
 	int err = 0;
 	bool rear = t == wcam_back_tab;
@@ -4272,8 +4299,7 @@ wcam_dev_capture_locked(void)
 #endif
 
 	if (!wcam_dev_expose(t)) {
-		wcam_dev_cap.error = EIO;
-		wcam_dev_cap.state = wcam_dev_stop(t, off, true) ? ANNIBALE_CAM_CAPTURE_FAILED : ANNIBALE_CAM_CAPTURE_HELD;
+		wcam_dev_exposure_failed_locked(t, off);
 		return;
 	}
 	wcam_dev_applied_fll = wcam_dev_fll;
