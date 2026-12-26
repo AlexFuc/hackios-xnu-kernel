@@ -1282,6 +1282,9 @@ bb_pending_add(const bb_tx &tx)
 			e = &bb_pending[i];
 		}
 	}
+    if (e->generation && !e->answered && e->late_state == BB_LATE_NORMAL) {
+        bb_wms_assoc_retire(e->slot, e->generation, e->service, e->message, (uint16_t)e->txn, true);
+    }
 	clock_interval_to_deadline(BB_ANSWER_SECONDS, kSecondScale, &e->due);
 	e->generation = tx.generation;
 	e->slot = tx.slot;
@@ -1365,6 +1368,7 @@ bb_pending_expire(void)
 			e->generation = 0;
 			continue;
 		}
+        bb_wms_assoc_retire(e->slot, e->generation, e->service, e->message, (uint16_t)e->txn, true);
 		uint16_t resp_msg = e->message;
 		if (annibale_platform_is_waffle() && e->service == 0x03u) {
 			if (e->message == 0x0045u) {

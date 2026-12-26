@@ -356,6 +356,7 @@ extern "C" {
 #include "annibale_bb_imsa_observe.h"
 #include "annibale_bb_wms_observe.h"
 #include "annibale_bb_nas_observe.h"
+#include "annibale_bb_wms_binding.h"
 #include "annibale_bb_activation.h"
 #include "annibale_bb_sahara.h"
 using IOReturn = int;
@@ -602,6 +603,7 @@ static void wms_observation() {
     annibale_bb_modem_reset(); (void)drain(got); annibale_bb_poll(); (void)drain(got);
     waffle_stub=true; telephony_available=true;
     client a=open_client(0,BB_WMS_SERVICE), b=open_client(1,BB_WMS_SERVICE);
+    struct bb_wms_assoc_totals assoc_before[4];memcpy(assoc_before,bb_wms_assoc_totals,sizeof(assoc_before));
     uint32_t before[2][BB_WMS_COUNT], ctl_before[2][BB_WMS_CTL_COUNT];
     memcpy(before,bb_wms_events,sizeof(before));
     memcpy(ctl_before,bb_wms_controls,sizeof(ctl_before));
@@ -652,6 +654,30 @@ static void wms_observation() {
     bbq_wr16(frame+3,0x21);
     assert(bb_wms_observe(frame,7+sizeof(on))==BB_WMS_COUNT);
 
+    // Actual modem ACKs bind logical sub 1 to QMUX ch0, sub 0 to ch1.
+    // This deliberately disproves any channel==SIM shortcut.
+    const uint8_t bind0[]={1,1,0,0}, bind1[]={1,1,0,1};
+    const uint8_t ready0[]={2,4,0,0,0,0,0,0x11,4,0,0,0,0,0};
+    const uint8_t ready1[]={2,4,0,0,0,0,0,0x11,4,0,1,0,0,0};
+    const uint8_t layer0[]={2,4,0,0,0,0,0,0x10,1,0,0};
+    const uint8_t layer1[]={2,4,0,0,0,0,0,0x10,1,0,1};
+    auto pa_bind=request(a,549,0x4c,bind1,sizeof(bind1));
+    auto pb_bind=request(b,549,0x4c,bind0,sizeof(bind0));
+    const int sa=bbq_find_client(&bb_qmux,a.channel,a.service,a.cid), sbind=bbq_find_client(&bb_qmux,b.channel,b.service,b.cid);
+    assert(sa>=0&&sbind>=0&&bb_wms_assoc_group(&bb_wms_assoc_slots[sa])==BB_WMS_SUB_UNKNOWN);
+    receive(b,pb_bind,BBQ_RESPONSE,549,0x4c,ok,sizeof(ok));
+    receive(a,pa_bind,BBQ_RESPONSE,549,0x4c,ok,sizeof(ok));
+    assert(bb_wms_assoc_group(&bb_wms_assoc_slots[sa])==1u&&bb_wms_assoc_group(&bb_wms_assoc_slots[sbind])==0u);
+    request(a,550,0x5c,nullptr,0);request(b,550,0x5c,nullptr,0);
+    receive(a,pa_bind,BBQ_RESPONSE,550,0x5c,ready0,sizeof(ready0));
+    receive(b,pb_bind,BBQ_RESPONSE,550,0x5c,ready1,sizeof(ready1));
+    request(a,551,0x48,nullptr,0);request(b,551,0x48,nullptr,0);
+    receive(a,pa_bind,BBQ_RESPONSE,551,0x48,layer0,sizeof(layer0));
+    receive(b,pb_bind,BBQ_RESPONSE,551,0x48,layer1,sizeof(layer1));
+    const uint8_t get1[]={2,4,0,0,0,0,0,0x10,1,0,1};
+    request(a,552,0x58,nullptr,0);receive(a,pa_bind,BBQ_RESPONSE,552,0x58,get1,sizeof(get1));
+    assert(bb_wms_assoc_slots[sa].sub==1&&bb_wms_assoc_slots[sa].ready==0&&bb_wms_assoc_slots[sa].layer==0);
+    assert(bb_wms_assoc_slots[sbind].sub==0&&bb_wms_assoc_slots[sbind].ready==1&&bb_wms_assoc_slots[sbind].layer==1);
     auto pa=request(a,560,0x20,on,sizeof(on));
     auto pb=request(b,560,0x20,off,sizeof(off));
     assert(pa!=pb&&counts(0,BB_WMS_REQ_IMS)==1u&&counts(1,BB_WMS_REQ_NONIMS)==1u);
@@ -660,6 +686,9 @@ static void wms_observation() {
     receive(a,pa,BBQ_RESPONSE,560,0x20,network_err,sizeof(network_err));
     assert(counts(0,BB_WMS_RSP_NETWORK_NOT_READY)==1u&&counts(1,BB_WMS_RSP_OK)==1u);
     assert(!counts(1,BB_WMS_RSP_NETWORK_NOT_READY)&&!counts(0,BB_WMS_RSP_OK));
+    assert(bb_wms_assoc_totals[1].rawr_notready-assoc_before[1].rawr_notready==1u&&bb_wms_assoc_totals[0].rawr_ok-assoc_before[0].rawr_ok==1u);
+    assert(bb_wms_assoc_totals[1].at_ready[0]-assoc_before[1].at_ready[0]==1u&&bb_wms_assoc_totals[0].at_ready[1]-assoc_before[0].at_ready[1]==1u);
+    assert(bb_wms_assoc_totals[1].at_layer[0]-assoc_before[1].at_layer[0]==1u&&bb_wms_assoc_totals[0].at_layer[1]-assoc_before[0].at_layer[1]==1u);
     request(a,561,0x20,unspecified,sizeof(unspecified));
     request(b,562,0x20,duplicate,sizeof(duplicate));
     assert(counts(0,BB_WMS_REQ_MISSING)==1u&&counts(1,BB_WMS_REQ_INVALID)==1u);
@@ -696,12 +725,33 @@ static void wms_observation() {
     assert(controls(0,BB_WMS_CTL_IND_ENABLE)==1u&&controls(0,BB_WMS_CTL_IND_ACK_OK)==1u);
     assert(controls(1,BB_WMS_CTL_IND_DISABLE)==1u&&controls(1,BB_WMS_CTL_IND_ABSENT)==1u&&controls(1,BB_WMS_CTL_IND_ACK_OK)==1u&&controls(1,BB_WMS_CTL_IND_ACK_ERROR)==1u);
     assert(controls(1,BB_WMS_CTL_IND_ENABLE)==0u&&controls(0,BB_WMS_CTL_IND_DISABLE)==0u);
+    // An already-admitted RAW_SEND remains associated with its binding at
+    // admission even if the client receives a new bind ACK before its reply.
+    uint32_t prior_fail=bb_wms_assoc_totals[1].rawr_notready;
+    request(a,569,0x20,unspecified,sizeof(unspecified));
+    request(a,570,0x4c,bind0,sizeof(bind0));
+    assert(bb_wms_assoc_slots[sa].sub==-1&&bb_wms_assoc_slots[sa].ready==-1&&bb_wms_assoc_slots[sa].layer==-1);
+    receive(a,pa,BBQ_RESPONSE,570,0x4c,ok,sizeof(ok));
+    assert(bb_wms_assoc_slots[sa].sub==0&&bb_wms_assoc_slots[sa].ready==-1);
+    receive(a,pa,BBQ_RESPONSE,569,0x20,network_err,sizeof(network_err));
+    assert(bb_wms_assoc_totals[1].rawr_notready==prior_fail+1u);
+    request(a,571,0x5c,nullptr,0);receive(a,pa,BBQ_RESPONSE,571,0x5c,network_err,sizeof(network_err));
+    assert(bb_wms_assoc_slots[sa].ready==-1);
     // Loss of the selected endpoint rejects old indication; not a registration observation.
     telephony_available=false;
     const uint8_t valid_ind[]={0x01,1,0,4};
     receive(b,pb,BBQ_INDICATION,0,0x4b,valid_ind,sizeof(valid_ind),false);
     assert(counts(1,BB_WMS_REG_FULL)==1u);
     telephony_available=true;
+    char binding[2048]; unsigned before_binding_query=sends;
+    assert(annibale_bb_wms_binding_status(binding,sizeof(binding))>0&&sends==before_binding_query);
+    assert(std::string(binding).find(" sub0_clients=")!=std::string::npos&&std::string(binding).find(" sub1_raw=")!=std::string::npos);
+    assert(std::string(binding).find(" cid=")==std::string::npos&&std::string(binding).find("txn=")==std::string::npos);
+    char tiny[12]; assert(annibale_bb_wms_binding_status(tiny,sizeof(tiny))==-1);
+    struct bb_wms_assoc_totals saved_assoc[4];memcpy(saved_assoc,bb_wms_assoc_totals,sizeof(saved_assoc));
+    memset(bb_wms_assoc_totals,0xff,sizeof(bb_wms_assoc_totals));
+    assert(annibale_bb_wms_binding_status(binding,sizeof(binding))>0&&sends==before_binding_query);
+    memcpy(bb_wms_assoc_totals,saved_assoc,sizeof(saved_assoc));
     char diag[2048];
     const unsigned sb=sends;
     assert(annibale_bb_tel_status(diag,sizeof(diag))>0);
@@ -734,6 +784,59 @@ static void wms_observation() {
     memcpy(bb_tel_routes,saved_routes,sizeof(saved_routes)); memcpy(bb_wms_events,saved_wms,sizeof(saved_wms));
     memcpy(bb_imsa_requests,saved_imsa,sizeof(saved_imsa)); bb_ctl_version_requests=saved_ctl;
     close_client(a);close_client(b);annibale_bb_poll();
+    client reused=open_client(0,BB_WMS_SERVICE);
+    const int slot=bbq_find_client(&bb_qmux,reused.channel,reused.service,reused.cid);assert(slot>=0);
+    // New generation cannot inherit a previous client binding or readiness.
+    auto reused_port=request(reused,590,0x20,unspecified,sizeof(unspecified));
+    assert(bb_wms_assoc_slots[slot].generation==bb_qmux.client[slot].generation);
+    assert(bb_wms_assoc_group(&bb_wms_assoc_slots[slot])==BB_WMS_SUB_UNKNOWN&&bb_wms_assoc_slots[slot].ready==-1);
+    const uint32_t pre_unknown=bb_wms_assoc_totals[BB_WMS_SUB_UNKNOWN].rawr_notready;
+    receive(reused,reused_port,BBQ_RESPONSE,590,0x20,network_err,sizeof(network_err));
+    assert(bb_wms_assoc_totals[BB_WMS_SUB_UNKNOWN].rawr_notready==pre_unknown+1u);
+    // Real worker timeout and dropped response retire only observer metadata;
+    // a late result cannot later become a positive readiness/route association.
+    request(reused,591,0x4c,bind1,sizeof(bind1));
+    now_abs+=(uint64_t)(BB_ANSWER_SECONDS+1u)*kSecondScale; annibale_bb_poll();
+    assert(drain(got)==1&&got[0].message==0x4cu&&got[0].txn==591u&&got[0].err==BBQ_ERR_NOT_SUPPORTED);
+    assert(bb_wms_assoc_slots[slot].pending[BB_WMS_BIND_SET].conflict&&!bb_wms_assoc_slots[slot].pending[BB_WMS_BIND_SET].pending);
+    receive(reused,reused_port,BBQ_RESPONSE,591,0x4c,ok,sizeof(ok),false);
+    assert(bb_wms_assoc_group(&bb_wms_assoc_slots[slot])==BB_WMS_SUB_UNKNOWN);
+    request(reused,592,0x20,unspecified,sizeof(unspecified));
+    fail_alloc_once=true;receive(reused,reused_port,BBQ_RESPONSE,592,0x20,network_err,sizeof(network_err),false);
+    for(unsigned i=0;i<BB_WMS_ASSOC_RAW_MAX;i++)assert(!bb_wms_assoc_slots[slot].raw[i].used);
+    close_client(reused);annibale_bb_poll();
+    assert(bb_wms_assoc_slots[slot].generation==0u);
+    // Failed actual QRTR attempts keep the existing retry policy. Only when
+    // finally abandoned is the observer retired; same txn reuse cannot revive
+    // ambiguous registration or attribute a late RAW_SEND to a new request.
+    client failed=open_client(0,BB_WMS_SERVICE);
+    const int fs=bbq_find_client(&bb_qmux,failed.channel,failed.service,failed.cid);assert(fs>=0);
+    auto fp=request(failed,593,0x4c,bind1,sizeof(bind1));
+    receive(failed,fp,BBQ_RESPONSE,593,0x4c,ok,sizeof(ok));
+    assert(bb_wms_assoc_group(&bb_wms_assoc_slots[fs])==1u);
+    auto submit_raw=[&](uint16_t txn) {
+        const unsigned len=sizeof(unspecified);
+        f[0]=1;bbq_wr16(f+1,BBQ_HDR+BBQ_SDU_HDR+len-1u);f[3]=0;f[4]=failed.service;f[5]=failed.cid;
+        f[BBQ_HDR]=BBQ_REQUEST;bbq_wr16(f+BBQ_HDR+1,txn);bbq_wr16(f+BBQ_HDR+3,0x20);
+        bbq_wr16(f+BBQ_HDR+5,len);memcpy(f+BBQ_HDR+BBQ_SDU_HDR,unspecified,len);
+        host(failed.channel,f,BBQ_HDR+BBQ_SDU_HDR+len);
+    };
+    const unsigned tries=send_attempts;
+    submit_raw(594);send_error=EAGAIN;
+    for(unsigned i=1;i<BB_TX_TRIES;i++){
+        annibale_bb_poll();
+        assert(send_attempts==tries+i&&bb_tx_count==1&&!bb_wms_assoc_slots[fs].raw_wire_uncertain);
+    }
+    annibale_bb_poll();send_error=0;
+    assert(send_attempts==tries+BB_TX_TRIES&&bb_tx_count==0&&drain(got)==0);
+    assert(bb_wms_assoc_slots[fs].raw_wire_uncertain);
+    for(unsigned i=0;i<BB_WMS_ASSOC_RAW_MAX;i++)assert(!bb_wms_assoc_slots[fs].raw[i].used);
+    const uint32_t raw_unknown=bb_wms_assoc_totals[BB_WMS_SUB_UNKNOWN].rawr_notready;
+    const uint32_t raw_known=bb_wms_assoc_totals[1].rawr_notready;
+    request(failed,594,0x20,unspecified,sizeof(unspecified));
+    receive(failed,fp,BBQ_RESPONSE,594,0x20,network_err,sizeof(network_err));
+    assert(bb_wms_assoc_totals[BB_WMS_SUB_UNKNOWN].rawr_notready==raw_unknown+1u&&bb_wms_assoc_totals[1].rawr_notready==raw_known);
+    close_client(failed);annibale_bb_poll();
     telephony_available=false;waffle_stub=false;
     puts("WMS true route and registration observations, real replies and async channel isolation: PASS");
 }
@@ -3108,6 +3211,14 @@ MUTATIONS = (
      "bb_waffle_nas_translate_0043_to_5556(&r, bb_out, sizeof(bb_out));\n"
      "\t\t\tif (annibale_platform_is_waffle() && bbq_rd16(bb_out + BBQ_HDR + 3) == 0x0073u && r.len >= BBQ_HDR + BBQ_SDU_HDR + 7u)"
      " memset(bb_out + BBQ_HDR + BBQ_SDU_HDR + 3u, 0, 4u);"),
+    ("AnnibaleBaseband.cpp", "bb_wms_assoc_retire(e->slot, e->generation, e->service, e->message, (uint16_t)e->txn, true);\n\t\tuint16_t resp_msg", "(void)e;\n\t\tuint16_t resp_msg"),
+    ("AnnibaleBaseband.cpp", "bb_wms_assoc_retire(tx.slot, tx.generation, tx.service, (uint16_t)bbq_rd16(tx.data + 3), (uint16_t)bbq_rd16(tx.data + 1), true);", "(void)tx;"),
+    ("annibale_bb_wms_binding.h", "if (s->raw_wire_uncertain) return BB_WMS_SUB_UNKNOWN;", "if (false && s->raw_wire_uncertain) return BB_WMS_SUB_UNKNOWN;"),
+    ("AnnibaleBaseband.cpp", "unsigned group = valid ? bb_wms_assoc_group(&w) : BB_WMS_SUB_UNKNOWN;", "unsigned group = valid ? r.channel : BB_WMS_SUB_UNKNOWN;"),
+    ("AnnibaleBaseband.cpp", "const unsigned group = bb_wms_assoc_raw_finish(&w, (uint16_t)bbq_rd16(sdu + 1), late, &matched);", "bb_wms_assoc_raw_finish(&w, (uint16_t)bbq_rd16(sdu + 1), late, &matched); const unsigned group = bb_wms_assoc_group(&w);"),
+    ("AnnibaleBaseband.cpp", "bb_wms_assoc_generation(&w, c.generation);", "bb_wms_assoc_generation(&w, 1u);"),
+    ("annibale_bb_wms_binding.h", "s->sub = -1;\n        s->bind_at = 0;\n        bb_wms_assoc_clear_ready(s);", "s->sub = -1;\n        s->bind_at = 0;"),
+    ("annibale_bb_wms_binding.h", "if (raw <= max) e.value = (int32_t)raw;", "if (raw <= max) e.value = 0;"),
     ("AnnibaleBaseband.cpp", "bb_nas_radio_count(m, sdu, (uint32_t)length);", "bb_nas_radio_count(0, sdu, (uint32_t)length);"),
     ("AnnibaleBaseband.cpp", "if (queued && !radio_observed && annibale_platform_is_waffle()", "if (queued && (!radio_observed || radio_observed) && annibale_platform_is_waffle()"),
     ("AnnibaleBaseband.cpp", "w.invalid++; w.have_last = false;", "w.invalid++; w.have_last = true;"),
@@ -3157,8 +3268,9 @@ def main():
     modem = (DEV / "annibale_modem.c").read_text()
     guard = excerpt(modem, "static int modem_tel_sysctl(", "extern int annibale_bb_radio_status")
     radio_guard = excerpt(modem, "static int modem_radio_sysctl(", "extern int annibale_qrtr_imsdcm_status")
-    dcm_guard = excerpt(modem, "static int modem_imsdcm_sysctl(", "static int sysctl_modem_state")
-    for block,oid in ((radio_guard,"bb_radio_truth"),(dcm_guard,"qrtr_imsdcm")):
+    dcm_guard = excerpt(modem, "static int modem_imsdcm_sysctl(", "extern int annibale_bb_wms_binding_status")
+    binding_guard = excerpt(modem, "static int modem_wms_binding_sysctl(", "static int sysctl_modem_state")
+    for block,oid in ((radio_guard,"bb_radio_truth"),(dcm_guard,"qrtr_imsdcm"),(binding_guard,"bb_wms_binding")):
         assert f"SYSCTL_PROC(_kern_annibale, OID_AUTO, {oid}, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED," in block
         assert "CTLFLAG_WR" not in block and "send(" not in block
     assert "annibale_bb_tel_status(text, sizeof(text))" in guard

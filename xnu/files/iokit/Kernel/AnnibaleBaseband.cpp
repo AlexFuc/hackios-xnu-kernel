@@ -44,6 +44,7 @@ int annibale_bb_sahara_status(char *text, unsigned size);
 int annibale_bb_ims_status(char *text, unsigned size);
 int annibale_bb_tel_status(char *text, unsigned size);
 int annibale_bb_radio_status(char *text, unsigned size);
+int annibale_bb_wms_binding_status(char *text, unsigned size);
 bool annibale_bb_pdp_is_blocked(uint32_t pdp_idx);
 bool annibale_ipa_data_ready(void);
 }
@@ -53,6 +54,7 @@ bool annibale_ipa_data_ready(void);
 #include "../../bsd/dev/annibale/annibale_bb_imsa_observe.h"
 #include "../../bsd/dev/annibale/annibale_bb_wms_observe.h"
 #include "../../bsd/dev/annibale/annibale_bb_nas_observe.h"
+#include "../../bsd/dev/annibale/annibale_bb_wms_binding.h"
 #include "../../bsd/dev/annibale/annibale_bb_activation.h"
 #include "../../bsd/dev/annibale/annibale_bb_sahara.h"
 
@@ -514,6 +516,69 @@ bb_wms_count(unsigned channel, const uint8_t *sdu, uint32_t len)
 	if (ctl < BB_WMS_CTL_COUNT) bb_wms_controls[channel][ctl]++;
 }
 
+/* Per-boot aggregate evidence, scoped internally to the current client
+ * generation. Never expose slot, CID, txn, generation ID or SMS payload. */
+static struct bb_wms_assoc_state bb_wms_assoc_slots[BBQ_MAX_CLIENTS];
+static struct bb_wms_assoc_totals {
+    uint32_t rawq, rawr_ok, rawr_notready, rawr_error, rawr_invalid;
+    uint32_t at_ready[10], at_layer[3];
+} bb_wms_assoc_totals[4];
+static uint32_t bb_wms_assoc_request[BB_WMS_ASSOC_KIND_COUNT], bb_wms_assoc_applied[BB_WMS_ASSOC_KIND_COUNT];
+static uint32_t bb_wms_assoc_error, bb_wms_assoc_invalid, bb_wms_assoc_uncertain, bb_wms_assoc_raw_overflow, bb_wms_assoc_raw_unmatched, bb_wms_assoc_retired;
+
+static void
+bb_wms_assoc_record(const struct bbq_result &r, const uint8_t *sdu, uint32_t len, bool late)
+{
+    if (r.service != BB_WMS_SERVICE || r.slot < 0 || (unsigned)r.slot >= BBQ_MAX_CLIENTS || len < BBQ_SDU_HDR) return;
+    const struct bbq_client &c = bb_qmux.client[r.slot];
+    if (!bbq_queued_client_current(&bb_qmux, (unsigned)r.slot, c.generation)) return;
+    struct bb_wms_assoc_state &w = bb_wms_assoc_slots[r.slot];
+    bb_wms_assoc_generation(&w, c.generation);
+    struct bb_wms_assoc_event event;
+    const enum bb_wms_assoc_parse parsed = bb_wms_assoc_parse_event(sdu, len, &event);
+    if (parsed != BB_WMS_ASSOC_IGNORED) {
+        if (parsed == BB_WMS_ASSOC_INVALID) bb_wms_assoc_invalid++;
+        else if (parsed == BB_WMS_ASSOC_ERROR) bb_wms_assoc_error++;
+        if (event.type == BBQ_REQUEST) {
+            bb_wms_assoc_request[event.kind]++;
+            if (!bb_wms_assoc_begin(&w, &event, parsed)) bb_wms_assoc_uncertain++;
+        } else if (bb_wms_assoc_finish(&w, &event, parsed, mach_absolute_time(), late)) {
+            bb_wms_assoc_applied[event.kind]++;
+        } else bb_wms_assoc_uncertain++;
+        return;
+    }
+    const enum bb_wms_event raw = bb_wms_observe(sdu, len);
+    if (raw <= BB_WMS_REQ_INVALID) {
+        const bool valid = raw != BB_WMS_REQ_INVALID;
+        bool tracked = false;
+        unsigned group = valid ? bb_wms_assoc_group(&w) : BB_WMS_SUB_UNKNOWN;
+        group = bb_wms_assoc_raw_begin(&w, (uint16_t)bbq_rd16(sdu + 1), group, &tracked);
+        if (!tracked) bb_wms_assoc_raw_overflow++;
+        const bool have = tracked && valid && bb_wms_assoc_stable(&w);
+        struct bb_wms_assoc_totals &v = bb_wms_assoc_totals[group];
+        v.rawq++;
+        v.at_ready[have && w.ready >= 0 && w.ready <= 8 ? (unsigned)w.ready : BB_WMS_READY_UNKNOWN]++;
+        v.at_layer[have && w.layer >= 0 && w.layer <= 1 ? (unsigned)w.layer : BB_WMS_LAYER_UNKNOWN]++;
+    } else if (raw >= BB_WMS_RSP_OK && raw <= BB_WMS_RSP_INVALID) {
+        bool matched = false;
+        const unsigned group = bb_wms_assoc_raw_finish(&w, (uint16_t)bbq_rd16(sdu + 1), late, &matched);
+        if (!matched) bb_wms_assoc_raw_unmatched++;
+        struct bb_wms_assoc_totals &v = bb_wms_assoc_totals[group];
+        if (raw == BB_WMS_RSP_OK) v.rawr_ok++;
+        else if (raw == BB_WMS_RSP_NETWORK_NOT_READY) v.rawr_notready++;
+        else if (raw == BB_WMS_RSP_ERROR) v.rawr_error++;
+        else v.rawr_invalid++;
+    }
+}
+
+static void
+bb_wms_assoc_retire(unsigned slot, uint64_t generation, uint8_t service, uint16_t msg, uint16_t txn, bool uncertain_wire)
+{
+    if (service != BB_WMS_SERVICE || slot >= BBQ_MAX_CLIENTS || !generation) return;
+    struct bb_wms_assoc_state &w = bb_wms_assoc_slots[slot];
+    if (w.generation == generation && bb_wms_assoc_retire_request(&w, msg, txn, uncertain_wire)) bb_wms_assoc_retired++;
+}
+
 static struct bb_tel_route *
 bb_tel_stats(uint8_t service)
 {
@@ -540,6 +605,7 @@ bb_telephony_unsent_error(unsigned slot, uint64_t generation, uint8_t service, u
 	    len < BBQ_SDU_HDR || sdu[0] != BBQ_REQUEST || BBQ_SDU_HDR + bbq_rd16(sdu + 5) != len) {
 		return false;
 	}
+	bb_wms_assoc_retire(slot, generation, service, (uint16_t)bbq_rd16(sdu + 3), (uint16_t)bbq_rd16(sdu + 1), false);
 	uint32_t n = bbq_service_message(BBQ_RESPONSE, bbq_rd16(sdu + 1), bbq_rd16(sdu + 3),
 	    service, cid, BBQ_ERR_INTERNAL, NULL, 0, bb_out, sizeof(bb_out));
 	return n != 0 && bb_push(bb_qmux_channel(bb_qmux.client[slot].channel), bb_out, n, (int)slot, owner);
@@ -855,6 +921,7 @@ bb_waffle_host_reset_locked(bool arm_dms_online, const char *reason)
 	}
 	memset(bb_serving, 0, sizeof(bb_serving));
 	memset(bb_imsa_last, 0, sizeof(bb_imsa_last));
+	memset(bb_wms_assoc_slots, 0, sizeof(bb_wms_assoc_slots));
 	bb_act.registered = false;
 	memset(bb_sim_reads, 0, sizeof(bb_sim_reads));
 	memset(bb_pending, 0, sizeof(bb_pending));
@@ -1007,6 +1074,7 @@ bb_host_qmux(uint32_t channel, const uint8_t *data, uint32_t len, void *owner = 
 			/* Allocation and enqueue held the same lock. This new ID has
 			 * never entered a host frame and cannot yet have a modem port.
 			 * Existing allocations, including already-queued ACKs, are untouched. */
+			if (r.service == BB_WMS_SERVICE) memset(&bb_wms_assoc_slots[r.slot], 0, sizeof(bb_wms_assoc_slots[r.slot]));
 			bbq_slot_free(&bb_qmux, (unsigned)r.slot);
 		}
 		if (annibale_platform_is_waffle() && data[4] == 0 && r.message == BBQ_CTL_SYNC && qmux == 0u &&
@@ -1032,7 +1100,10 @@ bb_host_qmux(uint32_t channel, const uint8_t *data, uint32_t len, void *owner = 
 			struct bb_tel_route *route = bb_tel_stats(r.service);
 			if (route != NULL) {
 				route->req_queued++;
-				if (r.service == BB_WMS_SERVICE) bb_wms_count(r.channel, tx_sdu, r.len);
+				if (r.service == BB_WMS_SERVICE) {
+                    bb_wms_count(r.channel, tx_sdu, r.len);
+                    bb_wms_assoc_record(r, tx_sdu, r.len, false);
+                }
 				if (r.service == BB_IMSA_SERVICE) {
 					if (r.message >= 0x0020u && r.message <= 0x0022u) bb_imsa_requests[r.message - 0x0020u]++;
 					if (r.message == 0x0033u) bb_imsa_requests[3]++;
@@ -1253,8 +1324,15 @@ bb_qrtr_receive(void *context, uint32_t node, uint32_t port, const void *data, s
 		}
 		bb_trace("modem", r.channel + 1u, r.service, r.cid, bb_out + BBQ_HDR, r.len - BBQ_HDR);
 		const bool queued = bb_push(bb_qmux_channel(r.channel), bb_out, r.len, r.slot);
+        if (route != NULL && !queued && r.service == BB_WMS_SERVICE && sdu[0] == BBQ_RESPONSE) {
+            bb_wms_assoc_retire((unsigned)r.slot, bb_qmux.client[r.slot].generation, r.service,
+                r.message, (uint16_t)bbq_rd16(sdu + 1), true);
+        }
 		if (route != NULL && queued) {
-			if (r.service == BB_WMS_SERVICE) bb_wms_count(r.channel, sdu, (uint32_t)length);
+			if (r.service == BB_WMS_SERVICE) {
+                bb_wms_count(r.channel, sdu, (uint32_t)length);
+                bb_wms_assoc_record(r, sdu, (uint32_t)length, late_delivery != NULL);
+            }
 			if (sdu[0] == BBQ_RESPONSE) route->resp_queued++;
 			else if (sdu[0] == BBQ_INDICATION) route->ind_queued++;
 			if (late_delivery != NULL) {
@@ -1478,6 +1556,7 @@ annibale_bb_poll(void)
 			annibale_qrtr.close(port);
 		}
 		IOLockLock(bb_lock);
+        if (bb_qmux.client[slot].service == BB_WMS_SERVICE) memset(&bb_wms_assoc_slots[slot], 0, sizeof(bb_wms_assoc_slots[slot]));
 		bbq_slot_free(&bb_qmux, (unsigned)slot);
 		IOLockUnlock(bb_lock);
 	}
@@ -1667,6 +1746,12 @@ annibale_bb_poll(void)
 			}
 		}
 		if (error != 0) {
+            /* A link error after an actual send attempt is not proof that
+             * the modem did not see it. Retire only diagnostic correlation
+             * after the existing retry policy gives up. */
+            if (port != NULL && attempted && tx.len >= BBQ_SDU_HDR && tx.data[0] == BBQ_REQUEST) {
+                bb_wms_assoc_retire(tx.slot, tx.generation, tx.service, (uint16_t)bbq_rd16(tx.data + 3), (uint16_t)bbq_rd16(tx.data + 1), true);
+            }
 			/* No QRTR port was allocated: the send branch was never called. */
 			if (live && port == NULL) {
 				bb_telephony_unsent_error(tx.slot, tx.generation, tx.service, tx.cid, tx.data, tx.len);
@@ -1712,6 +1797,7 @@ annibale_bb_modem_reset(void)
 	memset(bb_waffle_dms_sub, 0, sizeof(bb_waffle_dms_sub));
 	memset(bb_serving, 0, sizeof(bb_serving));
 	memset(bb_imsa_last, 0, sizeof(bb_imsa_last));
+	memset(bb_wms_assoc_slots, 0, sizeof(bb_wms_assoc_slots));
 	memset(&bb_wds_start_log, 0, sizeof(bb_wds_start_log));
 	bb_appender.pdp_blocked_mask = 0;
 	for (unsigned sub = 0; sub < 2u; sub++) {
@@ -2205,6 +2291,78 @@ annibale_bb_radio_status(char *text, unsigned size)
             c[0], c[1], c[2], c[3], c[4], c[5], c[6], m, wds[0], wds[1], wds[2]);
         if (part < 0 || (unsigned)part >= size - (unsigned)n) { n = -1; break; }
         n += part;
+    }
+    IOLockUnlock(bb_lock);
+    return n >= 0 && (unsigned)n < size ? n : -1;
+}
+
+
+static int
+bb_wms_assoc_append_count(char *text, unsigned size, int n, unsigned count)
+{
+    if (n < 0 || (unsigned)n >= size) return -1;
+    const int part = snprintf(text + n, size - (unsigned)n, ",%u", count);
+    return part < 0 || (unsigned)part >= size - (unsigned)n ? -1 : n + part;
+}
+
+/* Only aggregate logical binding evidence and previous wire observations.
+ * Per-client query response means local modem result, not service delivery.
+ * Raw counters are attributed to the binding observation at request admission
+ * (not a later binding), and unmatched/late/ambiguous replies are unknown. */
+int
+annibale_bb_wms_binding_status(char *text, unsigned size)
+{
+    if (!bb_published || !annibale_platform_is_waffle() || !text || !size) return -1;
+    IOLockLock(bb_lock);
+    const uint64_t now = mach_absolute_time();
+    struct {
+        unsigned current, ready[10], layer[3];
+        uint64_t newest_bind, newest_ready, newest_layer;
+    } live[4] = {};
+    for (unsigned slot = 0; slot < BBQ_MAX_CLIENTS; slot++) {
+        const struct bbq_client &c = bb_qmux.client[slot];
+        if (c.state != BBQ_OPEN || c.service != BB_WMS_SERVICE ||
+            !bbq_queued_client_current(&bb_qmux, slot, c.generation)) continue;
+        const struct bb_wms_assoc_state &w = bb_wms_assoc_slots[slot];
+        const bool have = w.generation == c.generation && bb_wms_assoc_stable(&w);
+        const unsigned g = have ? bb_wms_assoc_group(&w) : BB_WMS_SUB_UNKNOWN;
+        live[g].current++;
+        live[g].ready[have && w.ready >= 0 && w.ready <= 8 ? (unsigned)w.ready : BB_WMS_READY_UNKNOWN]++;
+        live[g].layer[have && w.layer >= 0 && w.layer <= 1 ? (unsigned)w.layer : BB_WMS_LAYER_UNKNOWN]++;
+        if (have) {
+            if (w.sub >= 0 && w.bind_at > live[g].newest_bind && now >= w.bind_at) live[g].newest_bind = w.bind_at;
+            if (w.ready >= 0 && w.ready_at > live[g].newest_ready && now >= w.ready_at) live[g].newest_ready = w.ready_at;
+            if (w.layer >= 0 && w.layer_at > live[g].newest_layer && now >= w.layer_at) live[g].newest_layer = w.layer_at;
+        }
+    }
+    int n = snprintf(text, size, "schema=1 "
+        "control_fields=bind_req,bind_applied,get_req,get_applied,ready_req,ready_applied,layer_req,layer_applied,error,invalid,uncertain,raw_untracked,raw_unmatched,retired "
+        "control=%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u "
+        "client_fields=clients,latest_bind_age_ms,latest_ready_age_ms,latest_layer_age_ms,ready0,ready1,ready2,ready3,ready4,ready5,ready6,ready7,ready8,ready_unknown,layer0,layer1,layer_unknown "
+        "raw_fields=admitted,reply_ok,reply_notready,reply_error,reply_invalid,at_ready0,at_ready1,at_ready2,at_ready3,at_ready4,at_ready5,at_ready6,at_ready7,at_ready8,at_ready_unknown,at_layer0,at_layer1,at_layer_unknown",
+        bb_wms_assoc_request[0],bb_wms_assoc_applied[0],bb_wms_assoc_request[1],bb_wms_assoc_applied[1],
+        bb_wms_assoc_request[2],bb_wms_assoc_applied[2],bb_wms_assoc_request[3],bb_wms_assoc_applied[3],
+        bb_wms_assoc_error,bb_wms_assoc_invalid,bb_wms_assoc_uncertain,bb_wms_assoc_raw_overflow,bb_wms_assoc_raw_unmatched,bb_wms_assoc_retired);
+    for (unsigned g = 0; g <= BB_WMS_SUB_UNKNOWN && n >= 0 && (unsigned)n < size; g++) {
+        static const char *const names[] = {"sub0", "sub1", "sub2", "unknown"};
+        uint64_t ages[3] = {};
+        const uint64_t times[] = {live[g].newest_bind, live[g].newest_ready, live[g].newest_layer};
+        for (unsigned k = 0; k < 3u; k++) if (times[k]) absolutetime_to_nanoseconds(now - times[k], &ages[k]);
+        int part = snprintf(text + n, size - (unsigned)n, " %s_clients=%u,%lld,%lld,%lld", names[g], live[g].current,
+            times[0] ? (long long)(ages[0] / 1000000u) : -1LL, times[1] ? (long long)(ages[1] / 1000000u) : -1LL,
+            times[2] ? (long long)(ages[2] / 1000000u) : -1LL);
+        if (part < 0 || (unsigned)part >= size - (unsigned)n) { n = -1; break; }
+        n += part;
+        for (unsigned i = 0; i < 10u; i++) n = bb_wms_assoc_append_count(text, size, n, live[g].ready[i]);
+        for (unsigned i = 0; i < 3u; i++) n = bb_wms_assoc_append_count(text, size, n, live[g].layer[i]);
+        if (n < 0 || (unsigned)n >= size) break;
+        const struct bb_wms_assoc_totals &v = bb_wms_assoc_totals[g];
+        part = snprintf(text + n, size - (unsigned)n, " %s_raw=%u,%u,%u,%u,%u", names[g], v.rawq,
+            v.rawr_ok, v.rawr_notready, v.rawr_error, v.rawr_invalid);
+        if (part < 0 || (unsigned)part >= size - (unsigned)n) { n = -1; break; }
+        n += part;
+        for (unsigned i = 0; i < 10u; i++) n = bb_wms_assoc_append_count(text, size, n, v.at_ready[i]);
+        for (unsigned i = 0; i < 3u; i++) n = bb_wms_assoc_append_count(text, size, n, v.at_layer[i]);
     }
     IOLockUnlock(bb_lock);
     return n >= 0 && (unsigned)n < size ? n : -1;

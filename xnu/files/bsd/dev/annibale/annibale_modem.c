@@ -295,6 +295,16 @@ static int modem_imsdcm_sysctl(__unused struct sysctl_oid *oidp, __unused void *
 SYSCTL_PROC(_kern_annibale, OID_AUTO, qrtr_imsdcm, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, modem_imsdcm_sysctl, "A", "Passive MPSS IMS DCM lookup observations");
 
+extern int annibale_bb_wms_binding_status(char *text, unsigned size);
+static int modem_wms_binding_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+    char text[2048];
+    int length = annibale_bb_wms_binding_status(text, sizeof(text));
+    return length < 0 ? ENXIO : SYSCTL_OUT(req, text, (size_t)length + 1);
+}
+SYSCTL_PROC(_kern_annibale, OID_AUTO, bb_wms_binding, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, modem_wms_binding_sysctl, "A", "Passive aggregate WMS binding and readiness observations");
+
 static int sysctl_modem_state = MODEM_STATE_OFF;
 static int sysctl_cellular_bars = 0;
 static int sysctl_cellular_sim_state = 0;
