@@ -12,8 +12,14 @@ lx_clock_read(void)
 {
 	unsigned long now = (unsigned long)(lx_os_nanoseconds() / 1000000ull);
 
-	if ((long)(now - jiffies) > 0) {
-		jiffies = now;
+	/* Worker and timer contexts refresh concurrently, including contexts
+	 * that already hold lx_lock. Publish only a newer sample against the
+	 * current value, preserving the existing wrap-aware comparison. */
+	unsigned long current = __atomic_load_n(&jiffies, __ATOMIC_RELAXED);
+	while ((long)(now - current) > 0 &&
+	    !__atomic_compare_exchange_n(&jiffies, &current, now, false,
+	        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+		/* The failed compare returned the latest published value. */
 	}
 }
 
@@ -50,6 +56,7 @@ ticker(void *argument)
 
 		lx_os_lock();
 		lx_clock_read();
+		unsigned long stamp = __atomic_load_n(&jiffies, __ATOMIC_RELAXED);
 		mode = lx_radio_state_mode();
 		for (unsigned i = 0; i < nitems(armed); i++) {
 			if (armed[i] != NULL) {
@@ -70,15 +77,15 @@ ticker(void *argument)
 		if (mode == 0) {
 			if (!any_pending) {
 				sleep_ns = 0;
-			} else if ((long)(earliest - jiffies) > 0) {
-				sleep_ns = (unsigned long long)(earliest - jiffies) * 1000000ull;
+			} else if ((long)(earliest - stamp) > 0) {
+				sleep_ns = (unsigned long long)(earliest - stamp) * 1000000ull;
 			} else {
 				sleep_ns = 1 * 1000000ull;
 			}
 		} else if (mode == 1) {
 			sleep_ns = 1000 * 1000000ull; /* associated: until the next timer */
 			if (any_pending) {
-				long left = (long)(earliest - jiffies);
+				long left = (long)(earliest - stamp);
 				unsigned long long delta_ns = (unsigned long long)(left > 0 ? left : 1) * 1000000ull;
 				if (delta_ns < sleep_ns) {
 					sleep_ns = delta_ns;
@@ -86,8 +93,8 @@ ticker(void *argument)
 			}
 		} else {
 			sleep_ns = 10 * 1000000ull;
-			if (any_pending && (long)(earliest - jiffies) > 0) {
-				unsigned long long delta_ns = (unsigned long long)(earliest - jiffies) * 1000000ull;
+			if (any_pending && (long)(earliest - stamp) > 0) {
+				unsigned long long delta_ns = (unsigned long long)(earliest - stamp) * 1000000ull;
 				if (delta_ns < sleep_ns) {
 					sleep_ns = delta_ns;
 				}
@@ -95,21 +102,22 @@ ticker(void *argument)
 		}
 		lx_os_sleep(&jiffies, sleep_ns);
 		lx_clock_read();
+		stamp = __atomic_load_n(&jiffies, __ATOMIC_RELAXED);
 		for (unsigned i = 0; i < nitems(armed) && due == NULL; i++) {
-			if (armed[i] != NULL && (long)(jiffies - armed[i]->expires) >= 0) {
+			if (armed[i] != NULL && (long)(stamp - armed[i]->expires) >= 0) {
 				due = armed[i];
 				armed[i] = NULL;
 			}
 		}
 		for (unsigned i = 0; i < nitems(later); i++) {
-			if (later[i].work != NULL && (long)(jiffies - later[i].when) >= 0) {
+			if (later[i].work != NULL && (long)(stamp - later[i].when) >= 0) {
 				struct work_struct *work = &later[i].work->work;
 
 				/* Keep the timer pending if the queue is full. Cancellation sees either stage. */
 				if (work_queue_locked(work->work_queue, work)) {
 					later[i].work = NULL;
 				} else {
-					later[i].when = jiffies + 1;
+					later[i].when = stamp + 1;
 				}
 			}
 		}
@@ -153,7 +161,7 @@ linux_queue_delayed_work_on(int cpu, struct workqueue_struct *wq, struct delayed
 		atomic_set(&dwork->work.state, WORK_DELAYED);
 		dwork->work.work_queue = wq;
 		later[slot].work = dwork;
-		later[slot].when = jiffies + delay;
+		later[slot].when = __atomic_load_n(&jiffies, __ATOMIC_RELAXED) + delay;
 		lx_os_wakeup(&jiffies);
 	}
 	lx_os_unlock();
