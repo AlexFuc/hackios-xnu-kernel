@@ -691,7 +691,15 @@ waffle_mic_read(struct uio *uio, int ioflag)
 	absolutetime_to_nanoseconds(mach_absolute_time(), &read_ns);
 	__atomic_store_n(&wmic_last_read_ns, read_ns, __ATOMIC_RELEASE);
 
-	lck_mtx_lock(&wmic_lock);
+	/* Resource transitions own wmic_lock and may take time. A
+	 * nonblocking reader must not wait for the transition itself. */
+	if (nonblock) {
+		if (!lck_mtx_try_lock(&wmic_lock)) {
+			return EAGAIN;
+		}
+	} else {
+		lck_mtx_lock(&wmic_lock);
+	}
 	if (!wmic_graphs_started) {
 		if (wmic_cap_error != 0) {
 			/* Allow automatic recovery rather than permanently locking out /dev/annibale-audio readers. */
