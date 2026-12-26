@@ -399,6 +399,11 @@ struct wc_vectors {
 };
 static struct wc_vectors g_vectors;
 
+/* Use the same rest threshold for integration and displayed azimuth.
+ * 7 mrad/s exceeds the measured 2-4 mrad/s desk bias but does not
+ * discard the 7-12 mrad/s motion already accepted by the gyro filter. */
+#define WC_REST_GYRO_RAD_S 0.007
+
 /* Same-stream intervals remain measurable during AP mapping gaps. This
  * controls only the displayed azimuth. Never advance publication clocks. */
 static inline void
@@ -410,10 +415,10 @@ wc_track_rest(struct wc_vectors *v, const double w[3], double dt)
 		v->unmapped_since_output = false;
 	} else {
 		v->gyro_span += dt;
-		if (v->speed2 >= 0.012*0.012)
+		if (v->speed2 >= WC_REST_GYRO_RAD_S*WC_REST_GYRO_RAD_S)
 			v->travel = fmin(M_PI, v->travel + sqrt(v->speed2)*dt);
 	}
-	if (dt > 0 && dt <= 0.05 && v->speed2 < 0.012*0.012)
+	if (dt > 0 && dt <= 0.05 && v->speed2 < WC_REST_GYRO_RAD_S*WC_REST_GYRO_RAD_S)
 		v->still_time = fmin(1.0, v->still_time + dt);
 	else {
 		v->still_time = 0;
@@ -523,7 +528,7 @@ wc_update_vectors_timed(struct wc_vectors *v, double now, const double gyro[3],
 		 * Release on the very first moving sample. */
 		double w2 = gyro[0]*gyro[0]+gyro[1]*gyro[1]+gyro[2]*gyro[2];
 		if (dt > 0 && dt <= 0.05 && now-v->last_gyro <= 0.05 &&
-		    v->ready && fabs(now-v->last_acc) <= 0.05 && w2 < 0.007*0.007)
+		    v->ready && fabs(now-v->last_acc) <= 0.05 && w2 < WC_REST_GYRO_RAD_S*WC_REST_GYRO_RAD_S)
 			v->quiet_time = fmin(1.0, v->quiet_time + dt);
 		else
 			v->quiet_time = 0;
@@ -575,7 +580,7 @@ wc_predict_unmapped(struct wc_vectors *v, const double gyro[3], double dt)
 	 * from an unmapped interval, and release on the first moving sample. */
 	double w2 = gyro[0]*gyro[0]+gyro[1]*gyro[1]+gyro[2]*gyro[2];
 	v->raw_gap += dt;
-	if (!(dt > 0 && v->raw_gap <= 0.05 && w2 < 0.007*0.007))
+	if (!(dt > 0 && v->raw_gap <= 0.05 && w2 < WC_REST_GYRO_RAD_S*WC_REST_GYRO_RAD_S))
 		v->quiet_time = 0;
 	if (v->quiet_time >= 0.35) return;
 	if (dt > 0 && dt <= 0.25) {

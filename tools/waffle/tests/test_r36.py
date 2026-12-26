@@ -91,6 +91,62 @@ class WaffleTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'legacy driver with draw-384 base'):
                 install_input26(SimpleNamespace(children={'lib': lib}), stage, stage)
 
+    def test_wave61_graphics_pin_set(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import waffle_root
+
+        names = {
+            "AnnibaleMetal", "libannibalemetal.dylib", "libannibaleair.dylib",
+        }
+        self.assertEqual(set(waffle_root.WAVE61_GRAPHICS_SHA256), names)
+        self.assertEqual(waffle_root.WAVE61_GRAPHICS_SHA256["libannibaleair.dylib"],
+                         "4f518e4ab6fc3d9ebe81cab665f45d73a8318d5052bc65f2428c8d6b532b0c18")
+        self.assertEqual(waffle_root.WAVE61_GRAPHICS_SHA256["AnnibaleMetal"],
+                         "247b404ef41025d5960eb10864ea045b8e35e1ff7b4d7078f1bf6dc24dfe1acb")
+        self.assertEqual(waffle_root.WAVE61_GRAPHICS_SHA256["libannibalemetal.dylib"],
+                         "5d0b7cd3012cda712c2cfc7dd3af213dd7eecd56c1a1c3071cee1c8c15f43426")
+        payloads = {name: ("fixture-" + name).encode("ascii") for name in names}
+        pins = {name: hashlib.sha256(data).hexdigest() for name, data in payloads.items()}
+        with tempfile.TemporaryDirectory() as tmp:
+            stage = Path(tmp)
+            def put(name, data):
+                (stage / name).write_bytes(data)
+                (stage / (name + ".sha256")).write_text(
+                    hashlib.sha256(data).hexdigest(), encoding="ascii")
+            for name, data in payloads.items():
+                put(name, data)
+            empty_root = SimpleNamespace(children={})
+            with self.assertRaisesRegex(ValueError, "incompatible Metal/AIR"):
+                waffle_root.install_input26(empty_root, stage, stage)
+            with patch.object(waffle_root, "WAVE61_GRAPHICS_SHA256", pins):
+                selected = waffle_root.verify_wave61_graphics(stage)
+                self.assertEqual(selected, payloads)
+                # A valid *self-declared* digest is insufficient: the
+                # corresponding binaries must match the independent pins.
+                for name in names:
+                    put(name, payloads[name] + b"-different-build")
+                    with self.assertRaisesRegex(ValueError, "Wave61 graphics pin mismatch"):
+                        waffle_root.install_input26(empty_root, stage, stage,
+                            graphics_profile=waffle_root.WAVE61_GRAPHICS_PROFILE)
+                    put(name, payloads[name])
+                (stage / "libannibaleair.dylib.sha256").write_text("0" * 64, encoding="ascii")
+                with self.assertRaisesRegex(ValueError, "Wave61 graphics pin mismatch"):
+                    waffle_root.verify_wave61_graphics(stage)
+                put("libannibaleair.dylib", payloads["libannibaleair.dylib"])
+                (stage / "libannibaleair.dylib").unlink()
+                with self.assertRaisesRegex(ValueError, "Wave61 graphics set missing"):
+                    waffle_root.verify_wave61_graphics(stage)
+                put("libannibaleair.dylib", payloads["libannibaleair.dylib"])
+                tagged = b"waffle-rwa-draw-384-v1"
+                put("libannibaleair.dylib", tagged)
+                with patch.dict(pins, {"libannibaleair.dylib": hashlib.sha256(tagged).hexdigest()}):
+                    with self.assertRaisesRegex(ValueError, "Wave61 graphics ABI mismatch"):
+                        waffle_root.verify_wave61_graphics(stage)
+                self.assertEqual(selected, payloads)  # validated copy remains unchanged
+            with self.assertRaisesRegex(ValueError, "unknown graphics profile"):
+                waffle_root.install_input26(empty_root, stage, stage, graphics_profile="typo")
+
     def test_rebuild_firmware(self):
         apfs_tools = Path(os.environ.get('WAFFLE_TEST_APFS_TOOLS', DEFAULT_APFS))
         if not (apfs_tools / 'mkapfs.py').is_file():
@@ -690,6 +746,39 @@ int main(void) {
     assert(fabs(wc_display_azimuth(&desk,216*rad)-held-rad)<1e-8);
     desk.last_gyro=desk.last=13;
     assert(fabs(wc_display_azimuth(&desk,0))<1e-8);
+
+    /* Wave60 documents that the former displayed-heading rest threshold
+       (12 mrad/s) can suppress intentional movement. Exercise a clean,
+       fresh 0.5 degree/s turn through the real ENU/display entry point.
+       The underlying gyro filter already regards this rate as motion. */
+    g_vectors=(struct wc_vectors){0}; g_heading_init=false;
+    double gentle[3]={0,0,-0.5*rad};
+    wc_update_vectors(&g_vectors,60,stopped,a,m);
+    assert(fabs(read_heading(true))<1e-8);
+    for (int i=1;i<=800;i++) {
+        double angle=i*.005*.5*rad;
+        double field[3]={-40*sin(angle),40*cos(angle),-20};
+        wc_update_vectors(&g_vectors,60+i*.005,gentle,a,i%4?NULL:field);
+        if(i%4==0) read_heading(true);
+    }
+    assert(fabs(read_heading(true)-2)<0.2);
+    /* Stop with measured-scale 2–4 mrad/s desk bias and noisy magnetic
+       measurements: a slow genuine turn must not reintroduce drift. */
+    for(int i=1;i<=1200;i++) {
+        double ang=2*rad;
+        double field[3]={-40*sin(ang)+0.7*sin(i*.05),40*cos(ang)+0.3*sin(i*.03),-20};
+        wc_update_vectors(&g_vectors,64+i*.005,bias,a,i%4?NULL:field);
+        if(i%4==0 && i>100) assert(fabs(read_heading(true)-2)<0.3);
+    }
+    /* Cross north in the reverse direction, still at 0.5 degree/s. */
+    gentle[2]=0.5*rad;
+    for (int i=1;i<=1200;i++) {
+        double angle=(2-i*.005*.5)*rad;
+        double field[3]={-40*sin(angle),40*cos(angle),-20};
+        wc_update_vectors(&g_vectors,70+i*.005,gentle,a,i%4?NULL:field);
+        if(i%4==0) read_heading(true);
+    }
+    assert(fabs(remainder(read_heading(true),360)+1)<0.3);
 }
 '''
         with tempfile.TemporaryDirectory() as tmp:

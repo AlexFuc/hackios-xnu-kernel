@@ -19,6 +19,16 @@ INPUT26_TARGETS = (
     "lib/libannibale-sbmetal-experiment.dylib",
     "lib/libannibale-statusbar.dylib",
 )
+# Exact three-file set from the successful Wave61 RAM-only observation.
+# This is an explicitly selected, reproducible artifact profile, not a
+# relaxation of the default 384-byte ABI check or a claim of permanent GPU
+# correctness. Native Metal provenance is Wave29 (1ee4053); AIR is R27.
+WAVE61_GRAPHICS_PROFILE = "wave61-golden"
+WAVE61_GRAPHICS_SHA256 = {
+    "AnnibaleMetal": "247b404ef41025d5960eb10864ea045b8e35e1ff7b4d7078f1bf6dc24dfe1acb",
+    "libannibalemetal.dylib": "5d0b7cd3012cda712c2cfc7dd3af213dd7eecd56c1a1c3071cee1c8c15f43426",
+    "libannibaleair.dylib": "4f518e4ab6fc3d9ebe81cab665f45d73a8318d5052bc65f2428c8d6b532b0c18",
+}
 INPUT26_MEDIA_TARGET = "lib/libannibale-media.dylib"
 INPUT26_AUDIO_TARGET = "lib/AnnibaleAudio.driver/AnnibaleAudio"
 INPUT26_OPTIONAL_DYLIBS = (
@@ -137,7 +147,26 @@ def inspect_root(path, *, apfs_tools=None):
     print(f'{path}: verified board, WLAN, {len(seeds)} sensor entries and {cameras}')
 
 
-def install_input26(root, artifacts, scratch):
+def verify_wave61_graphics(artifacts):
+    """Return the *actual validated bytes* of all three pinned 344-ABI binaries."""
+    validated = {}
+    for name, expected in WAVE61_GRAPHICS_SHA256.items():
+        artifact = artifacts / name
+        sidecar = artifacts / (name + '.sha256')
+        if not artifact.is_file() or not sidecar.is_file():
+            raise ValueError(f"Wave61 graphics set missing artifact or digest: {name}")
+        data = artifact.read_bytes()
+        digest = hashlib.sha256(data).hexdigest()
+        fields = sidecar.read_text(encoding='ascii').split()
+        if not fields or fields[0].lower() != digest or digest != expected:
+            raise ValueError(f"Wave61 graphics pin mismatch: {name}")
+        if b'waffle-rwa-draw-384-v1' in data:
+            raise ValueError(f"Wave61 graphics ABI mismatch: {name}")
+        validated[name] = data
+    return validated
+
+
+def install_input26(root, artifacts, scratch, *, graphics_profile=None):
     media = artifacts / Path(INPUT26_MEDIA_TARGET).name
     audio = artifacts / Path(INPUT26_AUDIO_TARGET).name
     # Earlier workflow artifacts did not include the camera or audio HAL binaries.
@@ -146,15 +175,22 @@ def install_input26(root, artifacts, scratch):
     tag = b'waffle-rwa-draw-384-v1'
     pair = ('AnnibaleMetal', 'libannibalemetal.dylib')
     air = artifacts / 'libannibaleair.dylib'
-    tagged = [tag in (artifacts / name).read_bytes() for name in pair]
+    if graphics_profile not in (None, WAVE61_GRAPHICS_PROFILE):
+        raise ValueError(f"unknown graphics profile: {graphics_profile}")
+    golden = (verify_wave61_graphics(artifacts)
+              if graphics_profile == WAVE61_GRAPHICS_PROFILE else {})
+    tagged = [tag in (golden[name] if golden else (artifacts / name).read_bytes())
+              for name in pair]
     # A legacy Metal-only update inherits AIR from the base APFS. Refuse
     # the reverse mismatch too, especially when rebuilding a Wave 30 root.
-    if not any(tagged) and not air.exists():
+    if not golden and not any(tagged) and not air.exists():
         lib = root.children.get('lib')
         inherited = lib.children.get(air.name) if lib is not None else None
         if inherited is not None and tag in Path(inherited.source).read_bytes():
             raise ValueError("incompatible Metal/AIR: legacy driver with draw-384 base")
-    if any(tagged) or air.exists() or (artifacts / (air.name + '.sha256')).exists():
+    if golden:
+        paths += ('lib/libannibaleair.dylib',)
+    elif any(tagged) or air.exists() or (artifacts / (air.name + '.sha256')).exists():
         if not all(tagged) or not air.is_file() or tag not in air.read_bytes():
             raise ValueError("incompatible Metal/AIR artifacts, require all three draw-384 binaries")
         paths += ('lib/libannibaleair.dylib',)
@@ -171,10 +207,13 @@ def install_input26(root, artifacts, scratch):
         if not stat.S_ISREG(node.mode):
             raise ValueError(f"expected regular userland file: /{path}")
         artifact = artifacts / node.name
-        data = artifact.read_bytes()
-        fields = artifact.with_name(artifact.name + '.sha256').read_text(encoding='ascii').split()
-        if not data or not fields or hashlib.sha256(data).hexdigest() != fields[0].lower():
-            raise ValueError(f"invalid input26 artifact digest: {artifact}")
+        if node.name in golden:
+            data = golden[node.name]  # copy the bytes checked against independent pins
+        else:
+            data = artifact.read_bytes()
+            fields = artifact.with_name(artifact.name + '.sha256').read_text(encoding='ascii').split()
+            if not data or not fields or hashlib.sha256(data).hexdigest() != fields[0].lower():
+                raise ValueError(f"invalid input26 artifact digest: {artifact}")
         # The validated copy is the one mkapfs reads, even if the download is later replaced.
         staged = scratch / ('input26-' + node.name)
         staged.write_bytes(data)
@@ -341,7 +380,10 @@ def install_input26(root, artifacts, scratch):
                 lp_node.source = staged_lp
 
 
-def rebuild(base, firmware, output, *, apfs_tools=None, input26_artifacts=None):
+def rebuild(base, firmware, output, *, apfs_tools=None, input26_artifacts=None,
+            graphics_profile=None):
+    if graphics_profile is not None and input26_artifacts is None:
+        raise ValueError("a graphics profile requires input26 artifacts")
     v = volume(base, apfs_tools=apfs_tools)
     import mkapfs
 
@@ -389,7 +431,7 @@ def rebuild(base, firmware, output, *, apfs_tools=None, input26_artifacts=None):
             fw.pop('camera-ov20b.isp', None)
             fw.update(overlay.children)
         if input26_artifacts is not None:
-            install_input26(root, input26_artifacts, Path(tmp))
+            install_input26(root, input26_artifacts, Path(tmp), graphics_profile=graphics_profile)
         # When waffle_anisetted (~720 KB) is staged, prune unused K90 standalone micro-tests and
         # unreferenced legacy dylibs so kernel + ramdisk keeps comfortable headroom under RESIDENT_SAFE_MAX (0x4fc0000).
         # NEVER prune /bin/hello_dyn (init vm_shared_region pre-init), /bin/bluetool (com.apple.BlueTool),
@@ -449,18 +491,24 @@ def main():
     parser.add_argument('--apfs-tools', type=Path)
     parser.add_argument('--input26-artifacts', type=Path,
                         help='Update userland binaries from an extracted waffle-input26 Actions artifact')
+    parser.add_argument('--graphics-profile', choices=(WAVE61_GRAPHICS_PROFILE,),
+                        help='Require the exact three validated Wave61 Metal/AIR artifacts')
     args = parser.parse_args()
+    if args.graphics_profile and args.input26_artifacts is None:
+        parser.error('--graphics-profile requires --input26-artifacts')
     if args.firmware is None and args.input26_artifacts is None:
         inspect_root(args.root, apfs_tools=args.apfs_tools)
     elif args.input26_artifacts is not None and args.output is None and args.firmware is not None:
         # With no firmware overlay, the second positional argument is the new ramdisk.
         rebuild(args.root, None, args.firmware, apfs_tools=args.apfs_tools,
-                input26_artifacts=args.input26_artifacts)
+                input26_artifacts=args.input26_artifacts,
+                graphics_profile=args.graphics_profile)
     elif args.output is None:
         parser.error('a firmware directory and output path are both required for a rebuild')
     else:
         rebuild(args.root, args.firmware, args.output, apfs_tools=args.apfs_tools,
-                input26_artifacts=args.input26_artifacts)
+                input26_artifacts=args.input26_artifacts,
+                graphics_profile=args.graphics_profile)
 
 
 if __name__ == '__main__':
