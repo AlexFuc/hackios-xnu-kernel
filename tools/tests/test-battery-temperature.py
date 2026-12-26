@@ -74,6 +74,9 @@ typedef unsigned long clock_sec_t;
 typedef uint32_t clock_usec_t;
 static clock_sec_t fake_calendar_sec = 1766534400UL;
 static void clock_get_calendar_microtime(clock_sec_t *s, clock_usec_t *us) { *s = fake_calendar_sec; *us = 0; }
+static uint64_t fake_continuous_ns;
+static uint64_t mach_continuous_time() { return fake_continuous_ns; }
+static void absolutetime_to_nanoseconds(uint64_t ticks, uint64_t *out) { *out = ticks; }
 static bool fake_is_waffle = false;
 extern "C" bool annibale_platform_is_waffle(void) { return fake_is_waffle; }
 static unsigned smc_iolog_count = 0;
@@ -163,7 +166,10 @@ public:
     int32_t  waffleMaxDischargeMa = 0;
     int32_t  waffleMinTempC = 0;
     int32_t  waffleMaxTempC = 0;
-    uint64_t waffleStartSec = 0;
+    int64_t  waffleTemperatureSumC100 = 0;
+    uint32_t waffleTemperatureSamples = 0;
+    bool waffleOperatingClockStarted = false;
+    uint64_t waffleStartNs = 0;
     uint32_t waffleOperatingMins = 0;
     void number(const char *, long long);
     void number64(const char *, uint64_t);
@@ -946,6 +952,7 @@ int main(int argc, char **argv) {
 
         /* Subsequent sample 180s later with cycles/full/design omitted must retain cached values + update LifetimeData min/max */
         fake_calendar_sec += 180UL;
+        fake_continuous_ns += 180ULL * NSEC_PER_SEC;
         annibale_battery_state st2 = {};
         st2.size = sizeof(st2);
         st2.present = 1;
@@ -970,6 +977,44 @@ int main(int argc, char **argv) {
         assert((int32_t)lt2.numbers["AverageTemperature"] == 27);
         assert(lt2.numbers["TotalOperatingTime"] == 3);
         assert(lt2.numbers["CycleCountLastQmax"] == 42);
+        // A forward calendar correction cannot create hours of operation,
+        // and correcting it backwards cannot leave a permanent inflated count.
+        fake_calendar_sec += 86400UL;
+        wb.report(&st2);
+        assert(dict_properties["BatteryData"].children["LifetimeData"].numbers["TotalOperatingTime"] == 3);
+        assert((uint64_t)properties["UpdateTime"] == fake_calendar_sec);
+        fake_calendar_sec -= 86400UL;
+        fake_continuous_ns += 60ULL * NSEC_PER_SEC;
+        wb.report(&st2);
+        assert(dict_properties["BatteryData"].children["LifetimeData"].numbers["TotalOperatingTime"] == 4);
+        assert((uint64_t)properties["UpdateTime"] == fake_calendar_sec);
+        // Temperature reporting is independent of charge control. Unknown
+        // is not a 0 C sample, and the mean is not the min/max midpoint.
+        AnnibaleBattery tb;
+        auto sample = st;
+        sample.temperature_hundredths = -27300;
+        tb.report(&sample);
+        auto lifetime_value = [&]() -> OSDictionary& {
+            return dict_properties["BatteryData"].children["LifetimeData"];
+        };
+        assert(!lifetime_value().numbers.count("MinimumTemperature"));
+        assert(!lifetime_value().numbers.count("MaximumTemperature"));
+        assert(!lifetime_value().numbers.count("AverageTemperature"));
+        for (int x : {2000, 2000, 4000}) {
+            sample.temperature_hundredths = x;
+            tb.report(&sample);
+        }
+        assert((int32_t)lifetime_value().numbers["MinimumTemperature"] == 20);
+        assert((int32_t)lifetime_value().numbers["MaximumTemperature"] == 40);
+        assert((int32_t)lifetime_value().numbers["AverageTemperature"] == 26);
+        sample.temperature_hundredths = 10000;
+        tb.report(&sample);
+        sample.present = 0;
+        sample.temperature_hundredths = 0;
+        tb.report(&sample);
+        assert((int32_t)lifetime_value().numbers["MinimumTemperature"] == 20);
+        assert((int32_t)lifetime_value().numbers["MaximumTemperature"] == 40);
+        assert((int32_t)lifetime_value().numbers["AverageTemperature"] == 26);
         /* clamping of MaximumCapacityPercent: 1..100 */
         assert(waffle_max_capacity_percent(6000, 5400) == 100);
         assert(waffle_max_capacity_percent(1, 5400) == 1);

@@ -33,6 +33,7 @@
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/IOPMPowerSource.h>
 #include <kern/clock.h>
+#include <mach/mach_time.h>
 #include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSData.h>
@@ -80,7 +81,10 @@ private:
 	int32_t  waffleMaxDischargeMa;
 	int32_t  waffleMinTempC;
 	int32_t  waffleMaxTempC;
-	uint64_t waffleStartSec;
+	int64_t  waffleTemperatureSumC100;
+	uint32_t waffleTemperatureSamples;
+	bool     waffleOperatingClockStarted;
+	uint64_t waffleStartNs;
 	uint32_t waffleOperatingMins;
 
 	void number(const char * key, long long value);
@@ -250,17 +254,22 @@ AnnibaleBattery::dictsWaffle(const struct annibale_battery_state * b, int percen
 	uint32_t cycleCount = lastCycles;
 	uint32_t voltageMv = 0;
 	int32_t currentMa = 0;
-	int32_t tempC = 0;
 	uint32_t flags = 0x0008u; /* BAT_DET */
 
 	clock_sec_t secs = 0;
 	clock_usec_t usecs = 0;
 	clock_get_calendar_microtime(&secs, &usecs);
 	uint64_t nowSec = (uint64_t)secs;
-	if (waffleStartSec == 0ULL && nowSec > 0ULL) {
-		waffleStartSec = nowSec;
-	} else if (waffleStartSec != 0ULL && nowSec > waffleStartSec) {
-		uint64_t mins = (nowSec - waffleStartSec) / 60ULL;
+	/* UpdateTime is a calendar timestamp; elapsed service time must not
+	 * be advanced by changing that clock (e.g. after network time sync).
+	 * Continuous monotonic time includes time spent asleep. */
+	uint64_t nowNs = 0;
+	absolutetime_to_nanoseconds(mach_continuous_time(), &nowNs);
+	if (!waffleOperatingClockStarted) {
+		waffleOperatingClockStarted = true;
+		waffleStartNs = nowNs;
+	} else if (nowNs >= waffleStartNs) {
+		uint64_t mins = (nowNs - waffleStartNs) / (60ULL * NSEC_PER_SEC);
 		if (mins > (uint64_t)waffleOperatingMins) {
 			waffleOperatingMins = mins > 0xffffffffULL ? 0xffffffffu : (uint32_t)mins;
 		}
@@ -284,8 +293,23 @@ AnnibaleBattery::dictsWaffle(const struct annibale_battery_state * b, int percen
 			voltageMv = (uint32_t)(b->voltage_uv / 1000);
 		}
 		currentMa = b->current_ua / 1000;
-		if (b->temperature_hundredths >= -4000 && b->temperature_hundredths <= 8500) {
-			tempC = b->temperature_hundredths / 100;
+		/* Session statistics, not a replacement for the battery's lifetime
+		 * history. Invalid/missing temperature must not become a 0 C sample.
+		 * Keep reporting-layer samples independent of charging/thermal policy. */
+		if (b->present && b->temperature_hundredths >= -4000 && b->temperature_hundredths <= 8500) {
+			int32_t tempC = b->temperature_hundredths / 100;
+			if (waffleTemperatureSamples == 0 || tempC < waffleMinTempC) {
+				waffleMinTempC = tempC;
+			}
+			if (waffleTemperatureSamples == 0 || tempC > waffleMaxTempC) {
+				waffleMaxTempC = tempC;
+			}
+			/* A 32-bit count bounds the signed 64-bit sum even at the
+			 * hottest valid input. */
+			if (waffleTemperatureSamples < 0xffffffffu) {
+				waffleTemperatureSumC100 += b->temperature_hundredths;
+				++waffleTemperatureSamples;
+			}
 		}
 		if (b->status != 1) {
 			flags |= 0x0001u; /* DSG */
@@ -300,8 +324,6 @@ AnnibaleBattery::dictsWaffle(const struct annibale_battery_state * b, int percen
 			waffleMaxVoltageMv = voltageMv;
 			waffleMaxChargeMa = currentMa > 0 ? currentMa : 0;
 			waffleMaxDischargeMa = currentMa < 0 ? currentMa : 0;
-			waffleMinTempC = tempC;
-			waffleMaxTempC = tempC;
 		} else if (voltageMv) {
 			if (voltageMv < waffleMinVoltageMv) {
 				waffleMinVoltageMv = voltageMv;
@@ -315,12 +337,6 @@ AnnibaleBattery::dictsWaffle(const struct annibale_battery_state * b, int percen
 			if (currentMa < waffleMaxDischargeMa) {
 				waffleMaxDischargeMa = currentMa;
 			}
-			if (tempC < waffleMinTempC) {
-				waffleMinTempC = tempC;
-			}
-			if (tempC > waffleMaxTempC) {
-				waffleMaxTempC = tempC;
-			}
 		}
 	}
 
@@ -330,9 +346,6 @@ AnnibaleBattery::dictsWaffle(const struct annibale_battery_state * b, int percen
 	uint32_t maxVoltMv = waffleLifetimeInit ? waffleMaxVoltageMv : voltageMv;
 	int32_t maxChgMa = waffleLifetimeInit ? waffleMaxChargeMa : 0;
 	int32_t maxDischgMa = waffleLifetimeInit ? waffleMaxDischargeMa : 0;
-	int32_t minTempC = waffleLifetimeInit ? waffleMinTempC : tempC;
-	int32_t maxTempC = waffleLifetimeInit ? waffleMaxTempC : tempC;
-	int32_t avgTempC = (minTempC + maxTempC) / 2;
 
 	/* Top-level IOPMPowerSource keys required by iOS 26 Settings > Battery Health & powerd. */
 	if (b != NULL) setBatteryInstalled(b->present != 0);
@@ -376,9 +389,12 @@ AnnibaleBattery::dictsWaffle(const struct annibale_battery_state * b, int percen
 			set_u32(lifetime, "MaximumPackVoltage", maxVoltMv);
 			set_s32(lifetime, "MaximumChargeCurrent", maxChgMa);
 			set_s32(lifetime, "MaximumDischargeCurrent", maxDischgMa);
-			set_s32(lifetime, "MinimumTemperature", minTempC);
-			set_s32(lifetime, "MaximumTemperature", maxTempC);
-			set_s32(lifetime, "AverageTemperature", avgTempC);
+		}
+		if (waffleTemperatureSamples) {
+			set_s32(lifetime, "MinimumTemperature", waffleMinTempC);
+			set_s32(lifetime, "MaximumTemperature", waffleMaxTempC);
+			set_s32(lifetime, "AverageTemperature",
+			    (int32_t)(waffleTemperatureSumC100 / (int64_t)waffleTemperatureSamples / 100LL));
 		}
 		set_data(lifetime, "TimeAtHighSoc", &teqZero, sizeof(teqZero));
 		set_u32(chargerData, "VacVoltageLimit", 4400u);
