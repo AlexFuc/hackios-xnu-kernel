@@ -121,15 +121,17 @@ modem_wds_rx_dispatch(uint8_t qmi_flags, uint16_t txn_id, uint16_t msg_id, const
 	if (!stopped && !configured) {
 		return false;
 	}
+	bool continuing_v4 = modem_status.ipv4_addr != 0;
 	modem_status.ipv4_addr = ip;
 	modem_status.ipv4_gw = gw;
 	modem_status.ipv4_dns1 = d1;
 	modem_status.ipv4_dns2 = d2;
 	/* Last configured IPv4 value, not the applied dual-stack ifnet MTU. */
-	if (stopped) {
-		modem_status.mtu = 1500;
-	} else if (mtu >= IF_MINMTU && mtu <= 1500u) {
+	if (!stopped && mtu >= IF_MINMTU && mtu <= 1500u) {
 		modem_status.mtu = mtu;
+	} else if (stopped || !continuing_v4) {
+		/* The prior address can be withdrawn without an explicit Stop. */
+		modem_status.mtu = 1500;
 	}
 	modem_status.state = !stopped ? MODEM_STATE_DATA_CONNECTED :
 	    modem_status.reg_state == 1 ? MODEM_STATE_REGISTERED : MODEM_STATE_QMI_READY;

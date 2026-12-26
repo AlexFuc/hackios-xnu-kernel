@@ -95,6 +95,19 @@ static void run_route(unsigned mux) {
     dispatch(QMI_WDS_STOP_NET_IF,false,0); expect(mux,1500,false,false);
     if (mux==1) assert(modem_status.mtu==1500);
     dispatch(TEST_RUNTIME,false,0); expect(mux,1500,true,false);
+    if (mux == 1) {
+        /* Ordinary link withdrawal can invalidate the address and clear IPA
+         * outside the explicit Stop event; diagnostic history may survive. */
+        dispatch(TEST_RUNTIME,true,1350); expect(mux,1350,true,false);
+        v4(mux,0,false); modem_status.ipv4_addr=0;
+        assert(modem_status.mtu==1350);
+        dispatch(TEST_RUNTIME,false,0); expect(mux,1500,true,false);
+        assert(modem_status.mtu==1500);
+        dispatch(TEST_RUNTIME,true,1320);
+        v4(mux,0,false); modem_status.ipv4_addr=0;
+        dispatch(TEST_RUNTIME,true,1450); expect(mux,1450,true,false);
+        assert(modem_status.mtu==1450);
+    }
     assert(interfaces[mux==1?1:0].sets==0);
 }
 int main(int argc,char **argv) {
