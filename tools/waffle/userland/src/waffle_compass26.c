@@ -394,6 +394,7 @@ struct wc_vectors {
 	double up[3], field[3], last, last_gyro, last_acc, magnetic;
 	double yaw_residual, quiet_time, raw_gap;
 	double still_time, last_heading, speed2;
+	double travel, output_time, output_rad;
 	bool ready, valid;
 };
 static struct wc_vectors g_vectors;
@@ -404,12 +405,39 @@ static inline void
 wc_track_rest(struct wc_vectors *v, const double w[3], double dt)
 {
 	v->speed2 = w[0]*w[0]+w[1]*w[1]+w[2]*w[2];
+	if (!(dt > 0 && dt <= 0.25) || !isfinite(v->speed2)) {
+		v->output_time = v->travel = 0;
+	} else if (v->speed2 >= 0.012*0.012) {
+		v->travel = fmin(M_PI, v->travel + sqrt(v->speed2)*dt);
+	}
 	if (dt > 0 && dt <= 0.05 && v->speed2 < 0.012*0.012)
 		v->still_time = fmin(1.0, v->still_time + dt);
 	else {
 		v->still_time = 0;
 		v->last_heading = 0;
 	}
+}
+
+/* Limit the displayed azimuth separately from attitude. A delayed mag
+ * report can put the last gyro outside the 50 ms correction window even
+ * when raw sampling never stopped. Spend each interval only once. */
+static inline double
+wc_display_azimuth(struct wc_vectors *v, double angle)
+{
+	if (!(v->last_gyro > 0) || v->last - v->last_gyro > 0.25) {
+		v->output_time = v->travel = 0;
+		return angle;
+	}
+	if (v->output_time > 0 && v->last - v->output_time <= 0.5) {
+		double d = remainder(angle - v->output_rad, 2*M_PI);
+		/* Azimuth may change faster than body rotation when tilted. */
+		double limit = v->travel * (fabs(v->up[2]) > 0.9 ? 1.1 : 1.8);
+		angle = v->output_rad + fmax(-limit, fmin(limit, d));
+	}
+	v->travel = 0;
+	v->output_time = v->last;
+	v->output_rad = remainder(angle, 2*M_PI);
+	return v->output_rad;
 }
 
 static void
@@ -605,7 +633,7 @@ wc_compute_enu_locked(double E[3], double N[3], double U[3], double *heading_deg
 	}
 	if (g_heading_pending) g_vectors.last_heading = tracked ? g_vectors.last : 0;
 	g_heading_pending = false;
-	double h = atan2(g_smooth_sin, g_smooth_cos) * (180.0 / M_PI);
+	double h = wc_display_azimuth(&g_vectors, atan2(g_smooth_sin, g_smooth_cos)) * (180.0 / M_PI);
 	if (h < 0.0) h += 360.0;
 	if (h >= 360.0) h -= 360.0;
 	*heading_deg = h;

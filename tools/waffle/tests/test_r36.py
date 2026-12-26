@@ -656,6 +656,28 @@ int main(void) {
     assert(!g_vectors.still_time && !g_vectors.last_heading);
     wc_update_vectors_timed(&g_vectors,50.13,w,a,NULL,.005);
     assert(fabs(read_heading(true)-2)>.3);
+    /* Repeated 50-200ms cross-stream skew previously disabled the
+       display hold, even when the gyro reported that the phone was still. */
+    struct wc_vectors desk={.last=1,.last_gyro=1,.up={0,0,1}};
+    double rad=M_PI/180, start=-99*rad;
+    wc_display_azimuth(&desk,start);
+    for (int i=1;i<=800;i++) {
+        wc_track_rest(&desk,bias,.005);
+        desk.last=1+i*.005;
+        desk.last_gyro=desk.last-.08;
+        double raw=(i%2?259.6:263.3)*rad;
+        assert(fabs(wc_display_azimuth(&desk,raw)-start)<1e-8);
+    }
+    for (int i=1;i<=400;i++) {
+        double moving[3]={0,0,-30*rad};
+        wc_track_rest(&desk,moving,.005);
+        desk.last_gyro=desk.last+=.005;
+        double angle=start+i*.15*rad;
+        assert(fabs(wc_display_azimuth(&desk,angle)-angle)<1e-8);
+        assert(fabs(wc_display_azimuth(&desk,angle+1)-angle)<1e-8);
+    }
+    desk.last+=.6;
+    assert(wc_display_azimuth(&desk,0)==0);
 }
 '''
         with tempfile.TemporaryDirectory() as tmp:
