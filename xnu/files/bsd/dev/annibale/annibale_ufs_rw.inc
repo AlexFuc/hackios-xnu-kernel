@@ -220,6 +220,7 @@ ufs_strategy(buf_t bp)
 
 	if (!ufs_ready || part >= ufs_parts) {
 		buf_seterror(bp, ENXIO);
+		buf_setresid(bp, buf_count(bp)); /* No bytes were transferred. */
 		buf_biodone(bp);
 		return;
 	}
