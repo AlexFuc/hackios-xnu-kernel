@@ -464,6 +464,12 @@ ws_url_is_gsa_proxy_host(const char *url)
 			if (after[0] == ':' && after[1] == '4' && after[2] == '4' && after[3] == '3') {
 				after += 4;
 			}
+			/* Leave the setup configuration bootstrap to NSURLSession,
+			 * including its native headers, redirects and cache policy. */
+			static const char init[] = "/configurations/init";
+			if (strcmp(k_hosts[hi], "setup.icloud.com") == 0 &&
+			    strncmp(after, init, sizeof(init)-1) == 0 &&
+			    (after[sizeof(init)-1] == '\0' || after[sizeof(init)-1] == '?')) return false;
 			if (after[0] == '/' || after[0] == '?' || after[0] == '\0') {
 				return true;
 			}
