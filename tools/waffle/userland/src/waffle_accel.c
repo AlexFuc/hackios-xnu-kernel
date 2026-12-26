@@ -652,7 +652,7 @@ classify_orientation(double gx, double gy, double gz, uint32_t prev)
 {
 	double norm2 = gx * gx + gy * gy + gz * gz;
 
-	if (norm2 < 0.25 || norm2 > 2.56) {
+	if (!isfinite(norm2) || norm2 < 0.25 || norm2 > 2.56) {
 		return prev;    /* ignore free-fall or strong shake */
 	}
 	double norm = sqrt(norm2);
@@ -837,26 +837,37 @@ hid_due(unsigned sensor, uint64_t ts)
 static void
 waffle_orientation_notify(uint32_t orientation, uint64_t sample_ms)
 {
-	static uint32_t last_legacy = UINT32_MAX;
-	static uint64_t last_wire = UINT64_MAX;
-	static uint32_t epoch;
-	/* Bump on actual validity loss, but not on repeated unknown polls. */
-	if (!orientation && last_wire != 0 && last_wire != UINT64_MAX) ++epoch;
-	uint64_t next = waffle_orientation_pack(orientation, sample_ms, epoch);
-	uint32_t state = (uint32_t)(next & 7u);
-	bool event = false;
-	bool due = waffle_orientation_refresh_due(last_wire, next, &event);
-	if (last_wire != UINT64_MAX && next && (next >> 11) < (last_wire >> 11)) return;
-	if (waffle_orient_token >= 0 && last_legacy != state &&
-		notify_set_state(waffle_orient_token, state) == NOTIFY_STATUS_OK) {
-		last_legacy = state;
-		(void)notify_post(WAFFLE_ORIENTATION_NAME);
-	}
-	if (waffle_orient_sample_token >= 0 && due &&
-		notify_set_state(waffle_orient_sample_token, next) == NOTIFY_STATUS_OK) {
-		last_wire = next;
-		if (event) (void)notify_post(WAFFLE_ORIENTATION_SAMPLE_NAME);
-	}
+    static uint32_t last_legacy = UINT32_MAX;
+    static uint64_t last_wire;
+    static bool initial = true, pending_post;
+    /* The retained private state carries its publication generation even
+     * when invalid. Seed once from it to distinguish a publisher restart. */
+    if (initial && waffle_orient_sample_token >= 0)
+        (void)notify_get_state(waffle_orient_sample_token, &last_wire);
+    uint64_t next = last_wire;
+    bool event = false;
+    bool due = waffle_orientation_next(last_wire, orientation, sample_ms, initial, &next, &event);
+    uint32_t state = (uint32_t)(next & WO_DIRECTION_MASK);
+    if (waffle_orient_token >= 0 && last_legacy != state &&
+        notify_set_state(waffle_orient_token, state) == NOTIFY_STATUS_OK) {
+        last_legacy = state;
+        (void)notify_post(WAFFLE_ORIENTATION_NAME);
+    }
+    if (waffle_orient_sample_token < 0) return;
+    if (due && notify_set_state(waffle_orient_sample_token, next) == NOTIFY_STATUS_OK) {
+        last_wire = next;
+        initial = false;
+        pending_post |= event;
+    }
+    if (pending_post && notify_post(WAFFLE_ORIENTATION_SAMPLE_NAME) == NOTIFY_STATUS_OK)
+        pending_post = false;
+}
+
+static bool
+waffle_orientation_gravity_reliable(double gx, double gy, double gz)
+{
+    double norm2 = gx * gx + gy * gy + gz * gz;
+    return isfinite(norm2) && norm2 >= 0.25 && norm2 <= 2.56;
 }
 
 static void
@@ -921,7 +932,11 @@ publish_accel(IOHIDEventSystemClientRef client, const struct wc_timed_event *sam
 	uint32_t want = classify_orientation(gx, gy, gz, prev);
 	uint64_t sample_ms = (uint64_t)((double)ts * g_timebase.numer / g_timebase.denom / 1e6);
 	if (want == 0 || want == prev) {
-		if (want != 0) waffle_orientation_notify(want, sample_ms);
+		/* A plausible gravity vector in a hysteresis band may retain the
+         * orientation, but free fall or strong shaking is not a new
+         * observation of that direction. Do not refresh it. */
+        if (want != 0 && waffle_orientation_gravity_reliable(gx, gy, gz))
+            waffle_orientation_notify(want, sample_ms);
 		candidate_orient = 0;
 		candidate_streak = 0;
 		return;

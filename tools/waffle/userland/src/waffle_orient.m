@@ -87,12 +87,17 @@ wo_now(void)
 }
 
 static bool
-wo_delivery_current(uint64_t generation, struct waffle_orientation_sample sample)
+wo_delivery_current(uint64_t generation, struct waffle_orientation_sample *sample)
 {
-	if (__atomic_load_n(&wo_delivery_generation, __ATOMIC_ACQUIRE) != generation) return false;
-	struct waffle_orientation_sample latest, checked;
-	return wo_read(&latest) && latest.orientation == sample.orientation && latest.epoch == sample.epoch &&
-	    waffle_orientation_unpack(waffle_orientation_pack(sample.orientation, sample.ms, sample.epoch), wo_now_ms(), &checked);
+    if (__atomic_load_n(&wo_delivery_generation, __ATOMIC_ACQUIRE) != generation) return false;
+    struct waffle_orientation_sample latest;
+    if (!wo_read(&latest) || latest.orientation != sample->orientation ||
+        latest.epoch != sample->epoch || latest.ms < sample->ms ||
+        __atomic_load_n(&wo_delivery_generation, __ATOMIC_ACQUIRE) != generation) return false;
+    /* The queue may be delayed while a healthy stationary stream continues.
+     * Deliver the latest real sample of this episode, not the old capture. */
+    *sample = latest;
+    return true;
 }
 
 static id
@@ -115,19 +120,23 @@ wo_deliver(void)
 	@autoreleasepool {
 		wo_handler block = wo_block;
 		uint64_t generation = __atomic_load_n(&wo_delivery_generation, __ATOMIC_RELAXED);
-		id what = wo_make(sample);
-
-		if (what == nil) {
-			return;
-		}
-		if (said++ < 24) {
-			wo_say("waffle_orient: %d is given to backboardd\n", (int)sample.orientation);
-		}
-		if (wo_queue != nil) {
-			[wo_queue addOperationWithBlock:^{ if (wo_delivery_current(generation, sample)) block(what, nil); }];
-		} else {
-			dispatch_async(dispatch_get_main_queue(), ^{ if (wo_delivery_current(generation, sample)) block(what, nil); });
-		}
+        if (said++ < 24) {
+            wo_say("waffle_orient: %d is queued for backboardd\n", (int)sample.orientation);
+        }
+        void (^deliver)(void) = ^{
+            @autoreleasepool {
+                struct waffle_orientation_sample latest = sample;
+                if (wo_delivery_current(generation, &latest)) {
+                    id what = wo_make(latest);
+                    if (what != nil) block(what, nil);
+                }
+            }
+        };
+        if (wo_queue != nil) {
+            [wo_queue addOperationWithBlock:deliver];
+        } else {
+            dispatch_async(dispatch_get_main_queue(), deliver);
+        }
 	}
 }
 
