@@ -26,7 +26,8 @@ rw_combined_yuv(AnnibaleMetalDevice *device, MTLTextureDescriptor *d, void *surf
 	size_t (*get_height)(void *, size_t) = dlsym(RTLD_DEFAULT, "IOSurfaceGetHeightOfPlane");
 	size_t (*get_count)(void *) = dlsym(RTLD_DEFAULT, "IOSurfaceGetPlaneCount");
 	int (*get_matrix)(void *, unsigned *) = dlsym(RTLD_DEFAULT, "IOSurfaceGetYCbCrMatrix");
-	bool ten_bit = shape->pixel_format == 505;
+	bool ten_bit = (shape->pixel_format == 505 || shape->pixel_format == 506);
+	bool four_two_two = (shape->pixel_format == 502 || shape->pixel_format == 506 || shape->pixel_format == 522);
 	if (!surface || plane != 0 || !get_format || !get_width || !get_height || !get_count ||
 	    !get_matrix || !mesa.texture_combine_yuv || get_count(surface) != 2 ||
 	    (shape->usage & ~0x15u) || shape->type != 2 || shape->mip_levels != 1 ||
@@ -42,8 +43,11 @@ rw_combined_yuv(AnnibaleMetalDevice *device, MTLTextureDescriptor *d, void *surf
 		return nil;
 	}
 	uint32_t format = get_format(surface);
-	bool valid_format = ten_bit ? (format == 0x78343230 || format == 0x78663230)
-	                            : (format == 0x34323076 || format == 0x34323066);
+	bool valid_format = ten_bit
+	    ? (four_two_two ? (format == 0x78343232 || format == 0x78663232)
+	                    : (format == 0x78343230 || format == 0x78663230))
+	    : (four_two_two ? (format == 0x34323276 || format == 0x34323266)
+	                    : (format == 0x34323076 || format == 0x34323066));
 	if (!valid_format || get_matrix(surface, &matrix) ||
 	    (matrix != 0 && matrix != 1 && matrix != 5 && matrix != 6 && matrix != 9 && matrix != 10)) {
 		rw_print("combined YCbCr unsupported surface format %#x matrix %u\n", format, matrix);
@@ -60,7 +64,7 @@ rw_combined_yuv(AnnibaleMetalDevice *device, MTLTextureDescriptor *d, void *surf
 		part.pixelFormat = ten_bit ? (p ? MTLPixelFormatRG16Unorm : MTLPixelFormatR16Unorm)
 		                           : (p ? MTLPixelFormatRG8Unorm : MTLPixelFormatR8Unorm);
 		part.width = p ? (shape->width + 1) / 2 : shape->width;
-		part.height = p ? (shape->height + 1) / 2 : shape->height;
+		part.height = (p && !four_two_two) ? (shape->height + 1) / 2 : shape->height;
 		part.usage = MTLTextureUsageShaderRead;
 		planes[p] = [device newTextureWithDescriptor:part iosurface:surface plane:p];
 		[part release];
@@ -69,7 +73,7 @@ rw_combined_yuv(AnnibaleMetalDevice *device, MTLTextureDescriptor *d, void *surf
 			return nil;
 		}
 	}
-	bool full_range = (format == 0x34323066 || format == 0x78663230);
+	bool full_range = (format == 0x34323066 || format == 0x78663230 || format == 0x34323266 || format == 0x78663232);
 	struct rwa_texture *combined = mesa.texture_combine_yuv([planes[0] mesaTexture],
 		[planes[1] mesaTexture], full_range, matrix, why, sizeof(why));
 	AnnibaleMetalYUVTexture *texture = nil;

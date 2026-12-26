@@ -42,6 +42,7 @@
 
 static int wbb_active;
 static uint32_t wbb_patch_count;
+static uint32_t wbb_already_count;
 static _Thread_local uint32_t wbb_verify_depth;
 
 void wbb_verify_enter(void);
@@ -123,6 +124,12 @@ wbb_patch_carrier_entitlements_plist(CFTypeRef plist, const char *src)
 	}
 
 	if (!need_unknown_enable && !need_clear_bits) {
+		uint32_t seen = __atomic_add_fetch(&wbb_already_count, 1u, __ATOMIC_RELAXED);
+		if (seen <= 4u) {
+			wbb_say("waffle_bb26: CarrierEntitlements already unlocked (src=%s bits=0x%llx)\n",
+			    src != NULL ? src : "?",
+			    (unsigned long long)(uint64_t)orig_bits);
+		}
 		return plist;
 	}
 

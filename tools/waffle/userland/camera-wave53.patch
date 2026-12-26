@@ -1,0 +1,169 @@
+--- a/userland/src/inject/inject_media.c
++++ b/userland/src/inject/inject_media.c
+@@ -1086,39 +1086,58 @@
+ 	if (fn() == 0) {
+ 		return 0;
+ 	}
+-	uintptr_t pc = STRIP_FN(raw) + 0x10u;
+-	const uint32_t *insns = (const uint32_t *)pc;
+-	uint32_t i_adrp = insns[0];
+-	uint32_t i_ldrb = insns[1];
+-	uint32_t i_ret = insns[2];
+-	if ((i_adrp & 0x9f00001fu) != 0x90000008u ||
+-	    (i_ldrb & 0xffc003ffu) != 0x39400100u ||
+-	    i_ret != 0xd65f03c0u) {
+-		return -2;
+-	}
+-	int64_t imm21 = (int64_t)(((i_adrp >> 5) & 0x7ffffu) << 2 | ((i_adrp >> 29) & 0x3u));
+-	imm21 = (imm21 << 43) >> 43;
+-	uint32_t imm12 = (i_ldrb >> 10) & 0xfffu;
+-	uintptr_t addr = (pc & ~(uintptr_t)0xfffu) + (uintptr_t)((uint64_t)imm21 << 12) + imm12;
+-	*(volatile uint8_t *)addr = 0;
+-	return fn() == 0 ? 1 : -3;
++	uintptr_t base = STRIP_FN(raw);
++	for (uintptr_t off = 0; off <= 0x3cu; off += 4u) {
++		uintptr_t pc = base + off;
++		const uint32_t *insns = (const uint32_t *)pc;
++		uint32_t i_adrp = insns[0];
++		uint32_t i_ldrb = insns[1];
++		uint32_t i_ret = insns[2];
++		uint32_t rd = i_adrp & 0x1fu;
++		if ((i_adrp & 0x9f000000u) == 0x90000000u &&
++		    (i_ldrb & 0xffc0001fu) == 0x39400000u &&
++		    ((i_ldrb >> 5) & 0x1fu) == rd &&
++		    (i_ret == 0xd65f03c0u || i_ret == 0xd65f0fffu)) {
++			int64_t imm21 = (int64_t)(((i_adrp >> 5) & 0x7ffffu) << 2 | ((i_adrp >> 29) & 0x3u));
++			imm21 = (imm21 << 43) >> 43;
++			uint32_t imm12 = (i_ldrb >> 10) & 0xfffu;
++			uintptr_t addr = (pc & ~(uintptr_t)0xfffu) + (uintptr_t)((uint64_t)imm21 << 12) + imm12;
++			*(volatile uint8_t *)addr = 0;
++			return fn() == 0 ? 1 : -3;
++		}
++	}
++	{
++		const uint32_t *w = (const uint32_t *)base;
++		char line[256];
++		int n = snprintf(line, sizeof(line),
++		    "media: compression cap %s unmatched: %08x %08x %08x %08x %08x %08x\n",
++		    sym, w[0], w[1], w[2], w[3], w[4], w[5]);
++		if (n > 0) {
++			(void)sysctlbyname("kern.annibale.say", NULL, NULL, line,
++			    (size_t)(n < (int)sizeof(line) ? n : (int)sizeof(line) - 1));
++		}
++	}
++	return -2;
+ }
+ 
+ static void
+ align_cmcapture_compression_caps(void)
+ {
+-	CFDictionaryRef d10 = CVPixelFormatDescriptionCreateWithPixelFormatType(
+-	    kCFAllocatorDefault, 0x26786632u /* '&xf2' */);
+-	if (d10 != NULL) {
+-		CFRelease(d10);
+-		return;
+-	}
+ 	int r_univ = clear_cmcapture_compression_flag("FigCapturePlatformSupportsUniversalCompression");
+ 	int r_lossy = clear_cmcapture_compression_flag("FigCapturePlatformSupportsUniversalLossyCompression");
+ 	int r_h16 = clear_cmcapture_compression_flag("FigCapturePlatformSupportsHTPC16x8Compression");
+ 	int r_h32 = clear_cmcapture_compression_flag("FigCapturePlatformSupportsHTPC32x4Compression");
+-	say("annibale: media: aligned CMCapture compression caps (univ=%d lossy=%d htpc16=%d htpc32=%d)\n",
+-	    r_univ, r_lossy, r_h16, r_h32);
++	const char *proc = getprogname();
++	char line[200];
++	int n = snprintf(line, sizeof(line),
++	    "media: aligned CMCapture compression caps (proc=%s univ=%d lossy=%d htpc16=%d htpc32=%d)\n",
++	    proc != NULL ? proc : "?", r_univ, r_lossy, r_h16, r_h32);
++	if (n > 0) {
++		(void)sysctlbyname("kern.annibale.say", NULL, NULL, line,
++		    (size_t)(n < (int)sizeof(line) ? n : (int)sizeof(line) - 1));
++	}
++	say("annibale: media: aligned CMCapture compression caps (proc=%s univ=%d lossy=%d htpc16=%d htpc32=%d)\n",
++	    proc != NULL ? proc : "?", r_univ, r_lossy, r_h16, r_h32);
+ }
+ 
+ __attribute__((constructor))
+--- a/userland/src/services/camera_device.c
++++ b/userland/src/services/camera_device.c
+@@ -426,25 +426,28 @@
+ static CFDictionaryRef
+ colour_attachments(int color_space, bool video_range)
+ {
+-	static CFDictionaryRef attachments[4];
++	static CFDictionaryRef attachments[6];
+ 	static dispatch_once_t once;
+ 
+ 	dispatch_once(&once, ^{
+ 		const void *keys[] = { kCVImageBufferColorPrimariesKey, kCVImageBufferYCbCrMatrixKey,
+ 		    kCVImageBufferTransferFunctionKey };
+-		for (int idx = 0; idx < 4; idx++) {
+-			bool p3 = (idx & 2) != 0;
++		for (int idx = 0; idx < 6; idx++) {
++			int cs = idx >> 1;
+ 			bool vr = (idx & 1) != 0;
+-			const void *values[] = {
+-			    p3 ? kCVImageBufferColorPrimaries_P3_D65 : kCVImageBufferColorPrimaries_ITU_R_709_2,
+-			    vr ? kCVImageBufferYCbCrMatrix_ITU_R_709_2 : kCVImageBufferYCbCrMatrix_ITU_R_601_4,
+-			    kCVImageBufferTransferFunction_ITU_R_709_2,
+-			};
++			const void *primaries = cs == 2 ? kCVImageBufferColorPrimaries_ITU_R_2020 :
++			    (cs == 1 ? kCVImageBufferColorPrimaries_P3_D65 : kCVImageBufferColorPrimaries_ITU_R_709_2);
++			const void *matrix = cs == 2 ? kCVImageBufferYCbCrMatrix_ITU_R_2020 :
++			    (vr ? kCVImageBufferYCbCrMatrix_ITU_R_709_2 : kCVImageBufferYCbCrMatrix_ITU_R_601_4);
++			const void *transfer = cs == 2 ? kCVImageBufferTransferFunction_ITU_R_2100_HLG :
++			    kCVImageBufferTransferFunction_ITU_R_709_2;
++			const void *values[] = { primaries, matrix, transfer };
+ 			attachments[idx] = CFDictionaryCreate(NULL, keys, values, 3, &kCFTypeDictionaryKeyCallBacks,
+ 			    &kCFTypeDictionaryValueCallBacks);
+ 		}
+ 	});
+-	return attachments[((color_space == 1) ? 2 : 0) | (video_range ? 1 : 0)];
++	int base = (color_space == 2) ? 4 : ((color_space == 1) ? 2 : 0);
++	return attachments[base | (video_range ? 1 : 0)];
+ }
+ 
+ #define MAX_ZOOM                16      /* (the most the iPhone's wide camera zooms digitally) */
+@@ -802,7 +805,7 @@
+ 			put(d, output_names[i], CFRetain(colour_attachments(cs, vr)));
+ 		}
+ 		static unsigned ci_logs;
+-		if (ci_logs < 12) {
++		if (ci_logs < 24) {
+ 			ci_logs++;
+ 			say("stream: colorinfo fmt=%d cs=%d p0=%08x p1=%08x p2=%08x p3=%08x p4=%08x",
+ 			    s->format_index, cs, out_pf[0], out_pf[1], out_pf[2], out_pf[3], out_pf[4]);
+@@ -817,11 +820,12 @@
+ 		value = number_f(s->zoom);
+ 		pthread_mutex_unlock(&s->lock);
+ 	} else if (key_is(key, "SupportedColorSpaces")) {
+-		CFNumberRef cs_arr[2] = { number_i(0), number_i(1) };
+-
+-		value = CFArrayCreate(NULL, (const void **)cs_arr, 2, &kCFTypeArrayCallBacks);
++		CFNumberRef cs_arr[3] = { number_i(0), number_i(1), number_i(2) };
++
++		value = CFArrayCreate(NULL, (const void **)cs_arr, 3, &kCFTypeArrayCallBacks);
+ 		CFRelease(cs_arr[0]);
+ 		CFRelease(cs_arr[1]);
++		CFRelease(cs_arr[2]);
+ 	} else if (key_is(key, "DeviceOrientation")) {
+ 		pthread_mutex_lock(&s->lock);
+ 		value = number_i(s->device_orientation);
+@@ -1117,13 +1121,15 @@
+ 		if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
+ 			CFNumberGetValue(value, kCFNumberSInt64Type, &cs);
+ 		}
+-		int target = cs == 1 ? 1 : 0;
++		int target = (cs == 1 || cs == 2) ? (int)cs : 0;
+ 		pthread_mutex_lock(&s->lock);
+ 		int prev = s->color_space;
+ 		s->color_space = target;
+ 		pthread_mutex_unlock(&s->lock);
+-		if (prev != target) {
+-			say("stream: color space %s", target == 1 ? "Display-P3 D65" : "sRGB");
++		if (prev != target || cs != target) {
++			say("stream: color space %s (raw=%lld)",
++			    target == 2 ? "HLG-BT2020" : (target == 1 ? "Display-P3 D65" : "sRGB"),
++			    (long long)cs);
+ 		}
+ 		return 0;
+ 	}

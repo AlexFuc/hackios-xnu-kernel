@@ -1088,7 +1088,7 @@ iris_finish_drain(struct iris_session *s)
 static int
 iris_collect_output(struct iris_session *s, struct iris_decode_frame *req, bool draining, bool poll)
 {
-	uint32_t loops = poll ? 4u : 1200u;
+	uint32_t loops = poll ? 4u : 6000u;
 	for (uint32_t i = 0; i < loops; i++) {
 		int received = iris_receive(s, NULL);
 		if (received < 0) return -received;

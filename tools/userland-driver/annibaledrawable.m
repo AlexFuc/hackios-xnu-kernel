@@ -533,7 +533,7 @@ ann_surface_plane(void *iosurface, unsigned long plane, const struct ann_texture
 	/* CoreImage Rh uses '1C0h'; CoreVideo OneComponent16Half uses 'L00h'. */
 	uint32_t fourcc = format(iosurface), expected;
 	unsigned bpp, view_bpp;
-	if ((fourcc == '420v' || fourcc == '420f') && planes == 2) {
+	if ((fourcc == '420v' || fourcc == '420f' || fourcc == '422v' || fourcc == '422f') && planes == 2) {
 		unsigned pf = want->pixel_format;
 		bool native_p0 = plane == 0 && (pf == 10 || pf == 12 || pf == 13 || pf == 14);
 		bool native_p1 = plane == 1 && (pf == 30 || pf == 32 || pf == 33 || pf == 34);

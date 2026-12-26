@@ -168,7 +168,11 @@ static volatile uint32_t reach_done_count;
 static volatile uint32_t in_flight_mask;
 static volatile bool reach_write_failed;
 static volatile bool reach_stream_active;
+static volatile bool reach_streaming;
 static volatile bool reach_recovering;
+#if defined(KERNEL)
+extern void annibale_adsp_poll_rx(void);
+#endif
 static volatile bool reach_sound_wake;          /* a non-zero PCM frame arrived: keep/power the amplifiers */
 #if defined(KERNEL)
 static volatile uint32_t reach_recovery_count;
@@ -1038,6 +1042,12 @@ annibale_audio_reach_is_active(void)
 	    __atomic_load_n(&in_flight_mask, __ATOMIC_RELAXED) != 0;
 }
 
+bool
+annibale_audio_reach_is_streaming(void)
+{
+	return __atomic_load_n(&reach_streaming, __ATOMIC_ACQUIRE);
+}
+
 extern bool annibale_mic_gpr_event(uint32_t src_port, uint32_t dst_port, uint32_t opcode,
     const void *payload, uint32_t len);
 
@@ -1335,6 +1345,7 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 	if (!graphs_built_on_hw) {
 		__atomic_store_n(&reach_write_failed, true, __ATOMIC_RELEASE);
 		__atomic_store_n(&reach_stream_active, false, __ATOMIC_RELAXED);
+		__atomic_store_n(&reach_streaming, false, __ATOMIC_RELEASE);
 		say("AudioReach graph setup failed; playback stopped\n");
 		thread_terminate(current_thread());
 		return;
@@ -1352,6 +1363,7 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 #endif
 		if (__atomic_load_n(&reach_write_failed, __ATOMIC_ACQUIRE)) {
 			__atomic_store_n(&reach_stream_active, false, __ATOMIC_RELAXED);
+			__atomic_store_n(&reach_streaming, false, __ATOMIC_RELEASE);
 			(void)annibale_audio_amp_power(false);
 			say("PCM completion failed; playback stopped\n");
 			thread_terminate(current_thread());
@@ -1413,6 +1425,7 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 				if (consecutive_recoveries >= MAX_STALL_RECOVERIES) {
 					__atomic_store_n(&reach_write_failed, true, __ATOMIC_RELEASE);
 					__atomic_store_n(&reach_stream_active, false, __ATOMIC_RELAXED);
+					__atomic_store_n(&reach_streaming, false, __ATOMIC_RELEASE);
 					(void)annibale_audio_amp_power(false);
 					say("PCM stall persisted after %u recoveries (mask %#x sent %u done %u); playback stopped\n",
 					    MAX_STALL_RECOVERIES, mask, sent, done);
@@ -1425,6 +1438,7 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 				if (!recover_audioreach_playback()) {
 					__atomic_store_n(&reach_write_failed, true, __ATOMIC_RELEASE);
 					__atomic_store_n(&reach_stream_active, false, __ATOMIC_RELAXED);
+					__atomic_store_n(&reach_streaming, false, __ATOMIC_RELEASE);
 					(void)annibale_audio_amp_power(false);
 					say("PCM stall recovery failed; playback stopped\n");
 					thread_terminate(current_thread());
@@ -1448,7 +1462,9 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 #endif
 
 		bool active = (backlog > 0) || (inflight > 0) || (amp_powered && quiet_count < QUIET_PERIODS);
+		bool streaming = (backlog > 0) || stream.playing || (inflight > 0 && quiet_count < 25u);
 		__atomic_store_n(&reach_stream_active, active, __ATOMIC_RELAXED);
+		__atomic_store_n(&reach_streaming, streaming, __ATOMIC_RELEASE);
 #if defined(KERNEL)
 		if (active) {
 			uint64_t lt = 0, lns = 0;
@@ -1541,6 +1557,7 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 #endif
 							__atomic_store_n(&reach_write_failed, true, __ATOMIC_RELEASE);
 							__atomic_store_n(&reach_stream_active, false, __ATOMIC_RELAXED);
+							__atomic_store_n(&reach_streaming, false, __ATOMIC_RELEASE);
 							(void)annibale_audio_amp_power(false);
 #if defined(KERNEL)
 							__atomic_store_n(&reach_amp_powered_stat, false, __ATOMIC_RELEASE);
@@ -1621,6 +1638,9 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 #endif
 			}
 			__atomic_store_n(&reach_stream_active, true, __ATOMIC_RELAXED);
+			if (loud || backlog > 0 || stream.playing) {
+				__atomic_store_n(&reach_streaming, true, __ATOMIC_RELEASE);
+			}
 
 			bool ok = reach_sync_mode != 0 ?
 			    send_audio_period(slot) : queue_audio_period_async(slot);
@@ -1656,6 +1676,7 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 			if (!ok) {
 				__atomic_store_n(&reach_write_failed, true, __ATOMIC_RELEASE);
 				__atomic_store_n(&reach_stream_active, false, __ATOMIC_RELAXED);
+				__atomic_store_n(&reach_streaming, false, __ATOMIC_RELEASE);
 				(void)annibale_audio_amp_power(false);
 				say("PCM submission failed; playback stopped\n");
 				thread_terminate(current_thread());
@@ -1685,8 +1706,14 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 			__atomic_store_n(&reach_amp_powered_stat, false, __ATOMIC_RELEASE);
 #endif
 			__atomic_store_n(&reach_stream_active, false, __ATOMIC_RELAXED);
+			__atomic_store_n(&reach_streaming, false, __ATOMIC_RELEASE);
 		}
 
+#if defined(KERNEL)
+		if (annibale_platform_is_waffle() && active && (inflight >= IN_FLIGHT || slot_busy)) {
+			annibale_adsp_poll_rx();
+		}
+#endif
 		uint32_t wait_ms = active ? 5u : 25u;
 #if defined(KERNEL)
 		if (retry_slot_pending) {

@@ -190,7 +190,9 @@ bool annibale_adsp_is_hw_up(void);
 bool annibale_adsp_gpr_send(const void *pkt, uint32_t len, uint32_t wait_ms,
     uint32_t *rsp_opcode, uint32_t *rsp_words, uint32_t max_words);
 void annibale_adsp_set_gpr_event(annibale_gpr_event_fn handler);
+void annibale_adsp_poll_rx(void);
 extern bool annibale_audio_reach_is_active(void);
+extern bool annibale_audio_reach_is_streaming(void);
 extern void annibale_pmic_glink_set_tx(int (*tx_fn)(const void *data, uint32_t len));
 extern void annibale_pmic_glink_rx(const void *data, uint32_t len);
 
@@ -1260,6 +1262,15 @@ void annibale_adsp_set_gpr_event(annibale_gpr_event_fn handler)
 
 bool annibale_adsp_ready(void) { return adsp_inited; }
 bool annibale_adsp_is_hw_up(void) { return adsp_hw_up; }
+
+void
+annibale_adsp_poll_rx(void)
+{
+	if (!adsp_hw_up || adsp_stopped) {
+		return;
+	}
+	glink_poll_rx();
+}
 bool annibale_adsp_gpr_ready(void)
 {
 	bool ready = false;
@@ -1437,13 +1448,25 @@ static void annibale_adsp_boot_thread(void *arg __unused, wait_result_t w __unus
 				adsp_fastrpc_thread_start();
 			}
 			extern bool annibale_mic_is_active(void);
-			bool active = annibale_audio_reach_is_active() || annibale_mic_is_active();
+			bool streaming = annibale_audio_reach_is_streaming() || annibale_mic_is_active();
+			bool active = annibale_audio_reach_is_active() || streaming;
 			if (rings) {
-				bool fast_poll = active || glink_gpr_our_cid == 0 ||
-				    (adsp_fastrpc_wanted && !annibale_display_is_off());
-				uint32_t wait_ms = fast_poll ? 20u :
-				    (annibale_display_is_off() ? 1000u : 250u);
-				annibale_ipcc_wait(&adsp_rung, rung, wait_ms);
+				if (streaming) {
+					uint64_t deadline = 0;
+					clock_interval_to_deadline(4u, NSEC_PER_MSEC, &deadline);
+					assert_wait_deadline((event_t)(uintptr_t)&adsp_rung, THREAD_UNINT, deadline);
+					if (__atomic_load_n(&adsp_rung, __ATOMIC_ACQUIRE) != rung) {
+						clear_wait(current_thread(), THREAD_AWAKENED);
+					} else {
+						thread_block(THREAD_CONTINUE_NULL);
+					}
+				} else {
+					bool fast_poll = active || glink_gpr_our_cid == 0 ||
+					    (adsp_fastrpc_wanted && !annibale_display_is_off());
+					uint32_t wait_ms = fast_poll ? 20u :
+					    (annibale_display_is_off() ? 1000u : 250u);
+					annibale_ipcc_wait(&adsp_rung, rung, wait_ms);
+				}
 			} else {
 				uint64_t tnow = now_us();
 				if (active) {

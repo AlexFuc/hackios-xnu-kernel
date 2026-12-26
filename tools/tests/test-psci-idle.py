@@ -52,6 +52,8 @@ static uint32_t g_psci_cl5_arg = 0;
 static bool g_has_psci_idle_state_arg = false;
 static uint32_t g_psci_idle_state_arg = 0;
 static bool g_is_waffle = false;
+static bool g_audio_streaming = false;
+static bool g_mic_active = false;
 static unsigned g_stop_here_calls = 0;
 static int64_t g_psci_ver = 0x00010001LL;
 static int64_t g_psci_feat = 0x3LL;
@@ -71,6 +73,8 @@ static uint64_t g_last_ctx = 999;
 boolean_t idle_enable = 1;
 
 static bool annibale_platform_is_waffle(void) { return g_is_waffle; }
+__attribute__((weak)) bool annibale_audio_reach_is_streaming(void) { return g_audio_streaming; }
+__attribute__((weak)) bool annibale_mic_is_active(void) { return g_mic_active; }
 static void psci_smp_stop_here(void) { g_stop_here_calls++; }
 static cpu_data_t *current_cpu_datap(void) { return &g_cpus[g_cur_cpu]; }
 static cpu_data_t *cpu_datap(int cpu) { return (cpu >= 0 && cpu < 4) ? &g_cpus[cpu] : NULL; }
@@ -486,6 +490,23 @@ int main(void) {
     assert(g_suspend_calls == 3 && g_wfi_calls == 2 && psci_idle_disabled && psci_c4_err_count[0] == 2);
     psci_smp_cpu_idle();
     assert(g_suspend_calls == 3 && g_wfi_calls == 3);
+
+    /* 13. Waffle: audio streaming or mic active falls back to WFI without disabling idle. */
+    reset_state();
+    g_is_waffle = true;
+    g_psci_idle_arg = 1;
+    psci_smp_init();
+    g_cur_cpu = 0; g_cpus[0].cpu_phys_id = 0x00000u; g_cpus[0].rtcPop = g_now + 5000000ULL;
+    g_audio_streaming = true;
+    psci_smp_cpu_idle();
+    assert(g_suspend_calls == 0 && g_wfi_calls == 1 && !psci_idle_disabled);
+    g_audio_streaming = false;
+    g_mic_active = true;
+    psci_smp_cpu_idle();
+    assert(g_suspend_calls == 0 && g_wfi_calls == 2 && !psci_idle_disabled);
+    g_mic_active = false;
+    psci_smp_cpu_idle();
+    assert(g_suspend_calls == 1 && g_wfi_calls == 2 && psci_c4_count[0] == 1);
 
     puts("PSCI C4/CL5 OSI + waffle idle (default-off, residency gates, -3 backoff, powerdown/stop guards, report): PASS");
     return 0;

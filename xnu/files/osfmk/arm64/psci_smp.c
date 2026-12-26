@@ -80,6 +80,8 @@ extern void loader_return(void);
 extern void loader_log_putc(char c);
 extern unsigned long gVirtBase, gPhysBase;
 extern bool annibale_platform_is_waffle(void);
+extern bool annibale_audio_reach_is_streaming(void) __attribute__((weak));
+extern bool annibale_mic_is_active(void) __attribute__((weak));
 
 /* The firmware is called with HVC, not SMC. (start.s reads this too, at its physical address.) */
 uint32_t psci_smp_hvc;
@@ -316,6 +318,12 @@ psci_smp_cpu_idle(void)
 {
 	if (!os_atomic_load(&psci_idle_enabled, acquire) ||
 	    os_atomic_load(&psci_idle_disabled, acquire)) {
+		__builtin_arm_wfi();
+		return;
+	}
+	if (psci_waffle &&
+	    ((&annibale_audio_reach_is_streaming != NULL && annibale_audio_reach_is_streaming()) ||
+	     (&annibale_mic_is_active != NULL && annibale_mic_is_active()))) {
 		__builtin_arm_wfi();
 		return;
 	}

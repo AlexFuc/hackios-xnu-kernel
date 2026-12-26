@@ -5414,9 +5414,7 @@ ws_align_cpd_dict(NSMutableDictionary *mCpd, NSDictionary *hdrs, NSString *gsaCi
 		@"X-Apple-I-Client-Time",
 	};
 	ws_dict_set_key_ci(mCpd, @"X-Mme-Device-Id", gsaDevId);
-	if (ws_dict_get_key_ci(mCpd, @"X-MMe-Client-Info") != nil) {
-		ws_dict_set_key_ci(mCpd, @"X-MMe-Client-Info", gsaCi);
-	}
+	ws_dict_set_key_ci(mCpd, @"X-MMe-Client-Info", gsaCi);
 	if (ws_dict_get_key_ci(mCpd, @"X-Apple-I-Provisioning-Device-Id") != nil) {
 		ws_dict_set_key_ci(mCpd, @"X-Apple-I-Provisioning-Device-Id", gsaDevId);
 	}

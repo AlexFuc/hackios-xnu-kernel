@@ -25,6 +25,7 @@ gpatch -N --fuzz=0 --batch -d "$src" -p1 < tools/waffle/mesa/btex-upload.patch
 # Localized upstream Bilibili compatibility fixes; no Mesa or draw-ABI bump.
 gpatch -N --fuzz=0 --batch -d "$src" -p1 < tools/waffle/mesa/video-compat.patch
 gpatch -N --fuzz=0 --batch -d "$src" -p1 < tools/waffle/mesa/copy-layer.patch
+gpatch -N --fuzz=0 --batch -d "$src" -p1 < tools/waffle/mesa/yuv-422.patch
 ANNIBALE_AIR_DIR="$PWD/$src/src/compiler/air" python3 tools/waffle/mesa/tests/test-air-btex-upload.py
 ANNIBALE_AIR_DIR="$PWD/$src/src/compiler/air" python3 tools/waffle/mesa/tests/test-air-copy-layer.py
 ANNIBALE_AIR_DIR="$PWD/$src/src/compiler/air" python3 tools/waffle/mesa/tests/test-air-metal-primitive.py
