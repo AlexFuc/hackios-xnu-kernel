@@ -393,9 +393,24 @@ wc_loc_active_count_locked(void)
 struct wc_vectors {
 	double up[3], field[3], last, last_gyro, last_acc, magnetic;
 	double yaw_residual, quiet_time, raw_gap;
+	double still_time, last_heading, speed2;
 	bool ready, valid;
 };
 static struct wc_vectors g_vectors;
+
+/* Same-stream intervals remain measurable during AP mapping gaps. This
+ * controls only the displayed azimuth. Never advance publication clocks. */
+static inline void
+wc_track_rest(struct wc_vectors *v, const double w[3], double dt)
+{
+	v->speed2 = w[0]*w[0]+w[1]*w[1]+w[2]*w[2];
+	if (dt > 0 && dt <= 0.05 && v->speed2 < 0.012*0.012)
+		v->still_time = fmin(1.0, v->still_time + dt);
+	else {
+		v->still_time = 0;
+		v->last_heading = 0;
+	}
+}
 
 static void
 wc_predict(double v[3], const double w[3], double dt)
@@ -462,6 +477,7 @@ wc_update_vectors_timed(struct wc_vectors *v, double now, const double gyro[3],
 {
 	if (!(now > 0) || !isfinite(now)) return;
 	if (gyro && now > v->last_gyro) {
+		wc_track_rest(v, gyro, dt);
 		v->raw_gap = 0;
 		/* Wave55 desk samples show ~2-4 mrad/s gyro bias. Require a
 		 * continuous quiet interval and fresh gravity before filtering it.
@@ -514,6 +530,7 @@ wc_update_vectors_timed(struct wc_vectors *v, double now, const double gyro[3],
 static inline void
 wc_predict_unmapped(struct wc_vectors *v, const double gyro[3], double dt)
 {
+	wc_track_rest(v, gyro, dt);
 	/* Bridge at most 50 ms of quiet raw samples. Never acquire stillness
 	 * from an unmapped interval, and release on the first moving sample. */
 	double w2 = gyro[0]*gyro[0]+gyro[1]*gyro[1]+gyro[2]*gyro[2];
@@ -565,8 +582,19 @@ wc_compute_enu_locked(double E[3], double N[3], double U[3], double *heading_deg
 	else if (U[1] < 0.65 || !g_heading_init) upright = false;
 	double raw_rad = upright ? atan2(-E[2], -N[2]) : atan2(E[1], N[1]);
 	double s = sin(raw_rad), c = cos(raw_rad);
-	if (!g_heading_init || (g_vectors.ready && g_vectors.valid && g_vectors.last_gyro > 0 &&
-	    g_vectors.last - g_vectors.last_gyro <= 0.05)) {
+	bool tracked = g_vectors.ready && g_vectors.valid && g_vectors.last_gyro > 0 &&
+	    g_vectors.last - g_vectors.last_gyro <= 0.05;
+	bool recent = tracked && g_vectors.last_heading > 0 &&
+	    g_vectors.last - g_vectors.last_heading <= 0.5;
+	if (g_heading_init && recent && g_vectors.still_time >= 0.2) {
+		/* Preserve the last displayed direction through magnetometer
+		 * reacquisition. The underlying attitude continues updating. */
+	} else if (g_heading_init && recent && g_vectors.still_time > 0) {
+		if (g_heading_pending) {
+			g_smooth_sin += 0.04 * (s - g_smooth_sin);
+			g_smooth_cos += 0.04 * (c - g_smooth_cos);
+		}
+	} else if (!g_heading_init || tracked) {
 		g_smooth_sin = s;
 		g_smooth_cos = c;
 		g_heading_init = true;
@@ -575,6 +603,7 @@ wc_compute_enu_locked(double E[3], double N[3], double U[3], double *heading_deg
 		g_smooth_sin = g_smooth_sin * 0.40 + s * 0.60;
 		g_smooth_cos = g_smooth_cos * 0.40 + c * 0.60;
 	}
+	if (g_heading_pending) g_vectors.last_heading = tracked ? g_vectors.last : 0;
 	g_heading_pending = false;
 	double h = atan2(g_smooth_sin, g_smooth_cos) * (180.0 / M_PI);
 	if (h < 0.0) h += 360.0;
@@ -1193,7 +1222,7 @@ wc_reader_thread(void *arg __unused)
 				}
 				double residual = g_vectors.yaw_residual;
 				double gyro_z = g_gz;
-				bool has_gyro = g_has_gyro, quiet = g_vectors.quiet_time >= 0.35;
+				bool has_gyro = g_has_gyro, quiet = g_vectors.still_time >= 0.2;
 				os_unfair_lock_unlock(&g_lock);
 
 				if (have_h && nt > 0 && g_heading_abi_ok) {

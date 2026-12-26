@@ -637,6 +637,25 @@ int main(void) {
         assert(g_vectors.quiet_time==0);
     }
     assert(fabs(read_heading(true)-2)<0.1);
+    /* Desk after a turn. Interleave unmapped raw gyro with mapped
+       observations and force several noisy magnetic reacquisitions. */
+    for (int i=1; i<=400; ++i) {
+        double now=48.12+i*.005;
+        if (i%10<4) {
+            wc_predict_unmapped(&g_vectors,bias,.005);
+            continue;
+        }
+        double sample[3]={i%16<8 ? -4 : 1,40,-20};
+        if (i>80 && i%8==0) g_vectors.valid=false;
+        wc_update_vectors_timed(&g_vectors,now,bias,a,sample,.005);
+        double h=read_heading(true);
+        if (i>80) assert(fabs(h-2)<.3);
+    }
+    assert(g_vectors.still_time>=.2);
+    wc_predict_unmapped(&g_vectors,slow,.005);
+    assert(!g_vectors.still_time && !g_vectors.last_heading);
+    wc_update_vectors_timed(&g_vectors,50.13,w,a,NULL,.005);
+    assert(fabs(read_heading(true)-2)>.3);
 }
 '''
         with tempfile.TemporaryDirectory() as tmp:
