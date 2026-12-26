@@ -237,6 +237,184 @@ int main(void) {
 }
 ''')
 
+    def test_compass_publication_continuity(self):
+        """Real consumer + ENU + CoreLocation publication with synthetic timing gaps.
+
+        The desk-scale vectors are rounded examples of the observed Wave61
+        sensor ranges, not replayed or time-correlated device records.
+        """
+        full=(SRC/"waffle_compass26.c").read_text(encoding="utf8")
+        filter=full[full.index("/* BEGIN WC_VECTOR_FILTER"):full.index("/* END WC_VECTOR_FILTER */")]
+        enu=full[full.index("static bool\nwc_compute_enu_locked("):full.index("static bool\nwc_recent(")]
+        fill=full[full.index("static bool\nwc_recent("):full.index("static void\nwc_orient_heading(")]
+        consume=full[full.index("static void\nwc_invalidate_motion_locked("):full.index("static void *\nwc_reader_thread(")]
+        abi=full[full.index("struct waffle_cl_client_heading {"):full.index("static const char *g_prog")]
+        harness=r'''
+#include <assert.h>
+#include <math.h>
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+#include <string.h>
+#include <stdio.h>
+#include "waffle_motion_fifo.h"
+static bool g_has_accel,g_has_gyro,g_has_mag,g_gyro_unmapped,g_heading_init;
+static bool g_heading_pending,g_heading_bridge_live;
+static uint64_t g_accel_ts,g_gyro_ts,g_mag_ts,g_fused_ts,g_motion_epoch,g_stream_epoch[3];
+static double g_ax,g_ay,g_az,g_gx,g_gy,g_gz,g_mx,g_my,g_mz;
+static double g_smooth_sin=0, g_smooth_cos=1;
+static uint64_t fake_now;
+static uint64_t mach_absolute_time(void) { return fake_now; }
+static double wc_ticks_to_sec(uint64_t t) { return (double)t/1000000.; }
+static double CFAbsoluteTimeGetCurrent(void) { return 1000. + wc_ticks_to_sec(fake_now); }
+'''+abi+filter+enu+fill+consume+r'''
+static const double a[3]={-.05,.24,9.89}, desk[3]={0,.002,-.003};
+static const double m0[3]={17.6,-18.9,-34.4}, noisy[3]={16.3,-20.8,-34.4};
+static const double slow[3]={0,0,M_PI/360.};
+static void emit(unsigned k, const double value[3], bool mapped, double dt) {
+    struct wc_timed_event e={.ap_valid=mapped,.raw_valid=true,.v2=true,.dt=dt};
+    e.sample.received_at=mapped?fake_now:0;
+    assert(wc_consume_motion_locked(k,&e,value,mapped?wc_ticks_to_sec(fake_now):0)==mapped);
+}
+static bool heading(double *out) {
+    struct waffle_cl_client_heading ch;
+    g_heading_pending=true;
+    bool ok=wc_fill_heading_locked(&ch);
+    if(ok) { *out=ch.magneticHeading; assert(ch.trueHeading==-1.); }
+    return ok;
+}
+static bool device_motion(void) {
+    struct waffle_cm_device_motion_arg dm;
+    struct waffle_cm_device_motion_internal_arg dmi;
+    uint64_t ts=0;
+    bool ok=wc_fill_dm_locked(&dm,&dmi,&ts);
+    if(ok) {
+        double n=dm.quaternion.w*dm.quaternion.w+dm.quaternion.x*dm.quaternion.x+
+            dm.quaternion.y*dm.quaternion.y+dm.quaternion.z*dm.quaternion.z;
+        assert(fabs(n-1.)<1e-8 && ts==g_fused_ts);
+    }
+    return ok;
+}
+static double diff(double a0,double a1) { return fabs(remainder(a0-a1,360.)); }
+static void setup(void) {
+    fake_now=10000000;
+    emit(0,a,true,0);
+    emit(1,desk,true,0);
+    emit(2,m0,true,0);
+    double h=0;
+    assert(heading(&h));
+    for (unsigned i=1;i<=200;++i) {
+        fake_now+=5000;
+        emit(0,a,true,.005);
+        emit(1,desk,true,.005);
+        if(i%4==0) emit(2,m0,true,.02);
+        assert(heading(&h));
+    }
+    assert(g_vectors.still_time>=.2);
+}
+static void rotate_field(double m[3],double radians) {
+    m[0]=cos(radians)*m0[0]+sin(radians)*m0[1];
+    m[1]=cos(radians)*m0[1]-sin(radians)*m0[0];
+    m[2]=m0[2];
+}
+static void mag_publication_gap(const double gyro[3],const double m[3],unsigned ticks) {
+    double h=0;
+    for(unsigned i=1;i<=ticks;++i) {
+        fake_now+=5000;
+        emit(0,a,true,.005);
+        emit(1,gyro,true,.005);
+        if(i%4==1) emit(2,m0,false,.02);
+        assert(!heading(&h));
+    }
+    emit(2,m,true,.02);
+}
+int main(void) {
+    setup();
+    double previous=0., h=0.;
+    assert(heading(&previous));
+    switch(TEST_ID) {
+    case 1:  /* continuous gyro; absence of mapped mag alone pauses publication */
+        mag_publication_gap(desk,noisy,160);
+        assert(heading(&h));
+        fprintf(stderr,"stationary mag gap: old %.3f -> %.3f (%.3f deg)\n",previous,h,diff(previous,h));
+        assert(diff(previous,h)<.1);
+        break;
+    case 2:  /* accel-only fault must invalidate gravity, not erase independent gyro history */
+        wc_invalidate_motion_locked(1u);
+        assert(!heading(&h));
+        fake_now+=5000;
+        emit(1,desk,true,.005);
+        emit(0,a,true,0);
+        emit(2,noisy,true,.02);
+        assert(heading(&h));
+        fprintf(stderr,"accel-only gap: old %.3f -> %.3f (%.3f deg)\n",previous,h,diff(previous,h));
+        assert(diff(previous,h)<.1);
+        break;
+    case 3:  /* gyro was observed but is now stale: no freshly labelled magnetic jump */
+        for(unsigned i=1;i<=20;++i) {
+            fake_now+=20000;
+            emit(0,a,true,.02);
+            emit(2,noisy,true,.02);
+        }
+        assert(!heading(&h) && !device_motion());
+        break;
+    case 4: {  /* genuine 0.5 degree/s motion across publication gap remains responsive */
+        double rotated[3];
+        rotate_field(rotated,slow[2]*.8);
+        mag_publication_gap(slow,rotated,160);
+        assert(heading(&h));
+        fprintf(stderr,"slow turn: old %.3f -> %.3f (%.3f deg)\n",previous,h,diff(previous,h));
+        assert(diff(previous,h)>.25 && diff(previous,h)<.55);
+        assert(device_motion());
+        break;
+    }
+    case 5:  /* hard gyro gap invalidates continuity; reacquire fresh attitude, not freeze */
+        wc_invalidate_motion_locked(3u);
+        assert(!heading(&h));
+        fake_now+=400000;
+        emit(1,desk,true,.4);
+        emit(0,a,true,0);
+        emit(2,noisy,true,0);
+        assert(heading(&h));
+        assert(diff(previous,h)>2.);
+        break;
+    case 6:  /* no observed gyro in fresh epoch: legitimate mag+accel heading fallback */
+        wc_invalidate_motion_locked(7u);
+        fake_now+=5000;
+        emit(0,a,true,0);
+        emit(2,noisy,true,0);
+        assert(heading(&h) && diff(previous,h)>2.);
+        assert(!device_motion());
+        break;
+    case 7: { /* alternating AP-only outages keep mapped gaps individually short */
+        for (unsigned i=1;i<=160;++i) {
+            unsigned phase=i/20;
+            fake_now+=5000;
+            /* Each accel AP gap is <=105ms; gyro remains mapped throughout. */
+            emit(0,a,phase%2==1 || i==160,.005);
+            emit(1,desk,true,.005);
+            if(i==120) emit(2,m0,true,.02);
+            else if(i==140) emit(2,m0,false,.1);
+            else if(i==160) emit(2,noisy,true,.1);
+            else if(i%4==0 && i<120) emit(2,m0,phase%2==0,.02);
+            /* The final mag raw/mapped gaps (100/200ms) fit observed maxima.
+               Before resumption neither required stream is simultaneously fresh. */
+            if(i<160) assert(!heading(&h));
+        }
+        assert(heading(&h));
+        fprintf(stderr,"alternating short AP outages: old %.3f -> %.3f (%.3f deg)\n",previous,h,diff(previous,h));
+        assert(diff(previous,h)<.1);
+        break;
+    }
+    default: assert(0);
+    }
+    return 0;
+}
+'''
+        for n in range(1,8):
+            with self.subTest(scenario=n):
+                self.c("#define TEST_ID %d\n"%n+harness)
+
     def test_fusion_uses_measured_time_not_clamp(self):
         full=(SRC/"waffle_accel.c").read_text(encoding='utf8')
         structs=full[full.index('struct __attribute__((packed)) waffle_spu_fusion_report_v3'):full.index('struct waffle_accel_service')]

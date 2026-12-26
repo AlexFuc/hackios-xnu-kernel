@@ -621,6 +621,7 @@ int main(void) {
 #include <stddef.h>
 #include <assert.h>
 #include <math.h>
+#include <stdint.h>
 static bool g_has_accel = true, g_has_mag = true, g_heading_init, g_heading_pending;
 static double g_ax, g_ay, g_az = 9.81, g_mx, g_my = 40, g_mz, g_smooth_sin, g_smooth_cos;
 ''' + func + '''
