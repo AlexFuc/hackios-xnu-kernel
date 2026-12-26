@@ -1178,6 +1178,8 @@ wc_reader_thread(void *arg __unused)
 	unsigned loc_tick = 0;
 	uint64_t delivered_ts = 0;
 	unsigned heading_count = 0;
+	double fifo_prev_poll = 0, fifo_max_poll_gap = 0, fifo_last_diag = 0;
+	uint64_t fifo_last_faults = 0;
 	bool logged_sensor_ok = false;
 
 	for (;;) {
@@ -1256,6 +1258,10 @@ wc_reader_thread(void *arg __unused)
 			struct wc_timed_window rows[3];
 			unsigned idx[3] = {0};
 			bool reopen = false;
+			double fifo_now = wc_ticks_to_sec(mach_absolute_time());
+			if (fifo_prev_poll > 0 && fifo_now > fifo_prev_poll)
+				fifo_max_poll_gap = fmax(fifo_max_poll_gap, fifo_now-fifo_prev_poll);
+			fifo_prev_poll = fifo_now;
 			unsigned reset = wc_timed_read(fd, &reader, rows, &reopen);
 			if (reopen) { close(fd); fd = -1; }
 			if (reset) {
@@ -1283,6 +1289,42 @@ wc_reader_thread(void *arg __unused)
 					wc_deliver_cm_table(g_cm_acc_mgrs, ^id{ return wc_alloc_accel_obj(x,y,z,ts); });
 				if (k == 1 && imu_active && g_gyr_abi_kind)
 					wc_deliver_cm_table(g_cm_gyr_mgrs, ^id{ return wc_alloc_gyro_obj(x,y,z,ts); });
+			}
+			/* Report only aggregate receiver causes. Rate limit independently
+			 * of valid headings so a long outage does not hide its reason.
+			 * Never log raw records, coordinates, or sequence histories here. */
+			if (heading_active && fifo_now > 0 && !strcmp(g_prog, "Compass")) {
+				const struct wc_fifo_diag *d = &reader.diag;
+				uint64_t faults = d->generation_changes + d->reopens;
+				for (unsigned sk = 0; sk < 3; sk++)
+					faults += d->lost[sk] + d->seq_skip[sk] + d->wire_gap[sk] +
+					    d->raw_missing[sk] + d->raw_backwards[sk] + d->long_dt[sk] +
+					    d->protocol[sk] + d->io_error[sk];
+				if (!fifo_last_diag || fifo_now-fifo_last_diag >= 10.0 ||
+				    (faults != fifo_last_faults && fifo_now-fifo_last_diag >= 2.0)) {
+					for (unsigned sk = 0; sk < 3; sk++) {
+						char msg[256];
+						int nn = snprintf(msg, sizeof(msg),
+						    "waffle_compass26(Compass): fifo_v1 s=%u lost=%llu seq=%llu wire=%llu raw=%llu back=%llu dt=%llu ap=%llu full=%llu max=%u\n",
+						    sk, (unsigned long long)d->lost[sk], (unsigned long long)d->seq_skip[sk],
+						    (unsigned long long)d->wire_gap[sk], (unsigned long long)d->raw_missing[sk],
+						    (unsigned long long)d->raw_backwards[sk], (unsigned long long)d->long_dt[sk],
+						    (unsigned long long)d->ap_unmapped[sk], (unsigned long long)d->full[sk],
+						    d->max_window[sk]);
+						if (nn > 0 && (unsigned)nn < sizeof(msg)) wc_log(msg);
+					}
+					char msg[256];
+					int nn = snprintf(msg, sizeof(msg),
+					    "waffle_compass26(Compass): fifo_epoch_v1 gen=%llu reopen=%llu defer=%llu pollmax_ms=%u proto=%llu/%llu/%llu io=%llu/%llu/%llu\n",
+					    (unsigned long long)d->generation_changes, (unsigned long long)d->reopens,
+					    (unsigned long long)d->deferred, (unsigned)fmin(600000.0, fifo_max_poll_gap*1000.0),
+					    (unsigned long long)d->protocol[0], (unsigned long long)d->protocol[1],
+					    (unsigned long long)d->protocol[2], (unsigned long long)d->io_error[0],
+					    (unsigned long long)d->io_error[1], (unsigned long long)d->io_error[2]);
+					if (nn > 0 && (unsigned)nn < sizeof(msg)) wc_log(msg);
+					fifo_last_diag = fifo_now;
+					fifo_last_faults = faults;
+				}
 			}
 			if (updated && !logged_sensor_ok) {
 				logged_sensor_ok = true;
