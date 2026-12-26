@@ -69,7 +69,7 @@ struct still_job {struct stream *s;struct output *out;int slot_idx,zsl_count,zsl
 static bool rendered_merge;static int delivered,freed;
 static uint64_t rendered_source,delivered_pts;
 static void capture_render(const struct annibale_camera_frame *f,bool merged){rendered_source=f->time;rendered_merge=merged;}
-#define render_picture(out,pb,pf,width,height,isp,f,raw,still,merged) ((void)(raw),capture_render(f,merged))
+#define render_picture(out,pb,pf,width,height,isp,f,raw,still,merged) ((void)(raw),capture_render(f,merged),true)
 #define CVBufferSetAttachments(pb,att,mode) ((void)(att))
 #define colour_attachments(cs,vr) ((void)(vr))
 #define attach_frame_intrinsics(pb,s,isp,f) ((void)(f))
