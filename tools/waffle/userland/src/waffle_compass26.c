@@ -392,7 +392,7 @@ wc_loc_active_count_locked(void)
  * independently clocked measurements. Never integrate across suspend. */
 struct wc_vectors {
 	double up[3], field[3], last, last_gyro, last_acc, magnetic;
-	double yaw_residual, quiet_time;
+	double yaw_residual, quiet_time, raw_gap;
 	bool ready, valid;
 };
 static struct wc_vectors g_vectors;
@@ -462,6 +462,7 @@ wc_update_vectors_timed(struct wc_vectors *v, double now, const double gyro[3],
 {
 	if (!(now > 0) || !isfinite(now)) return;
 	if (gyro && now > v->last_gyro) {
+		v->raw_gap = 0;
 		/* Wave55 desk samples show ~2-4 mrad/s gyro bias. Require a
 		 * continuous quiet interval and fresh gravity before filtering it.
 		 * Release on the very first moving sample. */
@@ -513,11 +514,17 @@ wc_update_vectors_timed(struct wc_vectors *v, double now, const double gyro[3],
 static inline void
 wc_predict_unmapped(struct wc_vectors *v, const double gyro[3], double dt)
 {
+	/* Bridge at most 50 ms of quiet raw samples. Never acquire stillness
+	 * from an unmapped interval, and release on the first moving sample. */
+	double w2 = gyro[0]*gyro[0]+gyro[1]*gyro[1]+gyro[2]*gyro[2];
+	v->raw_gap += dt;
+	if (!(dt > 0 && v->raw_gap <= 0.05 && w2 < 0.007*0.007))
+		v->quiet_time = 0;
+	if (v->quiet_time >= 0.35) return;
 	if (dt > 0 && dt <= 0.25) {
 		if (v->ready) wc_predict(v->up, gyro, dt);
 		if (v->valid) wc_predict(v->field, gyro, dt);
 	}
-	v->quiet_time = 0;
 	/* AP clock, tracking timestamps and sample freshness are intentionally unchanged. */
 }
 /* END WC_VECTOR_FILTER */
@@ -1191,7 +1198,7 @@ wc_reader_thread(void *arg __unused)
 
 				if (have_h && nt > 0 && g_heading_abi_ok) {
 					if (++heading_count == 1 || heading_count % 1000u == 0 ||
-					    (heading_count <= 3000 && heading_count % 50u == 0 && !strcmp(g_prog, "Compass"))) {
+					    (heading_count % 50u == 0 && !strcmp(g_prog, "Compass"))) {
 						char msg[192];
 						snprintf(msg, sizeof(msg), "waffle_compass26(%s): heading batches=%u listeners=%u gyro=%d h_ddeg=%d err_ddeg=%d quiet=%d gz_mrad=%d\n",
 						    g_prog, heading_count, nt, has_gyro, (int)(ch.magneticHeading*10),

@@ -197,6 +197,16 @@ int main(void) {
     double disturbed[3]={-40,0,0};
     assert(wc_consume_motion_locked(2,&e,disturbed,10.107));
     assert(g_vectors.valid && fabs(g_vectors.field[0]-x)<.2);
+    struct wc_vectors desk=g_vectors;
+    desk.quiet_time=.5;
+    double bias[3]={0,0,-.003};
+    wc_predict_unmapped(&desk,bias,.005);
+    assert(desk.quiet_time==.5 && desk.field[0]==g_vectors.field[0]);
+    wc_predict_unmapped(&desk,w,.005);
+    assert(!desk.quiet_time && desk.field[0]>g_vectors.field[0]+.15);
+    desk.quiet_time=.5;
+    for(int i=0;i<11;i++) wc_predict_unmapped(&desk,bias,.005);
+    assert(!desk.quiet_time && desk.last_gyro==g_vectors.last_gyro);
     e.ap_valid=false; e.sample.received_at=0; e.dt=.1;
     assert(!wc_consume_motion_locked(2,&e,m,0));
     assert(!g_vectors.valid && !g_vectors.magnetic && !g_fused_ts);
