@@ -1,6 +1,98 @@
 --- a/userland/src/services/audio_plugin.c
 +++ b/userland/src/services/audio_plugin.c
-@@ -902,12 +902,34 @@
+@@ -243,6 +243,7 @@
+ static AudioServerPlugInHostRef host;
+ static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+ static int sink = -1;                   /* /dev/annibale-audio */
++static pthread_mutex_t speaker_lifecycle_lock = PTHREAD_MUTEX_INITIALIZER;
+ static Float64 ticks_per_frame;
+ static UInt64 written, refused;         /* frames since the speaker's I/O started */
+ static Boolean inactive[OBJECT_LAST + 1];       /* streams the HAL has switched off */
+@@ -283,19 +284,25 @@
+ 
+ /* The volume, to the kernel. With the lock held. */
+ static void
+-volume_to_kernel(void)
++volume_to_fd(int fd)
+ {
+ 	struct annibale_audio_volume v = {
+ 		(uint32_t)lround(-scalar_to_db(volume) * 8),
+ 		(speaker_muted != 0 || volume <= 0) ? 1u : 0u
+ 	};
+ 
+-	if (sink < 0 || ioctl(sink, ANNIBALE_AUDIO_SET_VOLUME, &v) < 0) {
++	if (fd < 0 || ioctl(fd, ANNIBALE_AUDIO_SET_VOLUME, &v) < 0) {
+ 		say("annibale: audio: the volume %.3f could not be given to the kernel (%s)\n", volume, strerror(errno));
+ 		return;
+ 	}
+ 	say("annibale: audio: the volume is %.3f: %s%.1f dB under the loudest\n", volume, v.muted ? "silence, " : "",
+ 	    v.below / 8.0);
++}
++
++static void
++volume_to_kernel(void)
++{
++	volume_to_fd(__atomic_load_n(&sink, __ATOMIC_ACQUIRE));
+ }
+ 
+ /* The device with this object number, or the one this stream belongs to; NULL = neither. */
+@@ -351,6 +358,33 @@
+ 	return 1;
+ }
+ 
++/* Caller serializes speaker lifecycle transitions. Keep normal resource
++ * opening outside the device/global lock and never reopen on the RT callback. */
++static bool
++speaker_ensure_sink_locked(void)
++{
++	if (__atomic_load_n(&sink, __ATOMIC_ACQUIRE) >= 0) {
++		return true;
++	}
++	int fd = open(ANNIBALE_AUDIO_DEVICE, O_RDWR);
++	if (fd < 0) {
++		fd = open(ANNIBALE_AUDIO_DEVICE, O_WRONLY);
++	}
++	int open_error = fd < 0 ? errno : 0;
++	say("annibale: audio: the speaker is with the HAL (%s: %s)\n", ANNIBALE_AUDIO_DEVICE,
++	    fd < 0 ? strerror(open_error) : "open");
++	if (fd < 0) {
++		return false;
++	}
++	pthread_mutex_lock(&lock);
++	/* Apply the current requested volume before the new fd is visible
++	 * to ordinary playback. The existing volume/error contract remains. */
++	volume_to_fd(fd);
++	__atomic_store_n(&sink, fd, __ATOMIC_RELEASE);
++	pthread_mutex_unlock(&lock);
++	return true;
++}
++
+ static void actuator_initialize(void);
+ static void codec_initialize(void);
+ 
+@@ -362,16 +396,11 @@
+ 	host = the_host;
+ 	mach_timebase_info(&timebase);
+ 	ticks_per_frame = 1e9 * timebase.denom / timebase.numer / ANNIBALE_AUDIO_RATE;
+-	sink = open(ANNIBALE_AUDIO_DEVICE, O_RDWR);
+-	if (sink < 0) {
+-		sink = open(ANNIBALE_AUDIO_DEVICE, O_WRONLY);
+-	}
+-	say("annibale: audio: the speaker is with the HAL (%s: %s)\n", ANNIBALE_AUDIO_DEVICE, sink < 0 ? strerror(errno) : "open");
+-	if (sink >= 0) {
+-		pthread_mutex_lock(&lock);
+-		volume_to_kernel();
+-		pthread_mutex_unlock(&lock);
+-	}
++	pthread_mutex_lock(&speaker_lifecycle_lock);
++	(void)speaker_ensure_sink_locked();
++	pthread_mutex_unlock(&speaker_lifecycle_lock);
++	/* Other devices are still initialized if the ordinary speaker
++	 * resource is unavailable. Its first StartIO can retry it. */
+ 	actuator_initialize();
+ 	codec_initialize();
+ 	return 0;
+@@ -902,12 +931,44 @@
  start_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unused UInt32 client)
  {
  	struct device *d = device_of(object);
@@ -9,18 +101,28 @@
  		return kAudioHardwareBadObjectError;
  	}
 +	bool codec = d->object == OBJECT_CODEC;
-+	if (codec) {
-+		pthread_mutex_lock(&codec_lifecycle_lock);
++	bool speaker = d->object == OBJECT_SPEAKER;
++	pthread_mutex_t *lifecycle = codec ? &codec_lifecycle_lock : speaker ? &speaker_lifecycle_lock : NULL;
++	if (lifecycle != NULL) {
++		pthread_mutex_lock(lifecycle);
 +	}
  	pthread_mutex_lock(&lock);
 -	if (d->running++ == 0) {
 +	bool first = d->running == 0;
++	if (speaker && first && __atomic_load_n(&sink, __ATOMIC_ACQUIRE) < 0) {
++		pthread_mutex_unlock(&lock);
++		if (!speaker_ensure_sink_locked()) {
++			pthread_mutex_unlock(lifecycle);
++			return kAudioHardwareUnspecifiedError;
++		}
++		pthread_mutex_lock(&lock);
++	}
 +	int fd = -1;
 +	if (codec && first) {
 +		pthread_mutex_unlock(&lock);
 +		fd = codec_open();
 +		if (fd < 0) {
-+			pthread_mutex_unlock(&codec_lifecycle_lock);
++			pthread_mutex_unlock(lifecycle);
 +			return kAudioHardwareUnspecifiedError;
 +		}
 +		pthread_mutex_lock(&lock);
@@ -30,14 +132,14 @@
 +		d->running--;
 +		pthread_mutex_unlock(&lock);
 +		close(fd);
-+		pthread_mutex_unlock(&codec_lifecycle_lock);
++		pthread_mutex_unlock(lifecycle);
 +		return kAudioHardwareUnspecifiedError;
 +	}
 +	if (first) {
  		d->anchor = mach_absolute_time();
  		d->periods = 0;
  		d->seed++;
-@@ -915,11 +937,11 @@
+@@ -915,11 +976,11 @@
  			written = refused = 0;
  			say("annibale: audio: playing\n");
  		}
@@ -46,13 +148,13 @@
 -		}
  	}
  	pthread_mutex_unlock(&lock);
-+	if (codec) {
-+		pthread_mutex_unlock(&codec_lifecycle_lock);
++	if (lifecycle != NULL) {
++		pthread_mutex_unlock(lifecycle);
 +	}
  	return 0;
  }
  
-@@ -927,20 +949,33 @@
+@@ -927,20 +988,35 @@
  stop_io(__unused AudioServerPlugInDriverRef driver, AudioObjectID object, __unused UInt32 client)
  {
  	struct device *d = device_of(object);
@@ -61,9 +163,11 @@
  		return kAudioHardwareBadObjectError;
  	}
 +	bool codec = d->object == OBJECT_CODEC;
++	bool speaker = d->object == OBJECT_SPEAKER;
 +	bool need_codec_close = false;
-+	if (codec) {
-+		pthread_mutex_lock(&codec_lifecycle_lock);
++	pthread_mutex_t *lifecycle = codec ? &codec_lifecycle_lock : speaker ? &speaker_lifecycle_lock : NULL;
++	if (lifecycle != NULL) {
++		pthread_mutex_lock(lifecycle);
 +	}
  	pthread_mutex_lock(&lock);
 +	if (codec && d->running == 1) {
@@ -83,12 +187,22 @@
 +	if (need_codec_close) {
 +		codec_close();
 +	}
-+	if (codec) {
-+		pthread_mutex_unlock(&codec_lifecycle_lock);
++	if (lifecycle != NULL) {
++		pthread_mutex_unlock(lifecycle);
 +	}
  	return 0;
  }
  
+@@ -1009,7 +1085,8 @@
+ 	} else if (operation == kAudioServerPlugInIOOperationWriteMix && stream == d->output) {
+ 		/* Report incomplete writes to the HAL without retrying on its real-time thread. */
+ 		size_t wanted = (size_t)frames * ANNIBALE_AUDIO_FRAME;
+-		ssize_t bytes = sink < 0 ? -1 : write(sink, buffer, wanted);
++		int fd = __atomic_load_n(&sink, __ATOMIC_ACQUIRE);
++		ssize_t bytes = fd < 0 ? -1 : write(fd, buffer, wanted);
+ 
+ 		written += frames;
+ 		if (bytes < 0 || (size_t)bytes != wanted) {
 --- a/userland/src/services/audio_plugin_codec.inc
 +++ b/userland/src/services/audio_plugin_codec.inc
 @@ -194,68 +194,129 @@

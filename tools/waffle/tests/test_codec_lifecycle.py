@@ -9,9 +9,11 @@ assert len(sys.argv)==2, "supply isolated userland source root"
 src=Path(sys.argv[1])/"userland/src/services"
 audio=(src/"audio_plugin.c").read_text(encoding="utf8")
 codec=(src/"audio_plugin_codec.inc").read_text(encoding="utf8")
-def function(text,name):
-    pat=r'static OSStatus\s+'+name+r'\([^;]*?\)\s*\{'
-    m=re.search(pat,text);assert m,name
+def function(text,name,optional=False):
+    pat=r'static (?:OSStatus|bool)\s+'+name+r'\([^;]*?\)\s*\{'
+    m=re.search(pat,text)
+    if optional and m is None:return ""
+    assert m,name
     end,depth=m.end(),1
     while depth:
         depth+=(text[end]=="{")-(text[end]=="}")
@@ -41,13 +43,29 @@ fixture=r'''
 #define kAudioHardwareUnspecifiedError -2
 #define O_RDONLY 1
 #define O_NONBLOCK 2
+#define O_RDWR 4
+#define O_WRONLY 8
 typedef uint32_t UInt32,AudioObjectID;
 typedef unsigned long long UInt64;
 typedef int OSStatus,AudioServerPlugInDriverRef;
+typedef int AudioServerPlugInHostRef;
+typedef struct {unsigned numer,denom;} mach_timebase_info_data_t;
 struct device {AudioObjectID object; unsigned running; UInt64 anchor,periods,seed;};
 static struct device codec_dev={.object=OBJECT_CODEC},speaker_dev={.object=OBJECT_SPEAKER};
 static struct device *device_of(AudioObjectID id) {return id==OBJECT_CODEC?&codec_dev:id==OBJECT_SPEAKER?&speaker_dev:NULL;}
 static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t speaker_lifecycle_lock __attribute__((unused))=PTHREAD_MUTEX_INITIALIZER;
+static int sink=-1;
+static AudioServerPlugInHostRef host;
+static double ticks_per_frame;
+static unsigned volume_updates,other_initializations;
+static void mach_timebase_info(mach_timebase_info_data_t *t){t->numer=t->denom=1;}
+static void volume_to_kernel(void) __attribute__((unused));
+static void volume_to_kernel(void){assert(sink>=0);volume_updates++;}
+static void volume_to_fd(int fd) __attribute__((unused));
+static void volume_to_fd(int fd){assert(fd>=0&&sink<0);volume_updates++;}
+static void actuator_initialize(void){other_initializations++;}
+static void codec_initialize(void){other_initializations++;}
 static int mic=-1,mic_peak;
 static UInt64 mic_frames,mic_heard,mic_short,written,refused;
 static UInt64 mach_absolute_time(void){return 42;}
@@ -64,17 +82,18 @@ AUDIO
 static pthread_mutex_t sim=PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t changed=PTHREAD_COND_INITIALIZER;
 static unsigned opens,closes,reads;
-static bool fd_live[128],fail_open,hold_open,hold_close,hold_read;
+static bool fd_live[128],fail_open,hold_open,hold_close,hold_read,fail_speaker_rdwr,hold_speaker_only;
 static bool open_entered,close_entered,read_entered,start_attempted,start_finished,stop_attempted,stop_finished;
 static bool release_open,release_close,release_read;
 static int start_status,stop_status;
 static void notify(void){pthread_cond_broadcast(&changed);}
 static int fake_open(const char *path,int flags){
-    assert(path && flags==(O_RDONLY|O_NONBLOCK));
+    bool speaker=flags==O_RDWR||flags==O_WRONLY;
+    assert(path && (speaker||flags==(O_RDONLY|O_NONBLOCK)));
     pthread_mutex_lock(&sim);
     ++opens;open_entered=true;notify();
-    while(hold_open&&!release_open)pthread_cond_wait(&changed,&sim);
-    if(fail_open){errno=EIO;pthread_mutex_unlock(&sim);return -1;}
+    while(hold_open&&!release_open&&(!hold_speaker_only||speaker))pthread_cond_wait(&changed,&sim);
+    if(fail_open||(fail_speaker_rdwr&&flags==O_RDWR)){errno=EIO;pthread_mutex_unlock(&sim);return -1;}
     int fd=(int)opens+10;assert(fd<128&&!fd_live[fd]);fd_live[fd]=true;
     pthread_mutex_unlock(&sim);return fd;
 }
@@ -112,6 +131,12 @@ static void *start_op(void *u){
 }
 static void *stop_op(void *u){
     (void)u;release(&stop_attempted);stop_status=stop_io(0,OBJECT_CODEC,1);release(&stop_finished);return NULL;
+}
+static void *speaker_start_op(void *u){
+    (void)u;release(&start_attempted);start_status=start_io(0,OBJECT_SPEAKER,1);release(&start_finished);return NULL;
+}
+static void *speaker_stop_op(void *u){
+    (void)u;release(&stop_attempted);stop_status=stop_io(0,OBJECT_SPEAKER,1);release(&stop_finished);return NULL;
 }
 static void *read_op(void *u){
     (void)u;int16_t buf[12];codec_read(buf,3);
@@ -176,18 +201,47 @@ int main(int argc,char **argv){
         start_thread(&a,read_op);start_thread(&b,read_op);join(a);join(b);
         assert(mic_frames==6&&mic_heard==2&&mic_peak==1200);
         assert(stop_io(0,OBJECT_CODEC,1)==0);assert_idle();
-    } else if(!strcmp(argv[1],"speaker")){
+    } else if(!strcmp(argv[1],"speaker") || !strcmp(argv[1],"speaker-fallback")){
+        fail_speaker_rdwr=!strcmp(argv[1],"speaker-fallback");
+        assert(initialize(0,0)==0 && sink>=10 && other_initializations==2 && volume_updates==1);
+        unsigned before=opens;assert(before==(fail_speaker_rdwr?2u:1u));
         assert(start_io(0,OBJECT_SPEAKER,1)==0&&speaker_dev.running==1);
         assert(start_io(0,OBJECT_SPEAKER,2)==0&&speaker_dev.running==2);
         assert(stop_io(0,OBJECT_SPEAKER,1)==0&&speaker_dev.running==1);
-        assert(stop_io(0,OBJECT_SPEAKER,2)==0&&!speaker_dev.running&&!opens&&!closes&&!reads);
+        assert(stop_io(0,OBJECT_SPEAKER,2)==0&&!speaker_dev.running&&opens==before&&!closes&&!reads);
+    } else if(!strcmp(argv[1],"speaker-failure")){
+        fail_open=true;assert(initialize(0,0)==0&&sink<0&&opens==2&&other_initializations==2);
+        assert(start_io(0,OBJECT_SPEAKER,1)!=0);
+        assert(opens==4&&!speaker_dev.running&&!speaker_dev.seed&&!volume_updates);
+        fail_open=false;assert(start_io(0,OBJECT_CODEC,1)==0&&codec_dev.running==1);
+        assert(stop_io(0,OBJECT_CODEC,1)==0);assert_idle();
+    } else if(!strcmp(argv[1],"speaker-recover")){
+        fail_open=true;assert(initialize(0,0)==0&&sink<0&&opens==2);
+        fail_open=false;assert(start_io(0,OBJECT_SPEAKER,1)==0&&sink>=10&&speaker_dev.running==1&&opens==3&&volume_updates==1);
+        int fd=sink;assert(start_io(0,OBJECT_SPEAKER,2)==0&&sink==fd&&opens==3);
+        assert(stop_io(0,OBJECT_SPEAKER,1)==0&&stop_io(0,OBJECT_SPEAKER,2)==0);
+        assert(!speaker_dev.running&&sink==fd&&closes==0);
+    } else if(!strcmp(argv[1],"speaker-open-stop")){
+        fail_open=true;assert(initialize(0,0)==0&&sink<0);fail_open=false;
+        open_entered=false;hold_open=true;hold_speaker_only=true;
+        pthread_t a,b;start_thread(&a,speaker_start_op);wait_flag(&start_attempted);
+        /* Old StartIO may complete without even trying to reopen. */
+        if(completed_during_hold(&start_finished)) {join(a);assert(0);}
+        wait_flag(&open_entered);
+        start_thread(&b,speaker_stop_op);wait_flag(&stop_attempted);
+        bool early=completed_during_hold(&stop_finished);
+        /* Ordinary microphone operation uses its own transition lock. */
+        assert(start_io(0,OBJECT_CODEC,1)==0&&codec_dev.running==1);
+        assert(stop_io(0,OBJECT_CODEC,1)==0);
+        release(&release_open);join(a);join(b);
+        assert(!early&&start_status==0&&stop_status==0&&!speaker_dev.running&&sink>=10&&volume_updates==1);
     } else return 2;
     puts("ordinary mock-fd lifecycle");return 0;
 }
 '''
-code=fixture.replace("CODEC\n",block+"\n").replace("AUDIO\n",function(audio,"start_io")+"\n"+function(audio,"stop_io")+"\n")
+code=fixture.replace("CODEC\n",block+"\n").replace("AUDIO\n",function(audio,"speaker_ensure_sink_locked",True)+"\n"+function(audio,"initialize")+"\n"+function(audio,"start_io")+"\n"+function(audio,"stop_io")+"\n")
 cc=os.environ.get("CC") or shutil.which("clang") or shutil.which("gcc") or "cc"
-cases=("multi","open-failure","open-stop","close-start","read-stop","parallel-read","speaker")
+cases=("multi","open-failure","open-stop","close-start","read-stop","parallel-read","speaker","speaker-fallback","speaker-failure","speaker-recover","speaker-open-stop")
 fails=[]
 with tempfile.TemporaryDirectory(prefix="waffle-audio-lifecycle-") as tmp:
     p=Path(tmp);c=p/"t.c";exe=p/"t.exe";c.write_text(code,encoding="utf8")
