@@ -7,12 +7,31 @@ on:
     paths:
       - 'tools/waffle/userland/src/waffle_netdiag.*'
       - 'tools/waffle/tests/test_network_diag.py'
+      - 'tools/waffle/tests/test_netdiag_report.py'
+      - 'tools/waffle/netdiag_report.py'
+      - 'tools/tests/test-annibale-net-output.py'
+      - 'xnu/files/bsd/dev/annibale/annibale_net.c'
       - '.github/workflows/waffle-netdiag.yml'
 
 permissions:
   contents: read
 
 jobs:
+  en0-regressions:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Offline generic Wi-Fi and network-output regressions
+        run: |
+          set -euo pipefail
+          python3 tools/tests/test-annibale-net-output.py
+          python3 tools/tests/test-annibale-wifi-disconnect.py
+          python3 tools/tests/test-annibale-wifi-join-retry.py
+          python3 tools/tests/test-annibale-wifi-worker.py
+          python3 tools/tests/test-annibale-wifi-scan-queue.py
+          python3 tools/tests/test-annibale-wifi-rate.py
+          python3 tools/tests/test-annibale-wifi-powersave.py
   build:
     runs-on: macos-26-intel
     timeout-minutes: 10

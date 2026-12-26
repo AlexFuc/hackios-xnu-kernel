@@ -485,18 +485,20 @@ static errno_t
 net_output(ifnet_t ifp, mbuf_t packet)
 {
 	size_t length = mbuf_pkthdr_len(packet);
-	bool sent = false;
+	errno_t error = ENETDOWN;
 
-	if (length <= ANNIBALE_NET_FRAME_MAX && __atomic_load_n(&net_link_up, __ATOMIC_ACQUIRE)) {
+	if (length > ANNIBALE_NET_FRAME_MAX) {
+		error = EMSGSIZE;
+	} else if (__atomic_load_n(&net_link_up, __ATOMIC_ACQUIRE)) {
 		bpf_tap_out(ifp, DLT_EN10MB, packet, NULL, 0);
 		trace_packet(packet, length);
 		lck_mtx_lock(&net_tx_lock);
 		if (net_link_up) {
-			sent = net_link->transmit(packet, length);
+			error = net_link->transmit(packet, length) ? 0 : ENOBUFS;
 		}
 		lck_mtx_unlock(&net_tx_lock);
 	}
-	if (sent) {
+	if (error == 0) {
 		net_count.sent++;
 		net_count.sent_bytes += length;
 		ifnet_stat_increment_out(ifp, 1, (uint32_t)length, 0);
@@ -504,8 +506,9 @@ net_output(ifnet_t ifp, mbuf_t packet)
 		net_count.dropped_out++;
 		ifnet_stat_increment_out(ifp, 0, 0, 1);
 	}
+	/* Legacy ifnet output consumes the packet even when it reports a drop. */
 	mbuf_freem(packet);
-	return 0;
+	return error;
 }
 
 /* A frame has arrived. */
