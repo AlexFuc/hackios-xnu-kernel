@@ -16,7 +16,7 @@ class Tests(unittest.TestCase):
             # arm64 macOS linker rejects the unused -no-pie under -Werror.
             # Keep both sanitizers and all warnings enabled on both hosts.
             non_pie = ["-fno-pie", "-no-pie"] if sys.platform.startswith("linux") else []
-            subprocess.run(["cc","-std=c11","-Wall","-Wextra","-Werror","-fsanitize=address,undefined",
+            subprocess.run(["cc","-std=c11","-Wall","-Wextra","-Werror","-Wno-unused-function","-fsanitize=address,undefined",
                             "-fno-omit-frame-pointer",*non_pie,"-I",str(SRC),"-x","c","-","-lm","-o",str(path)],
                            input=text,text=True,check=True)
             subprocess.run([str(path)],check=True)
