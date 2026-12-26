@@ -59,7 +59,9 @@ int main(void) {
     nd_set_https(&r, 0, false, false, 0);
     assert(r.https_status == ND_ERROR && !r.http_status);
     nd_set_https(&r, 200, true, true, -1200);
-    assert(r.https_status == ND_ERROR && !r.http_status && r.https_url_error == -1200);
+    assert(r.https_status == ND_ERROR && r.http_status == 200 && r.https_url_error == -1200);
+    nd_set_https(&r, 401, true, true, -1005);
+    assert(r.https_status == ND_ERROR && r.http_status == 401 && nd_exit(&r, true) == 1);
     nd_set_https(&r, 0, true, false, 555);
     assert(r.https_status == ND_ERROR && r.https_other_error && !r.https_url_error);
     nd_set_https(&r, 301, false, false, 0);
@@ -69,6 +71,21 @@ int main(void) {
     nd_set_https(&r, 604, false, false, 0);
     assert(r.https_status == ND_ERROR);
     nd_set_https(&r, 204, false, false, 0);
+    r.metrics = nd_metrics_classify(1, ND_FETCH_CACHE, ND_PROTO_H3, false, true, true, true);
+    assert(r.metrics.status == ND_METRIC_SINGLE && r.metrics.fetch == ND_FETCH_CACHE);
+    assert(r.metrics.protocol == ND_PROTO_UNKNOWN && r.metrics.tls == ND_TLS_UNKNOWN &&
+        r.metrics.proxy == ND_PROXY_UNKNOWN && nd_exit(&r, true) == 1);
+    r.metrics = nd_metrics_classify(2, ND_FETCH_NETWORK, ND_PROTO_H3, true, true, true, true);
+    assert(r.metrics.status == ND_METRIC_MULTIPLE && r.metrics.fetch == ND_FETCH_UNKNOWN &&
+        r.metrics.proxy == ND_PROXY_UNKNOWN);
+    r.metrics = nd_metrics_classify(0, ND_FETCH_NETWORK, ND_PROTO_H3, true, true, true, true);
+    assert(r.metrics.status == ND_METRIC_UNAVAILABLE && r.metrics.protocol == ND_PROTO_UNKNOWN);
+    r.metrics = nd_metrics_classify(1, ND_FETCH_NETWORK, ND_PROTO_HTTP1, true, false, false, true);
+    assert(r.metrics.tls == ND_TLS_REUSED && r.metrics.proxy == ND_PROXY_YES);
+    r.metrics = nd_metrics_classify(1, ND_FETCH_NETWORK, ND_PROTO_H3, false, true, false, false);
+    assert(r.metrics.tls == ND_TLS_STARTED && r.metrics.protocol == ND_PROTO_H3);
+    r.metrics = nd_metrics_classify(1, ND_FETCH_NETWORK, ND_PROTO_H2, false, true, true, false);
+    assert(r.metrics.tls == ND_TLS_COMPLETED && r.metrics.proxy == ND_PROXY_NO);
     assert(r.https_status == ND_OK && nd_exit(&r, true) == 0);
     assert(nd_format(&r, true, b, sizeof b) > 0);
     puts(b);
@@ -99,7 +116,15 @@ class NetworkDiagnosticTest(unittest.TestCase):
         self.assertEqual(len(rows), 3)
         self.assertEqual(set(rows[0]), {"schema", "mode", "clock", "clock_delta_s",
                          "path", "dns", "dns_code", "ipv4", "ipv6", "https",
-                         "http_status", "https_url_error", "https_other_error", "exit"})
+                         "http_status", "https_url_error", "https_other_error",
+                         "metrics", "fetch", "protocol", "tls", "proxy", "exit"})
+        self.assertEqual(rows[0]["schema"], 2)
+        self.assertEqual(rows[0]["metrics"], "not_run")
+        self.assertEqual(rows[1]["metrics"], "single")
+        self.assertEqual(rows[1]["fetch"], "network")
+        self.assertEqual(rows[1]["protocol"], "h2")
+        self.assertEqual(rows[1]["tls"], "completed")
+        self.assertEqual(rows[1]["proxy"], "no")
         self.assertEqual(rows[0]["mode"], "clock_only")
         self.assertEqual(rows[0]["https"], "not_run")
         self.assertEqual(rows[0]["path"], "not_run")
@@ -126,10 +151,16 @@ class NetworkDiagnosticTest(unittest.TestCase):
             'NSURLSessionAuthChallengeCancelAuthenticationChallenge',
             'if (network)',
             'probe_https(&result)',
+            'didFinishCollectingMetrics:',
+            'resourceFetchType',
+            'secureConnectionEndDate != nil',
+            'dispatch_semaphore_wait(_metricsDone, deadline)',
         ):
             self.assertIn(must, src)
         for forbidden in ("localizedDescription", "absoluteString", "allHeaderFields",
-                          "inet_ntop", "NSURLSessionAuthChallengeUseCredential"):
+                          "inet_ntop", "NSURLSessionAuthChallengeUseCredential", "remoteAddress",
+                          "localAddress", "currentRequest", "originalRequest", "peerCertificate",
+                          "SecTrustSet", "HTTPBody", "HTTPAdditionalHeaders"):
             self.assertNotIn(forbidden, src)
 
 

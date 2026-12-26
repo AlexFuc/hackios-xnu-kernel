@@ -19,6 +19,12 @@ def fixture(**changes):
     return json.dumps(BASE | changes, separators=(",", ":")).encode("ascii") + b"\n"
 
 
+def fixture_v2(**changes):
+    metrics = {"schema": 2, "metrics": "single", "fetch": "network",
+               "protocol": "h2", "tls": "completed", "proxy": "no"}
+    return fixture(**(metrics | changes))
+
+
 class ReportCLI(unittest.TestCase):
     def run_cli(self, data, expected):
         p = subprocess.run([sys.executable, str(SCRIPT)], input=data, capture_output=True)
@@ -49,6 +55,47 @@ class ReportCLI(unittest.TestCase):
         for name, (data, expected) in cases.items():
             with self.subTest(name=name):
                 self.run_cli(data, expected)
+
+    def test_schema2_partial_error_and_metrics(self):
+        cases = {
+            "live": (fixture_v2(), 0),
+            "partial_response_401": (fixture_v2(https="error", http_status=401,
+                                                  https_url_error=-1005, exit=1), 1),
+            "partial_response_200": (fixture_v2(https="error", http_status=200,
+                                                  https_url_error=-1005, exit=1), 1),
+            "cache_is_not_network": (fixture_v2(fetch="local_cache", protocol="unknown",
+                         tls="unknown", proxy="unknown", exit=1), 1),
+            "missing_metrics": (fixture_v2(metrics="unavailable", fetch="unknown",
+                         protocol="unknown", tls="unknown", proxy="unknown"), 0),
+            "multiple_transactions": (fixture_v2(metrics="multiple", fetch="unknown",
+                         protocol="unknown", tls="unknown", proxy="unknown"), 0),
+            "reused": (fixture_v2(protocol="http1", tls="reused", proxy="yes"), 0),
+            "quic": (fixture_v2(protocol="h3", tls="completed"), 0),
+            "not_run": (fixture_v2(mode="clock_only", path="not_run", dns="not_run",
+                       ipv4=False, https="not_run", http_status=0, metrics="not_run",
+                       fetch="unknown", protocol="unknown", tls="unknown", proxy="unknown"), 0),
+        }
+        for name, (data, expected) in cases.items():
+            with self.subTest(name=name):
+                self.run_cli(data, expected)
+
+    def test_schema2_reject_inconsistent_metrics(self):
+        cases = {
+            "false_error_pass": fixture_v2(https="error", http_status=200,
+                                          https_url_error=-1005, exit=0),
+            "false_cache_pass": fixture_v2(fetch="local_cache", protocol="unknown",
+                                          tls="unknown", proxy="unknown"),
+            "cache_with_claimed_handshake": fixture_v2(fetch="local_cache", exit=1),
+            "unknown_metrics_with_protocol": fixture_v2(metrics="unavailable"),
+            "multi_metrics_attribution": fixture_v2(metrics="multiple"),
+            "network_metrics_not_run": fixture_v2(metrics="not_run", fetch="unknown",
+                                  protocol="unknown", tls="unknown", proxy="unknown"),
+            "raw_protocol": fixture_v2(protocol="SYNTHETIC_PRIVATE_MUST_NOT_ECHO"),
+            "invalid_partial_status": fixture_v2(https="error", http_status=699, exit=1),
+        }
+        for name, data in cases.items():
+            with self.subTest(name=name):
+                self.run_cli(data, 2)
 
     def test_invalid_report_never_passes_or_echoes(self):
         cases = {
@@ -97,16 +144,19 @@ int main(void) {
     nd_set_clock(&r, 1798282400, 1798282400);
     emit(&r, false);
     r.path_status = ND_OK;
+    r.metrics = nd_metrics_classify(1, ND_FETCH_NETWORK, ND_PROTO_H2, false, true, true, false);
     nd_set_dns(&r, 0, false, true);
     nd_set_https(&r, 200, false, false, 0);
     emit(&r, true);
     r.path_status = ND_UNSATISFIED;
     nd_set_dns(&r, -2, false, false);
     nd_set_https(&r, 0, true, true, -1200);
+    r.metrics = nd_metrics_classify(1, ND_FETCH_NETWORK, ND_PROTO_H2, false, true, false, false);
     emit(&r, true);
     r = (nd_result){0};
     nd_set_clock(&r, 1798282279, 1798282400);
     r.path_status = r.dns_status = r.https_status = ND_TIMEOUT;
+    r.metrics.status = ND_METRIC_UNAVAILABLE;
     emit(&r, true);
     nd_set_https(&r, 0, true, false, 17);
     emit(&r, true);

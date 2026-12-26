@@ -14,6 +14,7 @@ FIELDS = {
     "ipv4", "ipv6", "https", "http_status", "https_url_error",
     "https_other_error", "exit",
 }
+METRIC_FIELDS = {"metrics", "fetch", "protocol", "tls", "proxy"}
 MAX_REPORT_BYTES = 513  # native buffer is 512 bytes including NUL; plus newline(s)
 INT32_MIN, INT32_MAX = -(2**31), 2**31 - 1
 
@@ -49,8 +50,10 @@ def parse_report(raw: bytes) -> dict:
         report = json.loads(text, object_pairs_hook=unique_object, parse_constant=reject_constant)
     except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
         raise InvalidReport("invalid diagnostic report") from None
-    require(type(report) is dict and set(report) == FIELDS)
-    require(type(report["schema"]) is int and report["schema"] == 1)
+    require(type(report) is dict and type(report.get("schema")) is int)
+    schema = report["schema"]
+    require(schema in (1, 2))
+    require(set(report) == (FIELDS | METRIC_FIELDS if schema == 2 else FIELDS))
     require(type(report["mode"]) is str and report["mode"] in ("clock_only", "network"))
     for key in ("clock", "path", "dns", "https"):
         require(type(report[key]) is str)
@@ -72,15 +75,37 @@ def parse_report(raw: bytes) -> dict:
         report["http_status"], report["https_url_error"], report["https_other_error"]
     )
     no_https_data = not http and not url_error and not other_error
+    if schema == 2:
+        # Fixed enums only. Never accept raw protocol names, endpoints or dates.
+        choices = {
+            "metrics": ("not_run", "unavailable", "single", "multiple"),
+            "fetch": ("unknown", "network", "local_cache", "server_push"),
+            "protocol": ("unknown", "http1", "h2", "h3", "other"),
+            "tls": ("unknown", "started", "completed", "reused"),
+            "proxy": ("unknown", "yes", "no"),
+        }
+        for key, allowed in choices.items():
+            require(type(report[key]) is str and report[key] in allowed)
+        detailed = report["metrics"] == "single"
+        if not detailed:
+            require(all(report[k] == "unknown" for k in METRIC_FIELDS - {"metrics"}))
+        elif report["fetch"] == "local_cache":
+            require(all(report[k] == "unknown" for k in ("protocol", "tls", "proxy")))
+        else:
+            require(report["proxy"] in ("yes", "no"))
 
     if report["mode"] == "clock_only":
         require(path == dns == https == "not_run")
         require(no_dns_data and no_https_data)
+        require(schema == 1 or report["metrics"] == "not_run")
         all_ok = clock == "ok"
     else:
         require(path in ("ok", "unsatisfied", "requires_connection", "timeout", "error"))
         require(dns in ("ok", "timeout", "error"))
         require(https in ("ok", "http_response", "timeout", "error"))
+        if schema == 2:
+            require(report["metrics"] != "not_run")
+            require(https != "timeout" or report["metrics"] == "unavailable")
         if dns == "ok":
             require(families and not report["dns_code"])
         elif dns == "timeout":
@@ -95,9 +120,12 @@ def parse_report(raw: bytes) -> dict:
         elif https == "timeout":
             require(no_https_data)
         else:
-            # Unknown response or sanitized error can legitimately omit an error code.
-            require(not http and not (url_error and other_error))
+            # V2 retains a valid partial HTTP response, but error still wins.
+            require((not http or (schema == 2 and 100 <= http <= 599))
+                    and not (url_error and other_error))
         all_ok = clock == path == dns == https == "ok"
+        if schema == 2 and report["fetch"] == "local_cache":
+            all_ok = False  # cached response must not pass a network probe
     require(report["exit"] == (0 if all_ok else 1))
     return report
 

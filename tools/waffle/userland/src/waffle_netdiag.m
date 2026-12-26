@@ -83,9 +83,60 @@ static void probe_dns(nd_result *r)
     r->ipv6 = dns.ipv6;
 }
 
-@interface NDHTTPSDelegate : NSObject <NSURLSessionTaskDelegate>
+@interface NDHTTPSDelegate : NSObject <NSURLSessionTaskDelegate> {
+    nd_metrics _metrics;
+    dispatch_semaphore_t _metricsDone;
+}
+- (BOOL)readMetrics:(nd_metrics *)result deadline:(dispatch_time_t)deadline;
 @end
+
+static enum nd_proto protocol_kind(NSString *name)
+{
+    if (!name || name.length == 0) return ND_PROTO_UNKNOWN;
+    if ([name isEqualToString:@"http/1.0"] || [name isEqualToString:@"http/1.1"]) return ND_PROTO_HTTP1;
+    if ([name isEqualToString:@"h2"]) return ND_PROTO_H2;
+    if ([name isEqualToString:@"h3"]) return ND_PROTO_H3;
+    return ND_PROTO_OTHER;
+}
+
 @implementation NDHTTPSDelegate
+- (instancetype)init
+{
+    self = [super init];
+    if (self) _metricsDone = dispatch_semaphore_create(0);
+    return self;
+}
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task
+ didFinishCollectingMetrics:(NSURLSessionTaskMetrics *)metrics
+{
+    (void)session; (void)task;
+    NSArray<NSURLSessionTaskTransactionMetrics *> *items = metrics.transactionMetrics;
+    if (items.count != 1) {
+        _metrics = nd_metrics_classify(items.count, ND_FETCH_UNKNOWN, ND_PROTO_UNKNOWN,
+            false, false, false, false);
+    } else {
+        NSURLSessionTaskTransactionMetrics *item = items.firstObject;
+        enum nd_fetch fetch = ND_FETCH_UNKNOWN;
+        switch (item.resourceFetchType) {
+        case NSURLSessionTaskMetricsResourceFetchTypeNetworkLoad: fetch = ND_FETCH_NETWORK; break;
+        case NSURLSessionTaskMetricsResourceFetchTypeLocalCache: fetch = ND_FETCH_CACHE; break;
+        case NSURLSessionTaskMetricsResourceFetchTypeServerPush: fetch = ND_FETCH_PUSH; break;
+        default: break;
+        }
+        /* Retain only fixed enums and presence flags, never raw URLs, dates,
+         * IPs, headers, certificates or request/session data. */
+        _metrics = nd_metrics_classify(1, fetch, protocol_kind(item.networkProtocolName),
+            [item isReusedConnection], item.secureConnectionStartDate != nil,
+            item.secureConnectionEndDate != nil, [item isProxyConnection]);
+    }
+    dispatch_semaphore_signal(_metricsDone);
+}
+- (BOOL)readMetrics:(nd_metrics *)result deadline:(dispatch_time_t)deadline
+{
+    if (dispatch_semaphore_wait(_metricsDone, deadline) != 0) return NO;
+    *result = _metrics;
+    return YES;
+}
 - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task
  willPerformHTTPRedirection:(NSHTTPURLResponse *)response
  newRequest:(NSURLRequest *)request
@@ -148,9 +199,10 @@ static void probe_https(nd_result *r)
                 url_error ? (int)error.code : 0);
             dispatch_semaphore_signal(done);
         }];
+    r->metrics.status = ND_METRIC_UNAVAILABLE;
+    dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, ND_HTTPS_LIMIT_S * NSEC_PER_SEC);
     [task resume];
-    if (dispatch_semaphore_wait(done,
-        dispatch_time(DISPATCH_TIME_NOW, ND_HTTPS_LIMIT_S * NSEC_PER_SEC)) != 0) {
+    if (dispatch_semaphore_wait(done, deadline) != 0) {
         [session invalidateAndCancel];
         r->https_status = ND_TIMEOUT;
         return;
@@ -160,6 +212,9 @@ static void probe_https(nd_result *r)
     r->http_status = https.http_status;
     r->https_url_error = https.https_url_error;
     r->https_other_error = https.https_other_error;
+    /* A callback may arrive after completion. Its absence is explicit and bounded.
+     * The completion and metrics semaphores publish independent result structs. */
+    (void)[delegate readMetrics:&r->metrics deadline:deadline];
 }
 
 int main(int argc, char **argv)

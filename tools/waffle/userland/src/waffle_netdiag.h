@@ -15,6 +15,40 @@ enum nd_status {
     ND_ERROR, ND_CLOCK_SKEW, ND_HTTP_RESPONSE
 };
 
+/* Public URLSession task metrics reduced to a fixed, non-identifying vocabulary.
+ * A missing handshake date is not a failed TLS handshake (connections may be reused).
+ * Multi-transaction tasks are deliberately not attributed to a single transport. */
+enum nd_metric_status { ND_METRIC_NOT_RUN, ND_METRIC_UNAVAILABLE, ND_METRIC_SINGLE, ND_METRIC_MULTIPLE };
+enum nd_fetch { ND_FETCH_UNKNOWN, ND_FETCH_NETWORK, ND_FETCH_CACHE, ND_FETCH_PUSH };
+enum nd_proto { ND_PROTO_UNKNOWN, ND_PROTO_HTTP1, ND_PROTO_H2, ND_PROTO_H3, ND_PROTO_OTHER };
+enum nd_tls { ND_TLS_UNKNOWN, ND_TLS_STARTED, ND_TLS_COMPLETED, ND_TLS_REUSED };
+enum nd_proxy { ND_PROXY_UNKNOWN, ND_PROXY_NO, ND_PROXY_YES };
+
+typedef struct {
+    enum nd_metric_status status;
+    enum nd_fetch fetch;
+    enum nd_proto protocol;
+    enum nd_tls tls;
+    enum nd_proxy proxy;
+} nd_metrics;
+
+static inline nd_metrics nd_metrics_classify(size_t count, enum nd_fetch fetch,
+    enum nd_proto protocol, bool reused, bool tls_start, bool tls_end, bool proxied)
+{
+    nd_metrics m = {0};
+    m.status = count == 0 ? ND_METRIC_UNAVAILABLE : count == 1 ?
+        ND_METRIC_SINGLE : ND_METRIC_MULTIPLE;
+    if (m.status != ND_METRIC_SINGLE) return m;
+    m.fetch = fetch;
+    /* Cached content does not prove a new connection; ignore transport fields. */
+    if (fetch == ND_FETCH_CACHE) return m;
+    m.protocol = protocol;
+    m.tls = tls_end ? ND_TLS_COMPLETED : tls_start ? ND_TLS_STARTED :
+        reused ? ND_TLS_REUSED : ND_TLS_UNKNOWN;
+    m.proxy = proxied ? ND_PROXY_YES : ND_PROXY_NO;
+    return m;
+}
+
 typedef struct {
     enum nd_status clock_status, path_status, dns_status, https_status;
     int64_t clock_delta_s;
@@ -23,6 +57,7 @@ typedef struct {
     int http_status;
     int https_url_error;
     bool https_other_error;
+    nd_metrics metrics;
 } nd_result;
 
 /* Exact, explicit option; unknown options must not start a network probe. */
@@ -80,10 +115,11 @@ static inline void nd_set_dns(nd_result *r, int code, bool v4, bool v6)
 static inline void nd_set_https(nd_result *r, int status, bool has_error,
     bool url_error, int error_code)
 {
-    r->http_status = 0;
+    /* Keep a valid partial HTTP response as evidence, but never let it
+     * override a transport error. A completed response is not a login result. */
+    r->http_status = status >= 100 && status <= 599 ? status : 0;
     r->https_url_error = 0;
     r->https_other_error = false;
-    /* An error wins, even if a partial HTTP response was received. */
     if (has_error) {
         r->https_url_error = url_error ? error_code : 0;
         r->https_other_error = !url_error;
@@ -94,7 +130,6 @@ static inline void nd_set_https(nd_result *r, int status, bool has_error,
         r->https_status = ND_ERROR;
         return;
     }
-    r->http_status = status;
     r->https_status = status >= 200 && status < 300 ? ND_OK : ND_HTTP_RESPONSE;
 }
 
@@ -103,7 +138,7 @@ static inline int nd_exit(const nd_result *r, bool network)
     if (r->clock_status != ND_OK) return 1;
     if (!network) return 0;
     return (r->path_status == ND_OK && r->dns_status == ND_OK &&
-        r->https_status == ND_OK) ? 0 : 1;
+        r->https_status == ND_OK && r->metrics.fetch != ND_FETCH_CACHE) ? 0 : 1;
 }
 
 static inline const char *nd_status_name(enum nd_status s)
@@ -121,18 +156,66 @@ static inline const char *nd_status_name(enum nd_status s)
     return "error";
 }
 
+static inline const char *nd_metric_name(enum nd_metric_status s)
+{
+    switch (s) {
+    case ND_METRIC_NOT_RUN: return "not_run";
+    case ND_METRIC_SINGLE: return "single";
+    case ND_METRIC_MULTIPLE: return "multiple";
+    default: return "unavailable";
+    }
+}
+static inline const char *nd_fetch_name(enum nd_fetch s)
+{
+    switch (s) {
+    case ND_FETCH_NETWORK: return "network";
+    case ND_FETCH_CACHE: return "local_cache";
+    case ND_FETCH_PUSH: return "server_push";
+    default: return "unknown";
+    }
+}
+static inline const char *nd_protocol_name(enum nd_proto s)
+{
+    switch (s) {
+    case ND_PROTO_HTTP1: return "http1";
+    case ND_PROTO_H2: return "h2";
+    case ND_PROTO_H3: return "h3";
+    case ND_PROTO_OTHER: return "other";
+    default: return "unknown";
+    }
+}
+static inline const char *nd_tls_name(enum nd_tls s)
+{
+    switch (s) {
+    case ND_TLS_STARTED: return "started";
+    case ND_TLS_COMPLETED: return "completed";
+    case ND_TLS_REUSED: return "reused";
+    default: return "unknown";
+    }
+}
+static inline const char *nd_proxy_name(enum nd_proxy s)
+{
+    switch (s) {
+    case ND_PROXY_YES: return "yes";
+    case ND_PROXY_NO: return "no";
+    default: return "unknown";
+    }
+}
 static inline int nd_format(const nd_result *r, bool network, char *buffer, size_t len)
 {
     return snprintf(buffer, len,
-        "{\"schema\":1,\"mode\":\"%s\",\"clock\":\"%s\",\"clock_delta_s\":%lld,"
+        "{\"schema\":2,\"mode\":\"%s\",\"clock\":\"%s\",\"clock_delta_s\":%lld,"
         "\"path\":\"%s\",\"dns\":\"%s\",\"dns_code\":%d,\"ipv4\":%s,\"ipv6\":%s,"
         "\"https\":\"%s\",\"http_status\":%d,\"https_url_error\":%d,"
-        "\"https_other_error\":%s,\"exit\":%d}",
+        "\"https_other_error\":%s,\"metrics\":\"%s\",\"fetch\":\"%s\","
+        "\"protocol\":\"%s\",\"tls\":\"%s\",\"proxy\":\"%s\",\"exit\":%d}",
         network ? "network" : "clock_only", nd_status_name(r->clock_status),
         (long long)r->clock_delta_s, nd_status_name(r->path_status),
         nd_status_name(r->dns_status), r->dns_code, r->ipv4 ? "true" : "false",
         r->ipv6 ? "true" : "false", nd_status_name(r->https_status),
         r->http_status, r->https_url_error, r->https_other_error ? "true" : "false",
-        nd_exit(r, network));
+        nd_metric_name(r->metrics.status), nd_fetch_name(r->metrics.fetch),
+        nd_protocol_name(r->metrics.protocol), nd_tls_name(r->metrics.tls),
+        nd_proxy_name(r->metrics.proxy), nd_exit(r, network));
 }
 #endif
