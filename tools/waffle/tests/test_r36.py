@@ -678,6 +678,18 @@ int main(void) {
     }
     desk.last+=.6;
     assert(wc_display_azimuth(&desk,0)==0);
+    /* Wave59 desk trace. A publication gap alone must not turn a
+       magnetic reacquisition from 215 to 229.2 degrees into motion. */
+    desk=(struct wc_vectors){.last=10,.last_gyro=10,.up={0,0,1}};
+    double held=wc_display_azimuth(&desk,215*rad);
+    for (int i=0;i<200;i++) wc_predict_unmapped(&desk,bias,.005);
+    desk.last_gyro=desk.last=11;
+    assert(fabs(wc_display_azimuth(&desk,229.2*rad)-held)<1e-8);
+    for (int i=0;i<200;i++) wc_predict_unmapped(&desk,slow,.005);
+    desk.last_gyro=desk.last=12;
+    assert(fabs(wc_display_azimuth(&desk,216*rad)-held-rad)<1e-8);
+    desk.last_gyro=desk.last=13;
+    assert(fabs(wc_display_azimuth(&desk,0))<1e-8);
 }
 '''
         with tempfile.TemporaryDirectory() as tmp:

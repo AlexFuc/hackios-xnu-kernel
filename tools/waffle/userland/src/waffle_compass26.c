@@ -394,8 +394,8 @@ struct wc_vectors {
 	double up[3], field[3], last, last_gyro, last_acc, magnetic;
 	double yaw_residual, quiet_time, raw_gap;
 	double still_time, last_heading, speed2;
-	double travel, output_time, output_rad;
-	bool ready, valid;
+	double travel, output_time, output_rad, gyro_span;
+	bool ready, valid, unmapped_since_output;
 };
 static struct wc_vectors g_vectors;
 
@@ -406,9 +406,12 @@ wc_track_rest(struct wc_vectors *v, const double w[3], double dt)
 {
 	v->speed2 = w[0]*w[0]+w[1]*w[1]+w[2]*w[2];
 	if (!(dt > 0 && dt <= 0.25) || !isfinite(v->speed2)) {
-		v->output_time = v->travel = 0;
-	} else if (v->speed2 >= 0.012*0.012) {
-		v->travel = fmin(M_PI, v->travel + sqrt(v->speed2)*dt);
+		v->output_time = v->travel = v->gyro_span = 0;
+		v->unmapped_since_output = false;
+	} else {
+		v->gyro_span += dt;
+		if (v->speed2 >= 0.012*0.012)
+			v->travel = fmin(M_PI, v->travel + sqrt(v->speed2)*dt);
 	}
 	if (dt > 0 && dt <= 0.05 && v->speed2 < 0.012*0.012)
 		v->still_time = fmin(1.0, v->still_time + dt);
@@ -425,16 +428,24 @@ static inline double
 wc_display_azimuth(struct wc_vectors *v, double angle)
 {
 	if (!(v->last_gyro > 0) || v->last - v->last_gyro > 0.25) {
-		v->output_time = v->travel = 0;
+		v->output_time = v->travel = v->gyro_span = 0;
+		v->unmapped_since_output = false;
 		return angle;
 	}
-	if (v->output_time > 0 && v->last - v->output_time <= 0.5) {
+	/* Publication can pause for many batches while AP mapping catches up.
+	 * Bridge only if uninterrupted gyro intervals cover the missing time.
+	 * A stream discontinuity clears output_time before this point. */
+	double elapsed = v->last - v->output_time;
+	bool covered = v->unmapped_since_output && v->gyro_span > 0 &&
+	    fabs(elapsed - v->gyro_span) <= 0.25;
+	if (v->output_time > 0 && elapsed >= 0 && (elapsed <= 0.5 || covered)) {
 		double d = remainder(angle - v->output_rad, 2*M_PI);
 		/* Azimuth may change faster than body rotation when tilted. */
 		double limit = v->travel * (fabs(v->up[2]) > 0.9 ? 1.1 : 1.8);
 		angle = v->output_rad + fmax(-limit, fmin(limit, d));
 	}
-	v->travel = 0;
+	v->travel = v->gyro_span = 0;
+	v->unmapped_since_output = false;
 	v->output_time = v->last;
 	v->output_rad = remainder(angle, 2*M_PI);
 	return v->output_rad;
@@ -559,6 +570,7 @@ static inline void
 wc_predict_unmapped(struct wc_vectors *v, const double gyro[3], double dt)
 {
 	wc_track_rest(v, gyro, dt);
+	if (dt > 0 && dt <= 0.25) v->unmapped_since_output = true;
 	/* Bridge at most 50 ms of quiet raw samples. Never acquire stillness
 	 * from an unmapped interval, and release on the first moving sample. */
 	double w2 = gyro[0]*gyro[0]+gyro[1]*gyro[1]+gyro[2]*gyro[2];
