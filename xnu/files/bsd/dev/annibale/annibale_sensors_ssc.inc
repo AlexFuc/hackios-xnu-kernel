@@ -1691,7 +1691,12 @@ ssc_qrtr_server(void *context __unused, bool arrived, uint32_t service, uint32_t
 	}
 	/* A replacement service owns a new set of SUIDs even if its predecessor has not left yet. */
 	if (ssc_channels & ENV_ALS) als_received_at = 0;
-	if (ssc_channels & ENV_PROX) prox_received_at = 0;
+	if (ssc_channels & ENV_PROX) {
+		prox_received_at = 0;
+		prox_edge_head = 0;
+		prox_edge_count = 0;
+		bzero(prox_edges, sizeof(prox_edges));
+	}
 	if (ssc_channels & ENV_BACK) back_received_at = 0;
 	ssc_channels = 0;
 	ssc_accel.sample.received_at = ssc_gyro.sample.received_at = ssc_mag.sample.received_at = 0;

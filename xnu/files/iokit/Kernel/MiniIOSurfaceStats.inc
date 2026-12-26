@@ -10,11 +10,12 @@ MiniIOSurfaceCost(uint32_t * made, uint64_t * making, uint32_t * freed, uint64_t
 
 	*made = OSBitAndAtomic(0, &gSurfacesMade);
 	*freed = OSBitAndAtomic(0, &gSurfacesFreed);
-	absolutetime_to_nanoseconds(gSurfaceMaking, &nanos);
+	uint64_t making_ticks = __atomic_exchange_n(&gSurfaceMaking, 0, __ATOMIC_RELAXED);
+	uint64_t freeing_ticks = __atomic_exchange_n(&gSurfaceFreeing, 0, __ATOMIC_RELAXED);
+	absolutetime_to_nanoseconds(making_ticks, &nanos);
 	*making = *made ? nanos / NSEC_PER_USEC / *made : 0;
-	absolutetime_to_nanoseconds(gSurfaceFreeing, &nanos);
+	absolutetime_to_nanoseconds(freeing_ticks, &nanos);
 	*freeing = *freed ? nanos / NSEC_PER_USEC / *freed : 0;
-	gSurfaceMaking = gSurfaceFreeing = 0;
 }
 
 /* How many surfaces there are and how much (wired) memory they hold: for the kernel's memory report. */
