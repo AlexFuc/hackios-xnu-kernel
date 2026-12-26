@@ -523,6 +523,119 @@ static std::vector<Case> cases()
             bl_def_fire(nullptr, nullptr);
             check(dcs_values == std::vector<uint32_t>{2310}, "framebuffer overwrote service brightness");
         }},
+        {"blocked_framebuffer_preserves_pending_service", [] {
+            gBLArb = gBLDedup = 1;
+            backlight(fixed("brightness-nits", fixed_nits(100500)));
+            backlight(nested("NitsPhysical", 150));
+            check(bl.def_pending && dcs_values.size() == 1, "service did not queue new integer request");
+            framebuffer(fixed("IOMFBBrightnessLevel", fixed_nits(130000)));
+            check(bl.def_pending && bl.precise_valid && bl.precise_mn == 100500,
+                "blocked framebuffer modified the service's queued request/reference");
+            host_now += kBLDedupUS * NSEC_PER_USEC;
+            bl_def_fire(nullptr, nullptr);
+            check(dcs_values.size() == 2 && bl.last_millinits == 150000 && !bl.def_pending,
+                "service integer brightness lost after blocked framebuffer");
+        }},
+        {"blocked_framebuffer_not_a_precise_duplicate", [] {
+            gBLArb = gBLDedup = 1;
+            backlight(fixed("brightness-nits", fixed_nits(100000)));
+            framebuffer(fixed("IOMFBBrightnessLevel", fixed_nits(150000)));
+            backlight(nested("NitsPhysical", 150));
+            check(bl.def_pending, "blocked framebuffer caused false integer duplicate");
+            host_now += kBLDedupUS * NSEC_PER_USEC;
+            bl_def_fire(nullptr, nullptr);
+            check(dcs_values.size() == 2 && bl.last_millinits == 150000,
+                "physical panel did not take legitimate service request");
+        }},
+        {"blocked_framebuffer_off_preserves_precise_reference", [] {
+            gBLArb = gBLDedup = 1;
+            backlight(fixed("brightness-nits", fixed_nits(100000)));
+            framebuffer(fixed("IOMFBBrightnessLevel", 0));
+            check(bl.precise_valid && bl.precise_mn == 100000,
+                "blocked off request invalidated active service reference");
+            backlight(nested("NitsPhysical", 100));
+            check(!bl.def_pending && dcs_values.size() == 1, "service duplicate no longer suppressed");
+        }},
+        {"raw_request_invalidates_older_precise_reference", [] {
+            gBLArb = gBLDedup = 1;
+            backlight(fixed("brightness-nits", fixed_nits(100000)));
+            backlight(fixed("brightness", kBLValueMax));
+            check(dcs_values.size() == 2, "raw brightness did not apply");
+            backlight(nested("NitsPhysical", 100));
+            check(bl.def_pending, "stale precise reference suppressed a changed brightness");
+            host_now += kBLDedupUS * NSEC_PER_USEC;
+            bl_def_fire(nullptr, nullptr);
+            check(dcs_values.size() == 3 && bl.last_millinits == 100000,
+                "integer request after raw brightness lost");
+        }},
+        {"older_callback_does_not_commit_new_request_early", [] {
+            gBLArb = gBLDedup = 1;
+            backlight(nested("NitsPhysical", 140));
+            host_now += kBLDedupUS * NSEC_PER_USEC / 2;
+            backlight(nested("NitsPhysical", 150));
+            host_now += kBLDedupUS * NSEC_PER_USEC / 2;
+            // A former timer may already be running/waiting for bl.lock
+            // when cancellation sees it; it observes the newer pending slot.
+            bl_def_fire(nullptr, nullptr);
+            check(bl.def_pending && dcs_values.empty(), "old callback applied newest request before its deadline");
+            host_now += kBLDedupUS * NSEC_PER_USEC / 2;
+            bl_def_fire(nullptr, nullptr);
+            check(dcs_values.size() == 1 && !bl.def_pending && bl.last_millinits == 150000,
+                "new request did not commit at own deadline");
+        }},
+        {"deferred_integer_commit_invalidates_older_reference", [] {
+            gBLArb = gBLDedup = 1;
+            backlight(fixed("brightness-nits", fixed_nits(100000)));
+            backlight(nested("NitsPhysical", 150));
+            host_now += kBLDedupUS * NSEC_PER_USEC;
+            bl_def_fire(nullptr, nullptr);
+            backlight(nested("NitsPhysical", 100));
+            check(bl.def_pending, "applied integer left an older precise duplicate reference live");
+            host_now += kBLDedupUS * NSEC_PER_USEC;
+            bl_def_fire(nullptr, nullptr);
+            check(dcs_values.size() == 3 && bl.last_millinits == 100000,
+                "new integer request after prior commit lost");
+        }},
+        {"new_duplicate_supersedes_older_pending_integer", [] {
+            gBLArb = gBLDedup = 1;
+            backlight(fixed("brightness-nits", fixed_nits(100000)));
+            backlight(nested("NitsPhysical", 150));
+            backlight(nested("NitsPhysical", 100));
+            check(!bl.def_pending, "new matching request left stale different integer pending");
+            host_now += kBLDedupUS * NSEC_PER_USEC;
+            bl_def_fire(nullptr, nullptr);
+            check(dcs_values.size() == 1 && bl.last_millinits == 100000,
+                "stale queued Integer overwrote latest request");
+        }},
+        {"unblocked_framebuffer_can_supersede_integer", [] {
+            gBLArb = 0; gBLDedup = 1;
+            backlight(fixed("brightness-nits", fixed_nits(100000)));
+            backlight(nested("NitsPhysical", 150));
+            framebuffer(fixed("IOMFBBrightnessLevel", fixed_nits(130000)));
+            check(!bl.def_pending && bl.precise_valid && bl.precise_mn == 130000,
+                "unblocked framebuffer failed to supersede earlier request");
+            host_now += kBLDedupUS * NSEC_PER_USEC;
+            bl_def_fire(nullptr, nullptr);
+            check(dcs_values.size() == 2 && bl.last_millinits == 130000,
+                "unblocked framebuffer brightness lost");
+        }},
+        {"service_off_cancels_pending_and_relight", [] {
+            gBLArb = gBLDedup = 1;
+            backlight(fixed("brightness-nits", fixed_nits(100000)));
+            backlight(nested("NitsPhysical", 150));
+            backlight(fixed("brightness-nits", 0));
+            check(!bl.def_pending && !bl.precise_valid && dcs_values.back() == 0,
+                "legitimate panel-off failed to cancel pending or clear reference");
+            host_now += kBLDedupUS * NSEC_PER_USEC;
+            bl_def_fire(nullptr, nullptr);
+            check(dcs_values.back() == 0, "stale pending brightness relit panel");
+            backlight(nested("NitsPhysical", 100));
+            check(bl.def_pending, "legitimate relight suppressed");
+            host_now += kBLDedupUS * NSEC_PER_USEC;
+            bl_def_fire(nullptr, nullptr);
+            check(dcs_values.back() != 0 && bl.last_millinits == 100000,
+                "legitimate relight not applied");
+        }},
         {"deferred_integer_commits_once", [] {
             gBLArb = gBLDedup = 1;
             backlight(nested("NitsPhysical", 140));

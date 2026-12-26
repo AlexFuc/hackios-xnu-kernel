@@ -183,6 +183,7 @@ static struct {
 	uint64_t                last_v;         /* current panel brightness value */
 	uint64_t                last_millinits; /* current brightness in millinits */
 	uint64_t                precise_mn;     /* millinits of the last 16.16 nits request of either path */
+	uint64_t                def_deadline;   /* monotonic deadline for the current held request */
 	uint64_t                def_v;          /* the held-back request: panel value, millinits, raw key value */
 	uint64_t                def_millinits;
 	uint64_t                def_raw;
@@ -441,6 +442,7 @@ static void
 bl_def_drop(bool from_service, const char * who)
 {
 	bl.def_pending = false;
+	bl.def_deadline = 0;
 	(void) thread_call_cancel(bl.defcall);
 	if (annibale_bl_trace != 0) {
 		annibale_tl("tl: B %s %s - defdrop at %llu\n",
@@ -453,6 +455,14 @@ static void
 bl_def_fire(thread_call_param_t, thread_call_param_t)
 {
 	IOLockLock(bl.lock);
+	if (bl.def_pending && mach_absolute_time() < bl.def_deadline) {
+		/* An earlier timer may already have entered while a newer request
+		 * was installed under the lock. It cannot apply the new request
+		 * before that request's own dedup window has elapsed. */
+		thread_call_enter_delayed(bl.defcall, bl.def_deadline);
+		IOLockUnlock(bl.lock);
+		return;
+	}
 	if (bl.def_pending) {
 		uint64_t v = bl.def_v, millinits = bl.def_millinits, raw = bl.def_raw;
 		const char * tkey = bl.def_tkey;
@@ -460,6 +470,8 @@ bl_def_fire(thread_call_param_t, thread_call_param_t)
 		char who[24];
 
 		bl.def_pending = false;
+		bl.def_deadline = 0;
+		bl.precise_valid = false;  /* applied integer replaces the old fixed reference */
 		strlcpy(who, bl.def_who, sizeof(who));
 		memcpy(bl.line, bl.def_line, sizeof(bl.line));
 		bl_commit(v, millinits, tkey, raw, who, true, touch, true);
@@ -559,7 +571,9 @@ bl_take(OSDictionary * dict, const char * value_key, const char * nits_key)
 			 * nits; with the 16.16 reference forgotten it cannot be mistaken for a duplicate and
 			 * suppressed, which would leave the panel dark.
 			 */
-			bl.precise_valid = false;
+			if (may) {
+				bl.precise_valid = false;
+			}
 			if (may && !MiniIOMobileFramebufferDCS(0) && annibale_backlight_level != 0) {
 				annibale_backlight_level = 0;
 				MiniIOMobileFramebufferDim(0);
@@ -606,7 +620,9 @@ bl_take(OSDictionary * dict, const char * value_key, const char * nits_key)
 			 * nits; with the 16.16 reference forgotten it cannot be mistaken for a duplicate and
 			 * suppressed, which would leave the panel dark.
 			 */
-			bl.precise_valid = false;
+			if (may) {
+				bl.precise_valid = false;
+			}
 			if (may && !MiniIOMobileFramebufferDCS(0) && annibale_backlight_level != 0) {
 				annibale_backlight_level = 0;
 				MiniIOMobileFramebufferDim(0);
@@ -641,12 +657,17 @@ bl_take(OSDictionary * dict, const char * value_key, const char * nits_key)
 	 * Either supersedes a held-back integer-nits request: they are the newer word on the brightness.
 	 */
 	if (!plain_nits) {
-		if (nits != NULL) {
-			bl.precise_mn = millinits;
-			bl.precise_valid = true;
-		}
-		if (bl.def_pending) {
-			bl_def_drop(from_service, who);
+		/* Only a request that may change the panel can replace its
+		 * dedup reference or supersede an authorized pending request.
+		 * Blocked framebuffer requests retain existing state/log behavior. */
+		if (bl_may_write(from_service)) {
+			bl.precise_valid = nits != NULL;
+			if (nits != NULL) {
+				bl.precise_mn = millinits;
+			}
+			if (bl.def_pending) {
+				bl_def_drop(from_service, who);
+			}
 		}
 		bl_commit(v, millinits, tkey, traw, who, from_service, touch_recent || slider_moved, false);
 		return;
@@ -655,7 +676,11 @@ bl_take(OSDictionary * dict, const char * value_key, const char * nits_key)
 		uint32_t want_now = MiniIOMobileFramebufferDCSWanted();
 
 		if (bl.precise_valid && bl.precise_mn / 1000 == traw) {
-			/* the last 16.16 request's brightness restated in whole nits: nothing new to apply */
+			/* The newest request matches the applied precise value. It
+			 * supersedes an older, different integer still waiting. */
+			if (bl.def_pending) {
+				bl_def_drop(from_service, who);
+			}
 			if (annibale_bl_trace != 0) {
 				annibale_tl("tl: B %s %s %s=%llu mn %llu dbv %llu want %u>%u dup at %llu\n",
 				    from_service ? "svc" : "mfb", who, tkey, traw, millinits, v,
@@ -681,8 +706,9 @@ bl_take(OSDictionary * dict, const char * value_key, const char * nits_key)
 			uint64_t interval;
 
 			nanoseconds_to_absolutetime(kBLDedupUS * (uint64_t) NSEC_PER_USEC, &interval);
+			bl.def_deadline = now + interval;
 			(void) thread_call_cancel(bl.defcall);
-			thread_call_enter_delayed(bl.defcall, now + interval);
+			thread_call_enter_delayed(bl.defcall, bl.def_deadline);
 		}
 		if (annibale_bl_trace != 0) {
 			annibale_tl("tl: B %s %s %s=%llu mn %llu dbv %llu want %u>%u def at %llu\n",
@@ -690,6 +716,11 @@ bl_take(OSDictionary * dict, const char * value_key, const char * nits_key)
 			    want_now, want_now, bl_micros(mach_absolute_time()));
 		}
 		return;
+	}
+	/* Without dedup the integer takes effect immediately. */
+	bl.precise_valid = false;
+	if (bl.def_pending) {
+		bl_def_drop(from_service, who);
 	}
 	bl_commit(v, millinits, tkey, traw, who, from_service, touch_recent || slider_moved, false);
 }
