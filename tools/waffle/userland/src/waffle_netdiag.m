@@ -120,7 +120,7 @@ static enum nd_proto protocol_kind(NSString *name)
         switch (item.resourceFetchType) {
         case NSURLSessionTaskMetricsResourceFetchTypeNetworkLoad: fetch = ND_FETCH_NETWORK; break;
         case NSURLSessionTaskMetricsResourceFetchTypeLocalCache: fetch = ND_FETCH_CACHE; break;
-        case NSURLSessionTaskMetricsResourceFetchTypeServerPush: fetch = ND_FETCH_PUSH; break;
+        /* Server push is no longer supported on iOS 17+/aligned SDKs. */
         default: break;
         }
         /* Retain only fixed enums and presence flags, never raw URLs, dates,

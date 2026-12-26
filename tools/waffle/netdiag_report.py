@@ -79,7 +79,7 @@ def parse_report(raw: bytes) -> dict:
         # Fixed enums only. Never accept raw protocol names, endpoints or dates.
         choices = {
             "metrics": ("not_run", "unavailable", "single", "multiple"),
-            "fetch": ("unknown", "network", "local_cache", "server_push"),
+            "fetch": ("unknown", "network", "local_cache"),
             "protocol": ("unknown", "http1", "h2", "h3", "other"),
             "tls": ("unknown", "started", "completed", "reused"),
             "proxy": ("unknown", "yes", "no"),

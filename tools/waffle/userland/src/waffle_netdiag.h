@@ -19,7 +19,7 @@ enum nd_status {
  * A missing handshake date is not a failed TLS handshake (connections may be reused).
  * Multi-transaction tasks are deliberately not attributed to a single transport. */
 enum nd_metric_status { ND_METRIC_NOT_RUN, ND_METRIC_UNAVAILABLE, ND_METRIC_SINGLE, ND_METRIC_MULTIPLE };
-enum nd_fetch { ND_FETCH_UNKNOWN, ND_FETCH_NETWORK, ND_FETCH_CACHE, ND_FETCH_PUSH };
+enum nd_fetch { ND_FETCH_UNKNOWN, ND_FETCH_NETWORK, ND_FETCH_CACHE };
 enum nd_proto { ND_PROTO_UNKNOWN, ND_PROTO_HTTP1, ND_PROTO_H2, ND_PROTO_H3, ND_PROTO_OTHER };
 enum nd_tls { ND_TLS_UNKNOWN, ND_TLS_STARTED, ND_TLS_COMPLETED, ND_TLS_REUSED };
 enum nd_proxy { ND_PROXY_UNKNOWN, ND_PROXY_NO, ND_PROXY_YES };
@@ -170,7 +170,7 @@ static inline const char *nd_fetch_name(enum nd_fetch s)
     switch (s) {
     case ND_FETCH_NETWORK: return "network";
     case ND_FETCH_CACHE: return "local_cache";
-    case ND_FETCH_PUSH: return "server_push";
+
     default: return "unknown";
     }
 }
