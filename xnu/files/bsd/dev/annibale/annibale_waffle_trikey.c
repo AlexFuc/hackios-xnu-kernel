@@ -435,6 +435,8 @@ trikey_poll_tick(__unused thread_call_param_t p0, __unused thread_call_param_t p
 
 	trikey_reads++;
 	if (!m1120_field(ADDR_UP, &up) || !m1120_field(ADDR_DOWN, &down)) {
+		/* An unknown observation interrupts confirmation; keep the committed position. */
+		trikey_seen = 0;
 		if (++trikey_failed <= 5 || (trikey_failed % 600) == 0) {
 			printf("trikey: a read failed (%u of %u)\n", trikey_failed, trikey_reads);
 		}
