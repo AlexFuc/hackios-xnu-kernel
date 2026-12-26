@@ -1,38 +1,41 @@
-﻿--- a/userland/src/services/camera_device.c
+diff --git a/userland/src/services/camera_device.c b/userland/src/services/camera_device.c
+index 50e940d..a5e5c42 100644
+--- a/userland/src/services/camera_device.c
 +++ b/userland/src/services/camera_device.c
-@@ -820,13 +820,11 @@
- value = number_f(s->zoom);
- pthread_mutex_unlock(&s->lock);
- } else if (key_is(key, "SupportedColorSpaces")) {
--CFNumberRef cs_arr[4] = { number_i(0), number_i(1), number_i(2), number_i(3) };
-+CFNumberRef cs_arr[2] = { number_i(0), number_i(1) };
+@@ -880,13 +880,11 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
+ 		value = number_f(s->zoom);
+ 		pthread_mutex_unlock(&s->lock);
+ 	} else if (key_is(key, "SupportedColorSpaces")) {
+-		CFNumberRef cs_arr[4] = { number_i(0), number_i(1), number_i(2), number_i(3) };
++		CFNumberRef cs_arr[2] = { number_i(0), number_i(1) };
  
--value = CFArrayCreate(NULL, (const void **)cs_arr, 4, &kCFTypeArrayCallBacks);
-+value = CFArrayCreate(NULL, (const void **)cs_arr, 2, &kCFTypeArrayCallBacks);
- CFRelease(cs_arr[0]);
- CFRelease(cs_arr[1]);
--CFRelease(cs_arr[2]);
--CFRelease(cs_arr[3]);
- } else if (key_is(key, "DeviceOrientation")) {
- pthread_mutex_lock(&s->lock);
- value = number_i(s->device_orientation);
-@@ -1122,17 +1120,13 @@
- if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
- CFNumberGetValue(value, kCFNumberSInt64Type, &cs);
- }
--int target = (cs >= 0 && cs <= 3) ? (int)cs : 0;
-+int target = cs == 1 ? 1 : 0;
- pthread_mutex_lock(&s->lock);
- int prev = s->color_space;
- s->color_space = target;
- pthread_mutex_unlock(&s->lock);
- if (prev != target || cs != target) {
--say("stream: color space %s (raw=%lld)",
--    target == 3 ? "HLG-BT2020(3)" :
--    (target == 2 ? "HLG-BT2020(2)" :
--    (target == 1 ? "Display-P3 D65" : "sRGB")),
--    (long long)cs);
-+say("stream: color space %s (raw=%lld)", target == 1 ? "Display-P3 D65" : "sRGB", (long long)cs);
- }
- return 0;
- }
+-		value = CFArrayCreate(NULL, (const void **)cs_arr, 4, &kCFTypeArrayCallBacks);
++		value = CFArrayCreate(NULL, (const void **)cs_arr, 2, &kCFTypeArrayCallBacks);
+ 		CFRelease(cs_arr[0]);
+ 		CFRelease(cs_arr[1]);
+-		CFRelease(cs_arr[2]);
+-		CFRelease(cs_arr[3]);
+ 	} else if (key_is(key, "DeviceOrientation")) {
+ 		pthread_mutex_lock(&s->lock);
+ 		value = number_i(s->device_orientation);
+@@ -1183,18 +1181,14 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
+ 		if (value != NULL && CFGetTypeID(value) == CFNumberGetTypeID()) {
+ 			CFNumberGetValue(value, kCFNumberSInt64Type, &cs);
+ 		}
+-		int target = (cs >= 0 && cs <= 3) ? (int)cs : 0;
++		int target = cs == 1 ? 1 : 0;
+ 		pthread_mutex_lock(&s->lock);
+ 		int prev = s->color_space;
+ 		s->color_space = target;
+ 		camera_diag_record_locked(s);
+ 		pthread_mutex_unlock(&s->lock);
+ 		if (prev != target || cs != target) {
+-			say("stream: color space %s (raw=%lld)",
+-			    target == 3 ? "HLG-BT2020(3)" :
+-			    (target == 2 ? "HLG-BT2020(2)" :
+-			    (target == 1 ? "Display-P3 D65" : "sRGB")),
+-			    (long long)cs);
++			say("stream: color space %s (raw=%lld)", target == 1 ? "Display-P3 D65" : "sRGB", (long long)cs);
+ 		}
+ 		return 0;
+ 	}
