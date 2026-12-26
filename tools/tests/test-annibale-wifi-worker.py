@@ -10,6 +10,11 @@ worker = source[source.index('struct lx_workqueue {'):
                 source.index('struct workqueue_struct *\nlinux_create_workqueue_common')]
 dispatch = source[source.index('static bool\nwork_can_queue_locked('):
                   source.index('#include "lx_work_cancel.inc"')]
+# The production worker now refreshes jiffies before executing each callback.
+# Include the actual clock helper, rather than mocking out that behavior.
+timer = (Path(__file__).resolve().parents[2] / 'wifi/lx/src/lx_timer.inc').read_text()
+clock = timer[timer.index('int hz = 1000;'):
+              timer.index('uint64_t lkpi_msec2hz_rem')]
 
 model = r'''
 #include <assert.h>
@@ -38,6 +43,11 @@ static void lx_os_lock(void) { pthread_mutex_lock(&lock); }
 static void lx_os_unlock(void) { pthread_mutex_unlock(&lock); }
 static void lx_os_sleep(void *, unsigned long long);
 static void lx_os_wakeup(void *);
+static unsigned long long lx_os_nanoseconds(void) {
+    static unsigned long long ns;
+    ns += 1000000ull;
+    return ns;
+}
 '''
 
 cases = r'''
@@ -61,6 +71,7 @@ static void lx_os_wakeup(void *key)
 static void run(struct work_struct *work)
 {
     lx_os_lock();
+    assert(jiffies == calls + 1);
     if (++calls % 2) {
         assert(work_can_queue_locked(&q.shown, work));
         assert(work_queue_locked(&q.shown, work));
@@ -99,5 +110,5 @@ int main(void)
 with tempfile.TemporaryDirectory() as td:
     binary = Path(td) / 'worker'
     subprocess.run(['cc', '-Wall', '-Werror', '-pthread', '-x', 'c', '-', '-o', binary],
-                   input=model + worker + dispatch + cases, text=True, check=True)
+                   input=model + clock + worker + dispatch + cases, text=True, check=True)
     subprocess.run([binary], check=True, timeout=12)
