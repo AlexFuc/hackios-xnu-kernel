@@ -1,0 +1,43 @@
+# Adaptation of public MIT-licensed hackios-xnu-userland e221e51 / 0049
+# (Copyright (c) 2026 OOSEX GANG; original LICENSE in upstream repo).
+# https://github.com/iola1999/hackios-xnu-userland/commit/e221e5118146af55d37a993cbc244e9b58ca8185
+# Existing 0005 protects allocations whose whole BO is too small, not valid
+# unpadded subregions of a larger BO. This is opt-in until FD750 device tests.
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_resource.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_resource.cc
+@@ -325,6 +325,16 @@
+       return false;
+    }
+ 
++   /* An external LINEAR image can occupy a subrange of a larger BO.
++    * BO size alone does not prove that the following rows belong to
++    * this image. A GMEM resolve/restoration touches 16x4 blocks; use
++    * the non-tiled path when ownership of vertical padding is unknown.
++    * Mipmapped imports can likewise end at unpadded smaller levels. */
++   if (rsc->layout.tile_mode == TILE6_LINEAR && !rsc->layout.ubwc &&
++       (prsc->last_level > 0 ||
++        util_format_get_nblocksy(prsc->format, prsc->height0) % 4 != 0))
++      rsc->sysmem_only = true;
++
+    return true;
+ }
+ 
+--- a/src/gallium/drivers/freedreno/freedreno_gmem.c
++++ b/src/gallium/drivers/freedreno/freedreno_gmem.c
+@@ -747,8 +747,14 @@
+       if (rsc->sysmem_only)
+          sysmem = true;
+    }
+-   if (pfb->zsbuf.texture && pfb->zsbuf.first_layer < pfb->zsbuf.last_layer)
+-      sysmem = true;
++   if (pfb->zsbuf.texture) {
++      if (pfb->zsbuf.first_layer < pfb->zsbuf.last_layer)
++         sysmem = true;
++      struct fd_resource *rsc = fd_resource(pfb->zsbuf.texture);
++      if (rsc->sysmem_only ||
++          (!rsc->layout.tile_mode && rsc->layout.pitch0 % (16 * rsc->layout.cpp)))
++         sysmem = true;
++   }
+ 
+    /* Tessellation doesn't seem to support tiled rendering so fall back to
+     * bypass.

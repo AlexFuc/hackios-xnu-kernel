@@ -26,6 +26,19 @@ gpatch -N --fuzz=0 --batch -d "$src" -p1 < tools/waffle/mesa/barriers.patch
 gpatch -N --fuzz=0 --batch -d "$src" -p1 < tools/waffle/mesa/video-compat.patch
 gpatch -N --fuzz=0 --batch -d "$src" -p1 < tools/waffle/mesa/copy-layer.patch
 gpatch -N --fuzz=0 --batch -d "$src" -p1 < tools/waffle/mesa/yuv-422.patch
+# Keep the successful Wave61 R27 artifact profile independent. These source
+# experiments build alternative AIRs on the existing Mesa pin, one hypothesis
+# per CI run, and are never selected by the default build.
+experiment=${WAFFLE_GPU_EXPERIMENT:-baseline}
+case "$experiment" in
+    baseline) ;;
+    gmem-import)
+        gpatch -N --fuzz=0 --batch -d "$src" -p1 < tools/waffle/mesa/fd750-linear-import-extent.patch ;;
+    rog-order)
+        gpatch -N --fuzz=0 --batch -d "$src" -p1 < tools/waffle/mesa/fd750-raster-order-state.patch ;;
+    *) echo "unknown WAFFLE_GPU_EXPERIMENT: $experiment" >&2; exit 2 ;;
+esac
+python3 tools/waffle/mesa/tests/test-fd750-graphics-contract.py --mesa-dir "$src" --mode "$experiment"
 ANNIBALE_AIR_DIR="$PWD/$src/src/compiler/air" python3 tools/waffle/mesa/tests/test-air-copy-layer.py
 ANNIBALE_AIR_DIR="$PWD/$src/src/compiler/air" python3 tools/waffle/mesa/tests/test-air-metal-primitive.py
 ANNIBALE_AIR_DIR="$PWD/$src/src/compiler/air" python3 tools/waffle/mesa/tests/test-air-sampler-phi.py
@@ -72,6 +85,7 @@ lib=libannibaleair.dylib
 target=src/gallium/drivers/freedreno/$lib
 ninja -C build "$target"
 mkdir -p out
+printf "%s\n" "$experiment" > out/waffle-gpu-experiment.txt
 xcrun strip -x -o "out/$lib" "build/$target"
 cd out
 install_name_tool -id "/annibale/lib/$lib" "$lib"

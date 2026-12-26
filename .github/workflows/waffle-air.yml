@@ -12,6 +12,14 @@ on:
           - macos-26
           - macos-26-intel
         default: macos-26
+      gpu_experiment:
+        description: 'Independent FD750 source experiment; baseline leaves driver logic unchanged'
+        type: choice
+        options:
+          - baseline
+          - gmem-import
+          - rog-order
+        default: baseline
 permissions:
   contents: read
 jobs:
@@ -19,6 +27,7 @@ jobs:
     runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.macos_runner || 'macos-26' }}
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      WAFFLE_GPU_EXPERIMENT: ${{ inputs.gpu_experiment || 'baseline' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -39,6 +48,6 @@ jobs:
       - run: bash tools/waffle/mesa/build-air.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: waffle-air-${{ github.sha }}
+          name: ${{ inputs.gpu_experiment && inputs.gpu_experiment != 'baseline' && format('waffle-air-{0}-{1}', github.sha, inputs.gpu_experiment) || format('waffle-air-{0}', github.sha) }}
           path: out/
           if-no-files-found: error

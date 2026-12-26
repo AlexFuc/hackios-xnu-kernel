@@ -1,0 +1,31 @@
+# Opt-in implementation of the contract described by pinned tools/mesa/air/nir_air.h
+# and docs/air.md: propagate ROG metadata to Gallium and do not discard an
+# explicit coherent request merely because no framebuffer-fetch output exists.
+# This proves register selection only, not image/UAV-cache visibility on hardware.
+--- a/src/compiler/air/air_metal_render_create.inc
++++ b/src/compiler/air/air_metal_render_create.inc
+@@ -771,6 +771,11 @@
+       ralloc_free(fs_prep); ralloc_free(vs_prep); ralloc_free(vs_window_prep);
+       goto fail;
+    }
++   /* AIR records Metal raster-order groups on resources. Propagate that
++    * requested, coarser draw-wide ordering to Gallium's blend state.
++    * This changes only pipelines declaring a group; ordinary framebuffer
++    * fetch continues to get its own coherent NIR flags. */
++   blend.blend_coherent = render->finfo.raster_order_groups != 0;
+    if (!fragment_bitcode) {
+       blend.independent_blend_enable = true;
+       for (unsigned i = 0; i < PIPE_MAX_COLOR_BUFS; i++) {
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_emit.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_emit.cc
+@@ -525,7 +525,9 @@
+    assert_dt
+ {
+    uint32_t prim_mode = NO_FLUSH;
+-   if (emit->fs->fs.uses_fbfetch_output) {
++   /* A pipeline can request coherent raster ordering even when the
++    * shader neither reads nor writes a framebuffer-fetch output. */
++   if (emit->fs->fs.uses_fbfetch_output || ctx->blend->blend_coherent) {
+       if (gmem) {
+          prim_mode = (ctx->blend->blend_coherent || emit->fs->fs.fbfetch_coherent)
+             ? FLUSH_PER_OVERLAP : NO_FLUSH;
