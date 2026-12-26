@@ -116,7 +116,9 @@ struct ssc_report_time {
 	bool anchor_changed;
 };
 static uint32_t ssc_als_smooth_lux;
-#define SSC_MOTION_HISTORY 64u
+/* Retain 1.28 s of 200 Hz source records through host scheduling pauses.
+ * S/12 and S/14 serialized pages remain 32 records; no wire ABI change. */
+#define SSC_MOTION_HISTORY 256u
 static struct annibale_color_snapshot_v1 ssc_color;
 /* Numeric, read-only clock diagnostics, protected by sensors_lck.
  * No axes, SUIDs, absolute source times or payload bytes are exported.

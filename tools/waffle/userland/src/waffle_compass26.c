@@ -395,9 +395,19 @@ struct wc_vectors {
 	double yaw_residual, quiet_time, raw_gap;
 	double still_time, last_heading, speed2;
 	double travel, output_time, output_rad, gyro_span;
-	bool ready, valid, unmapped_since_output;
+	bool ready, valid, source_interrupted_since_output;
 };
 static struct wc_vectors g_vectors;
+/* Process-local counts diagnose publication gaps without logging new raw values. */
+struct wc_heading_guard_stats {
+	uint64_t covered_long, uncovered_long, gyro_stale, accel_reset, gyro_reset, mag_reset;
+};
+static struct wc_heading_guard_stats g_heading_guard;
+
+/* Use the same rest threshold for integration and displayed azimuth.
+ * 7 mrad/s exceeds the measured 2-4 mrad/s desk bias but does not
+ * discard the 7-12 mrad/s motion already accepted by the gyro filter. */
+#define WC_REST_GYRO_RAD_S 0.007
 
 /* Same-stream intervals remain measurable during AP mapping gaps. This
  * controls only the displayed azimuth. Never advance publication clocks. */
@@ -407,13 +417,13 @@ wc_track_rest(struct wc_vectors *v, const double w[3], double dt)
 	v->speed2 = w[0]*w[0]+w[1]*w[1]+w[2]*w[2];
 	if (!(dt > 0 && dt <= 0.25) || !isfinite(v->speed2)) {
 		v->output_time = v->travel = v->gyro_span = 0;
-		v->unmapped_since_output = false;
+		v->source_interrupted_since_output = false;
 	} else {
 		v->gyro_span += dt;
-		if (v->speed2 >= 0.012*0.012)
+		if (v->speed2 >= WC_REST_GYRO_RAD_S*WC_REST_GYRO_RAD_S)
 			v->travel = fmin(M_PI, v->travel + sqrt(v->speed2)*dt);
 	}
-	if (dt > 0 && dt <= 0.05 && v->speed2 < 0.012*0.012)
+	if (dt > 0 && dt <= 0.05 && v->speed2 < WC_REST_GYRO_RAD_S*WC_REST_GYRO_RAD_S)
 		v->still_time = fmin(1.0, v->still_time + dt);
 	else {
 		v->still_time = 0;
@@ -429,15 +439,22 @@ wc_display_azimuth(struct wc_vectors *v, double angle)
 {
 	if (!(v->last_gyro > 0) || v->last - v->last_gyro > 0.25) {
 		v->output_time = v->travel = v->gyro_span = 0;
-		v->unmapped_since_output = false;
+		v->source_interrupted_since_output = false;
 		return angle;
 	}
-	/* Publication can pause for many batches while AP mapping catches up.
-	 * Bridge only if uninterrupted gyro intervals cover the missing time.
-	 * A stream discontinuity clears output_time before this point. */
+	/* Publication may pause because ANY required stream is unmapped or
+	 * stale, even while every gyro interval remains mapped. The measured
+	 * gyro span, not the presence of an unmapped gyro, proves coverage.
+	 * With uninterrupted sources, an infrequent getter must still see
+	 * legitimate magnetic correction that has converged in the meantime.
+	 * A gyro discontinuity clears output_time before this point. */
 	double elapsed = v->last - v->output_time;
-	bool covered = v->unmapped_since_output && v->gyro_span > 0 &&
+	bool covered = v->source_interrupted_since_output && v->gyro_span > 0 &&
 	    fabs(elapsed - v->gyro_span) <= 0.25;
+	if (v->output_time > 0 && elapsed > 0.5 && v->source_interrupted_since_output) {
+		if (covered) ++g_heading_guard.covered_long;
+		else ++g_heading_guard.uncovered_long;
+	}
 	if (v->output_time > 0 && elapsed >= 0 && (elapsed <= 0.5 || covered)) {
 		double d = remainder(angle - v->output_rad, 2*M_PI);
 		/* Azimuth may change faster than body rotation when tilted. */
@@ -445,7 +462,7 @@ wc_display_azimuth(struct wc_vectors *v, double angle)
 		angle = v->output_rad + fmax(-limit, fmin(limit, d));
 	}
 	v->travel = v->gyro_span = 0;
-	v->unmapped_since_output = false;
+	v->source_interrupted_since_output = false;
 	v->output_time = v->last;
 	v->output_rad = remainder(angle, 2*M_PI);
 	return v->output_rad;
@@ -523,7 +540,7 @@ wc_update_vectors_timed(struct wc_vectors *v, double now, const double gyro[3],
 		 * Release on the very first moving sample. */
 		double w2 = gyro[0]*gyro[0]+gyro[1]*gyro[1]+gyro[2]*gyro[2];
 		if (dt > 0 && dt <= 0.05 && now-v->last_gyro <= 0.05 &&
-		    v->ready && fabs(now-v->last_acc) <= 0.05 && w2 < 0.007*0.007)
+		    v->ready && fabs(now-v->last_acc) <= 0.05 && w2 < WC_REST_GYRO_RAD_S*WC_REST_GYRO_RAD_S)
 			v->quiet_time = fmin(1.0, v->quiet_time + dt);
 		else
 			v->quiet_time = 0;
@@ -537,7 +554,10 @@ wc_update_vectors_timed(struct wc_vectors *v, double now, const double gyro[3],
 		v->last_gyro = now;
 	}
 	v->last = fmax(v->last, now);
-	if (v->valid && v->last - v->magnetic > 0.3) v->valid = false;
+	if (v->valid && v->last - v->magnetic > 0.3) {
+		v->valid = false;
+		v->source_interrupted_since_output = true;
+	}
 	bool tracking = v->last_gyro > 0 && fabs(now - v->last_gyro) <= 0.05;
 	if (acc && now > v->last_acc && v->last - now <= 0.25) {
 		v->last_acc = now;
@@ -570,12 +590,12 @@ static inline void
 wc_predict_unmapped(struct wc_vectors *v, const double gyro[3], double dt)
 {
 	wc_track_rest(v, gyro, dt);
-	if (dt > 0 && dt <= 0.25) v->unmapped_since_output = true;
+	if (dt > 0 && dt <= 0.25) v->source_interrupted_since_output = true;
 	/* Bridge at most 50 ms of quiet raw samples. Never acquire stillness
 	 * from an unmapped interval, and release on the first moving sample. */
 	double w2 = gyro[0]*gyro[0]+gyro[1]*gyro[1]+gyro[2]*gyro[2];
 	v->raw_gap += dt;
-	if (!(dt > 0 && v->raw_gap <= 0.05 && w2 < 0.007*0.007))
+	if (!(dt > 0 && v->raw_gap <= 0.05 && w2 < WC_REST_GYRO_RAD_S*WC_REST_GYRO_RAD_S))
 		v->quiet_time = 0;
 	if (v->quiet_time >= 0.35) return;
 	if (dt > 0 && dt <= 0.25) {
@@ -701,6 +721,21 @@ wc_recent(double sample_s, double allowance)
 	return sample_s > 0 && age >= -0.010 && age <= allowance;
 }
 
+/* A previously observed gyro cannot silently become a gyro-less compass
+ * merely because its AP publication pauses. Retain the last timestamped
+ * heading rather than publishing a fresh-looking, unbounded magnetic
+ * reacquisition. A true gyro-less start/reset still permits mag+accel. */
+static bool
+wc_heading_gyro_recent_locked(void)
+{
+	if (!(g_vectors.last_gyro > 0)) return true;
+	if (g_has_gyro && g_vectors.last - g_vectors.last_gyro <= 0.25 &&
+	    wc_recent(g_vectors.last_gyro, 0.25)) return true;
+	++g_heading_guard.gyro_stale;
+	g_vectors.source_interrupted_since_output = true;
+	return false;
+}
+
 static bool
 wc_fill_heading_locked(struct waffle_cl_client_heading *ch)
 {
@@ -709,7 +744,8 @@ wc_fill_heading_locked(struct waffle_cl_client_heading *ch)
 	if (g_gyro_unmapped || !g_fused_ts || !g_has_accel || !g_has_mag ||
 	    !g_vectors.ready || !g_vectors.valid || !wc_recent(wc_ticks_to_sec(g_fused_ts), max_age) ||
 	    !wc_recent(wc_ticks_to_sec(g_accel_ts), max_age) || !wc_recent(wc_ticks_to_sec(g_mag_ts), max_age) ||
-	    !wc_recent(g_vectors.magnetic, max_age) || !wc_compute_enu_locked(E, N, U, &h, &mn, &incl)) return false;
+	    !wc_recent(g_vectors.magnetic, max_age) || !wc_heading_gyro_recent_locked() ||
+	    !wc_compute_enu_locked(E, N, U, &h, &mn, &incl)) return false;
 	memset(ch, 0, sizeof(*ch));
 	ch->x = g_mx;
 	ch->y = g_my;
@@ -737,6 +773,7 @@ wc_fill_dm_locked(struct waffle_cm_device_motion_arg *dm, struct waffle_cm_devic
 	    !g_vectors.ready || !g_vectors.valid || !wc_recent(wc_ticks_to_sec(g_fused_ts), max_age) ||
 	    !wc_recent(wc_ticks_to_sec(g_accel_ts), max_age) || !wc_recent(wc_ticks_to_sec(g_gyro_ts), max_age) ||
 	    !wc_recent(wc_ticks_to_sec(g_mag_ts), max_age) || !wc_recent(g_vectors.magnetic, max_age) ||
+	    !wc_heading_gyro_recent_locked() ||
 	    !wc_compute_enu_locked(E, N, U, &h, &mn, &incl)) return false;
 	memset(dm, 0, sizeof(*dm));
 	memset(dmi, 0, sizeof(*dmi));
@@ -1049,8 +1086,22 @@ wc_invalidate_motion_locked(unsigned mask)
 	if (mask & 1u) { g_has_accel = false; g_accel_ts = 0; }
 	if (mask & 2u) { g_has_gyro = false; g_gyro_ts = 0; g_gyro_unmapped = false; }
 	if (mask & 4u) { g_has_mag = false; g_mag_ts = 0; }
-	if (mask & 3u) memset(&g_vectors, 0, sizeof(g_vectors));
-	else if (mask & 4u) { g_vectors.valid = false; g_vectors.magnetic = 0; }
+	/* Independent accelerometer/magnetometer gaps invalidate their own
+	 * observations and queued fused data, not a continuous gyro stream.
+	 * Retain measured azimuth travel; only a gyro/whole-epoch break can
+	 * erase its proof. No new fused snapshot until fresh sources return. */
+	if (mask & 1u) ++g_heading_guard.accel_reset;
+	if (mask & 2u) ++g_heading_guard.gyro_reset;
+	if (mask & 4u) ++g_heading_guard.mag_reset;
+	if (mask & 2u) memset(&g_vectors, 0, sizeof(g_vectors));
+	else {
+		if (mask & 5u) g_vectors.source_interrupted_since_output = true;
+		if (mask & 1u) {
+			g_vectors.ready = false;
+			g_vectors.last_acc = g_vectors.quiet_time = 0;
+		}
+		if (mask & 4u) { g_vectors.valid = false; g_vectors.magnetic = 0; }
+	}
 	g_fused_ts = 0;
 	g_heading_init = false;
 }
@@ -1076,6 +1127,7 @@ wc_consume_motion_locked(unsigned k, const struct wc_timed_event *event, const d
 				memset(&g_vectors, 0, sizeof(g_vectors)); g_heading_init = false;
 			}
 		} else {
+			g_vectors.source_interrupted_since_output = true;
 			/* Suppress publication until remapped. A continuous raw clock
 			 * permits keeping the prior prediction, never applying this
 			 * observation or advancing its freshness timestamp. */
@@ -1126,6 +1178,8 @@ wc_reader_thread(void *arg __unused)
 	unsigned loc_tick = 0;
 	uint64_t delivered_ts = 0;
 	unsigned heading_count = 0;
+	double fifo_prev_poll = 0, fifo_max_poll_gap = 0, fifo_last_diag = 0;
+	uint64_t fifo_last_faults = 0;
 	bool logged_sensor_ok = false;
 
 	for (;;) {
@@ -1204,6 +1258,10 @@ wc_reader_thread(void *arg __unused)
 			struct wc_timed_window rows[3];
 			unsigned idx[3] = {0};
 			bool reopen = false;
+			double fifo_now = wc_ticks_to_sec(mach_absolute_time());
+			if (fifo_prev_poll > 0 && fifo_now > fifo_prev_poll)
+				fifo_max_poll_gap = fmax(fifo_max_poll_gap, fifo_now-fifo_prev_poll);
+			fifo_prev_poll = fifo_now;
 			unsigned reset = wc_timed_read(fd, &reader, rows, &reopen);
 			if (reopen) { close(fd); fd = -1; }
 			if (reset) {
@@ -1231,6 +1289,42 @@ wc_reader_thread(void *arg __unused)
 					wc_deliver_cm_table(g_cm_acc_mgrs, ^id{ return wc_alloc_accel_obj(x,y,z,ts); });
 				if (k == 1 && imu_active && g_gyr_abi_kind)
 					wc_deliver_cm_table(g_cm_gyr_mgrs, ^id{ return wc_alloc_gyro_obj(x,y,z,ts); });
+			}
+			/* Report only aggregate receiver causes. Rate limit independently
+			 * of valid headings so a long outage does not hide its reason.
+			 * Never log raw records, coordinates, or sequence histories here. */
+			if (heading_active && fifo_now > 0 && !strcmp(g_prog, "Compass")) {
+				const struct wc_fifo_diag *d = &reader.diag;
+				uint64_t faults = d->generation_changes + d->reopens;
+				for (unsigned sk = 0; sk < 3; sk++)
+					faults += d->lost[sk] + d->seq_skip[sk] + d->wire_gap[sk] +
+					    d->raw_missing[sk] + d->raw_backwards[sk] + d->long_dt[sk] +
+					    d->protocol[sk] + d->io_error[sk];
+				if (!fifo_last_diag || fifo_now-fifo_last_diag >= 10.0 ||
+				    (faults != fifo_last_faults && fifo_now-fifo_last_diag >= 2.0)) {
+					for (unsigned sk = 0; sk < 3; sk++) {
+						char msg[256];
+						int nn = snprintf(msg, sizeof(msg),
+						    "waffle_compass26(Compass): fifo_v1 s=%u lost=%llu seq=%llu wire=%llu raw=%llu back=%llu dt=%llu ap=%llu full=%llu max=%u\n",
+						    sk, (unsigned long long)d->lost[sk], (unsigned long long)d->seq_skip[sk],
+						    (unsigned long long)d->wire_gap[sk], (unsigned long long)d->raw_missing[sk],
+						    (unsigned long long)d->raw_backwards[sk], (unsigned long long)d->long_dt[sk],
+						    (unsigned long long)d->ap_unmapped[sk], (unsigned long long)d->full[sk],
+						    d->max_window[sk]);
+						if (nn > 0 && (unsigned)nn < sizeof(msg)) wc_log(msg);
+					}
+					char msg[256];
+					int nn = snprintf(msg, sizeof(msg),
+					    "waffle_compass26(Compass): fifo_epoch_v1 gen=%llu reopen=%llu defer=%llu pollmax_ms=%u proto=%llu/%llu/%llu io=%llu/%llu/%llu\n",
+					    (unsigned long long)d->generation_changes, (unsigned long long)d->reopens,
+					    (unsigned long long)d->deferred, (unsigned)fmin(600000.0, fifo_max_poll_gap*1000.0),
+					    (unsigned long long)d->protocol[0], (unsigned long long)d->protocol[1],
+					    (unsigned long long)d->protocol[2], (unsigned long long)d->io_error[0],
+					    (unsigned long long)d->io_error[1], (unsigned long long)d->io_error[2]);
+					if (nn > 0 && (unsigned)nn < sizeof(msg)) wc_log(msg);
+					fifo_last_diag = fifo_now;
+					fifo_last_faults = faults;
+				}
 			}
 			if (updated && !logged_sensor_ok) {
 				logged_sensor_ok = true;
@@ -1263,6 +1357,7 @@ wc_reader_thread(void *arg __unused)
 				double residual = g_vectors.yaw_residual;
 				double gyro_z = g_gz;
 				bool has_gyro = g_has_gyro, quiet = g_vectors.still_time >= 0.2;
+				struct wc_heading_guard_stats guard = g_heading_guard;
 				os_unfair_lock_unlock(&g_lock);
 
 				if (have_h && nt > 0 && g_heading_abi_ok) {
@@ -1273,6 +1368,15 @@ wc_reader_thread(void *arg __unused)
 						    g_prog, heading_count, nt, has_gyro, (int)(ch.magneticHeading*10),
 						    (int)(residual*1800/M_PI), quiet, (int)(gyro_z*1000));
 						wc_log(msg);
+						if (!strcmp(g_prog, "Compass")) {
+							char guard_msg[256];
+							snprintf(guard_msg, sizeof(guard_msg),
+							    "waffle_compass26(Compass): guard_v1 covered=%llu uncovered=%llu stale_gyro=%llu accel_reset=%llu gyro_reset=%llu mag_reset=%llu\n",
+							    (unsigned long long)guard.covered_long, (unsigned long long)guard.uncovered_long,
+							    (unsigned long long)guard.gyro_stale, (unsigned long long)guard.accel_reset,
+							    (unsigned long long)guard.gyro_reset, (unsigned long long)guard.mag_reset);
+							wc_log(guard_msg);
+						}
 					}
 					for (unsigned i = 0; i < nt; i++) {
 						id mgr = targets[i];

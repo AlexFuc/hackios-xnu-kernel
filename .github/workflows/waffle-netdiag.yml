@@ -1,0 +1,100 @@
+name: waffle-netdiag
+
+# Standalone neutral network diagnostic. No account or phone tests are run.
+on:
+  push:
+    branches: [dot/wave61-account-netdiag-20261226]
+    paths:
+      - 'tools/waffle/userland/src/waffle_netdiag.*'
+      - 'tools/waffle/tests/test_network_diag.py'
+      - 'tools/waffle/tests/test_netdiag_report.py'
+      - 'tools/waffle/netdiag_report.py'
+      - 'tools/tests/test-annibale-net-output.py'
+      - 'xnu/files/bsd/dev/annibale/annibale_net.c'
+      - 'xnu/files/bsd/dev/annibale/annibale_ipa.c'
+      - 'tools/tests/test-annibale-pdp-mtu.py'
+      - '.github/workflows/waffle-netdiag.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  en0-regressions:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Offline generic Wi-Fi and network-output regressions
+        run: |
+          set -euo pipefail
+          python3 tools/tests/test-annibale-net-output.py
+          python3 tools/tests/test-annibale-pdp-mtu.py
+          python3 tools/tests/test-annibale-ipa-qmap.py
+          python3 tools/tests/test-annibale-ipa-tx.py
+          python3 tools/tests/test-annibale-ipa-rx-poll.py
+          python3 tools/tests/test-annibale-wifi-disconnect.py
+          python3 tools/tests/test-annibale-wifi-join-retry.py
+          python3 tools/tests/test-annibale-wifi-worker.py
+          python3 tools/tests/test-annibale-wifi-scan-queue.py
+          python3 tools/tests/test-annibale-wifi-rate.py
+          python3 tools/tests/test-annibale-wifi-powersave.py
+  build:
+    runs-on: macos-26-intel
+    timeout-minutes: 10
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v4
+      - name: Offline regression
+        run: |
+          set -euo pipefail
+          python3 tools/waffle/tests/test_network_diag.py
+          python3 tools/waffle/tests/test_netdiag_report.py
+          python3 tools/waffle/tests/test_setup_route.py
+      - name: Compile and exercise actual host CLI without networking
+        run: |
+          set -euo pipefail
+          mkdir -p out/netdiag-host
+          xcrun --sdk macosx clang -Os -fobjc-arc -fblocks -Wall -Wextra -Werror \
+            -framework Foundation -framework Network \
+            tools/waffle/userland/src/waffle_netdiag.m -o out/netdiag-host/waffle_netdiag
+          python3 - <<'PY'
+          import json
+          import subprocess
+          import time
+          program = "out/netdiag-host/waffle_netdiag"
+          checker = ["python3", "tools/waffle/netdiag_report.py"]
+          for ref, expected in ((str(int(time.time())), 0), ("1577836800", 1)):
+              p = subprocess.run([program, "--clock-only", ref], capture_output=True)
+              assert p.returncode == expected and not p.stderr
+              row = json.loads(p.stdout)
+              assert row["path"] == row["dns"] == row["https"] == "not_run"
+              result = subprocess.run(checker, input=p.stdout, capture_output=True)
+              assert result.returncode == expected and not result.stderr
+          for args in ([], ["--network"], ["--network", "invalid"], ["--unknown", str(int(time.time()))]):
+              p = subprocess.run([program] + args, capture_output=True, timeout=2)
+              assert p.returncode == 2 and not p.stdout
+          print("Actual clock-only and rejected argument CLI cases passed; no network probe run")
+          PY
+      - name: Compile standalone iOS diagnostic (no execution)
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          test "$(xcrun --sdk iphoneos --show-sdk-version)" = 26.5
+          mkdir -p out/netdiag
+          src=tools/waffle/userland/src
+          xcrun --sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 \
+            -Os -fobjc-arc -fblocks -Wall -Wextra -Werror \
+            -framework Foundation -framework Network \
+            "$src/waffle_netdiag.m" -o out/netdiag/waffle_netdiag
+          test "$(xcrun lipo -archs out/netdiag/waffle_netdiag)" = arm64e
+          codesign --force --sign - out/netdiag/waffle_netdiag
+          codesign --verify --strict out/netdiag/waffle_netdiag
+          cd out/netdiag
+          shasum -a 256 waffle_netdiag > SHA256SUMS
+          shasum -a 256 -c SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: waffle-netdiag
+          path: out/netdiag/
+          if-no-files-found: error

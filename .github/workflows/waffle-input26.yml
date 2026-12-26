@@ -60,7 +60,8 @@ jobs:
       - name: Host motion, lift and graphics regression fixtures
         run: |
           python3 tools/waffle/tests/test_wave31_motion.py
-          python3 tools/waffle/tests/test_r36.py WaffleTests.test_compass_filter WaffleTests.test_lift
+          python3 tools/waffle/tests/test_wave32_motion_time.py
+          python3 tools/waffle/tests/test_r36.py WaffleTests.test_compass_filter WaffleTests.test_lift WaffleTests.test_wave61_graphics_pin_set WaffleTests.test_legacy_metal_rejects_newer_base
           python3 tools/tests/test-metal-matched-sync.py
           python3 tools/tests/test-metal-harvest-stream.py
           python3 tools/tests/test-metal-rotation-resolve.py

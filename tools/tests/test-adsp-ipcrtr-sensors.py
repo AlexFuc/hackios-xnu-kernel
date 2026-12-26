@@ -425,15 +425,19 @@ static void test_clock_batch(void){
     clock_restart();cur=ssc_accel.sample.sequence;
     ts[0]=100000000ULL;ts[1]=UINT64_MAX;batch_rx(0,ts,2,6100000000ULL,false,false,false);
     assert(!ssc_qtimer_anchor.valid&&!ssc_accel.used);
-    /* 72 samples, 64 retained, exactly 8 dropped; both v2 pages preserve raw order. */
-    for(unsigned i=0;i<72;i+=4){
+    /* Full history plus 8: exactly 8 dropped; all fixed ABI pages preserve raw order. */
+    for(unsigned i=0;i<SSC_MOTION_HISTORY+8u;i+=4){
         for(unsigned j=0;j<4;++j)ts[j]=200000000ULL+(i+j)*96000ULL;
         batch_rx(0,ts,4,6200000000ULL+i*96000ULL,false,false,false);
     }
-    d=clock_drain(0,cur,32,8);assert(d.samples[0].ssc_ticks==200000000ULL+8*96000ULL);
-    for(unsigned i=1;i<32;++i)assert(d.samples[i].ssc_ticks-d.samples[i-1].ssc_ticks==96000);
-    d=clock_drain(0,d.samples[31].sample.sequence,32,0);
-    assert(d.samples[31].ssc_ticks==200000000ULL+71*96000ULL);
+    uint32_t overflow_cursor=cur;
+    for(unsigned i=0;i<SSC_MOTION_HISTORY;i+=32) {
+        d=clock_drain(0,overflow_cursor,32,i==0?8:0);
+        for(unsigned j=0;j<32;++j)
+            assert(d.samples[j].ssc_ticks==200000000ULL+(8+i+j)*96000ULL);
+        overflow_cursor=d.samples[31].sample.sequence;
+    }
+    d=clock_drain(0,overflow_cursor,0,0);
     ssc_qrtr_server(NULL,false,QMI_SVC_SNS_CLIENT,1,0,5,30);waffle=false;
     puts("PASS: report-clock batches, cross-stream, wrap/reset, invalid/overflow, S/12 and S/14");
 }
@@ -1563,22 +1567,24 @@ int main(void) {
             assert(wsnap.sensor_xyz_milli[0] == 1000 && wsnap.sensor_xyz_milli[2] == 9806);
             mock_euid = 0;
         }
-        /* Independent readers: backlog > 64, partial 32-sample drains, cursor wrap. */
+        /* Independent readers: backlog exceeds retained history, 32-sample ABI pages, cursor wrap. */
         {
             struct annibale_motion_drain_v1 d = { .sensor = ANNIBALE_MOTION_SENSOR_ACCEL };
             assert(accel_ioctl(ANNIBALE_SENSORS_DRAIN_MOTION_V1, &d) == 0 && d.count == 1);
             uint32_t start = d.samples[0].sequence;
             const uint32_t xyz[3] = { 0, 0, 0x411ce80a };
-            for (unsigned i = 0; i < 72u; i++) {
+            for (unsigned i = 0; i < SSC_MOTION_HISTORY+8u; i++) {
                 clock_ticks++;
                 ssc_handle_motion_sample(&ssc_accel, &ssc_accel.suid, xyz, 3u, 3u, NULL, NULL);
             }
             d.since_sequence = start;
-            assert(accel_ioctl(ANNIBALE_SENSORS_DRAIN_MOTION_V1, &d) == 0 && d.dropped == 8u && d.count == 32u);
-            assert(d.samples[0].sequence == start + 9u && d.samples[31].sequence == start + 40u);
-            d.since_sequence = d.samples[31].sequence;
-            assert(accel_ioctl(ANNIBALE_SENSORS_DRAIN_MOTION_V1, &d) == 0 && !d.dropped && d.count == 32u);
-            d.since_sequence = d.samples[31].sequence;
+            for(unsigned i=0;i<SSC_MOTION_HISTORY;i+=32u) {
+                assert(accel_ioctl(ANNIBALE_SENSORS_DRAIN_MOTION_V1, &d) == 0 &&
+                    d.dropped == (i==0?8u:0u) && d.count == 32u);
+                for(unsigned j=0;j<32u;j++)
+                    assert(d.samples[j].sequence==start+9u+i+j);
+                d.since_sequence=d.samples[31].sequence;
+            }
             assert(accel_ioctl(ANNIBALE_SENSORS_DRAIN_MOTION_V1, &d) == 0 && !d.count);
             d.since_sequence = ssc_accel.sample.sequence = UINT32_MAX-1u;
             ssc_accel.used = 0;

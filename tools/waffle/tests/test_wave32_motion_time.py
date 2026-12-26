@@ -2,6 +2,7 @@
 from pathlib import Path
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -11,8 +12,12 @@ class Tests(unittest.TestCase):
     def c(self, text):
         with tempfile.TemporaryDirectory() as tmp:
             path=Path(tmp)/("test.exe" if os.name=="nt" else "test")
+            # Linux non-PIE avoids unreliable ASan shadow mapping. Apple's
+            # arm64 macOS linker rejects the unused -no-pie under -Werror.
+            # Keep both sanitizers and all warnings enabled on both hosts.
+            non_pie = ["-fno-pie", "-no-pie"] if sys.platform.startswith("linux") else []
             subprocess.run(["cc","-std=c11","-Wall","-Wextra","-Werror","-fsanitize=address,undefined",
-                            "-fno-omit-frame-pointer","-fno-pie","-no-pie","-I",str(SRC),"-x","c","-","-lm","-o",str(path)],
+                            "-fno-omit-frame-pointer",*non_pie,"-I",str(SRC),"-x","c","-","-lm","-o",str(path)],
                            input=text,text=True,check=True)
             subprocess.run([str(path)],check=True)
 
@@ -129,7 +134,7 @@ int main(void) {
     assert(wc_timed_next(&probe,rows,ix,1,1,&e)==2 && e.ap_valid && !e.v2);
     assert(wc_timed_next(&probe,rows,ix,1,1,&e)==0 && fabs(e.dt-1e-7)<1e-15);
     mode=6; calls=0; struct wc_timed_reader batch={0}; memset(ix,0,sizeof(ix));
-    assert(wc_timed_read(3,&batch,rows,&reopen)==7 && rows[1].count==64 && calls==4);
+    assert(wc_timed_read(3,&batch,rows,&reopen)==7 && rows[1].count==64 && calls==5);
     unsigned count=0;
     while(wc_timed_next(&batch,rows,ix,1,1,&e)>=0) {
         if(count) assert(fabs(e.dt-.005)<1e-12);
@@ -144,6 +149,8 @@ int main(void) {
     rows[1].samples[1]=rec(168,68*96000,6800000,4,3);
     assert(wc_timed_next(&batch,rows,ix,1,1,&e)==1 && e.dt>.004 && !e.discontinuity);
     assert(wc_timed_next(&batch,rows,ix,1,1,&e)==1 && e.dt==0 && e.discontinuity);
+    assert(batch.diag.seq_skip[1]==1 && r.diag.generation_changes==2);
+    assert(r.diag.lost[1]==1 && r.diag.raw_backwards[1]==1 && r.diag.raw_missing[1]==1);
 }
 ''')
 
@@ -217,6 +224,408 @@ int main(void) {
     assert(g_motion_epoch>epoch && !g_vectors.ready && !g_vectors.valid && !g_has_accel);
     wc_invalidate_motion_locked(7);
     assert(!g_fused_ts && !g_vectors.ready && !g_vectors.valid && !g_has_accel && !g_has_mag);
+    // Also exercise the display-only raw-interval consumer extracted above:
+    // 1s of stationary bias cannot spend any gyro travel on a magnetic jump.
+    // A genuine 0.5 degree/s turn through the next 1s AP mapping gap can.
+    struct wc_vectors az={.last=20,.last_gyro=20,.up={0,0,1}};
+    double heading=wc_display_azimuth(&az,.2);
+    for(int i=0;i<200;i++) wc_predict_unmapped(&az,bias,.005);
+    az.last=az.last_gyro=21;
+    assert(fabs(wc_display_azimuth(&az,1.2)-heading)<1e-8);
+    double slow[3]={0,0,-M_PI/360};
+    for(int i=0;i<200;i++) wc_predict_unmapped(&az,slow,.005);
+    az.last=az.last_gyro=22;
+    assert(fabs(wc_display_azimuth(&az,heading+M_PI/360)-heading-M_PI/360)<1e-8);
+}
+''')
+
+    def _compass_fixture(self):
+        """Real consumer + ENU + CoreLocation publication with synthetic timing gaps.
+
+        The desk-scale vectors are rounded examples of the observed Wave61
+        sensor ranges, not replayed or time-correlated device records.
+        """
+        full=(SRC/"waffle_compass26.c").read_text(encoding="utf8")
+        filter=full[full.index("/* BEGIN WC_VECTOR_FILTER"):full.index("/* END WC_VECTOR_FILTER */")]
+        enu=full[full.index("static bool\nwc_compute_enu_locked("):full.index("static bool\nwc_recent(")]
+        fill=full[full.index("static bool\nwc_recent("):full.index("static void\nwc_orient_heading(")]
+        consume=full[full.index("static void\nwc_invalidate_motion_locked("):full.index("static void *\nwc_reader_thread(")]
+        abi=full[full.index("struct waffle_cl_client_heading {"):full.index("static const char *g_prog")]
+        harness=r'''
+#include <assert.h>
+#include <math.h>
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+#include <string.h>
+#include <stdio.h>
+#include "waffle_motion_fifo.h"
+static bool g_has_accel,g_has_gyro,g_has_mag,g_gyro_unmapped,g_heading_init;
+static bool g_heading_pending,g_heading_bridge_live;
+static uint64_t g_accel_ts,g_gyro_ts,g_mag_ts,g_fused_ts,g_motion_epoch,g_stream_epoch[3];
+static double g_ax,g_ay,g_az,g_gx,g_gy,g_gz,g_mx,g_my,g_mz;
+static double g_smooth_sin=0, g_smooth_cos=1;
+static uint64_t fake_now;
+static uint64_t mach_absolute_time(void) { return fake_now; }
+static double wc_ticks_to_sec(uint64_t t) { return (double)t/1000000.; }
+static double CFAbsoluteTimeGetCurrent(void) { return 1000. + wc_ticks_to_sec(fake_now); }
+'''+abi+filter+enu+fill+consume+r'''
+static const double a[3]={-.05,.24,9.89}, desk[3]={0,.002,-.003};
+static const double m0[3]={17.6,-18.9,-34.4}, noisy[3]={16.3,-20.8,-34.4};
+static const double slow[3]={0,0,M_PI/360.};
+static void emit(unsigned k, const double value[3], bool mapped, double dt) {
+    struct wc_timed_event e={.ap_valid=mapped,.raw_valid=true,.v2=true,.dt=dt};
+    e.sample.received_at=mapped?fake_now:0;
+    assert(wc_consume_motion_locked(k,&e,value,mapped?wc_ticks_to_sec(fake_now):0)==mapped);
+}
+static bool heading(double *out) {
+    struct waffle_cl_client_heading ch;
+    g_heading_pending=true;
+    bool ok=wc_fill_heading_locked(&ch);
+    if(ok) { *out=ch.magneticHeading; assert(ch.trueHeading==-1.); }
+    return ok;
+}
+static bool device_motion(void) {
+    struct waffle_cm_device_motion_arg dm;
+    struct waffle_cm_device_motion_internal_arg dmi;
+    uint64_t ts=0;
+    bool ok=wc_fill_dm_locked(&dm,&dmi,&ts);
+    if(ok) {
+        double n=dm.quaternion.w*dm.quaternion.w+dm.quaternion.x*dm.quaternion.x+
+            dm.quaternion.y*dm.quaternion.y+dm.quaternion.z*dm.quaternion.z;
+        assert(fabs(n-1.)<1e-8 && ts==g_fused_ts);
+    }
+    return ok;
+}
+static double diff(double a0,double a1) { return fabs(remainder(a0-a1,360.)); }
+static void setup(void) {
+    fake_now=10000000;
+    emit(0,a,true,0);
+    emit(1,desk,true,0);
+    emit(2,m0,true,0);
+    double h=0;
+    assert(heading(&h));
+    for (unsigned i=1;i<=200;++i) {
+        fake_now+=5000;
+        emit(0,a,true,.005);
+        emit(1,desk,true,.005);
+        if(i%4==0) emit(2,m0,true,.02);
+        assert(heading(&h));
+    }
+    assert(g_vectors.still_time>=.2);
+}
+static void rotate_field(double m[3],double radians) {
+    m[0]=cos(radians)*m0[0]+sin(radians)*m0[1];
+    m[1]=cos(radians)*m0[1]-sin(radians)*m0[0];
+    m[2]=m0[2];
+}
+static void mag_publication_gap(const double gyro[3],const double m[3],unsigned ticks) {
+    double h=0;
+    for(unsigned i=1;i<=ticks;++i) {
+        fake_now+=5000;
+        emit(0,a,true,.005);
+        emit(1,gyro,true,.005);
+        if(i%4==1) emit(2,m0,false,.02);
+        assert(!heading(&h));
+    }
+    emit(2,m,true,.02);
+}
+int main(void) {
+    setup();
+    double previous=0., h=0.;
+    assert(heading(&previous));
+    switch(TEST_ID) {
+    case 1:  /* continuous gyro; absence of mapped mag alone pauses publication */
+        mag_publication_gap(desk,noisy,160);
+        assert(heading(&h));
+        fprintf(stderr,"stationary mag gap: old %.3f -> %.3f (%.3f deg)\n",previous,h,diff(previous,h));
+        assert(diff(previous,h)<.1);
+        break;
+    case 2:  /* accel-only fault must invalidate gravity, not erase independent gyro history */
+        wc_invalidate_motion_locked(1u);
+        assert(!heading(&h));
+        fake_now+=5000;
+        emit(1,desk,true,.005);
+        emit(0,a,true,0);
+        emit(2,noisy,true,.02);
+        assert(heading(&h));
+        fprintf(stderr,"accel-only gap: old %.3f -> %.3f (%.3f deg)\n",previous,h,diff(previous,h));
+        assert(diff(previous,h)<.1);
+        break;
+    case 3:  /* gyro was observed but is now stale: no freshly labelled magnetic jump */
+        for(unsigned i=1;i<=20;++i) {
+            fake_now+=20000;
+            emit(0,a,true,.02);
+            emit(2,noisy,true,.02);
+        }
+        assert(!heading(&h) && !device_motion());
+        break;
+    case 4: {  /* genuine 0.5 degree/s motion across publication gap remains responsive */
+        double rotated[3];
+        rotate_field(rotated,slow[2]*.8);
+        mag_publication_gap(slow,rotated,160);
+        assert(heading(&h));
+        fprintf(stderr,"slow turn: old %.3f -> %.3f (%.3f deg)\n",previous,h,diff(previous,h));
+        assert(diff(previous,h)>.25 && diff(previous,h)<.55);
+        assert(device_motion());
+        break;
+    }
+    case 5:  /* hard gyro gap invalidates continuity; reacquire fresh attitude, not freeze */
+        wc_invalidate_motion_locked(3u);
+        assert(!heading(&h));
+        fake_now+=400000;
+        emit(1,desk,true,.4);
+        emit(0,a,true,0);
+        emit(2,noisy,true,0);
+        assert(heading(&h));
+        assert(diff(previous,h)>2.);
+        break;
+    case 6:  /* no observed gyro in fresh epoch: legitimate mag+accel heading fallback */
+        wc_invalidate_motion_locked(7u);
+        fake_now+=5000;
+        emit(0,a,true,0);
+        emit(2,noisy,true,0);
+        assert(heading(&h) && diff(previous,h)>2.);
+        assert(!device_motion());
+        break;
+    case 7: { /* alternating AP-only outages keep mapped gaps individually short */
+        for (unsigned i=1;i<=160;++i) {
+            unsigned phase=i/20;
+            fake_now+=5000;
+            /* Each accel AP gap is <=105ms; gyro remains mapped throughout. */
+            emit(0,a,phase%2==1 || i==160,.005);
+            emit(1,desk,true,.005);
+            if(i==120) emit(2,m0,true,.02);
+            else if(i==140) emit(2,m0,false,.1);
+            else if(i==160) emit(2,noisy,true,.1);
+            else if(i%4==0 && i<120) emit(2,m0,phase%2==0,.02);
+            /* The final mag raw/mapped gaps (100/200ms) fit observed maxima.
+               Before resumption neither required stream is simultaneously fresh. */
+            if(i<160) assert(!heading(&h));
+        }
+        assert(heading(&h));
+        fprintf(stderr,"alternating short AP outages: old %.3f -> %.3f (%.3f deg)\n",previous,h,diff(previous,h));
+        assert(diff(previous,h)<.1);
+        break;
+    }
+    default: assert(0);
+    }
+    return 0;
+}
+'''
+        return harness
+
+    def test_compass_publication_continuity(self):
+        harness=self._compass_fixture()
+        for n in range(1,8):
+            with self.subTest(scenario=n):
+                self.c("#define TEST_ID %d\n"%n+harness)
+
+    def test_kernel_reader_pause_recovery(self):
+        """Exercise the actual SSC drain, shared production reader, and compass consumer.
+
+        A synthetic scheduling pause is not an exact replay. At 200 Hz, loss
+        in 64-sample accel/gyro history but not 50 Hz mag history matches the
+        observed *pattern* of independently reset fast streams.
+        """
+        import re
+        kernel=(SRC.parents[3]/"xnu/files/bsd/dev/annibale/annibale_sensors_ssc.inc").read_text(encoding="utf8")
+        capacity=int(re.search(r"#define SSC_MOTION_HISTORY (\d+)u",kernel)[1])
+        drain=kernel[kernel.index("static uint32_t\nssc_motion_distance("):kernel.index("static int\nssc_drain_motion(")]
+        common=self._compass_fixture().replace("int main(void) {","int original_compass_fixture(void) {",1)
+        pre=r'''
+#include <sys/ioctl.h>
+static int fake_fifo_ioctl(int,unsigned long,void *);
+#define ioctl fake_fifo_ioctl
+'''
+        simulator=r'''
+#define ANNIBALE_MOTION_SENSOR_ACCEL 0
+#define ANNIBALE_MOTION_SENSOR_GYRO 1
+#define ANNIBALE_MOTION_SENSOR_MAG 2
+#define ANNIBALE_MOTION_DRAIN_MAX 32
+#define SSC_MOTION_HISTORY CAPACITY
+typedef struct waffle_motion_snapshot_v1 annibale_motion_snapshot_v1;
+#define annibale_motion_record_v2 wc_timed_sample
+struct ssc_motion_stream {
+    struct { bool valid; } suid;
+    annibale_motion_snapshot_v1 sample;
+    uint32_t head,used;
+    struct wc_timed_sample history[SSC_MOTION_HISTORY];
+};
+static struct ssc_motion_stream ssc_accel,ssc_gyro,ssc_mag;
+static bool waffle=true,ssc_srv_up=true;
+#define lck_mtx_lock(x) ((void)0)
+#define lck_mtx_unlock(x) ((void)0)
+'''+drain+r'''
+static struct ssc_motion_stream *streams[3]={&ssc_accel,&ssc_gyro,&ssc_mag};
+static unsigned dropped_total[3],last_pages[3];
+static int fake_fifo_ioctl(int fd,unsigned long op,void *arg) {
+    (void)fd; int rc;
+    if(op==ANNIBALE_SENSORS_DRAIN_MOTION_V2) {
+        struct wc_timed_drain *d=arg;
+        rc=ssc_drain_motion_common(d->sensor,d->since_sequence,&d->count,&d->dropped,NULL,d->samples);
+        dropped_total[d->sensor]+=d->dropped; ++last_pages[d->sensor];
+        return rc;
+    }
+    assert(op==ANNIBALE_SENSORS_DRAIN_MOTION_V1);
+    struct wc_drain *d=arg;
+    rc=ssc_drain_motion_common(d->sensor,d->since_sequence,&d->count,&d->dropped,d->samples,NULL);
+    dropped_total[d->sensor]+=d->dropped; ++last_pages[d->sensor];
+    return rc;
+}
+static uint64_t rawtime(uint64_t ap) { return ap*192/10; }
+static void push(unsigned k,const double v[3],bool mapped) {
+    struct ssc_motion_stream *st=streams[k]; st->suid.valid=true;
+    st->sample.received_at=mapped?fake_now:0;
+    if(!++st->sample.sequence) ++st->sample.sequence;
+    for(unsigned j=0;j<3;j++) st->sample.sensor_xyz_milli[j]=(int32_t)lround(v[j]*1000);
+    st->history[st->head]=(struct wc_timed_sample){
+        .sample=st->sample,.ssc_ticks=rawtime(fake_now),
+        .ap_received_at=fake_now+1000,.generation=1,
+        .flags=WC_RAW_TIME|(mapped?WC_AP_TIME:0)
+    };
+    st->head=(st->head+1u)%SSC_MOTION_HISTORY;
+    if(st->used<SSC_MOTION_HISTORY) ++st->used;
+}
+static void seed_reader(struct wc_timed_reader *rd) {
+    rd->mode=WC_V2;rd->generation=1;
+    for(unsigned k=0;k<3;k++) {
+        streams[k]->suid.valid=true; streams[k]->sample.sequence=1000;
+        rd->cursor[k]=1000; rd->raw_seen[k]=rawtime(fake_now); rd->ap_seen[k]=fake_now;
+    }
+}
+static unsigned consume_batch(struct wc_timed_reader *rd) {
+    struct wc_timed_window windows[3]; unsigned idx[3]={0}; bool reopen;
+    unsigned reset=wc_timed_read(3,rd,windows,&reopen), observed_reset=reset;
+    assert(!reopen);
+    if(reset) wc_invalidate_motion_locked(reset);
+    struct wc_timed_event e;int k;
+    while((k=wc_timed_next(rd,windows,idx,1,1,&e))>=0) {
+        if(e.discontinuity && !(reset&(1u<<k))) {
+            observed_reset|=1u<<k;
+            wc_invalidate_motion_locked(1u<<k);
+        }
+        reset&=~(1u<<k);
+        double xyz[3];
+        for(unsigned j=0;j<3;j++) xyz[j]=e.sample.sensor_xyz_milli[j]*.001;
+        wc_consume_motion_locked((unsigned)k,&e,xyz,wc_ticks_to_sec(e.sample.received_at));
+    }
+    return observed_reset;
+}
+int main(void) {
+    setup();
+    double before=0., after=0.;
+    assert(heading(&before));
+    struct wc_timed_reader rd={0};seed_reader(&rd);
+    // A 600 ms userland scheduling pause while the actual SSC ring keeps
+    // accepting 200 Hz gyro/accel and 50 Hz mag observations.
+    for(unsigned i=1;i<=120;i++) {
+        fake_now+=5000;
+        push(0,a,i%7!=0);
+        push(1,desk,i%7!=1);
+        if(i%4==0) push(2,noisy,i%20!=0);
+    }
+    unsigned reset=consume_batch(&rd);
+    // The final pause samples may lack AP mapping: genuinely resume all
+    // three streams before examining a published absolute heading.
+    for(unsigned i=1;i<=4;i++) {
+        fake_now+=5000;push(0,a,true);push(1,desk,true);
+        if(i==4) push(2,noisy,true);
+    }
+    reset|=consume_batch(&rd);
+    bool ok=heading(&after);
+    fprintf(stderr,"FIFO capacity=%u pause=600ms drops=%u/%u/%u reset=%u heading=%d %.3f -> %.3f delta=%.3f pages=%u/%u/%u\n",
+        SSC_MOTION_HISTORY,dropped_total[0],dropped_total[1],dropped_total[2],reset,
+        ok,before,after,diff(before,after),last_pages[0],last_pages[1],last_pages[2]);
+    assert(ok);
+    assert(reset==0 && !dropped_total[0] && !dropped_total[1] && !dropped_total[2]);
+    assert(diff(before,after)<1.);
+    assert(rd.cursor[0]==1124 && rd.cursor[1]==1124 && rd.cursor[2]==1031);
+    assert(rd.diag.lost[0]==0 && rd.diag.lost[1]==0 && rd.diag.lost[2]==0);
+    assert(rd.diag.max_window[0]==120 && rd.diag.max_window[1]==120);
+    assert(rd.diag.ap_unmapped[0]>0 && rd.diag.ap_unmapped[1]>0 && rd.diag.ap_unmapped[2]>0);
+    // A 1.5s scheduling gap exceeds even the new finite history. Genuine
+    // information loss stays an explicit reset; a real rotation cannot be frozen.
+    before=after;
+    double moving[3]={0,0,M_PI/3};
+    double rotated[3];
+    for(unsigned i=1;i<=300;i++) {
+        fake_now+=5000;
+        push(0,a,true);push(1,moving,true);
+        if(i%4==0) {
+            rotate_field(rotated,moving[2]*i*.005);
+            push(2,rotated,true);
+        }
+    }
+    reset=consume_batch(&rd);
+    for(unsigned i=1;i<=4;i++) {
+        fake_now+=5000;push(0,a,true);push(1,desk,true);
+        if(i==4) push(2,rotated,true);
+    }
+    reset|=consume_batch(&rd);
+    assert(heading(&after));
+    fprintf(stderr,"FIFO hard loss 1.5s drops=%u/%u/%u reset=%u heading %.3f -> %.3f delta=%.3f full=%llu/%llu/%llu defer=%llu\n",
+        dropped_total[0],dropped_total[1],dropped_total[2],reset,before,after,diff(before,after),
+        (unsigned long long)rd.diag.full[0],(unsigned long long)rd.diag.full[1],
+        (unsigned long long)rd.diag.full[2],(unsigned long long)rd.diag.deferred);
+    assert((reset&3u)==3u && !(reset&4u));
+    assert(dropped_total[0]==44 && dropped_total[1]==44 && dropped_total[2]==0);
+    assert(rd.diag.lost[0]==44 && rd.diag.lost[1]==44 && rd.diag.lost[2]==0);
+    assert(diff(before,after)>45.);
+    assert(rd.cursor[0]==1428 && rd.cursor[1]==1428 && rd.cursor[2]==1107);
+    return 0;
+}
+'''
+        self.c("#define TEST_ID 1\n#define CAPACITY %d\n"%capacity+pre+common+simulator)
+
+    def test_full_window_defers_unknown_stream_tail(self):
+        self.c(r'''
+#include <assert.h>
+#include "waffle_motion_fifo.h"
+static struct wc_timed_sample rec(uint32_t seq,uint64_t ap,uint64_t raw) {
+    return (struct wc_timed_sample){.sample={.sequence=seq,.received_at=ap},
+        .ssc_ticks=raw,.ap_received_at=ap+1000,.generation=1,.flags=WC_RAW_TIME|WC_AP_TIME};
+}
+int main(void) {
+    struct wc_timed_reader r={.mode=WC_V2,.generation=1};
+    struct wc_timed_window rows[3]={0};
+    unsigned ix[3]={0};
+    struct wc_timed_event e;
+    rows[1].count=WC_HISTORY_LIMIT;
+    for(unsigned i=0;i<WC_HISTORY_LIMIT;i++)
+        rows[1].samples[i]=rec(i+1,(i+1)*100000ULL,(i+1)*96000ULL);
+    const uint64_t tail=WC_HISTORY_LIMIT*100000ULL;
+    rows[2].count=2;
+    rows[2].samples[0]=rec(1,tail-10000,WC_HISTORY_LIMIT*96000ULL-9600);
+    rows[2].samples[1]=rec(2,tail+20000,WC_HISTORY_LIMIT*96000ULL+19200);
+    int k; unsigned seen=0;
+    while((k=wc_timed_next(&r,rows,ix,1,1,&e))>=0) {
+        assert(!(k==2 && e.sample.sequence==2));
+        ++seen;
+    }
+    assert(seen==WC_HISTORY_LIMIT+1 && ix[2]==1 && r.cursor[2]==1);
+    assert(r.diag.deferred==1 && r.cursor[1]==WC_HISTORY_LIMIT);
+    /* Next poll can fetch the unknown fast tail before the deferred mag. */
+    memset(rows,0,sizeof(rows));memset(ix,0,sizeof(ix));
+    rows[1].count=1;rows[1].samples[0]=rec(WC_HISTORY_LIMIT+1,tail+10000,WC_HISTORY_LIMIT*96000ULL+96000);
+    rows[2].count=1;rows[2].samples[0]=rec(2,tail+20000,WC_HISTORY_LIMIT*96000ULL+19200);
+    assert(wc_timed_next(&r,rows,ix,1,1,&e)==1 && !e.discontinuity && e.sample.sequence==WC_HISTORY_LIMIT+1);
+    assert(wc_timed_next(&r,rows,ix,1,1,&e)==2 && !e.discontinuity && e.sample.sequence==2);
+    assert(wc_timed_next(&r,rows,ix,1,1,&e)==-1 && r.cursor[2]==2);
+    /* Old S/12 users retain the same cursor contract when a window is full. */
+    struct wc_window legacy[3]={0};
+    memset(ix,0,sizeof(ix));
+    uint32_t cursor[3]={0};uint64_t seen_ap[3]={0};
+    legacy[1].count=WC_HISTORY_LIMIT;
+    for(unsigned i=0;i<WC_HISTORY_LIMIT;i++)
+        legacy[1].samples[i]=(struct waffle_motion_snapshot_v1){.sequence=i+1,.received_at=(i+1)*100000ULL};
+    legacy[2].count=2;
+    legacy[2].samples[0]=(struct waffle_motion_snapshot_v1){.sequence=1,.received_at=tail-10000};
+    legacy[2].samples[1]=(struct waffle_motion_snapshot_v1){.sequence=2,.received_at=tail+20000};
+    const struct waffle_motion_snapshot_v1 *sample;
+    while(wc_next_sample(legacy,ix,cursor,seen_ap,&sample)>=0) {}
+    assert(ix[2]==1 && cursor[2]==1 && cursor[1]==WC_HISTORY_LIMIT);
+    return 0;
 }
 ''')
 

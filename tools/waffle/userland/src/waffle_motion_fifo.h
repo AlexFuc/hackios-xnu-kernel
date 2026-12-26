@@ -47,28 +47,33 @@ wc_read_drain(int fd, unsigned sensor, uint32_t cursor, bool *legacy, struct wc_
 	return 0;
 }
 
-/* Kernel retains 64 entries per source but a single ioctl returns at most 32.
- * Gathering a bounded second page before merging prevents slow magnetic events
- * from overtaking the second half of a queued 200 Hz gyro burst. */
+/* Match the Waffle kernel history, without changing either 32-record ioctl
+ * ABI. 256 records retain 1.28s at 200Hz (not just 320ms). Reading the whole
+ * bounded window before merging prevents slow magnetic samples overtaking
+ * still-undrained fast-stream records after an AP scheduling pause. */
+#define WC_HISTORY_LIMIT 256u
+#define WC_PAGE_LIMIT 32u
+_Static_assert(WC_HISTORY_LIMIT % WC_PAGE_LIMIT == 0, "whole motion pages");
 struct wc_window {
-	uint32_t count, dropped;
-	struct waffle_motion_snapshot_v1 samples[64];
+	uint32_t count;
+	uint64_t dropped;
+	struct waffle_motion_snapshot_v1 samples[WC_HISTORY_LIMIT];
 };
 static int
 wc_read_window(int fd, unsigned sensor, uint32_t cursor, bool *legacy, struct wc_window *out)
 {
 	struct wc_drain page;
 	out->count = out->dropped = 0;
-	for (unsigned i = 0; i < 2; ++i) {
+	for (unsigned i = 0; i < WC_HISTORY_LIMIT / WC_PAGE_LIMIT; ++i) {
 		if (wc_read_drain(fd, sensor, cursor, legacy, &page) < 0) return -1;
-		if (page.dropped) out->dropped = 1;
+		out->dropped += page.dropped;
 		if (!page.count) break;
 		uint32_t tail = page.samples[page.count-1].sequence;
 		if (tail == cursor) break; /* don't retry a non-progressing page */
 		memcpy(out->samples + out->count, page.samples, page.count * sizeof(page.samples[0]));
 		out->count += page.count;
 		cursor = tail;
-		if (page.count < 32) break;
+		if (page.count < WC_PAGE_LIMIT) break;
 	}
 	return 0;
 }
@@ -77,6 +82,10 @@ wc_read_window(int fd, unsigned sensor, uint32_t cursor, bool *legacy, struct wc
 static inline int
 wc_oldest(const struct wc_window rows[3], const unsigned idx[3])
 {
+	/* A full window may have unread producer data. Defer other streams until
+	 * the next actual cursor-based read rather than overtake an unknown tail. */
+	for (unsigned k = 0; k < 3; ++k)
+		if (rows[k].count == WC_HISTORY_LIMIT && idx[k] >= rows[k].count) return -1;
 	int best = -1;
 	for (int k = 0; k < 3; ++k) {
 		if (idx[k] >= rows[k].count) continue;
@@ -124,13 +133,23 @@ enum { WC_RAW_TIME = 1u, WC_AP_TIME = 2u, WC_GAP = 4u, WC_ANCHOR = 8u };
 enum { WC_TRY_V2, WC_V2, WC_V1, WC_SNAPSHOT };
 struct wc_timed_window {
 	uint32_t count, dropped;
-	struct wc_timed_sample samples[64];
+	struct wc_timed_sample samples[WC_HISTORY_LIMIT];
+};
+/* Local reader evidence, not part of the wire ABI. Loss counts are reported
+ * observations per cursor/page; a deferred cursor can observe the same loss
+ * again. Do not infer unique hardware samples from these counters. */
+struct wc_fifo_diag {
+	uint64_t lost[3], seq_skip[3], wire_gap[3], raw_missing[3], raw_backwards[3];
+	uint64_t long_dt[3], ap_unmapped[3], full[3], protocol[3], io_error[3];
+	uint64_t generation_changes, reopens, deferred;
+	uint32_t max_window[3];
 };
 struct wc_timed_reader {
 	unsigned mode;
 	uint32_t cursor[3];
 	uint64_t ap_seen[3], raw_seen[3], generation;
 	bool gap[3];
+	struct wc_fifo_diag diag;
 };
 struct wc_timed_event {
 	struct waffle_motion_snapshot_v1 sample;
@@ -155,10 +174,12 @@ wc_seq_forward(uint32_t seq, uint32_t prev)
 static inline int
 wc_read_timed_window(int fd, unsigned sensor, struct wc_timed_reader *r, struct wc_timed_window *out)
 {
-	memset(out, 0, sizeof(*out));
+	/* Only initialized records below count are consumed. Avoid clearing the
+	 * enlarged 16 KiB sample storage on every normal short poll. */
+	out->count = out->dropped = 0;
 	uint32_t cursor = r->cursor[sensor];
 	if (r->mode <= WC_V2) {
-		for (unsigned i = 0; i < 2; ++i) {
+		for (unsigned i = 0; i < WC_HISTORY_LIMIT / WC_PAGE_LIMIT; ++i) {
 			struct wc_timed_drain page;
 			memset(&page, 0, sizeof(page));
 			page.sensor = sensor;
@@ -169,23 +190,29 @@ wc_read_timed_window(int fd, unsigned sensor, struct wc_timed_reader *r, struct 
 					r->mode = WC_V1;
 					break;
 				}
+				if (errno != EAGAIN) ++r->diag.io_error[sensor];
 				return -1;
 			}
 			r->mode = WC_V2;
-			if (page.sensor != sensor || page.count > 32) {
+			if (page.sensor != sensor || page.count > WC_PAGE_LIMIT) {
+				++r->diag.protocol[sensor];
 				out->dropped = 1; errno = EPROTO; return -1;
 			}
-			if (page.dropped) out->dropped = 1;
+			if (page.dropped) {
+				r->diag.lost[sensor] += page.dropped;
+				out->dropped = 1;
+			}
 			if (!page.count) return 0;
 			for (unsigned j = 0; j < page.count; ++j) {
 				uint32_t seq = page.samples[j].sample.sequence;
 				if (!wc_seq_forward(seq, cursor)) {
+					++r->diag.protocol[sensor];
 					out->dropped = 1; errno = EPROTO; return -1;
 				}
 				out->samples[out->count++] = page.samples[j];
 				cursor = seq;
 			}
-			if (page.count < 32) return 0;
+			if (page.count < WC_PAGE_LIMIT) return 0;
 		}
 		if (r->mode == WC_V2) return 0;
 	}
@@ -193,17 +220,21 @@ wc_read_timed_window(int fd, unsigned sensor, struct wc_timed_reader *r, struct 
 	bool snapshots = (r->mode == WC_SNAPSHOT);
 	int ret = wc_read_window(fd, sensor, r->cursor[sensor], &snapshots, &old);
 	r->mode = snapshots ? WC_SNAPSHOT : WC_V1;
-	out->dropped = old.dropped;
+	out->dropped = old.dropped != 0;
+	r->diag.lost[sensor] += old.dropped;
+	if (ret < 0 && errno != EAGAIN) ++r->diag.io_error[sensor];
 	for (unsigned i = 0; i < old.count; ++i) {
-		out->samples[out->count].sample = old.samples[i];
-		out->samples[out->count].flags = old.samples[i].received_at ? WC_AP_TIME : 0;
-		out->count++;
+		out->samples[out->count++] = (struct wc_timed_sample){
+			.sample = old.samples[i],
+			.flags = old.samples[i].received_at ? WC_AP_TIME : 0
+		};
 	}
 	return ret;
 }
 
-/* Read at most 2 pages per stream. A restart between ioctls may leave old
- * records in some pages and new records in others; select only newest epoch.
+/* Read at most WC_HISTORY_LIMIT / WC_PAGE_LIMIT pages per stream. A restart
+ * between ioctls may leave old records in some pages and new records in
+ * others; select only newest epoch.
  * Return a mask of actual discontinuities to clear the consumer's state.
  */
 static inline unsigned
@@ -216,15 +247,19 @@ wc_timed_read(int fd, struct wc_timed_reader *r, struct wc_timed_window rows[3],
 		if (wc_read_timed_window(fd, k, r, &rows[k]) < 0 &&
 		    (errno == ENXIO || errno == EBADF || (errno == ENOTTY && r->mode == WC_V2))) *reopen = true;
 		if (rows[k].dropped) reset |= 1u << k;
+		if (rows[k].count == WC_HISTORY_LIMIT) ++r->diag.full[k];
+		if (rows[k].count > r->diag.max_window[k]) r->diag.max_window[k] = rows[k].count;
 		for (unsigned i = 0; i < rows[k].count; ++i)
 			if (rows[k].samples[i].generation > generation)
 				generation = rows[k].samples[i].generation;
 	}
 	if (*reopen) {
+		++r->diag.reopens;
 		r->mode = WC_TRY_V2;
 		for (unsigned k = 0; k < 3; ++k) rows[k].count = 0;
 		reset = 7;
 	} else if (generation != r->generation) {
+		if (r->generation) ++r->diag.generation_changes;
 		r->generation = generation;
 		reset = 7;
 	}
@@ -249,6 +284,16 @@ wc_timed_next(struct wc_timed_reader *r, const struct wc_timed_window rows[3], u
     uint32_t numer, uint32_t denom, struct wc_timed_event *out)
 {
 	for (;;) {
+		/* A saturated stream may still have more producer records. Stop the
+		 * merge once its known prefix is spent; untouched stream cursors
+		 * safely fetch their remainder on the next poll. */
+		for (unsigned k = 0; k < 3; ++k) {
+			if (rows[k].count == WC_HISTORY_LIMIT && idx[k] >= rows[k].count) {
+				for (unsigned z = 0; z < 3; ++z)
+					if (idx[z] < rows[z].count) { ++r->diag.deferred; break; }
+				return -1;
+			}
+		}
 		int best = -1;
 		for (unsigned k = 0; k < 3; ++k) {
 			if (idx[k] >= rows[k].count) continue;
@@ -271,11 +316,15 @@ wc_timed_next(struct wc_timed_reader *r, const struct wc_timed_window rows[3], u
 		/* Epoch changed during the read: consume old cursors, not old values. */
 		if (out->v2 && s->generation != r->generation) continue;
 		out->sample = s->sample;
+		if (skipped) ++r->diag.seq_skip[k];
+		if (s->flags & WC_GAP) ++r->diag.wire_gap[k];
 		out->discontinuity = r->gap[k] || skipped || ((s->flags & WC_GAP) != 0);
 		out->anchor_changed = (s->flags & WC_ANCHOR) != 0;
 		if (out->v2) {
 			out->raw_valid = (s->flags & WC_RAW_TIME) && s->ssc_ticks && s->generation;
+			if (!out->raw_valid) ++r->diag.raw_missing[k];
 			if (out->raw_valid && r->raw_seen[k] && s->ssc_ticks <= r->raw_seen[k] && !out->discontinuity) {
+				++r->diag.raw_backwards[k];
 				out->raw_valid = false;
 			}
 			if (!out->raw_valid) {
@@ -293,9 +342,13 @@ wc_timed_next(struct wc_timed_reader *r, const struct wc_timed_window rows[3], u
 		    s->sample.received_at > r->ap_seen[k]) {
 			out->dt = (double)(s->sample.received_at - r->ap_seen[k]) * numer / denom * 1e-9;
 		}
+		if (out->dt > 0.25) ++r->diag.long_dt[k];
 		out->ap_valid = wc_timed_ap_candidate(r, k, s);
 		if (out->ap_valid) r->ap_seen[k] = s->sample.received_at;
-		else out->sample.received_at = 0;
+		else {
+			out->sample.received_at = 0;
+			if (out->raw_valid) ++r->diag.ap_unmapped[k];
+		}
 		r->gap[k] = false;
 		if (out->ap_valid || out->raw_valid) return best;
 		/* Legacy duplicate/invalid sample: keep the cursor, invalidate any prior interval. */
