@@ -15,6 +15,7 @@ FIELDS = {
     "https_other_error", "exit",
 }
 METRIC_FIELDS = {"metrics", "fetch", "protocol", "tls", "proxy"}
+PATH_FIELDS = {"path_if", "path_ip", "cellular"}
 MAX_REPORT_BYTES = 513  # native buffer is 512 bytes including NUL; plus newline(s)
 INT32_MIN, INT32_MAX = -(2**31), 2**31 - 1
 
@@ -52,8 +53,11 @@ def parse_report(raw: bytes) -> dict:
         raise InvalidReport("invalid diagnostic report") from None
     require(type(report) is dict and type(report.get("schema")) is int)
     schema = report["schema"]
-    require(schema in (1, 2))
-    require(set(report) == (FIELDS | METRIC_FIELDS if schema == 2 else FIELDS))
+    require(schema in (1, 2, 3))
+    expected = FIELDS | (METRIC_FIELDS if schema >= 2 else set())
+    if schema == 3:
+        expected |= PATH_FIELDS
+    require(set(report) == expected)
     require(type(report["mode"]) is str and report["mode"] in ("clock_only", "network"))
     for key in ("clock", "path", "dns", "https"):
         require(type(report[key]) is str)
@@ -75,7 +79,7 @@ def parse_report(raw: bytes) -> dict:
         report["http_status"], report["https_url_error"], report["https_other_error"]
     )
     no_https_data = not http and not url_error and not other_error
-    if schema == 2:
+    if schema >= 2:
         # Fixed enums only. Never accept raw protocol names, endpoints or dates.
         choices = {
             "metrics": ("not_run", "unavailable", "single", "multiple"),
@@ -93,6 +97,19 @@ def parse_report(raw: bytes) -> dict:
             require(all(report[k] == "unknown" for k in ("protocol", "tls", "proxy")))
         else:
             require(report["proxy"] in ("yes", "no"))
+    if schema == 3:
+        route, family, cell = report["path_if"], report["path_ip"], report["cellular"]
+        require(type(route) is str and route in ("unknown", "cellular", "wifi", "cellular_wifi", "neither"))
+        require(type(family) is str and family in ("unknown", "v4", "v6", "dual", "none"))
+        require(type(cell) is str and cell in ("unknown", "yes", "no"))
+        observed = path in ("ok", "unsatisfied", "requires_connection")
+        require(observed == (route != "unknown") == (family != "unknown"))
+        if report["metrics"] != "single" or report["fetch"] != "network":
+            require(cell == "unknown")
+        elif report["protocol"] == "unknown":
+            require(cell != "no")
+        else:
+            require(cell != "unknown")
 
     if report["mode"] == "clock_only":
         require(path == dns == https == "not_run")
@@ -103,7 +120,7 @@ def parse_report(raw: bytes) -> dict:
         require(path in ("ok", "unsatisfied", "requires_connection", "timeout", "error"))
         require(dns in ("ok", "timeout", "error"))
         require(https in ("ok", "http_response", "timeout", "error"))
-        if schema == 2:
+        if schema >= 2:
             require(report["metrics"] != "not_run")
             require(https != "timeout" or report["metrics"] == "unavailable")
         if dns == "ok":
@@ -121,10 +138,10 @@ def parse_report(raw: bytes) -> dict:
             require(no_https_data)
         else:
             # V2 retains a valid partial HTTP response, but error still wins.
-            require((not http or (schema == 2 and 100 <= http <= 599))
+            require((not http or (schema >= 2 and 100 <= http <= 599))
                     and not (url_error and other_error))
         all_ok = clock == path == dns == https == "ok"
-        if schema == 2 and report["fetch"] == "local_cache":
+        if schema >= 2 and report["fetch"] == "local_cache":
             all_ok = False  # cached response must not pass a network probe
     require(report["exit"] == (0 if all_ok else 1))
     return report

@@ -23,31 +23,45 @@
 #define ND_DNS_LIMIT_S 12
 #define ND_HTTPS_LIMIT_S 15
 
-static enum nd_status probe_path(void)
+static void probe_path(nd_result *r)
 {
     nw_path_monitor_t monitor = nw_path_monitor_create();
-    if (!monitor) return ND_ERROR;
+    if (!monitor) {
+        r->path_status = ND_ERROR;
+        return;
+    }
     dispatch_queue_t q = dispatch_queue_create("waffle.netdiag.path", DISPATCH_QUEUE_SERIAL);
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     __block bool observed = false;
-    __block enum nd_status result = ND_ERROR;
+    __block nd_result result = {0};
     nw_path_monitor_set_queue(monitor, q);
     nw_path_monitor_set_update_handler(monitor, ^(nw_path_t path) {
         if (observed) return;
         observed = true;
+        enum nd_status status;
         switch (nw_path_get_status(path)) {
-        case nw_path_status_satisfied: result = ND_OK; break;
-        case nw_path_status_unsatisfied: result = ND_UNSATISFIED; break;
-        case nw_path_status_satisfiable: result = ND_REQUIRES_CONNECTION; break;
-        default: result = ND_ERROR; break;
+        case nw_path_status_satisfied: status = ND_OK; break;
+        case nw_path_status_unsatisfied: status = ND_UNSATISFIED; break;
+        case nw_path_status_satisfiable: status = ND_REQUIRES_CONNECTION; break;
+        default: status = ND_ERROR; break;
         }
+        nd_set_path(&result, status,
+            nw_path_uses_interface_type(path, nw_interface_type_cellular),
+            nw_path_uses_interface_type(path, nw_interface_type_wifi),
+            nw_path_has_ipv4(path), nw_path_has_ipv6(path));
         dispatch_semaphore_signal(done);
     });
     nw_path_monitor_start(monitor);
     bool timed_out = dispatch_semaphore_wait(done,
         dispatch_time(DISPATCH_TIME_NOW, ND_PATH_LIMIT_S * NSEC_PER_SEC)) != 0;
     nw_path_monitor_cancel(monitor);
-    return timed_out ? ND_TIMEOUT : result;
+    if (timed_out) {
+        r->path_status = ND_TIMEOUT;
+    } else {
+        r->path_status = result.path_status;
+        r->path_if = result.path_if;
+        r->path_ip = result.path_ip;
+    }
 }
 
 static void probe_dns(nd_result *r)
@@ -113,7 +127,7 @@ static enum nd_proto protocol_kind(NSString *name)
     NSArray<NSURLSessionTaskTransactionMetrics *> *items = metrics.transactionMetrics;
     if (items.count != 1) {
         _metrics = nd_metrics_classify(items.count, ND_FETCH_UNKNOWN, ND_PROTO_UNKNOWN,
-            false, false, false, false);
+            false, false, false, false, false);
     } else {
         NSURLSessionTaskTransactionMetrics *item = items.firstObject;
         enum nd_fetch fetch = ND_FETCH_UNKNOWN;
@@ -127,7 +141,8 @@ static enum nd_proto protocol_kind(NSString *name)
          * IPs, headers, certificates or request/session data. */
         _metrics = nd_metrics_classify(1, fetch, protocol_kind(item.networkProtocolName),
             [item isReusedConnection], item.secureConnectionStartDate != nil,
-            item.secureConnectionEndDate != nil, [item isProxyConnection]);
+            item.secureConnectionEndDate != nil, [item isProxyConnection],
+            [item isCellular]);
     }
     dispatch_semaphore_signal(_metricsDone);
 }
@@ -230,7 +245,7 @@ int main(int argc, char **argv)
         nd_result result = {0};
         nd_set_clock(&result, (int64_t)time(NULL), ref);
         if (network) {
-            result.path_status = probe_path();
+            probe_path(&result);
             probe_dns(&result);
             /* The system HTTP path may resolve independently of libc DNS. */
             probe_https(&result);

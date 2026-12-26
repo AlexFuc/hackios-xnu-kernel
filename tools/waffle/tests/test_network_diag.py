@@ -46,7 +46,7 @@ int main(void) {
     assert(nd_format(&r, false, b, sizeof b) > 0);
     puts(b);
 
-    r.path_status = ND_OK;
+    nd_set_path(&r, ND_OK, true, false, true, true);
     nd_set_dns(&r, 0, false, false);
     assert(r.dns_status == ND_ERROR);
     nd_set_dns(&r, -2, true, true);
@@ -71,20 +71,23 @@ int main(void) {
     nd_set_https(&r, 604, false, false, 0);
     assert(r.https_status == ND_ERROR);
     nd_set_https(&r, 204, false, false, 0);
-    r.metrics = nd_metrics_classify(1, ND_FETCH_CACHE, ND_PROTO_H3, false, true, true, true);
+    r.metrics = nd_metrics_classify(1, ND_FETCH_CACHE, ND_PROTO_H3, false, true, true, true, false);
     assert(r.metrics.status == ND_METRIC_SINGLE && r.metrics.fetch == ND_FETCH_CACHE);
     assert(r.metrics.protocol == ND_PROTO_UNKNOWN && r.metrics.tls == ND_TLS_UNKNOWN &&
         r.metrics.proxy == ND_PROXY_UNKNOWN && nd_exit(&r, true) == 1);
-    r.metrics = nd_metrics_classify(2, ND_FETCH_NETWORK, ND_PROTO_H3, true, true, true, true);
+    r.metrics = nd_metrics_classify(2, ND_FETCH_NETWORK, ND_PROTO_H3, true, true, true, true, false);
     assert(r.metrics.status == ND_METRIC_MULTIPLE && r.metrics.fetch == ND_FETCH_UNKNOWN &&
         r.metrics.proxy == ND_PROXY_UNKNOWN);
-    r.metrics = nd_metrics_classify(0, ND_FETCH_NETWORK, ND_PROTO_H3, true, true, true, true);
+    r.metrics = nd_metrics_classify(0, ND_FETCH_NETWORK, ND_PROTO_H3, true, true, true, true, false);
     assert(r.metrics.status == ND_METRIC_UNAVAILABLE && r.metrics.protocol == ND_PROTO_UNKNOWN);
-    r.metrics = nd_metrics_classify(1, ND_FETCH_NETWORK, ND_PROTO_HTTP1, true, false, false, true);
+    r.metrics = nd_metrics_classify(1, ND_FETCH_NETWORK, ND_PROTO_HTTP1, true, false, false, true, false);
     assert(r.metrics.tls == ND_TLS_REUSED && r.metrics.proxy == ND_PROXY_YES);
-    r.metrics = nd_metrics_classify(1, ND_FETCH_NETWORK, ND_PROTO_H3, false, true, false, false);
+    r.metrics = nd_metrics_classify(1, ND_FETCH_NETWORK, ND_PROTO_H3, false, true, false, false, false);
     assert(r.metrics.tls == ND_TLS_STARTED && r.metrics.protocol == ND_PROTO_H3);
-    r.metrics = nd_metrics_classify(1, ND_FETCH_NETWORK, ND_PROTO_H2, false, true, true, false);
+    r.metrics = nd_metrics_classify(1, ND_FETCH_NETWORK, ND_PROTO_UNKNOWN, false, false, false, false, false);
+    assert(r.metrics.cellular == ND_CELL_UNKNOWN);
+    r.metrics = nd_metrics_classify(1, ND_FETCH_NETWORK, ND_PROTO_H2, false, true, true, false, true);
+    assert(r.metrics.cellular == ND_CELL_YES);
     assert(r.metrics.tls == ND_TLS_COMPLETED && r.metrics.proxy == ND_PROXY_NO);
     assert(r.https_status == ND_OK && nd_exit(&r, true) == 0);
     assert(nd_format(&r, true, b, sizeof b) > 0);
@@ -93,7 +96,7 @@ int main(void) {
     /* Independent failures must not turn into success because HTTPS responded. */
     r.dns_status = ND_TIMEOUT;
     r.ipv4 = false;
-    r.path_status = ND_REQUIRES_CONNECTION;
+    nd_set_path(&r, ND_REQUIRES_CONNECTION, true, false, true, false);
     assert(nd_exit(&r, true) == 1);
     assert(nd_format(&r, true, b, sizeof b) > 0);
     puts(b);
@@ -117,14 +120,19 @@ class NetworkDiagnosticTest(unittest.TestCase):
         self.assertEqual(set(rows[0]), {"schema", "mode", "clock", "clock_delta_s",
                          "path", "dns", "dns_code", "ipv4", "ipv6", "https",
                          "http_status", "https_url_error", "https_other_error",
-                         "metrics", "fetch", "protocol", "tls", "proxy", "exit"})
-        self.assertEqual(rows[0]["schema"], 2)
+                         "metrics", "fetch", "protocol", "tls", "proxy", "path_if", "path_ip", "cellular", "exit"})
+        self.assertEqual(rows[0]["schema"], 3)
         self.assertEqual(rows[0]["metrics"], "not_run")
         self.assertEqual(rows[1]["metrics"], "single")
         self.assertEqual(rows[1]["fetch"], "network")
         self.assertEqual(rows[1]["protocol"], "h2")
         self.assertEqual(rows[1]["tls"], "completed")
         self.assertEqual(rows[1]["proxy"], "no")
+        self.assertEqual(rows[1]["cellular"], "yes")
+        self.assertEqual(rows[1]["path_if"], "cellular")
+        self.assertEqual(rows[1]["path_ip"], "dual")
+        self.assertEqual(rows[0]["path_if"], "unknown")
+        self.assertEqual(rows[2]["path_ip"], "v4")
         self.assertEqual(rows[0]["mode"], "clock_only")
         self.assertEqual(rows[0]["https"], "not_run")
         self.assertEqual(rows[0]["path"], "not_run")
@@ -151,6 +159,9 @@ class NetworkDiagnosticTest(unittest.TestCase):
             'NSURLSessionAuthChallengeCancelAuthenticationChallenge',
             'if (network)',
             'probe_https(&result)',
+            'nw_path_has_ipv4(path)',
+            'nw_path_has_ipv6(path)',
+            '[item isCellular]',
             'didFinishCollectingMetrics:',
             'resourceFetchType',
             'secureConnectionEndDate != nil',

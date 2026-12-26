@@ -24,6 +24,11 @@ def fixture_v2(**changes):
                "protocol": "h2", "tls": "completed", "proxy": "no"}
     return fixture(**(metrics | changes))
 
+def fixture_v3(**changes):
+    return fixture_v2(**({"schema": 3, "path_if": "cellular", "path_ip": "dual",
+                         "cellular": "yes"} | changes))
+
+
 
 class ReportCLI(unittest.TestCase):
     def run_cli(self, data, expected):
@@ -97,6 +102,30 @@ class ReportCLI(unittest.TestCase):
             with self.subTest(name=name):
                 self.run_cli(data, 2)
 
+    def test_schema3_route_and_actual_connection(self):
+        valid = (
+            fixture_v3(),
+            fixture_v3(path_if="cellular_wifi", path_ip="v6", cellular="no"),
+            fixture_v3(protocol="unknown", cellular="unknown"),
+            fixture_v3(metrics="multiple", fetch="unknown", protocol="unknown",
+                       tls="unknown", proxy="unknown", cellular="unknown"),
+            fixture_v3(metrics="unavailable", fetch="unknown", protocol="unknown",
+                       tls="unknown", proxy="unknown", cellular="unknown"),
+        )
+        for data in valid:
+            self.run_cli(data, 0)
+        for data in (
+            fixture_v3(path_if="unknown"),
+            fixture_v3(path_ip="raw-private-data"),
+            fixture_v3(metrics="multiple", cellular="yes"),
+            fixture_v3(protocol="unknown", cellular="no"),
+            fixture_v3(metrics="unavailable", fetch="unknown", protocol="unknown",
+                       tls="unknown", proxy="unknown", cellular="yes"),
+            fixture_v3(path="timeout", path_if="cellular", exit=1),
+        ):
+            self.run_cli(data, 2)
+        self.run_cli(fixture_v3(path="timeout", path_if="unknown", path_ip="unknown", exit=1), 1)
+
     def test_invalid_report_never_passes_or_echoes(self):
         cases = {
             "falsely_passed_dns_timeout": fixture(dns="timeout", ipv4=False, exit=0),
@@ -143,15 +172,15 @@ int main(void) {
     nd_result r = {0};
     nd_set_clock(&r, 1798282400, 1798282400);
     emit(&r, false);
-    r.path_status = ND_OK;
-    r.metrics = nd_metrics_classify(1, ND_FETCH_NETWORK, ND_PROTO_H2, false, true, true, false);
+    nd_set_path(&r, ND_OK, true, false, true, true);
+    r.metrics = nd_metrics_classify(1, ND_FETCH_NETWORK, ND_PROTO_H2, false, true, true, false, false);
     nd_set_dns(&r, 0, false, true);
     nd_set_https(&r, 200, false, false, 0);
     emit(&r, true);
-    r.path_status = ND_UNSATISFIED;
+    nd_set_path(&r, ND_UNSATISFIED, false, false, false, false);
     nd_set_dns(&r, -2, false, false);
     nd_set_https(&r, 0, true, true, -1200);
-    r.metrics = nd_metrics_classify(1, ND_FETCH_NETWORK, ND_PROTO_H2, false, true, false, false);
+    r.metrics = nd_metrics_classify(1, ND_FETCH_NETWORK, ND_PROTO_H2, false, true, false, false, false);
     emit(&r, true);
     r = (nd_result){0};
     nd_set_clock(&r, 1798282279, 1798282400);

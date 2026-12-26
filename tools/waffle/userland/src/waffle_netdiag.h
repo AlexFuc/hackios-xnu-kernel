@@ -23,6 +23,9 @@ enum nd_fetch { ND_FETCH_UNKNOWN, ND_FETCH_NETWORK, ND_FETCH_CACHE };
 enum nd_proto { ND_PROTO_UNKNOWN, ND_PROTO_HTTP1, ND_PROTO_H2, ND_PROTO_H3, ND_PROTO_OTHER };
 enum nd_tls { ND_TLS_UNKNOWN, ND_TLS_STARTED, ND_TLS_COMPLETED, ND_TLS_REUSED };
 enum nd_proxy { ND_PROXY_UNKNOWN, ND_PROXY_NO, ND_PROXY_YES };
+enum nd_cellular { ND_CELL_UNKNOWN, ND_CELL_NO, ND_CELL_YES };
+enum nd_path_if { ND_PATH_IF_UNKNOWN, ND_PATH_IF_CELLULAR, ND_PATH_IF_WIFI, ND_PATH_IF_BOTH, ND_PATH_IF_NEITHER };
+enum nd_path_ip { ND_PATH_IP_UNKNOWN, ND_PATH_IP_V4, ND_PATH_IP_V6, ND_PATH_IP_DUAL, ND_PATH_IP_NONE };
 
 typedef struct {
     enum nd_metric_status status;
@@ -30,10 +33,12 @@ typedef struct {
     enum nd_proto protocol;
     enum nd_tls tls;
     enum nd_proxy proxy;
+    enum nd_cellular cellular;
 } nd_metrics;
 
 static inline nd_metrics nd_metrics_classify(size_t count, enum nd_fetch fetch,
-    enum nd_proto protocol, bool reused, bool tls_start, bool tls_end, bool proxied)
+    enum nd_proto protocol, bool reused, bool tls_start, bool tls_end, bool proxied,
+    bool cellular)
 {
     nd_metrics m = {0};
     m.status = count == 0 ? ND_METRIC_UNAVAILABLE : count == 1 ?
@@ -46,11 +51,19 @@ static inline nd_metrics nd_metrics_classify(size_t count, enum nd_fetch fetch,
     m.tls = tls_end ? ND_TLS_COMPLETED : tls_start ? ND_TLS_STARTED :
         reused ? ND_TLS_REUSED : ND_TLS_UNKNOWN;
     m.proxy = proxied ? ND_PROXY_YES : ND_PROXY_NO;
+    /* A false flag without an identified protocol cannot establish a
+     * non-cellular connection. */
+    if (fetch == ND_FETCH_NETWORK) {
+        m.cellular = cellular ? ND_CELL_YES : protocol != ND_PROTO_UNKNOWN ?
+            ND_CELL_NO : ND_CELL_UNKNOWN;
+    }
     return m;
 }
 
 typedef struct {
     enum nd_status clock_status, path_status, dns_status, https_status;
+    enum nd_path_if path_if;
+    enum nd_path_ip path_ip;
     int64_t clock_delta_s;
     int dns_code;
     bool ipv4, ipv6;
@@ -104,6 +117,19 @@ static inline void nd_set_clock(nd_result *r, int64_t now, int64_t ref)
         r->clock_delta_s <= ND_CLOCK_TOLERANCE) ? ND_OK : ND_CLOCK_SKEW;
 }
 
+/* Default-path capability snapshot, not proof of the HTTP connection's route. */
+static inline void nd_set_path(nd_result *r, enum nd_status status,
+    bool cellular, bool wifi, bool v4, bool v6)
+{
+    r->path_status = status;
+    r->path_if = ND_PATH_IF_UNKNOWN;
+    r->path_ip = ND_PATH_IP_UNKNOWN;
+    if (status != ND_OK && status != ND_UNSATISFIED && status != ND_REQUIRES_CONNECTION) return;
+    r->path_if = cellular ? (wifi ? ND_PATH_IF_BOTH : ND_PATH_IF_CELLULAR) :
+        (wifi ? ND_PATH_IF_WIFI : ND_PATH_IF_NEITHER);
+    r->path_ip = v4 ? (v6 ? ND_PATH_IP_DUAL : ND_PATH_IP_V4) :
+        (v6 ? ND_PATH_IP_V6 : ND_PATH_IP_NONE);
+}
 static inline void nd_set_dns(nd_result *r, int code, bool v4, bool v6)
 {
     r->dns_code = code;
@@ -201,21 +227,52 @@ static inline const char *nd_proxy_name(enum nd_proxy s)
     default: return "unknown";
     }
 }
+static inline const char *nd_cellular_name(enum nd_cellular s)
+{
+    switch (s) {
+    case ND_CELL_YES: return "yes";
+    case ND_CELL_NO: return "no";
+    default: return "unknown";
+    }
+}
+static inline const char *nd_path_if_name(enum nd_path_if s)
+{
+    switch (s) {
+    case ND_PATH_IF_CELLULAR: return "cellular";
+    case ND_PATH_IF_WIFI: return "wifi";
+    case ND_PATH_IF_BOTH: return "cellular_wifi";
+    case ND_PATH_IF_NEITHER: return "neither";
+    default: return "unknown";
+    }
+}
+static inline const char *nd_path_ip_name(enum nd_path_ip s)
+{
+    switch (s) {
+    case ND_PATH_IP_V4: return "v4";
+    case ND_PATH_IP_V6: return "v6";
+    case ND_PATH_IP_DUAL: return "dual";
+    case ND_PATH_IP_NONE: return "none";
+    default: return "unknown";
+    }
+}
 static inline int nd_format(const nd_result *r, bool network, char *buffer, size_t len)
 {
     return snprintf(buffer, len,
-        "{\"schema\":2,\"mode\":\"%s\",\"clock\":\"%s\",\"clock_delta_s\":%lld,"
-        "\"path\":\"%s\",\"dns\":\"%s\",\"dns_code\":%d,\"ipv4\":%s,\"ipv6\":%s,"
+        "{\"schema\":3,\"mode\":\"%s\",\"clock\":\"%s\",\"clock_delta_s\":%lld,"
+        "\"path\":\"%s\",\"path_if\":\"%s\",\"path_ip\":\"%s\","
+        "\"dns\":\"%s\",\"dns_code\":%d,\"ipv4\":%s,\"ipv6\":%s,"
         "\"https\":\"%s\",\"http_status\":%d,\"https_url_error\":%d,"
         "\"https_other_error\":%s,\"metrics\":\"%s\",\"fetch\":\"%s\","
-        "\"protocol\":\"%s\",\"tls\":\"%s\",\"proxy\":\"%s\",\"exit\":%d}",
+        "\"protocol\":\"%s\",\"tls\":\"%s\",\"proxy\":\"%s\","
+        "\"cellular\":\"%s\",\"exit\":%d}",
         network ? "network" : "clock_only", nd_status_name(r->clock_status),
         (long long)r->clock_delta_s, nd_status_name(r->path_status),
+        nd_path_if_name(r->path_if), nd_path_ip_name(r->path_ip),
         nd_status_name(r->dns_status), r->dns_code, r->ipv4 ? "true" : "false",
         r->ipv6 ? "true" : "false", nd_status_name(r->https_status),
         r->http_status, r->https_url_error, r->https_other_error ? "true" : "false",
         nd_metric_name(r->metrics.status), nd_fetch_name(r->metrics.fetch),
         nd_protocol_name(r->metrics.protocol), nd_tls_name(r->metrics.tls),
-        nd_proxy_name(r->metrics.proxy), nd_exit(r, network));
+        nd_proxy_name(r->metrics.proxy), nd_cellular_name(r->metrics.cellular), nd_exit(r, network));
 }
 #endif
