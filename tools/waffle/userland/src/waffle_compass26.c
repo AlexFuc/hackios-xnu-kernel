@@ -665,7 +665,18 @@ wc_compute_enu_locked(double E[3], double N[3], double U[3], double *heading_deg
 	}
 	if (g_heading_pending) g_vectors.last_heading = tracked ? g_vectors.last : 0;
 	g_heading_pending = false;
-	double h = wc_display_azimuth(&g_vectors, atan2(g_smooth_sin, g_smooth_cos)) * (180.0 / M_PI);
+	double azimuth = wc_display_azimuth(&g_vectors, atan2(g_smooth_sin, g_smooth_cos));
+	/* Publish a single north reference. The scalar azimuth can differ from
+	 * the measured field after reacquisition. Rotate only the horizontal
+	 * basis; leave gravity, the filter state and measured field untouched. */
+	double delta = azimuth - raw_rad;
+	double cd = cos(delta), sd = sin(delta);
+	for (unsigned k = 0; k < 3; ++k) {
+		double e = E[k], n = N[k];
+		E[k] = cd*e + sd*n;
+		N[k] = cd*n - sd*e;
+	}
+	double h = azimuth * (180.0 / M_PI);
 	if (h < 0.0) h += 360.0;
 	if (h >= 360.0) h -= 360.0;
 	*heading_deg = h;
@@ -811,6 +822,32 @@ wc_orient_heading(id manager, struct waffle_cl_client_heading *ch)
 	double offset = o == 2 ? 180.0 : o == 3 ? 90.0 : o == 4 ? -90.0 : 0;
 	ch->magneticHeading = fmod(ch->magneticHeading + offset + 360.0, 360.0);
 	/* trueHeading stays -1: no declination observation is available. */
+}
+
+/* Sample actual delivery outside g_lock. No object addresses, coordinates
+ * or wall time. Values are reported only by Compass. */
+enum wc_route {
+	WC_CL_CALLBACK, WC_CL_GET, WC_CL_NATIVE, WC_DM_CALLBACK,
+	WC_DM_GET, WC_DM_NATIVE_CALLBACK, WC_DM_NATIVE_GET, WC_ROUTE_COUNT
+};
+static void
+wc_note_route(enum wc_route route, id data)
+{
+	static unsigned counts[WC_ROUTE_COUNT];
+	if (!data || strcmp(g_prog, "Compass")) return;
+	unsigned count = __atomic_add_fetch(&counts[route], 1u, __ATOMIC_RELAXED);
+	if (count != 1 && count % 100u != 0) return;
+	SEL sel = sel_registerName(route <= WC_CL_NATIVE ? "magneticHeading" : "heading");
+	Method m = class_getInstanceMethod(object_getClass(data), sel);
+	char type[8] = {0};
+	if (m) method_getReturnType(m, type, sizeof(type));
+	double angle = -1;
+	if (type[0] == 'd') angle = ((double (*)(id, SEL))objc_msgSend)(data, sel);
+	int ddeg = (angle >= 0 && angle <= 360) ? (int)(angle * 10) : -1;
+	char msg[144];
+	snprintf(msg, sizeof(msg), "waffle_compass26(Compass): route_v1 path=%u count=%u h_ddeg=%d tick_ms=%llu\n",
+	    (unsigned)route, count, ddeg, (unsigned long long)(wc_ticks_to_sec(mach_absolute_time())*1000));
+	wc_log(msg);
 }
 
 static id
@@ -1060,7 +1097,10 @@ wc_deliver_cm_table(struct wc_cm_entry *table, id (^make_obj)(void))
 				break;
 			}
 			os_unfair_lock_unlock(&g_lock);
-			if (data && deliver_it) handler(data, nil);
+			if (data && deliver_it) {
+				if (coalesce) wc_note_route(WC_DM_CALLBACK, data);
+				handler(data, nil);
+			}
 			id owned = coalesce ? data : raw;
 			if (owned) ((void (*)(id, SEL))objc_msgSend)(owned, sel_registerName("release"));
 			Block_release(handler);
@@ -1402,6 +1442,7 @@ wc_reader_thread(void *arg __unused)
 									wc_orient_heading(mgr, &ch_copy);
 									id hobj = wc_alloc_heading_obj(&ch_copy);
 									if (hobj) {
+										wc_note_route(WC_CL_CALLBACK, hobj);
 										((void (*)(id, SEL, id, id))objc_msgSend)(del, cb, mgr, hobj);
 										((void (*)(id, SEL))objc_msgSend)(hobj, sel_registerName("release"));
 									}
@@ -1773,26 +1814,32 @@ wc_cl_get(id self, SEL cmd)
 		struct waffle_cl_client_heading ch;
 		bool ok = false, block_dummy = false;
 		os_unfair_lock_lock(&g_lock);
-		ok = wc_fill_heading_locked(&ch);
-		if (!ok && (g_heading_bridge_live || g_sensors_readable_cached)) {
-			block_dummy = true;
-			for (unsigned i = 0; i < WC_MAX_MGRS; i++) {
-				if (g_cl_mgrs[i].key == (uintptr_t)self && g_cl_mgrs[i].has_heading) {
-					ch = g_cl_mgrs[i].latest;
-					ok = true;
-					break;
-				}
+		/* The reader unlocks between records. Never spend its angular
+		 * budget from a getter observing a partially drained batch. */
+		bool tracked = false;
+		for (unsigned i = 0; i < WC_MAX_MGRS; i++) {
+			if (g_cl_mgrs[i].key != (uintptr_t)self) continue;
+			tracked = true;
+			if (g_cl_mgrs[i].has_heading) {
+				ch = g_cl_mgrs[i].latest;
+				ok = true;
 			}
+			break;
 		}
+		block_dummy = g_heading_bridge_live || g_sensors_readable_cached;
+		if (!tracked) ok = wc_fill_heading_locked(&ch);
 		os_unfair_lock_unlock(&g_lock);
 		if (ok) {
 			wc_orient_heading(self, &ch);
 			id obj = wc_alloc_heading_obj(&ch);
+			if (obj) wc_note_route(WC_CL_GET, obj);
 			if (obj) return ((id (*)(id, SEL))objc_msgSend)(obj, sel_registerName("autorelease"));
 		}
 		if (block_dummy) return nil;
 	}
-	return g_orig_cl_get ? ((id (*)(id, SEL))g_orig_cl_get)(self, cmd) : nil;
+	id native = g_orig_cl_get ? ((id (*)(id, SEL))g_orig_cl_get)(self, cmd) : nil;
+	wc_note_route(WC_CL_NATIVE, native);
+	return native;
 }
 
 /* ---- CoreMotion 9-DoF DeviceMotion + Raw Accel/Gyro hooks ---- */
@@ -1962,7 +2009,10 @@ wc_observe_native(struct wc_cm_entry *table, uintptr_t key, wc_cm_handler_t hand
 			break;
 		}
 		os_unfair_lock_unlock(&g_lock);
-		if (live && (fresh || error)) handler(data,error);
+		if (live && (fresh || error)) {
+			if (table == g_cm_mgrs && fresh) wc_note_route(WC_DM_NATIVE_CALLBACK, data);
+			handler(data,error);
+		}
 	});
 }
 
@@ -2049,10 +2099,13 @@ wc_cm_dm(id self, SEL cmd)
 		os_unfair_lock_unlock(&g_lock);
 		if (ok) {
 			id obj = wc_alloc_dm_obj(&dm, &dmi, ts);
+			if (obj) wc_note_route(WC_DM_GET, obj);
 			if (obj) return ((id (*)(id, SEL))objc_msgSend)(obj, sel_registerName("autorelease"));
 		}
 	}
-	return g_orig_cm_dm ? ((id (*)(id, SEL))g_orig_cm_dm)(self, cmd) : nil;
+	id native = g_orig_cm_dm ? ((id (*)(id, SEL))g_orig_cm_dm)(self, cmd) : nil;
+	wc_note_route(WC_DM_NATIVE_GET, native);
+	return native;
 }
 
 static id

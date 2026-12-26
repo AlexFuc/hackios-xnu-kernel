@@ -421,6 +421,39 @@ int main(void) {
             with self.subTest(scenario=n):
                 self.c("#define TEST_ID %d\n"%n+harness)
 
+    def test_core_motion_attitude_matches_published_heading(self):
+        # Extract heading from the device's top edge in the published NWU
+        # rotation matrix, independently of the scalar CoreMotion heading.
+        source = self._compass_fixture().replace("int main(void) {", "int previous_cases(void) {")
+        self.c("#define TEST_ID 1\n"+source+r'''
+int main(void) {
+    setup();
+    double h;
+    assert(heading(&h));
+    for(int i=0;i<4;++i) {
+        double m[3];
+        rotate_field(m,(i%2 ? -1 : 1)*.21);
+        mag_publication_gap(desk,m,160);
+        assert(heading(&h));
+        struct waffle_cm_device_motion_arg dm;
+        struct waffle_cm_device_motion_internal_arg info;
+        uint64_t ts;
+        assert(wc_fill_dm_locked(&dm,&info,&ts));
+        assert(ts==g_fused_ts && diff(dm.heading,h)<.0001);
+        struct waffle_cm_quat q=dm.quaternion;
+        double north=2*(q.x*q.y-q.w*q.z), west=1-2*(q.x*q.x+q.z*q.z);
+        double az=atan2(-west,north)*180/M_PI;
+        fprintf(stderr,"CL %.3f DM %.3f quaternion %.3f delta %.3f\n",h,dm.heading,az,diff(h,az));
+        assert(diff(h,az)<.0001);
+        assert(fabs(2*(q.x*q.z-q.w*q.y)-g_vectors.up[0])<1e-8);
+        assert(fabs(2*(q.y*q.z+q.w*q.x)-g_vectors.up[1])<1e-8);
+        assert(fabs(1-2*(q.x*q.x+q.y*q.y)-g_vectors.up[2])<1e-8);
+        assert(fabs(dm.magneticField.x-m[0])<1e-5);
+    }
+    return 0;
+}
+''')
+
     def test_kernel_reader_pause_recovery(self):
         """Exercise the actual SSC drain, shared production reader, and compass consumer.
 
@@ -759,7 +792,15 @@ static void (*g_orig_cl_on_evt)(id, SEL, id) = fake_orig_evt;
 static id (*g_orig_cl_get)(id, SEL) = fake_orig_get;
 static double wc_ticks_to_sec(uint64_t t) { return (double)t; }
 static bool wc_recent(double t, double s) { (void)t; (void)s; return false; }
-static bool wc_fill_heading_locked(struct waffle_cl_client_heading *ch) { (void)ch; return false; }
+enum { WC_CL_GET, WC_CL_NATIVE };
+static unsigned routes[2], reads;
+static void wc_note_route(unsigned route,id data) { if(data) routes[route]++; }
+static bool wc_fill_heading_locked(struct waffle_cl_client_heading *ch) {
+    ++reads;
+    if (reads==1) return false;
+    ch->magneticHeading=89.;
+    return true;
+}
 static void wc_orient_heading(id self, struct waffle_cl_client_heading *ch) { (void)self; (void)ch; }
 static id wc_alloc_heading_obj(const struct waffle_cl_client_heading *ch) { alloc_calls++; last_alloc_heading = ch->magneticHeading; return (id)0xcafe; }
 static id fake_msg_send(id obj, SEL s) { (void)s; return obj; }
@@ -787,6 +828,7 @@ int main(void) {
     wc_cl_on_evt(mgr, NULL, NULL);
     assert(orig_evt_calls == 1);
     assert(wc_cl_get(mgr, NULL) == (id)0xcafe && orig_get_calls == 1 && alloc_calls == 1 && last_alloc_heading == 123.5);
+    assert(reads==1 && routes[WC_CL_GET]==1 && routes[WC_CL_NATIVE]==1);
     return 0;
 }
 ''')
