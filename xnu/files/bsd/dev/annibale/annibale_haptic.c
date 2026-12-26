@@ -763,9 +763,9 @@ haptic_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 		written_frames += (uint64_t)bytes / 2;
 		lck_spin_unlock(&stream_lock);
 	}
-	if (uio_resid(uio) == 1) {
+	if (error == 0 && uio_resid(uio) == 1) {
 		char c = 0;
-		(void)uiomove(&c, 1, uio);
+		error = uiomove(&c, 1, uio);
 	}
 	thread_wakeup((event_t)&stream);
 	return error;
