@@ -5,24 +5,40 @@ Apple private component, or hardware I/O is involved.
 """
 from pathlib import Path
 import os,re,shutil,subprocess,sys,tempfile
-assert len(sys.argv)==2
-source=(Path(sys.argv[1])/"userland/src/services/camera_device_stream.inc").read_text("utf8")
-def fn(name,optional=False):
-    m=re.search(r'static (?:void|bool)(?: __attribute__\(\(unused\)\))?\s+'+name+r'\([^;]*?\)\s*\{',source)
-    if optional and not m:return ""
-    assert m,name
-    e,d=m.end(),1
-    while d:
-        d+=(source[e]=="{")-(source[e]=="}");e+=1
-    return source[m.start():e]
-job=re.search(r'struct render_job\s*\{.*?\n\};',source,re.S).group()
-render=fn("render_layout_ok",True)+"\n"+fn("render_rejected",True)+"\n"+fn("render_picture")
-preview=fn("deliver_unlocked")
-preview=preview[preview.index("\tif (timing != NULL) timing->render_begin"):preview.index("\tif (run_face_detect)")]
-legacy=fn("deliver")
-legacy=legacy[legacy.index("\tif (timing != NULL) {\n\t\ttiming->render_begin"):legacy.index("\tbool vr =",legacy.index("render_picture("))]
-still=fn("still_run")
-still=still[still.index("\tstill_release_zsl(j);"):]
+
+def main(root_path):
+    source=(Path(root_path)/"userland/src/services/camera_device_stream.inc").read_text("utf8")
+    def fn(name,optional=False):
+        m=re.search(r'static (?:void|bool)(?: __attribute__\(\(unused\)\))?\s+'+name+r'\([^;]*?\)\s*\{',source)
+        if optional and not m:return ""
+        assert m,name
+        e,d=m.end(),1
+        while d:
+            d+=(source[e]=="{")-(source[e]=="}");e+=1
+        return source[m.start():e]
+    job=re.search(r'struct render_job\s*\{.*?\n\};',source,re.S).group()
+    render=fn("render_layout_ok",True)+"\n"+fn("render_rejected",True)+"\n"+fn("render_picture")
+    preview=fn("deliver_unlocked")
+    preview=preview[preview.index("\tif (timing != NULL) timing->render_begin"):preview.index("\tif (run_face_detect)")]
+    legacy=fn("deliver")
+    legacy=legacy[legacy.index("\tif (timing != NULL) {\n\t\ttiming->render_begin"):legacy.index("\tbool vr =",legacy.index("render_picture("))]
+    still=fn("still_run")
+    still=still[still.index("\tstill_release_zsl(j);"):]
+    code=fixture.replace("STRUCT\n",job+"\n").replace("RENDER\n",render+"\n").replace("PREVIEW\n",preview+"\n").replace("LEGACY\n",legacy+"\n").replace("STILL\n",still+"\n")
+    cc=os.environ.get("CC") or shutil.which("clang") or shutil.which("gcc") or "cc"
+    cases=("bgra-normal","nv12-normal","x422-normal","preview-lock-fail","legacy-lock-fail","still-lock-fail",
+           "preview-unlock-fail","still-unlock-fail","bgra-missing","bgra-stride","nv12-missing",
+           "nv12-stride","x422-rows","odd-dimensions","unsupported-width","still-normal","still-queued")
+    fails=[]
+    with tempfile.TemporaryDirectory(prefix="waffle-camera-buffers-") as tmp:
+        p=Path(tmp);c=p/"fixture.c";exe=p/"fixture.exe";c.write_text(code,encoding="utf8")
+        subprocess.run([cc,"-std=gnu11","-Wall","-Wextra","-Werror","-O2",str(c),"-pthread","-o",str(exe)],check=True)
+        for case in cases:
+            proc=subprocess.run([str(exe),case],capture_output=True,text=True,timeout=10)
+            print(("PASS " if proc.returncode==0 else "FAIL ")+case)
+            if proc.returncode:fails.append(case)
+    assert not fails,fails
+    print("PASS: ordinary camera buffer lock, render and ownership")
 fixture=r'''
 #include <assert.h>
 #include <stdbool.h>
@@ -146,18 +162,6 @@ int main(int argc,char **argv){
     puts("ordinary pixel-buffer outcome");return 0;
 }
 '''
-code=fixture.replace("STRUCT\n",job+"\n").replace("RENDER\n",render+"\n").replace("PREVIEW\n",preview+"\n").replace("LEGACY\n",legacy+"\n").replace("STILL\n",still+"\n")
-cc=os.environ.get("CC") or shutil.which("clang") or shutil.which("gcc") or "cc"
-cases=("bgra-normal","nv12-normal","x422-normal","preview-lock-fail","legacy-lock-fail","still-lock-fail",
-       "preview-unlock-fail","still-unlock-fail","bgra-missing","bgra-stride","nv12-missing",
-       "nv12-stride","x422-rows","odd-dimensions","unsupported-width","still-normal","still-queued")
-fails=[]
-with tempfile.TemporaryDirectory(prefix="waffle-camera-buffers-") as tmp:
-    p=Path(tmp);c=p/"fixture.c";exe=p/"fixture.exe";c.write_text(code,encoding="utf8")
-    subprocess.run([cc,"-std=gnu11","-Wall","-Wextra","-Werror","-O2",str(c),"-pthread","-o",str(exe)],check=True)
-    for case in cases:
-        proc=subprocess.run([str(exe),case],capture_output=True,text=True,timeout=10)
-        print(("PASS " if proc.returncode==0 else "FAIL ")+case)
-        if proc.returncode:fails.append(case)
-assert not fails,fails
-print("PASS: ordinary camera buffer lock, render and ownership")
+if __name__=="__main__":
+    assert len(sys.argv)==2
+    main(sys.argv[1])

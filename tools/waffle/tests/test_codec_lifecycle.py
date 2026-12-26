@@ -5,23 +5,37 @@ Apple framework, physical microphone, audio recording, or device I/O.
 """
 from pathlib import Path
 import os,re,shutil,subprocess,sys,tempfile
-assert len(sys.argv)==2, "supply isolated userland source root"
-src=Path(sys.argv[1])/"userland/src/services"
-audio=(src/"audio_plugin.c").read_text(encoding="utf8")
-codec=(src/"audio_plugin_codec.inc").read_text(encoding="utf8")
-def function(text,name,optional=False):
-    pat=r'static (?:OSStatus|bool)\s+'+name+r'\([^;]*?\)\s*\{'
-    m=re.search(pat,text)
-    if optional and m is None:return ""
-    assert m,name
-    end,depth=m.end(),1
-    while depth:
-        depth+=(text[end]=="{")-(text[end]=="}")
-        end+=1
-    return text[m.start():end]
-begin=codec.index("static pthread_mutex_t codec_lifecycle_lock") if "static pthread_mutex_t codec_lifecycle_lock" in codec else codec.index("static pthread_mutex_t mic_lock")
-block=codec[begin:];end=block.index("\n}",block.index("codec_read("))+2
-block=block[:end]
+
+def main(root_path):
+    src=Path(root_path)/"userland/src/services"
+    audio=(src/"audio_plugin.c").read_text(encoding="utf8")
+    codec=(src/"audio_plugin_codec.inc").read_text(encoding="utf8")
+    def function(text,name,optional=False):
+        pat=r'static (?:OSStatus|bool)\s+'+name+r'\([^;]*?\)\s*\{'
+        m=re.search(pat,text)
+        if optional and m is None:return ""
+        assert m,name
+        end,depth=m.end(),1
+        while depth:
+            depth+=(text[end]=="{")-(text[end]=="}")
+            end+=1
+        return text[m.start():end]
+    begin=codec.index("static pthread_mutex_t codec_lifecycle_lock") if "static pthread_mutex_t codec_lifecycle_lock" in codec else codec.index("static pthread_mutex_t mic_lock")
+    block=codec[begin:];end=block.index("\n}",block.index("codec_read("))+2
+    block=block[:end]
+    code=fixture.replace("CODEC\n",block+"\n").replace("AUDIO\n",function(audio,"speaker_ensure_sink_locked",True)+"\n"+function(audio,"initialize")+"\n"+function(audio,"start_io")+"\n"+function(audio,"stop_io")+"\n")
+    cc=os.environ.get("CC") or shutil.which("clang") or shutil.which("gcc") or "cc"
+    cases=("multi","open-failure","open-stop","close-start","read-stop","parallel-read","speaker","speaker-fallback","speaker-failure","speaker-recover","speaker-open-stop")
+    fails=[]
+    with tempfile.TemporaryDirectory(prefix="waffle-audio-lifecycle-") as tmp:
+        p=Path(tmp);c=p/"t.c";exe=p/"t.exe";c.write_text(code,encoding="utf8")
+        subprocess.run([cc,"-std=gnu11","-Wall","-Wextra","-Werror","-O2",str(c),"-pthread","-o",str(exe)],check=True)
+        for case in cases:
+            run=subprocess.run([str(exe),case],capture_output=True,text=True,timeout=10)
+            print(("PASS " if run.returncode==0 else "FAIL ")+case)
+            if run.returncode:fails.append(case)
+    assert not fails,fails
+    print("PASS: ordinary audio startup/stop/PCM read with mock fds")
 fixture=r'''
 #include <assert.h>
 #include <errno.h>
@@ -239,16 +253,6 @@ int main(int argc,char **argv){
     puts("ordinary mock-fd lifecycle");return 0;
 }
 '''
-code=fixture.replace("CODEC\n",block+"\n").replace("AUDIO\n",function(audio,"speaker_ensure_sink_locked",True)+"\n"+function(audio,"initialize")+"\n"+function(audio,"start_io")+"\n"+function(audio,"stop_io")+"\n")
-cc=os.environ.get("CC") or shutil.which("clang") or shutil.which("gcc") or "cc"
-cases=("multi","open-failure","open-stop","close-start","read-stop","parallel-read","speaker","speaker-fallback","speaker-failure","speaker-recover","speaker-open-stop")
-fails=[]
-with tempfile.TemporaryDirectory(prefix="waffle-audio-lifecycle-") as tmp:
-    p=Path(tmp);c=p/"t.c";exe=p/"t.exe";c.write_text(code,encoding="utf8")
-    subprocess.run([cc,"-std=gnu11","-Wall","-Wextra","-Werror","-O2",str(c),"-pthread","-o",str(exe)],check=True)
-    for case in cases:
-        run=subprocess.run([str(exe),case],capture_output=True,text=True,timeout=10)
-        print(("PASS " if run.returncode==0 else "FAIL ")+case)
-        if run.returncode:fails.append(case)
-assert not fails,fails
-print("PASS: ordinary audio startup/stop/PCM read with mock fds")
+if __name__=="__main__":
+    assert len(sys.argv)==2, "supply isolated userland source root"
+    main(sys.argv[1])

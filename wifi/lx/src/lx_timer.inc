@@ -15,9 +15,9 @@ lx_clock_read(void)
 	/* Worker and timer contexts refresh concurrently, including contexts
 	 * that already hold lx_lock. Publish only a newer sample against the
 	 * current value, preserving the existing wrap-aware comparison. */
-	unsigned long current = __atomic_load_n(&jiffies, __ATOMIC_RELAXED);
-	while ((long)(now - current) > 0 &&
-	    !__atomic_compare_exchange_n(&jiffies, &current, now, false,
+	unsigned long cur_jiffies = __atomic_load_n(&jiffies, __ATOMIC_RELAXED);
+	while ((long)(now - cur_jiffies) > 0 &&
+	    !__atomic_compare_exchange_n(&jiffies, &cur_jiffies, now, false,
 	        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
 		/* The failed compare returned the latest published value. */
 	}
