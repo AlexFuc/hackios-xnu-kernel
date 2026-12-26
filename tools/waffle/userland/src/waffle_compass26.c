@@ -392,6 +392,7 @@ wc_loc_active_count_locked(void)
  * independently clocked measurements. Never integrate across suspend. */
 struct wc_vectors {
 	double up[3], field[3], last, last_gyro, last_acc, magnetic;
+	double yaw_residual, quiet_time;
 	bool ready, valid;
 };
 static struct wc_vectors g_vectors;
@@ -410,15 +411,69 @@ wc_predict(double v[3], const double w[3], double dt)
 	v[2] = cs*c + sn*(a*y-b*x) + z*dot;
 }
 
+/* A fresh timestamp does not imply a reliable azimuth. Limit only the
+ * yaw correction, in radians per second of magnetic sample time. Keep
+ * inclination and horizontal strength responsive, and let the gyro carry
+ * fast turns. Never rate-limit acquisition or gyro-less operation. */
+static void
+wc_correct_field(struct wc_vectors *v, const double mag[3], double elapsed)
+{
+	const double *u = v->up;
+	double vertical = 0, measured = 0;
+	for (int k = 0; k < 3; ++k) {
+		vertical += v->field[k]*u[k];
+		measured += mag[k]*u[k];
+	}
+	double p[3], q[3], pp = 0, qq = 0, dot = 0;
+	for (int k = 0; k < 3; ++k) {
+		p[k] = v->field[k] - vertical*u[k];
+		q[k] = mag[k] - measured*u[k];
+		pp += p[k]*p[k];
+		qq += q[k]*q[k];
+		dot += p[k]*q[k];
+	}
+	if (pp < 1e-6) {
+		for (int k = 0; k < 3; ++k) v->field[k] = mag[k];
+		return;
+	}
+	if (qq < 1e-6) return;
+	double side[3] = {u[1]*p[2]-u[2]*p[1], u[2]*p[0]-u[0]*p[2], u[0]*p[1]-u[1]*p[0]};
+	double angle = atan2(side[0]*q[0]+side[1]*q[1]+side[2]*q[2], dot);
+	v->yaw_residual = angle;
+	/* Soften magnetic noise immediately. Gyro integration stays active
+	 * until the longer stationary window has elapsed. */
+	bool quiet = v->quiet_time > 0;
+	double gain = 1.0 - exp(-elapsed / (quiet ? 4.0 : 0.16));
+	/* Allow faster convergence inside the reported 10-degree accuracy. */
+	double rate = fabs(angle) < 10.0*M_PI/180.0 ? 3.0 : 1.5;
+	if (quiet) rate = 0.25;
+	double limit = elapsed * rate * M_PI / 180.0;
+	double turn = fmax(-limit, fmin(limit, angle*gain));
+	double scale = 1.0 + gain*(sqrt(qq/pp)-1.0);
+	double c = scale*cos(turn), s = scale*sin(turn);
+	vertical += gain*(measured-vertical);
+	for (int k = 0; k < 3; ++k)
+		v->field[k] = c*p[k] + s*side[k] + vertical*u[k];
+}
+
 static void
 wc_update_vectors_timed(struct wc_vectors *v, double now, const double gyro[3],
     const double acc[3], const double mag[3], double dt)
 {
 	if (!(now > 0) || !isfinite(now)) return;
 	if (gyro && now > v->last_gyro) {
+		/* Wave55 desk samples show ~2-4 mrad/s gyro bias. Require a
+		 * continuous quiet interval and fresh gravity before filtering it.
+		 * Release on the very first moving sample. */
+		double w2 = gyro[0]*gyro[0]+gyro[1]*gyro[1]+gyro[2]*gyro[2];
+		if (dt > 0 && dt <= 0.05 && now-v->last_gyro <= 0.05 &&
+		    v->ready && fabs(now-v->last_acc) <= 0.05 && w2 < 0.007*0.007)
+			v->quiet_time = fmin(1.0, v->quiet_time + dt);
+		else
+			v->quiet_time = 0;
 		if (dt > 0 && dt <= 0.25) {
-			if (v->ready) wc_predict(v->up, gyro, dt);
-			if (v->valid) wc_predict(v->field, gyro, dt);
+			if (v->quiet_time < 0.35 && v->ready) wc_predict(v->up, gyro, dt);
+			if (v->quiet_time < 0.35 && v->valid) wc_predict(v->field, gyro, dt);
 		} else if (dt > 0.25 || (v->last_gyro && now - v->last_gyro > 0.25 && dt <= 0)) {
 			if (now - v->last_acc > 0.25) v->ready = false;
 			if (now - v->magnetic > 0.25) v->valid = false;
@@ -431,8 +486,9 @@ wc_update_vectors_timed(struct wc_vectors *v, double now, const double gyro[3],
 	if (acc && now > v->last_acc && v->last - now <= 0.25) {
 		v->last_acc = now;
 		double norm = sqrt(acc[0]*acc[0]+acc[1]*acc[1]+acc[2]*acc[2]);
+		if (fabs(norm-9.81) > 0.4) v->quiet_time = 0;
 		if (norm > 7.0 && norm < 12.5) {
-			double gain = !v->ready || !tracking ? 1.0 : 0.03;
+			double gain = !v->ready || !tracking ? 1.0 : (v->quiet_time >= 0.35 ? 0.003 : 0.03);
 			for (int k = 0; k < 3; k++)
 				v->up[k] += gain * (acc[k]/norm - v->up[k]);
 			double n = hypot(hypot(v->up[0], v->up[1]), v->up[2]);
@@ -443,9 +499,12 @@ wc_update_vectors_timed(struct wc_vectors *v, double now, const double gyro[3],
 	if (mag && now > v->magnetic && v->last - now <= 0.3) {
 		double n2 = mag[0]*mag[0]+mag[1]*mag[1]+mag[2]*mag[2];
 		if (n2 >= 25.0 && n2 <= 250000.0) {
-			double gain = !v->valid || !tracking ? 1.0 : 0.12;
-			for (int k = 0; k < 3; k++)
-				v->field[k] += gain * (mag[k] - v->field[k]);
+			if (v->valid && v->ready && tracking && now > v->magnetic)
+				wc_correct_field(v, mag, now - v->magnetic);
+			else {
+				v->yaw_residual = 0;
+				for (int k = 0; k < 3; ++k) v->field[k] = mag[k];
+			}
 			v->magnetic = now;
 			v->valid = true;
 		}
@@ -458,6 +517,7 @@ wc_predict_unmapped(struct wc_vectors *v, const double gyro[3], double dt)
 		if (v->ready) wc_predict(v->up, gyro, dt);
 		if (v->valid) wc_predict(v->field, gyro, dt);
 	}
+	v->quiet_time = 0;
 	/* AP clock, tracking timestamps and sample freshness are intentionally unchanged. */
 }
 /* END WC_VECTOR_FILTER */
@@ -1115,13 +1175,18 @@ wc_reader_thread(void *arg __unused)
 						}
 					}
 				}
+				double residual = g_vectors.yaw_residual;
+				double gyro_z = g_gz;
+				bool has_gyro = g_has_gyro, quiet = g_vectors.quiet_time >= 0.35;
 				os_unfair_lock_unlock(&g_lock);
 
 				if (have_h && nt > 0 && g_heading_abi_ok) {
-					if (++heading_count == 1 || heading_count % 1000u == 0) {
-						char msg[144];
-						snprintf(msg, sizeof(msg), "waffle_compass26(%s): heading batches=%u listeners=%u gyro=%d\n",
-						    g_prog, heading_count, nt, g_has_gyro);
+					if (++heading_count == 1 || heading_count % 1000u == 0 ||
+					    (heading_count <= 3000 && heading_count % 50u == 0 && !strcmp(g_prog, "Compass"))) {
+						char msg[192];
+						snprintf(msg, sizeof(msg), "waffle_compass26(%s): heading batches=%u listeners=%u gyro=%d h_ddeg=%d err_ddeg=%d quiet=%d gz_mrad=%d\n",
+						    g_prog, heading_count, nt, has_gyro, (int)(ch.magneticHeading*10),
+						    (int)(residual*1800/M_PI), quiet, (int)(gyro_z*1000));
 						wc_log(msg);
 					}
 					for (unsigned i = 0; i < nt; i++) {

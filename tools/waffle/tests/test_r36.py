@@ -606,6 +606,37 @@ int main(void) {
     assert(!g_vectors.valid);
     wc_update_vectors(&g_vectors, 11.01, w, a, m);
     assert(g_vectors.valid && fabs(g_vectors.field[1]-40) < 0.01);
+    /* A 200 Hz gyro turns 90 degrees, then stops. A disturbed 50 Hz
+       magnetic stream still points near the old north, with sensor noise. */
+    for (int i=1; i<=600; ++i) {
+        double rate[3]={0,0,i<=200 ? -M_PI/2 : 0};
+        double disturbed[3]={0.3*sin(i),40+0.5*cos(i),-20};
+        wc_update_vectors(&g_vectors,11.01+i*0.005,rate,a,i%4 ? NULL : disturbed);
+    }
+    assert(fabs(read_heading(true)-90)<5);
+    /* Consistent observations must pull small residual drift back in. */
+    double stopped[3]={0}, east[3]={-40,0,-20};
+    for (int i=1; i<=4000; ++i)
+        wc_update_vectors(&g_vectors,14.01+i*0.005,stopped,a,i%4 ? NULL : east);
+    assert(fabs(read_heading(true)-90)<0.2);
+    /* Without gyro tracking the magnetic sensor owns the heading. */
+    wc_update_vectors(&g_vectors,34.12,NULL,a,m);
+    assert(fabs(g_vectors.field[1]-40)<0.01 && fabs(g_vectors.field[0])<0.01);
+    /* Replay desk bias and noisy magnetic samples, then a slow deliberate turn. */
+    double bias[3]={0.002,0.001,-0.003};
+    for (int i=1; i<=2400; ++i) {
+        double noise[3]={2.5*sin(i*0.02),40+cos(i*0.02),-20};
+        wc_update_vectors(&g_vectors,34.12+i*0.005,bias,a,i%4 ? NULL : noise);
+        if (i>200) assert(fabs(remainder(read_heading(true),360))<0.6);
+    }
+    double slow[3]={0,0,-M_PI/180};
+    for (int i=1; i<=400; ++i) {
+        double angle=i*0.005*M_PI/180;
+        double moving[3]={-40*sin(angle),40*cos(angle),-20};
+        wc_update_vectors(&g_vectors,46.12+i*0.005,slow,a,i%4 ? NULL : moving);
+        assert(g_vectors.quiet_time==0);
+    }
+    assert(fabs(read_heading(true)-2)<0.1);
 }
 '''
         with tempfile.TemporaryDirectory() as tmp:
