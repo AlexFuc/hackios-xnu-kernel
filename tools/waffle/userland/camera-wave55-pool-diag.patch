@@ -1,0 +1,266 @@
+diff --git a/userland/src/inject/inject_media.c b/userland/src/inject/inject_media.c
+index fed7f78..ba713ff 100644
+--- a/userland/src/inject/inject_media.c
++++ b/userland/src/inject/inject_media.c
+@@ -631,44 +631,127 @@ ms_configure(id self, SEL selector, id *error)
+ 	return err;
+ }
+ 
++extern void annibale_camera_diag_snapshot(uint32_t *sensor, int *fmt_idx, int *color_space,
++    uint32_t out_pf[5], uint32_t out_w[5], uint32_t out_h[5], uint8_t out_en[5], uint8_t out_pool[5]);
++
++static bool
++should_log_pool_diag(unsigned count)
++{
++	return count <= 4u || (count & 63u) == 0u;
++}
++
++static void
++format_fourcc_safe(uint32_t pf, char out[5])
++{
++	if (pf == 0u) {
++		memcpy(out, "none", 5u);
++		return;
++	}
++	for (int i = 0; i < 4; i++) {
++		unsigned char c = (unsigned char)((pf >> (24 - i * 8)) & 0xffu);
++		out[i] = (c >= 0x20u && c <= 0x7eu) ? (char)c : '?';
++	}
++	out[4] = '\0';
++}
++
++static void
++log_node_outputs_diag(id self, unsigned count)
++{
++	Class self_cls = self != nil ? object_getClass(self) : Nil;
++	SEL s_outputs = sel_registerName("outputs");
++	if (self_cls == Nil || !class_respondsToSelector(self_cls, s_outputs)) {
++		return;
++	}
++	id outputs = ((id (*)(id, SEL))objc_msgSend)(self, s_outputs);
++	Class arr_cls = outputs != nil ? object_getClass(outputs) : Nil;
++	SEL s_count = sel_registerName("count");
++	SEL s_obj_at = sel_registerName("objectAtIndex:");
++	if (arr_cls == Nil || !class_respondsToSelector(arr_cls, s_count) ||
++	    !class_respondsToSelector(arr_cls, s_obj_at)) {
++		return;
++	}
++	unsigned long n = ((unsigned long (*)(id, SEL))objc_msgSend)(outputs, s_count);
++	unsigned long lim = n < 8ul ? n : 8ul;
++	SEL s_name = sel_registerName("name");
++	SEL s_utf8 = sel_registerName("UTF8String");
++	SEL s_mp = sel_registerName("mediaProperties");
++	SEL s_rvf = sel_registerName("resolvedVideoFormat");
++	SEL s_rf = sel_registerName("resolvedFormat");
++	SEL s_pf = sel_registerName("pixelFormat");
++	SEL s_w = sel_registerName("width");
++	SEL s_h = sel_registerName("height");
++	SEL s_csp = sel_registerName("colorSpaceProperties");
++	for (unsigned long i = 0; i < lim; i++) {
++		id o = ((id (*)(id, SEL, unsigned long))objc_msgSend)(outputs, s_obj_at, i);
++		Class oc = o != nil ? object_getClass(o) : Nil;
++		if (oc == Nil) continue;
++		const char *nm = "?";
++		if (class_respondsToSelector(oc, s_name)) {
++			id ns = ((id (*)(id, SEL))objc_msgSend)(o, s_name);
++			if (ns != nil && class_respondsToSelector(object_getClass(ns), s_utf8)) {
++				const char *u = ((const char *(*)(id, SEL))objc_msgSend)(ns, s_utf8);
++				if (u != NULL) nm = u;
++			}
++		}
++		id vf = nil;
++		if (class_respondsToSelector(oc, s_mp)) {
++			id mp = ((id (*)(id, SEL))objc_msgSend)(o, s_mp);
++			Class mpc = mp != nil ? object_getClass(mp) : Nil;
++			if (mpc != Nil && class_respondsToSelector(mpc, s_rvf)) {
++				vf = ((id (*)(id, SEL))objc_msgSend)(mp, s_rvf);
++			}
++			if (vf == nil && mpc != Nil && class_respondsToSelector(mpc, s_rf)) {
++				vf = ((id (*)(id, SEL))objc_msgSend)(mp, s_rf);
++			}
++		}
++		uint32_t pf = 0;
++		unsigned long w = 0, h = 0;
++		int csp = -1;
++		Class vfc = vf != nil ? object_getClass(vf) : Nil;
++		if (vfc != Nil) {
++			if (class_respondsToSelector(vfc, s_pf)) pf = ((uint32_t (*)(id, SEL))objc_msgSend)(vf, s_pf);
++			if (class_respondsToSelector(vfc, s_w)) w = ((unsigned long (*)(id, SEL))objc_msgSend)(vf, s_w);
++			if (class_respondsToSelector(vfc, s_h)) h = ((unsigned long (*)(id, SEL))objc_msgSend)(vf, s_h);
++			if (class_respondsToSelector(vfc, s_csp)) csp = ((int (*)(id, SEL))objc_msgSend)(vf, s_csp);
++		}
++		char fcc[5];
++		format_fourcc_safe(pf, fcc);
++		say("annibale: media: pool-diag #%u out[%lu/%lu] name=%.24s pf=%s/%08x dims=%lux%lu csp=%d\n",
++		    count, i, n, nm, fcc, pf, w, h, csp);
++	}
++}
++
+ static int
+ ms_allocate_pools(id self, SEL selector, id node)
+ {
+ 	int err = ((int (*)(id, SEL, id))original_ms_allocate_pools)(self, selector, node);
+ 	if (err != 0) {
+-		int fmt_idx = -1;
+-		int32_t vw = 0, vh = 0;
+-		SEL s_cfg = sel_registerName("configuration");
+-		SEL s_fi = sel_registerName("activeFormatIndex");
+-		SEL s_dims = sel_registerName("videoDimensions");
+-		Class self_cls = self != nil ? object_getClass(self) : Nil;
+-		if (self_cls != Nil && class_respondsToSelector(self_cls, s_cfg)) {
+-			id cfg = ((id (*)(id, SEL))objc_msgSend)(self, s_cfg);
+-			Class cfg_cls = cfg != nil ? object_getClass(cfg) : Nil;
+-			if (cfg_cls != Nil && class_respondsToSelector(cfg_cls, s_fi)) {
+-				fmt_idx = ((int (*)(id, SEL))objc_msgSend)(cfg, s_fi);
+-			}
+-			if (cfg_cls != Nil && class_respondsToSelector(cfg_cls, s_dims)) {
+-				CMVideoDimensions d = ((CMVideoDimensions (*)(id, SEL))objc_msgSend)(cfg, s_dims);
+-				vw = d.width;
+-				vh = d.height;
+-			}
+-		}
+-		const char *desc_s = "";
+-		static unsigned pool_err_logs;
+-		if (pool_err_logs < 6u) {
+-			pool_err_logs++;
+-			SEL s_desc = sel_registerName("description");
+-			if (self_cls != Nil && class_respondsToSelector(self_cls, s_desc)) {
+-				id ds = ((id (*)(id, SEL))objc_msgSend)(self, s_desc);
+-				if (ds != nil) {
+-					desc_s = ((const char *(*)(id, SEL))objc_msgSend)(ds, sel_registerName("UTF8String"));
+-					if (desc_s == NULL) desc_s = "";
+-				}
+-			}
++		static unsigned pool_err_count;
++		unsigned cnt = ++pool_err_count;
++		uint32_t sensor = 0, out_pf[5] = {0}, out_w[5] = {0}, out_h[5] = {0};
++		uint8_t out_en[5] = {0}, out_pool[5] = {0};
++		int fmt_idx = -1, cs = -1;
++		annibale_camera_diag_snapshot(&sensor, &fmt_idx, &cs, out_pf, out_w, out_h, out_en, out_pool);
++		if (should_log_pool_diag(cnt)) {
++			char f0[5], f1[5], f2[5], f3[5], f4[5];
++			format_fourcc_safe(out_pf[0], f0);
++			format_fourcc_safe(out_pf[1], f1);
++			format_fourcc_safe(out_pf[2], f2);
++			format_fourcc_safe(out_pf[3], f3);
++			format_fourcc_safe(out_pf[4], f4);
++			say("annibale: media: pool-diag #%u err=%d sensor=%u fmt=%d cs=%d "
++			    "p0=%s(%ux%u,e%u,p%u) p1=%s(%ux%u,e%u,p%u) p2=%s(%ux%u,e%u,p%u) "
++			    "p3=%s(%ux%u,e%u,p%u) p4=%s(%ux%u,e%u,p%u)\n",
++			    cnt, err, sensor, fmt_idx, cs,
++			    f0, out_w[0], out_h[0], out_en[0], out_pool[0],
++			    f1, out_w[1], out_h[1], out_en[1], out_pool[1],
++			    f2, out_w[2], out_h[2], out_en[2], out_pool[2],
++			    f3, out_w[3], out_h[3], out_en[3], out_pool[3],
++			    f4, out_w[4], out_h[4], out_en[4], out_pool[4]);
++			log_node_outputs_diag(self, cnt);
+ 		}
+-		say("annibale: media: -[BWMultiStreamCameraSourceNode allocateOrReuseBufferPoolsFromSourceNode:] -> %d (fmt=%d dims=%dx%d node=%p %.120s)\n",
+-		    err, fmt_idx, vw, vh, (void *)node, desc_s);
++		say("annibale: media: -[BWMultiStreamCameraSourceNode allocateOrReuseBufferPoolsFromSourceNode:] -> %d (sensor=%u fmt=%d cs=%d dims=%ux%u node=%p)\n",
++		    err, sensor, fmt_idx, cs, out_w[0], out_h[0], (void *)node);
+ 	} else {
+ 		say("annibale: media: -[BWMultiStreamCameraSourceNode allocateOrReuseBufferPoolsFromSourceNode:] -> 0\n");
+ 	}
+diff --git a/userland/src/services/camera_device.c b/userland/src/services/camera_device.c
+index f2dbc09..50e940d 100644
+--- a/userland/src/services/camera_device.c
++++ b/userland/src/services/camera_device.c
+@@ -635,6 +635,65 @@ output_pixel_format(CFDictionaryRef cfg)
+ 	return pf ? pf : configured_format(cfg);
+ }
+ 
++/* Read-only diagnostic snapshot for inject_media.c pool-allocation failure logging.
++ * Never alters capture configuration, format tables, or buffer ownership. */
++struct annibale_camera_diag_state {
++	uint32_t sensor;
++	int format_index;
++	int color_space;
++	uint32_t out_pf[5];
++	uint32_t out_w[5];
++	uint32_t out_h[5];
++	uint8_t out_en[5];
++	uint8_t out_pool[5];
++};
++static pthread_mutex_t camera_diag_lock = PTHREAD_MUTEX_INITIALIZER;
++static struct annibale_camera_diag_state camera_diag_state = { 0u, -1, 0, {0}, {0}, {0}, {0}, {0} };
++
++static void
++camera_diag_record_locked(const struct stream *s)
++{
++	if (s == NULL) {
++		return;
++	}
++	struct annibale_camera_diag_state snap;
++	memset(&snap, 0, sizeof(snap));
++	snap.sensor = s->profile.sensor;
++	snap.format_index = s->format_index;
++	snap.color_space = s->color_space;
++	for (int i = 0; i < 5 && i < OUTPUTS; i++) {
++		CFDictionaryRef oc = s->out[i].config;
++		CFDictionaryRef pa = output_pool_attrs(oc);
++		snap.out_pf[i] = output_pixel_format(oc);
++		snap.out_w[i] = pa != NULL ? config_number(pa, kCVPixelBufferWidthKey) : config_number(oc, CFSTR("Width"));
++		snap.out_h[i] = pa != NULL ? config_number(pa, kCVPixelBufferHeightKey) : config_number(oc, CFSTR("Height"));
++		snap.out_en[i] = s->out[i].enabled ? 1u : 0u;
++		snap.out_pool[i] = pa != NULL ? 1u : 0u;
++	}
++	pthread_mutex_lock(&camera_diag_lock);
++	camera_diag_state = snap;
++	pthread_mutex_unlock(&camera_diag_lock);
++}
++
++void
++annibale_camera_diag_snapshot(uint32_t *sensor, int *fmt_idx, int *color_space,
++    uint32_t out_pf[5], uint32_t out_w[5], uint32_t out_h[5], uint8_t out_en[5], uint8_t out_pool[5])
++{
++	pthread_mutex_lock(&camera_diag_lock);
++	if (sensor != NULL) *sensor = camera_diag_state.sensor;
++	if (fmt_idx != NULL) *fmt_idx = camera_diag_state.format_index;
++	if (color_space != NULL) *color_space = camera_diag_state.color_space;
++	for (int i = 0; i < 5; i++) {
++		if (out_pf != NULL) out_pf[i] = camera_diag_state.out_pf[i];
++		if (out_w != NULL) out_w[i] = camera_diag_state.out_w[i];
++		if (out_h != NULL) out_h[i] = camera_diag_state.out_h[i];
++		if (out_en != NULL) out_en[i] = camera_diag_state.out_en[i];
++		if (out_pool != NULL) out_pool[i] = camera_diag_state.out_pool[i];
++	}
++	pthread_mutex_unlock(&camera_diag_lock);
++}
++
++
+ /* A partial request for a different format/size can precede the corresponding pool.
+  * Do not emit old-size images or report the previous pool's colours in that gap. */
+ static void
+@@ -798,6 +857,7 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
+ 		for (int i = 0; i < PICTURE_OUTPUTS; i++) {
+ 			out_pf[i] = output_pixel_format(s->out[i].config);
+ 		}
++		camera_diag_record_locked(s);
+ 		pthread_mutex_unlock(&s->lock);
+ 
+ 		for (int i = 0; i < PICTURE_OUTPUTS; i++) {
+@@ -1081,6 +1141,7 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
+ 			}
+ 		}
+ 		s->format_index = (int)i;
++		camera_diag_record_locked(s);
+ 		pthread_mutex_unlock(&s->lock);
+ 		if (changed) say("stream: sensor %u format %lld", s->profile.sensor, (long long)i);
+ 		return 0;
+@@ -1126,6 +1187,7 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
+ 		pthread_mutex_lock(&s->lock);
+ 		int prev = s->color_space;
+ 		s->color_space = target;
++		camera_diag_record_locked(s);
+ 		pthread_mutex_unlock(&s->lock);
+ 		if (prev != target || cs != target) {
+ 			say("stream: color space %s (raw=%lld)",
+@@ -1270,6 +1332,7 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
+ 				out->enabled = on != 0;
+ 			}
+ 		}
++		camera_diag_record_locked(s);
+ 		free(keys);
+ 		free(values);
+ 		pthread_mutex_unlock(&s->lock);
