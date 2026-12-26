@@ -177,9 +177,11 @@ ipa_format_ip(uint32_t ip, char *buf, size_t cap)
 static void
 ipa_link_event(ifnet_t ifp, uint32_t code)
 {
-	_Alignas(struct kern_event_msg) char msg[sizeof(struct kern_event_msg) + sizeof(struct net_event_data)] = { 0 };
+	/* The event payload starts at the ABI offset, which excludes a trailing
+	 * compatibility placeholder on headers that do not use a flexible array. */
+	_Alignas(struct kern_event_msg) char msg[KEV_MSG_HEADER_SIZE + sizeof(struct net_event_data)] = { 0 };
 	struct kern_event_msg *hdr = (struct kern_event_msg *)msg;
-	struct net_event_data *ev = (struct net_event_data *)(hdr + 1);
+	struct net_event_data ev = { 0 };
 	if (ifp == NULL) {
 		return;
 	}
@@ -188,10 +190,17 @@ ipa_link_event(ifnet_t ifp, uint32_t code)
 	hdr->kev_class = KEV_NETWORK_CLASS;
 	hdr->kev_subclass = KEV_DL_SUBCLASS;
 	hdr->event_code = code;
-	ev->if_family = ifnet_family(ifp);
-	ev->if_unit = ifnet_unit(ifp);
-	strlcpy(ev->if_name, ifnet_name(ifp), IFNAMSIZ);
-	ifnet_event(ifp, hdr);
+	ev.if_family = ifnet_family(ifp);
+	ev.if_unit = ifnet_unit(ifp);
+	strlcpy(ev.if_name, ifnet_name(ifp), IFNAMSIZ);
+	memcpy(msg + KEV_MSG_HEADER_SIZE, &ev, sizeof(ev));
+	errno_t error = ifnet_event(ifp, hdr);
+	if (error != 0) {
+		/* The event may already have reached some observers. Do not retry
+		 * here or change the real link state based on a notification error. */
+		printf("annibale-ipa: pdp_ip%u link event code=%u error=%d\n",
+		    ev.if_unit, code, error);
+	}
 }
 /* Inject an Ethernet-framed packet into the given PDP's BSD receive path. */
 extern bool annibale_bb_pdp_is_blocked(uint32_t pdp_idx);
