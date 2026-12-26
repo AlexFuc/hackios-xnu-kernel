@@ -222,6 +222,18 @@ int main(void) {
     assert(g_motion_epoch>epoch && !g_vectors.ready && !g_vectors.valid && !g_has_accel);
     wc_invalidate_motion_locked(7);
     assert(!g_fused_ts && !g_vectors.ready && !g_vectors.valid && !g_has_accel && !g_has_mag);
+    // Also exercise the display-only raw-interval consumer extracted above:
+    // 1s of stationary bias cannot spend any gyro travel on a magnetic jump.
+    // A genuine 0.5 degree/s turn through the next 1s AP mapping gap can.
+    struct wc_vectors az={.last=20,.last_gyro=20,.up={0,0,1}};
+    double heading=wc_display_azimuth(&az,.2);
+    for(int i=0;i<200;i++) wc_predict_unmapped(&az,bias,.005);
+    az.last=az.last_gyro=21;
+    assert(fabs(wc_display_azimuth(&az,1.2)-heading)<1e-8);
+    double slow[3]={0,0,-M_PI/360};
+    for(int i=0;i<200;i++) wc_predict_unmapped(&az,slow,.005);
+    az.last=az.last_gyro=22;
+    assert(fabs(wc_display_azimuth(&az,heading+M_PI/360)-heading-M_PI/360)<1e-8);
 }
 ''')
 
