@@ -33,6 +33,9 @@ voice_call_decl = VOICE[VOICE.index("static int modem_voice_call_id"):VOICE.inde
 HARNESS = r'''
 #include <assert.h>
 #include <arpa/inet.h>
+#ifndef IF_MINMTU
+#define IF_MINMTU 72u /* XNU net/if_var.h; host is not necessarily Darwin. */
+#endif
 #include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -57,7 +60,7 @@ static struct {
     int16_t rsrp_dbm;
     char operator_name[32], rat[16];
 }
-    modem_status = { .reg_state = 1, .state = MODEM_STATE_REGISTERED };
+    modem_status = { .reg_state = 1, .state = MODEM_STATE_REGISTERED, .mtu = 1500 };
 static uint16_t dms_pending_txn, dms_pending_message;
 static uint8_t dms_retry_count;
 static unsigned ipa_count, modem_lock;
@@ -106,9 +109,12 @@ static void modem_pdc_invalidate(const char *reason) { (void)reason; }
 static void annibale_ipa_configure_v4(uint32_t ip, uint32_t gw, uint32_t mask,
     uint32_t dns1, uint32_t dns2, uint32_t mtu)
 {
+    static uint32_t configured_v4_mtu = 1500;
     assert(modem_lock == 0);
+    if (ip == 0) configured_v4_mtu = 1500;
+    else if (mtu >= IF_MINMTU && mtu <= 1500u) configured_v4_mtu = mtu;
     assert(gw == modem_status.ipv4_gw && dns1 == modem_status.ipv4_dns1 &&
-           dns2 == modem_status.ipv4_dns2 && mtu == modem_status.mtu);
+           dns2 == modem_status.ipv4_dns2 && configured_v4_mtu == modem_status.mtu);
     ipa_count++;
     ipa_ip = ip;
     ipa_mask = mask;

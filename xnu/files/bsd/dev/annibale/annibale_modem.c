@@ -17,6 +17,7 @@
 #include <mach/mach_types.h>
 #include <mach/vm_param.h>
 #include <miscfs/devfs/devfs.h>
+#include <net/if_var.h> /* IF_MINMTU */
 #include <os/atomic.h>
 #include <pexpert/pexpert.h>
 #include <sys/conf.h>

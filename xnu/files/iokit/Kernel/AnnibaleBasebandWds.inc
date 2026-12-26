@@ -588,11 +588,13 @@ bb_wds_reconcile(const struct bbq_result *r, const uint8_t *sdu, uint32_t n)
 		bool got_v4 = annibale_qmi_wds_parse_runtime(tlvs, tlen, &ip, &gw, &mask, &dns1, &dns2, &mtu);
 		bool got_v6 = bb_wds_parse_v6_runtime(tlvs, tlen, &v6_mtu);
 
+		/* An omitted MTU is not an explicit increase to 1500. The per-family
+		 * IPA state supplies defaults on first use and preserves valid updates. */
 		if (got_v6) {
-			annibale_ipa_set_pdp_family_up(mux, 6, true, v6_mtu != 0 ? v6_mtu : 1500);
+			annibale_ipa_set_pdp_family_up(mux, 6, true, v6_mtu);
 		}
 		if (got_v4) {
-			annibale_ipa_configure_pdp(mux, ip, gw, mask, dns1, dns2, mtu != 0 ? mtu : 1500);
+			annibale_ipa_configure_pdp(mux, ip, gw, mask, dns1, dns2, mtu);
 		}
 		if (!got_v4 && !got_v6) {
 			IOLog("annibale-bb: WDS runtime did not parse slot=%d mux=%u\n", r->slot, mux);

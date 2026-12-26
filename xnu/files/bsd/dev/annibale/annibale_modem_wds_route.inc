@@ -85,7 +85,8 @@ static uint16_t modem_wds_receive(uint8_t flags, uint16_t txn, uint16_t message,
 static bool
 modem_wds_rx_dispatch(uint8_t qmi_flags, uint16_t txn_id, uint16_t msg_id, const uint8_t *tlvs, uint16_t tlv_len)
 {
-	uint32_t ip = 0, gw = 0, mask = 0, d1 = 0, d2 = 0, mtu = 1500;
+	/* Zero means no optional MTU in this update, not a new default. */
+	uint32_t ip = 0, gw = 0, mask = 0, d1 = 0, d2 = 0, mtu = 0;
 	bool stopped, configured;
 	uint16_t reply;
 
@@ -124,7 +125,12 @@ modem_wds_rx_dispatch(uint8_t qmi_flags, uint16_t txn_id, uint16_t msg_id, const
 	modem_status.ipv4_gw = gw;
 	modem_status.ipv4_dns1 = d1;
 	modem_status.ipv4_dns2 = d2;
-	modem_status.mtu = mtu;
+	/* Last configured IPv4 value, not the applied dual-stack ifnet MTU. */
+	if (stopped) {
+		modem_status.mtu = 1500;
+	} else if (mtu >= IF_MINMTU && mtu <= 1500u) {
+		modem_status.mtu = mtu;
+	}
 	modem_status.state = !stopped ? MODEM_STATE_DATA_CONNECTED :
 	    modem_status.reg_state == 1 ? MODEM_STATE_REGISTERED : MODEM_STATE_QMI_READY;
 	modem_sync_sysctls();
