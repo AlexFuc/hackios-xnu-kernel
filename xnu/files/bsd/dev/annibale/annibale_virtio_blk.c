@@ -294,11 +294,13 @@ blk_dev_strategy(buf_t bp)
 
 	if (!blk_ready) {
 		buf_seterror(bp, ENXIO);
+		buf_setresid(bp, buf_count(bp));
 		buf_biodone(bp);
 		return;
 	}
 	if (!(buf_flags(bp) & B_READ)) {
 		buf_seterror(bp, EROFS);         /* this device never writes */
+		buf_setresid(bp, buf_count(bp));
 		buf_biodone(bp);
 		return;
 	}
