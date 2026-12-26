@@ -154,6 +154,9 @@ int main(void) {
         self.c(r'''
 #include <assert.h>
 #include <math.h>
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
 #include <string.h>
 #include "waffle_motion_fifo.h"
 static bool g_has_accel,g_has_gyro,g_has_mag,g_gyro_unmapped,g_heading_init;
@@ -180,6 +183,24 @@ int main(void) {
     assert(wc_consume_motion_locked(1,&e,w,10.101)); /* raw delta 5ms, AP delta 1ms */
     assert(g_fused_ts==1200 && g_gyro_ts==1200 && !g_gyro_unmapped);
     assert(g_vectors.field[0]>x+.18 && g_vectors.field[0]<x+.25);
+    /* Losing one AP mapping must suppress publication without forcing
+       the next noisy magnetic sample to replace the entire prediction. */
+    x=g_vectors.field[0];
+    e.ap_valid=false; e.sample.received_at=0; e.dt=.02;
+    assert(!wc_consume_motion_locked(2,&e,m,0));
+    assert(!g_has_mag && !g_mag_ts && !g_fused_ts);
+    e.dt=.005;
+    assert(!wc_consume_motion_locked(0,&e,a,0));
+    assert(!g_has_accel && !g_accel_ts && !g_fused_ts);
+    e.ap_valid=true; e.sample.received_at=1250;
+    assert(wc_consume_motion_locked(0,&e,a,10.106));
+    double disturbed[3]={-40,0,0};
+    assert(wc_consume_motion_locked(2,&e,disturbed,10.107));
+    assert(g_vectors.valid && fabs(g_vectors.field[0]-x)<.2);
+    e.ap_valid=false; e.sample.received_at=0; e.dt=.1;
+    assert(!wc_consume_motion_locked(2,&e,m,0));
+    assert(!g_vectors.valid && !g_vectors.magnetic && !g_fused_ts);
+    e.ap_valid=true;
     uint64_t epoch=g_motion_epoch;
     e.sample.received_at=1300; e.dt=.4;
     assert(wc_consume_motion_locked(1,&e,w,10.5));

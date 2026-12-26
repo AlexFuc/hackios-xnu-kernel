@@ -1000,9 +1000,18 @@ wc_consume_motion_locked(unsigned k, const struct wc_timed_event *event, const d
 				memset(&g_vectors, 0, sizeof(g_vectors)); g_heading_init = false;
 			}
 		} else {
-			/* Unknown cross-stream placement: do not apply an accel/mag correction. */
-			if (k == 0) { g_has_accel = false; g_accel_ts = 0; g_vectors.ready = false; }
-			else { g_has_mag = false; g_mag_ts = 0; g_vectors.valid = false; g_vectors.magnetic = 0; }
+			/* Suppress publication until remapped. A continuous raw clock
+			 * permits keeping the prior prediction, never applying this
+			 * observation or advancing its freshness timestamp. */
+			bool continuous = event->raw_valid && !event->discontinuity &&
+			    event->dt > 0 && event->dt <= 0.05;
+			if (k == 0) {
+				g_has_accel = false; g_accel_ts = 0;
+				if (!continuous) g_vectors.ready = false;
+			} else {
+				g_has_mag = false; g_mag_ts = 0;
+				if (!continuous) { g_vectors.valid = false; g_vectors.magnetic = 0; }
+			}
 			++g_motion_epoch;
 			++g_stream_epoch[k];
 			g_fused_ts = 0;
