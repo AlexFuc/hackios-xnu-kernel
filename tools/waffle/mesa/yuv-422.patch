@@ -1,5 +1,16 @@
-Allow 2-plane YCbCr 4:2:2 (pixel formats 502/506) in rwa_texture_combine_yuv and report Measure NIR texture op details.
+Allow 2-plane YCbCr 4:2:2 (pixel formats 502/506) and lower 2D float nir_texop_txf (Measure).
 
+--- a/src/compiler/air/air_metal_resource_private.h
++++ b/src/compiler/air/air_metal_resource_private.h
+@@ -17,7 +17,7 @@
+ };
+ 
+ struct rwa_yuv_key {
+-   unsigned mask, full_range, bt709, bt2020, p010, rgb2p;
++   unsigned mask, full_range, bt709, bt2020, p010, rgb2p, yuv422;
+    uint8_t uv_slot[RWA_MAX_TEXTURES];
+ };
+ 
 --- a/src/compiler/air/air_metal_yuv.inc
 +++ b/src/compiler/air/air_metal_yuv.inc
 @@ -9,11 +9,13 @@
@@ -31,16 +42,109 @@ Allow 2-plane YCbCr 4:2:2 (pixel formats 502/506) in rwa_texture_combine_yuv and
     t->shader_read = true;
     t->layers = 1;
     t->storage_owner = y;
-@@ -97,7 +101,7 @@
+@@ -97,7 +101,8 @@
        key->full_range |= t->yuv_full_range ? bit : 0;
        key->bt709 |= t->yuv_bt709 ? bit : 0;
        key->bt2020 |= t->yuv_bt2020 ? bit : 0;
 -      key->p010 |= t->shape.pixel_format == 505 ? bit : 0;
 +      key->p010 |= (t->shape.pixel_format == 505 || t->shape.pixel_format == 506) ? bit : 0;
++      key->yuv422 |= (t->shape.pixel_format == 502 || t->shape.pixel_format == 506) ? bit : 0;
        key->uv_slot[r->index] = slot;
     }
     return true;
-@@ -130,7 +134,10 @@
+@@ -108,6 +113,7 @@
+ {
+    if (!key->mask)
+       return true;
++   unsigned sample_mask = 0;
+    nir_foreach_function_impl(impl, nir) {
+       nir_builder b = nir_builder_create(impl);
+       nir_foreach_block(block, impl) {
+@@ -125,28 +131,113 @@
+             if (tex->texture_index >= RWA_MAX_TEXTURES ||
+                 !(key->mask & (1u << tex->texture_index)) || nir_tex_instr_is_query(tex))
+                continue;
++            if (tex->op == nir_texop_txf) {
++               int coord_idx = nir_tex_instr_src_index(tex, nir_tex_src_coord);
++               int lod_idx = nir_tex_instr_src_index(tex, nir_tex_src_lod);
++               nir_def *coord = coord_idx >= 0 ? tex->src[coord_idx].src.ssa : NULL;
++               if (tex->sampler_dim != GLSL_SAMPLER_DIM_2D || tex->is_array ||
++                   tex->is_shadow || tex->is_sparse || tex->coord_components != 2 ||
++                   tex->def.num_components != 4 ||
++                   nir_alu_type_get_base_type(tex->dest_type) != nir_type_float ||
++                   !coord || coord->num_components != 2 || coord->bit_size != 32) {
++                  say(why, why_size, "combined NV12 supports 2D floating-point txf operations "
++                      "(dim=%u arr=%u sh=%u sp=%u cc=%u comp=%u type=%#x)",
++                      (unsigned)tex->sampler_dim, (unsigned)tex->is_array,
++                      (unsigned)tex->is_shadow, (unsigned)tex->is_sparse,
++                      (unsigned)tex->coord_components, (unsigned)tex->def.num_components,
++                      (unsigned)tex->dest_type);
++                  return false;
++               }
++               unsigned orig_idx = tex->texture_index;
++               unsigned bit = 1u << orig_idx;
++               unsigned dst_bits = tex->def.bit_size;
++               b.cursor = nir_before_instr(instr);
++               nir_def *lod = lod_idx >= 0 ? tex->src[lod_idx].src.ssa : nir_imm_int(&b, 0);
++               nir_tex_instr *y_tex = nir_tex_instr_create(nir, 2);
++               y_tex->op = nir_texop_txf;
++               y_tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
++               y_tex->coord_components = 2;
++               y_tex->dest_type = nir_type_float32;
++               y_tex->texture_index = orig_idx + 128u;
++               y_tex->sampler_index = 0;
++               y_tex->src[0].src_type = nir_tex_src_coord;
++               y_tex->src[0].src = nir_src_for_ssa(coord);
++               y_tex->src[1].src_type = nir_tex_src_lod;
++               y_tex->src[1].src = nir_src_for_ssa(lod);
++               nir_def_init(&y_tex->instr, &y_tex->def, 4, 32);
++               nir_builder_instr_insert(&b, &y_tex->instr);
++
++               nir_def *cx = nir_ushr_imm(&b, nir_channel(&b, coord, 0), 1);
++               nir_def *cy = (key->yuv422 & bit) ? nir_channel(&b, coord, 1)
++                                                 : nir_ushr_imm(&b, nir_channel(&b, coord, 1), 1);
++               nir_def *uv_coord = nir_vec2(&b, cx, cy);
++               nir_tex_instr *uv_tex = nir_tex_instr_create(nir, 2);
++               uv_tex->op = nir_texop_txf;
++               uv_tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
++               uv_tex->coord_components = 2;
++               uv_tex->dest_type = nir_type_float32;
++               uv_tex->texture_index = key->uv_slot[orig_idx] + 128u;
++               uv_tex->sampler_index = 0;
++               uv_tex->src[0].src_type = nir_tex_src_coord;
++               uv_tex->src[0].src = nir_src_for_ssa(uv_coord);
++               uv_tex->src[1].src_type = nir_tex_src_lod;
++               uv_tex->src[1].src = nir_src_for_ssa(lod);
++               nir_def_init(&uv_tex->instr, &uv_tex->def, 4, 32);
++               nir_builder_instr_insert(&b, &uv_tex->instr);
++
++               nir_def *yy = nir_channel(&b, &y_tex->def, 0);
++               nir_def *u = nir_channel(&b, &uv_tex->def, 0);
++               nir_def *v = nir_channel(&b, &uv_tex->def, 1);
++               if (!(key->full_range & bit)) {
++                  yy = nir_fmul_imm(&b, nir_fadd_imm(&b, yy, -16.0f / 255.0f), 255.0f / 219.0f);
++                  u = nir_fmul_imm(&b, nir_fadd_imm(&b, u, -128.0f / 255.0f), 255.0f / 224.0f);
++                  v = nir_fmul_imm(&b, nir_fadd_imm(&b, v, -128.0f / 255.0f), 255.0f / 224.0f);
++               } else {
++                  u = nir_fadd_imm(&b, u, -128.0f / 255.0f);
++                  v = nir_fadd_imm(&b, v, -128.0f / 255.0f);
++               }
++               float cr_r = (key->bt2020 & bit) ? 1.47460f : ((key->bt709 & bit) ? 1.57480f : 1.40200f);
++               float cb_g = (key->bt2020 & bit) ? -0.164553f : ((key->bt709 & bit) ? -0.187324f : -0.344136f);
++               float cr_g = (key->bt2020 & bit) ? -0.571353f : ((key->bt709 & bit) ? -0.468124f : -0.714136f);
++               float cb_b = (key->bt2020 & bit) ? 1.88140f : ((key->bt709 & bit) ? 1.85560f : 1.77200f);
++               nir_def *r_ch = nir_fadd(&b, yy, nir_fmul_imm(&b, v, cr_r));
++               nir_def *g_ch = nir_fadd(&b, yy, nir_fadd(&b, nir_fmul_imm(&b, u, cb_g), nir_fmul_imm(&b, v, cr_g)));
++               nir_def *b_ch = nir_fadd(&b, yy, nir_fmul_imm(&b, u, cb_b));
++               nir_def *rgb = nir_fsat(&b, nir_vec4(&b, r_ch, g_ch, b_ch, nir_imm_float(&b, 1.0f)));
++               if (dst_bits == 16)
++                  rgb = nir_f2f16(&b, rgb);
++               nir_def_rewrite_uses(&tex->def, rgb);
++               nir_instr_remove(instr);
++               continue;
++            }
+             if ((tex->op != nir_texop_tex && tex->op != nir_texop_txl &&
+                  tex->op != nir_texop_txb && tex->op != nir_texop_txd) ||
                  tex->sampler_dim != GLSL_SAMPLER_DIM_2D || tex->is_array ||
                  tex->is_shadow || tex->def.num_components != 4 ||
                  nir_alu_type_get_base_type(tex->dest_type) != nir_type_float) {
@@ -51,4 +155,43 @@ Allow 2-plane YCbCr 4:2:2 (pixel formats 502/506) in rwa_texture_combine_yuv and
 +                   (unsigned)tex->is_shadow, (unsigned)tex->def.num_components, (unsigned)tex->dest_type);
                 return false;
              }
++            sample_mask |= (1u << tex->texture_index);
              b.cursor = nir_after_instr(instr);
+             nir_def *clamped = nir_fsat(&b, &tex->def);
+             nir_def_rewrite_uses_after(&tex->def, clamped);
+          }
+       }
+    }
+-   nir_lower_tex_options options = {
+-      .lower_y_uv_external = key->mask,
+-      .yuv_full_range_external = key->full_range,
+-      .bt709_external = key->bt709,
+-      .bt2020_external = key->bt2020,
+-      .lower_sx10_external = key->p010,
+-   };
+-   nir_lower_tex(nir, &options);
++   if (sample_mask) {
++      nir_lower_tex_options options = {
++         .lower_y_uv_external = sample_mask,
++         .yuv_full_range_external = key->full_range,
++         .bt709_external = key->bt709,
++         .bt2020_external = key->bt2020,
++         .lower_sx10_external = key->p010,
++      };
++      nir_lower_tex(nir, &options);
++   }
+    nir_foreach_function_impl(impl, nir) {
+       nir_builder b = nir_builder_create(impl);
+       nir_foreach_block(block, impl) {
+@@ -154,6 +245,11 @@
+             if (instr->type != nir_instr_type_tex)
+                continue;
+             nir_tex_instr *tex = nir_instr_as_tex(instr);
++            if (tex->texture_index >= 128u) {
++               tex->texture_index -= 128u;
++               BITSET_SET(nir->info.textures_used, tex->texture_index);
++               continue;
++            }
+             int source = nir_tex_instr_src_index(tex, nir_tex_src_plane);
+             if (source < 0)
+                continue;

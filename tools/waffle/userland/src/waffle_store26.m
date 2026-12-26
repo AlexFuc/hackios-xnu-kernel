@@ -608,6 +608,7 @@ ws_url_wants_aligned_identity(const char *url)
 {
 	if (url == NULL || url[0] == '\0') return false;
 	if (ws_url_is_gsa_host(url)) return true;
+	if (strstr(url, "/configurations/init") != NULL) return false;
 	return ws_proc_wants_aa_hooks() && ws_url_is_icloud_host(url);
 }
 
