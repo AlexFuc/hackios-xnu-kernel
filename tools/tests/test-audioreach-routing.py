@@ -257,10 +257,17 @@ FEEDER_HARNESS = r'''
 #include <string.h>
 #include <setjmp.h>
 
-#define PERIOD_FRAMES 960
-#define QUIET_PERIODS 250
-#define SLOTS 8
-#define IN_FLIGHT 4
+/* Match the current ordinary feeder's queue and timing contract. */
+#define __unused __attribute__((unused))
+#define __DEVOLATILE(type,value) ((type)(uintptr_t)(value))
+#define bzero(ptr,n) memset((ptr),0,(n))
+#define RATE 48000u
+#define PERIOD_FRAMES 960u
+#define QUIET_PERIODS (120u * RATE / PERIOD_FRAMES)
+#define SLOTS 8u
+#define IN_FLIGHT 5u
+#define RESTART_MS 80u
+#define NSEC_PER_SEC 1000000000u
 #define RING_FRAMES 32768u
 #define RING_MASK (RING_FRAMES-1u)
 #define NSEC_PER_MSEC 1000000
@@ -280,6 +287,10 @@ static uint32_t ring_head = 960, ring_tail = 0;
 static uint32_t in_flight_mask = 0, reach_sent_count = 0, reach_done_count = 0;
 static uint32_t reach_sync_mode = 0;
 static bool reach_write_failed = false, reach_stream_active = false, locked = false;
+static bool reach_streaming = false, reach_sound_wake = false;
+static struct { uint32_t gaps, joint_at, written; bool playing, joint; uint64_t written_at; } stream;
+static uint64_t mach_absolute_time(void) { return 1; }
+static void absolutetime_to_nanoseconds(uint64_t ticks,uint64_t *ns) { *ns=ticks; }
 
 #define CHANNELS 2u
 #define PERIOD_BYTES (PERIOD_FRAMES * CHANNELS * 2u)
@@ -290,7 +301,7 @@ static void thread_wakeup(event_t e) { (void)e; }
 static uint8_t mock_buffer[0x10000];
 static volatile uint8_t *reach_buffer = mock_buffer;
 
-static unsigned amp_on_attempts = 0, amp_off_calls = 0;
+static unsigned amp_on_attempts = 0, amp_off_calls = 0, warm_submissions = 0;
 static bool sim_amp_fail_start = false;
 static bool sim_loud = true;
 static unsigned iterations = 0;
@@ -315,11 +326,20 @@ static void thread_terminate(void *p) {
 }
 
 static bool annibale_audio_volume(uint32_t *a, bool *b, uint32_t *c) { (void)a; (void)b; (void)c; return false; }
+/* Synthetic observer data only, no hardware or protection logic. */
+struct annibale_guard_report {
+    uint32_t limited_frames, least_peak_gain, peak_in, peak_out, rms_blocks, fast_blocks, slow_blocks;
+    unsigned long long least_gain;
+};
+static void annibale_guard_take_report(struct annibale_guard_report *r) { memset(r, 0, sizeof(*r)); }
 static void annibale_guard_attenuation(uint32_t a) { (void)a; }
 static void annibale_audio_amp_set_volume(uint32_t a, bool b) { (void)a; (void)b; }
 
 static bool annibale_audio_amp_power(bool on) {
     if (on) {
+        if (!amp_on_attempts) {
+            assert(warm_submissions == SLOTS);
+        }
         amp_on_attempts++;
         if (sim_amp_fail_start) return false;
         return true;
@@ -338,6 +358,12 @@ static bool fill_period_slot(uint32_t slot, bool muted) {
 }
 
 static bool queue_audio_period_async(uint32_t slot) {
+    if (!amp_on_attempts) {
+        /* Verify the ordinary synthetic startup queue actually supplied silence. */
+        for (uint32_t i = 0; i < PERIOD_BYTES; ++i)
+            assert(mock_buffer[slot * PERIOD_BYTES + i] == 0);
+        warm_submissions++;
+    }
     in_flight_mask |= (1u << slot);
     reach_sent_count++;
     return true;
@@ -378,6 +404,10 @@ int main(int argc, char **argv) {
         sim_amp_fail_start = false;
         sim_loud = true;
         ring_head = 960; ring_tail = 0;
+        /* The ordinary non-silent check reads the actual fake PCM ring. */
+        ring_data[0] = 100;
+        memset(mock_buffer, 0xff, sizeof(mock_buffer));
+        warm_submissions = 0;
         amp_on_attempts = 0;
         iterations = 0;
         if (!setjmp(finished)) {
@@ -389,6 +419,10 @@ int main(int argc, char **argv) {
         sim_amp_fail_start = true;
         sim_loud = true;
         ring_head = 960; ring_tail = 0;
+        /* The ordinary non-silent check reads the actual fake PCM ring. */
+        ring_data[0] = 100;
+        memset(mock_buffer, 0xff, sizeof(mock_buffer));
+        warm_submissions = 0;
         amp_on_attempts = 0;
         iterations = 0;
         reach_write_failed = false;
