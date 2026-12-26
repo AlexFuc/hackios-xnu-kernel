@@ -56,16 +56,16 @@ typedef int wait_result_t;
 typedef void *event_t;
 static uint32_t ring_head=960, ring_tail, in_flight_mask, reach_sent_count=100, reach_done_count=100;
 static uint32_t reach_sync_mode;
-static bool reach_write_failed, reach_stream_active, locked;
+static bool reach_write_failed, reach_stream_active, reach_streaming, reach_sound_wake, locked;
 static unsigned reports, iterations, feeds, amp_on, amp_off;
 static bool loud, fail, second;
 static bool fail_start, fail_stop, fail_submission;
 static bool check_post_start_silence;
-static unsigned silent_after_start;
+static unsigned warm_silence_count, silent_after_start;
 static int16_t ring_data[2*RING_FRAMES];
 static int16_t *ring_storage=ring_data;
 static jmp_buf finished;
-static struct { uint32_t gaps, joint_at, written; bool joint; uint64_t written_at; } stream;
+static struct { uint32_t gaps, joint_at, written; bool playing, joint; uint64_t written_at; } stream;
 #define RATE 48000u
 #define RESTART_MS 25u
 #define NSEC_PER_SEC 1000000000u
@@ -100,20 +100,20 @@ static void annibale_guard_take_report(struct annibale_guard_report *r) { memset
 static void annibale_guard_attenuation(uint32_t a) { (void)a; }
 static void annibale_audio_amp_set_volume(uint32_t a,bool b) { (void)a;(void)b; }
 static bool annibale_audio_amp_power(bool on) {
-    if(on && check_post_start_silence) assert(__builtin_popcount(in_flight_mask)==IN_FLIGHT);
+    if(on && check_post_start_silence) assert(__builtin_popcount(in_flight_mask)==SLOTS && warm_silence_count==SLOTS);
     if(on) {amp_on++;return !fail_start;}
     amp_off++;return !fail_stop;
 }
 static bool fill_period_slot(uint32_t slot,bool muted) {
     (void)slot;(void)muted;
-    if(check_post_start_silence && !feeds) assert(amp_on==1 && silent_after_start==2);
+    if(check_post_start_silence && !feeds) assert(amp_on==1 && silent_after_start==1);
     ring_tail=ring_head;feeds++;return loud && feeds==1;
 }
 static bool queue_audio_period_async(uint32_t slot) {
     if(fail_submission) return false;
-    if(check_post_start_silence && amp_on && !feeds) {
+    if(check_post_start_silence && !feeds) {
         for(uint32_t i=0;i<PERIOD_BYTES;i++) assert(mock_dma[slot*PERIOD_BYTES+i]==0);
-        silent_after_start++;
+        if(amp_on) silent_after_start++; else warm_silence_count++;
     }
     assert(!(in_flight_mask&(1u<<slot)));in_flight_mask|=1u<<slot;reach_sent_count++;return true;
 }

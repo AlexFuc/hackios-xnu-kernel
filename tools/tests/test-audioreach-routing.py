@@ -479,6 +479,7 @@ INIT_HARNESS = r'''
 #include <string.h>
 
 #define say(...) ((void)0)
+#define bzero(ptr,n) memset((ptr),0,(n))
 #define LCK_GRP_ATTR_NULL 0
 #define LCK_ATTR_NULL 0
 #define Z_WAITOK 0
@@ -495,6 +496,8 @@ static uint64_t buffer_pa, dsp_address;
 static uint8_t dma[BUFFER_BYTES];
 static volatile uint8_t *reach_buffer;
 static bool has_speaker_arg;
+static bool reach_write_failed;
+static bool annibale_platform_is_waffle(void) { return false; }
 static uint32_t speaker_arg;
 static unsigned locks, adsp, smmu, maps, rings, guard, pins, amps, events, sinks, threads;
 
@@ -527,7 +530,7 @@ static void reach_audio_sink(void) {}
 static void reach_feeder_thread(void) {}
 static void annibale_adsp_set_gpr_event(void (*fn)(void)) { assert(fn == reach_gpr_event); events++; }
 static void annibale_audio_set_sink(const char *n, void (*fn)(void)) {
-    assert(!strcmp(n, "annibale-reach") && fn == reach_audio_sink); sinks++;
+    assert(!strcmp(n, "annibale-reach") && fn == reach_audio_sink && threads == 1); sinks++;
 }
 static int kernel_thread_start(void (*fn)(void), void *arg, thread_t *t) {
     assert(fn == reach_feeder_thread && arg == NULL); *t = 1; threads++; return KERN_SUCCESS;
@@ -545,6 +548,7 @@ int main(int argc, char **argv) {
     annibale_audio_reach_init();
     assert(locks == want && adsp == want && smmu == 3 * want && maps == want && rings == want);
     assert(guard == 2 * want && pins == want && amps == want && events == want && sinks == want && threads == want);
+    assert(!reach_write_failed);
     return 0;
 }
 '''

@@ -1755,7 +1755,7 @@ reach_audio_sink(const int16_t *frames, uint32_t count)
 		return 0;
 	}
 	if (ring_storage == NULL) {
-		return count;
+		return 0;
 	}
 	uint64_t now = mach_absolute_time(), since = 0;
 	bool sound = false;
@@ -1886,6 +1886,11 @@ annibale_audio_reach_init(void)
 	if (ring_storage == NULL) {
 		ring_storage = kalloc_data(RING_FRAMES * CHANNELS * sizeof(int16_t), Z_WAITOK | Z_ZERO);
 	}
+	if (ring_storage == NULL) {
+		__atomic_store_n(&reach_write_failed, true, __ATOMIC_RELEASE);
+		say("AudioReach PCM ring unavailable; playback sink not published\n");
+		return;
+	}
 	/* No gain before the guard: the TFA986x amplifiers keep the vendor profile's gain, so full
 	 * scale is already the amplifiers' loudest. iOS's volume arrives as attenuation (its 50% is
 	 * 23 dB under the top); the 12 dB boost this had put 50% at 11 dB under full scale and left
@@ -1899,7 +1904,7 @@ annibale_audio_reach_init(void)
 	/* 6. Probe Smart Amplifiers on I2C */
 	(void)annibale_audio_amp_probe();
 
-	/* 7. Register GPR completion handler and Annibale Audio sink */
+	/* 7. Register GPR completion handler before launching the feeder */
 	(void)PE_parse_boot_argn("reach_sync", &reach_sync_mode, sizeof(reach_sync_mode));
 #if defined(KERNEL)
 	{
@@ -1914,7 +1919,6 @@ annibale_audio_reach_init(void)
 	}
 #endif
 	annibale_adsp_set_gpr_event(reach_gpr_event);
-	annibale_audio_set_sink("annibale-reach", reach_audio_sink);
 
 	/* 8. Launch feeder thread (BASEPRI_PREEMPT=92 on waffle to prevent audio starvation) */
 	thread_t th;
@@ -1922,17 +1926,21 @@ annibale_audio_reach_init(void)
 	kern_return_t kr = annibale_platform_is_waffle() ?
 	    kernel_thread_start_priority(reach_feeder_thread, NULL, 92, &th) :
 	    kernel_thread_start(reach_feeder_thread, NULL, &th);
-	if (kr == KERN_SUCCESS) {
-		thread_set_thread_name(th, "reach-audio-feeder");
-		thread_deallocate(th);
-	}
 #else
-	if (kernel_thread_start(reach_feeder_thread, NULL, &th) == KERN_SUCCESS) {
-		thread_set_thread_name(th, "reach-audio-feeder");
-		thread_deallocate(th);
-	}
+	int kr = kernel_thread_start(reach_feeder_thread, NULL, &th);
 #endif
-	say("ADSP AudioReach initialization completed\n");
+	if (kr != KERN_SUCCESS) {
+		__atomic_store_n(&reach_write_failed, true, __ATOMIC_RELEASE);
+		say("AudioReach feeder launch failed (%d); playback sink not published\n", kr);
+		return;
+	}
+	thread_set_thread_name(th, "reach-audio-feeder");
+	thread_deallocate(th);
+	/* The feeder can still fail during asynchronous graph setup. The sink
+	 * then rejects frames via reach_write_failed instead of pretending to
+	 * take them. Do not expose a ring without an actual feeder thread. */
+	annibale_audio_set_sink("annibale-reach", reach_audio_sink);
+	say("ADSP AudioReach feeder launched; playback sink published\n");
 }
 
 #if defined(KERNEL)
