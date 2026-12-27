@@ -25,6 +25,7 @@
 #import <Foundation/Foundation.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <Security/Security.h>
+#include <arpa/inet.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -32,10 +33,12 @@
 #include <mach/mach.h>
 #include <mach-o/dyld.h>
 #include <math.h>
+#include <netinet/in.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <os/lock.h>
 #include <os/log.h>
+#include <poll.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -43,10 +46,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <time.h>
 #include <unistd.h>
+#include "waffle_account_observe.h"
 
 #define WS_DEFAULT_STOREFRONT         "143465-19,29"
 #define WS_BOOKS_STOREFRONT           "143441-1,29"
@@ -683,33 +688,17 @@ ws_is_blocked_fairplay_xpc(const char *service_name)
 	       strcmp(service_name, "com.apple.fpsd") == 0;
 }
 
-/* Zero-PII URL host+path formatter: strips query/fragment/credentials/control chars */
+/* Diagnostic category only. Never emit user-controlled URL components. */
 static void
 ws_format_safe_url_path(const char *url, char *out, size_t cap)
 {
 	if (out == NULL || cap == 0u) return;
-	out[0] = '\0';
-	if (url == NULL || url[0] == '\0') {
-		strlcpy(out, "none", cap);
-		return;
-	}
-	const char *p = strstr(url, "://");
-	p = (p != NULL) ? (p + 3) : url;
-	size_t pos = 0u;
-	for (; *p != '\0' && *p != '?' && *p != '#' && pos + 1u < cap; p++) {
-		unsigned char c = (unsigned char)*p;
-		if (c == '@') {
-			pos = 0u;
-			continue;
-		}
-		if (c > 0x20u && c < 0x7fu && c != '\\' && c != '"') {
-			out[pos++] = (char)c;
-		}
-	}
-	out[pos] = '\0';
-	if (pos == 0u) {
-		strlcpy(out, "other", cap);
-	}
+	const char *tag = "other";
+	if (!url) tag = "none";
+	else if (strstr(url, "/grandslam/GsService2/lookup")) tag = "lookup";
+	else if (strstr(url, "/grandslam/GsService2")) tag = "gsa";
+	else if (strstr(url, "/configurations/init")) tag = "setup";
+	strlcpy(out, tag, cap);
 }
 
 /* Pure-C Web JS bundle URL & public ES256 JWT extractors (Music/Podcasts clean-room fallback) */
@@ -3555,17 +3544,7 @@ hook_sess_create(id self, SEL cmd, id req, unsigned long long sp, id activity, i
 		char safePath[96];
 		ws_format_safe_url_path(us != nil ? us.UTF8String : NULL, safePath, sizeof(safePath));
 		NSString *safePathStr = [NSString stringWithUTF8String:safePath];
-		NSString *podQKeys = nil;
-		if (g_is_podcasts && u != nil && u.path != nil && [u.path containsString:@"/groupings"]) {
-			NSURLComponents *qc = [NSURLComponents componentsWithURL:u resolvingAgainstBaseURL:NO];
-			if (qc != nil && qc.queryItems.count > 0) {
-				NSMutableArray<NSString *> *ks = [NSMutableArray arrayWithCapacity:qc.queryItems.count];
-				for (NSURLQueryItem *qi in qc.queryItems) {
-					if (qi.name.length > 0 && ks.count < 16u) [ks addObject:qi.name];
-				}
-				podQKeys = [ks componentsJoinedByString:@","];
-			}
-		}
+		bool grouping = g_is_podcasts && [u.path containsString:@"/groupings"];
 		void (^origDone)(id, id) = [(void (^)(id, id))h2 copy];
 		void (^wrapped)(id, id) = ^(id result, id error) {
 			if (want_api_tok) {
@@ -3594,7 +3573,7 @@ hook_sess_create(id self, SEL cmd, id req, unsigned long long sp, id activity, i
 				long errCode = 0L;
 				if ([error isKindOfClass:[NSError class]]) {
 					NSError *ne = (NSError *)error;
-					if (ne.domain.length > 0) errDom = ne.domain.UTF8String;
+					if (ne.domain.length > 0) errDom = wo_domain(ne.domain.UTF8String);
 					errCode = (long)ne.code;
 					if (httpSt == 0L) {
 						id amsSt = ne.userInfo[@"AMSStatusCode"];
@@ -3609,32 +3588,7 @@ hook_sess_create(id self, SEL cmd, id req, unsigned long long sp, id activity, i
 				    g_prog, safePathStr != nil ? safePathStr.UTF8String : "none",
 				    httpSt, errDom != NULL ? errDom : "none", errCode);
 				ws_log(lbuf);
-				if (g_is_podcasts && httpSt == 400 && podQKeys != nil) {
-					char detailBuf[128] = "none";
-					if (result != nil && [result respondsToSelector:sel_registerName("data")]) {
-						id dObj = ((id (*)(id, SEL))objc_msgSend)(result, sel_registerName("data"));
-						if ([dObj isKindOfClass:[NSData class]] && [(NSData *)dObj length] > 0) {
-							id jObj = [NSJSONSerialization JSONObjectWithData:(NSData *)dObj options:0 error:nil];
-							if ([jObj isKindOfClass:[NSDictionary class]]) {
-								id errs = ((NSDictionary *)jObj)[@"errors"];
-								if ([errs isKindOfClass:[NSArray class]] && [(NSArray *)errs count] > 0) {
-									id e0 = ((NSArray *)errs)[0];
-									if ([e0 isKindOfClass:[NSDictionary class]]) {
-										id dStr = ((NSDictionary *)e0)[@"detail"];
-										if ([dStr isKindOfClass:[NSString class]]) {
-											strlcpy(detailBuf, ((NSString *)dStr).UTF8String, sizeof(detailBuf));
-										}
-									}
-								}
-							}
-						}
-					}
-					char pbuf[256];
-					snprintf(pbuf, sizeof(pbuf),
-					    "waffle_store26(Podcasts): groupings_400 qkeys=%.80s detail=%.100s\n",
-					    podQKeys.UTF8String, detailBuf);
-					ws_log(pbuf);
-				}
+				if (grouping && httpSt == 400) ws_log("waffle_store26(Podcasts): groupings_400\n");
 			}
 			origDone(result, error);
 		};
@@ -3710,7 +3664,7 @@ hook_fetch_media_token(id self, SEL cmd)
 				long errCode = 0L;
 				if ([error isKindOfClass:[NSError class]]) {
 					NSError *ne = (NSError *)error;
-					if (ne.domain.length > 0) errDom = ne.domain.UTF8String;
+					if (ne.domain.length > 0) errDom = wo_domain(ne.domain.UTF8String);
 					errCode = (long)ne.code;
 				}
 				const char *fbKind = "none";
@@ -5472,7 +5426,7 @@ ws_align_gsa_dict_cpd(NSDictionary *dataDict, NSDictionary *hdrs, NSString *gsaC
 }
 
 static NSData *
-ws_align_gsa_plist_body(NSData *rawBody, NSDictionary *hdrs)
+ws_align_gsa_plist_body(NSData *rawBody, NSDictionary *hdrs, wo_input *obs)
 {
 	if (rawBody == nil || rawBody.length < 16u || hdrs == nil) return rawBody;
 	id gsaCi = hdrs[@"X-Waffle-GSA-Client-Info"];
@@ -5484,18 +5438,21 @@ ws_align_gsa_plist_body(NSData *rawBody, NSDictionary *hdrs)
 	}
 	NSPropertyListFormat fmt = NSPropertyListXMLFormat_v1_0;
 	id pl = [NSPropertyListSerialization propertyListWithData:rawBody options:0 format:&fmt error:nil];
+	if (obs) obs->parsed = [pl isKindOfClass:[NSDictionary class]] ? '1' : '0';
 	if (![pl isKindOfClass:[NSDictionary class]]) return rawBody;
 	bool changed = false;
 	NSDictionary *aligned = ws_align_gsa_dict_cpd((NSDictionary *)pl, hdrs, (NSString *)gsaCi, (NSString *)gsaDevId, &changed);
+	if (obs) obs->attempted = changed ? '1' : '0';
 	if (!changed) return rawBody;
 	NSData *out = [NSPropertyListSerialization dataWithPropertyList:aligned format:fmt options:0 error:nil];
+	if (obs) obs->rewritten = out.length ? '1' : '0';
 	return out.length > 0 ? out : rawBody;
 }
 
 static id (*orig_aias_req_with_url)(id, SEL, id, id, id, id, id, id, id, id);
 static _Thread_local int t_in_aias_hook = 0;
 static volatile uint32_t g_aias_diag_cnt = 0u;
-static volatile uint32_t g_aias_done_diag_cnt = 0u;
+static char ws_observation_key;
 static volatile uint32_t g_aias_wait_diag_cnt = 0u;
 static int64_t g_aias_last_req_ms = 0LL;
 
@@ -5521,8 +5478,8 @@ hook_aias_request_with_url(id self, SEL cmd, id url, id data, id clientInfo,
 				char safePath[96];
 				char lbuf[192];
 				ws_format_safe_url_path(urlStr.UTF8String, safePath, sizeof(safePath));
-				snprintf(lbuf, sizeof(lbuf), "waffle_store26(akd): AIASSession path=%s aligned=%d\n",
-				    safePath, aligned ? 1 : 0);
+				snprintf(lbuf, sizeof(lbuf), "waffle_store26(%s): pid=%d AIASSession path=%s aligned=%d\n",
+				    g_prog, (int)getpid(), safePath, aligned ? 1 : 0);
 				ws_log(lbuf);
 			}
 			if (aligned) {
@@ -5556,7 +5513,7 @@ hook_aias_request_with_url(id self, SEL cmd, id url, id data, id clientInfo,
 						effData = alignedDict;
 					}
 				} else if ([data isKindOfClass:[NSData class]]) {
-					effData = ws_align_gsa_plist_body((NSData *)data, hdrs);
+					effData = ws_align_gsa_plist_body((NSData *)data, hdrs, NULL);
 				}
 			}
 			t_in_aias_hook--;
@@ -5569,38 +5526,74 @@ hook_aias_request_with_url(id self, SEL cmd, id url, id data, id clientInfo,
 	    : nil;
 }
 
+/* Only the response to the local relay carries a nonce. Associate it with
+ * the exact task, never with a PID, URL, wall clock or "last" global. */
+static void
+ws_observe_local(NSURLProtocol *owner, NSURLResponse *response, NSError *error, wo_input input)
+{
+	@try {
+		NSHTTPURLResponse *http = [response isKindOfClass:[NSHTTPURLResponse class]]
+		    ? (NSHTTPURLResponse *)response : nil;
+		NSString *value = [http valueForHTTPHeaderField:@WO_LOCAL_HEADER];
+		const char *rid = wo_checked_id(value.length == 32 ? value.UTF8String : NULL);
+		NSURLSessionTask *task = owner.task;
+		if (task) {
+			/* Multiple exchanges on one task cannot identify its final result. */
+			@synchronized(task) {
+				if (objc_getAssociatedObject(task, &ws_observation_key) || !strcmp(rid, "unknown")) {
+					objc_setAssociatedObject(task, &ws_observation_key, @"unknown", OBJC_ASSOCIATION_COPY);
+				} else {
+					objc_setAssociatedObject(task, &ws_observation_key, value, OBJC_ASSOCIATION_COPY);
+				}
+			}
+		}
+		char line[256], status[16], err[64];
+		snprintf(line, sizeof(line),
+		    "wo1 local rid=%s stream=%s plist=%c attempted=%c rewritten=%c http=%s error=%s\n",
+		    rid, wo_stream_name(input.stream), input.parsed, input.attempted, input.rewritten,
+		    wo_http((long)http.statusCode, status), !response && !error ? "unknown" : wo_error(error, err));
+		ws_log(line);
+	} @catch (NSException *exception) {
+		(void)exception;
+	}
+}
+
+static void
+ws_observe_failure(NSURLProtocol *owner, NSError *error)
+{
+	@try {
+		if (!g_is_akd) return;
+		NSURLSessionTask *task = owner.task;
+		NSString *rid = task ? objc_getAssociatedObject(task, &ws_observation_key) : nil;
+		char line[192], err[64];
+		snprintf(line, sizeof(line), "wo1 protocol rid=%s terminal=%s auth=unknown\n",
+		    wo_checked_id(rid.UTF8String), wo_error(error, err));
+		ws_log(line);
+	} @catch (NSException *exception) {
+		(void)exception;
+	}
+}
+
 static void (*orig_aias_task_complete)(id, SEL, id, id, id);
 static void
 hook_aias_task_complete(id self, SEL cmd, id session, id task, id error)
 {
-	if (g_is_akd && __atomic_fetch_add(&g_aias_done_diag_cnt, 1u, __ATOMIC_RELAXED) < 32u) {
-		NSURL *u = nil;
-		long httpSt = 0L;
-		if ([task isKindOfClass:[NSURLSessionTask class]]) {
+	if (g_is_akd && [task isKindOfClass:[NSURLSessionTask class]]) {
+		@try {
 			NSURLSessionTask *t = (NSURLSessionTask *)task;
-			u = t.currentRequest.URL ?: t.originalRequest.URL;
-			if ([t.response isKindOfClass:[NSHTTPURLResponse class]]) {
-				httpSt = (long)[(NSHTTPURLResponse *)t.response statusCode];
-			}
+			NSString *rid = objc_getAssociatedObject(t, &ws_observation_key);
+			NSHTTPURLResponse *res = [t.response isKindOfClass:[NSHTTPURLResponse class]]
+			    ? (NSHTTPURLResponse *)t.response : nil;
+			char lbuf[256], code[16], err[64];
+			snprintf(lbuf, sizeof(lbuf),
+			    "waffle_store26(%s): pid=%d wo1 task rid=%s http=%s task_error=%s auth=unknown\n",
+			    g_prog, (int)getpid(), wo_checked_id(rid.UTF8String),
+			    wo_http((long)res.statusCode, code), wo_error(error, err));
+			ws_log(lbuf);
+			if (rid) objc_setAssociatedObject(t, &ws_observation_key, nil, OBJC_ASSOCIATION_COPY);
+		} @catch (NSException *exception) {
+			(void)exception;
 		}
-		const char *errDom = "none";
-		long errCode = 0L;
-		if ([error isKindOfClass:[NSError class]]) {
-			NSError *ne = (NSError *)error;
-			if (ne.domain.length > 0) errDom = ne.domain.UTF8String;
-			errCode = (long)ne.code;
-		}
-		int64_t t0 = __atomic_load_n(&g_aias_last_req_ms, __ATOMIC_ACQUIRE);
-		int64_t nowMs = ws_monotonic_ms();
-		long long elapsed = (t0 > 0LL && nowMs >= t0) ? (long long)(nowMs - t0) : -1LL;
-		char safePath[96];
-		char lbuf[224];
-		ws_format_safe_url_path(u.absoluteString != nil ? u.absoluteString.UTF8String : NULL,
-		    safePath, sizeof(safePath));
-		snprintf(lbuf, sizeof(lbuf),
-		    "waffle_store26(akd): AIASSession done path=%s http=%ld err=%s:%ld ms=%lld\n",
-		    safePath, httpSt, errDom != NULL ? errDom : "none", errCode, elapsed);
-		ws_log(lbuf);
 	}
 	__typeof__(orig_aias_task_complete) orig = WS_LOAD_ORIG(orig_aias_task_complete);
 	if (orig != NULL) {
@@ -5626,8 +5619,8 @@ hook_aias_waiting_for_conn(id self, SEL cmd, id session, id task)
 		ws_format_safe_url_path(u.absoluteString != nil ? u.absoluteString.UTF8String : NULL,
 		    safePath, sizeof(safePath));
 		snprintf(lbuf, sizeof(lbuf),
-		    "waffle_store26(akd): AIASSession waitingForConnectivity path=%s ms=%lld\n",
-		    safePath, elapsed);
+		    "waffle_store26(%s): pid=%d AIASSession waitingForConnectivity path=%s ms=%lld\n",
+		    g_prog, (int)getpid(), safePath, elapsed);
 		ws_log(lbuf);
 	}
 	__typeof__(orig_aias_waiting_for_conn) orig = WS_LOAD_ORIG(orig_aias_waiting_for_conn);
@@ -5719,10 +5712,11 @@ ws_gsa_request_exceeds_proxy_cap(NSURLRequest *req)
 }
 
 static NSData *
-ws_gsa_read_request_body(NSURLRequest *req)
+ws_gsa_read_request_body(NSURLRequest *req, wo_input *obs)
 {
 	if (req == nil) return nil;
 	if (req.HTTPBody != nil && req.HTTPBody.length > 0) {
+		obs->stream = WO_DATA;
 		return req.HTTPBody;
 	}
 	NSInputStream *stream = req.HTTPBodyStream;
@@ -5732,6 +5726,7 @@ ws_gsa_read_request_body(NSURLRequest *req)
 	[stream open];
 	while (buf.length < 2097152u) {
 		NSInteger n = [stream read:chunk maxLength:sizeof(chunk)];
+		obs->stream = wo_read_result((long)n, buf.length + (n > 0 ? (NSUInteger)n : 0u));
 		if (n <= 0) break;
 		[buf appendBytes:chunk length:(NSUInteger)n];
 	}
@@ -5801,6 +5796,7 @@ ws_gsa_read_request_body(NSURLRequest *req)
 		@synchronized(self) {
 			if (__atomic_load_n(&_cancelled, __ATOMIC_ACQUIRE) != 0) return;
 			NSError *err = [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCannotConnectToHost userInfo:nil];
+			ws_observe_failure(self, err);
 			[self.client URLProtocol:self didFailWithError:err];
 		}
 		return;
@@ -5822,6 +5818,7 @@ ws_gsa_read_request_body(NSURLRequest *req)
 				NSError *fe = err ?: [NSError errorWithDomain:NSURLErrorDomain
 				                                         code:NSURLErrorUnknown
 				                                     userInfo:nil];
+				ws_observe_failure(self, fe);
 				[c URLProtocol:self didFailWithError:fe];
 				return;
 			}
@@ -5863,8 +5860,10 @@ ws_gsa_read_request_body(NSURLRequest *req)
 		return;
 	}
 
-	NSData *reqBody = ws_gsa_read_request_body(req);
+	wo_input obs = { WO_UNKNOWN, '?', '?', '?' };
+	NSData *reqBody = ws_gsa_read_request_body(req, &obs);
 	if (reqBody.length > 96000u) {
+		if (g_is_akd) ws_observe_local(self, nil, nil, obs);
 		[self ws_runDirectFallback:req body:reqBody];
 		return;
 	}
@@ -5922,7 +5921,7 @@ ws_gsa_read_request_body(NSURLRequest *req)
 				}
 				ws_dict_remove_key_ci(hdrs, @"X-MMe-Nas-E");
 			}
-			reqBody = ws_align_gsa_plist_body(reqBody, aniHdrs);
+			reqBody = ws_align_gsa_plist_body(reqBody, aniHdrs, &obs);
 		}
 	}
 	NSString *bodyB64 = reqBody.length > 0 ? [reqBody base64EncodedStringWithOptions:0] : @"";
@@ -5934,6 +5933,7 @@ ws_gsa_read_request_body(NSURLRequest *req)
 	};
 	NSData *jsonPayload = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
 	if (jsonPayload == nil || jsonPayload.length == 0 || jsonPayload.length > 130000u) {
+		if (g_is_akd) ws_observe_local(self, nil, nil, obs);
 		[self ws_runDirectFallback:req body:reqBody];
 		return;
 	}
@@ -5956,6 +5956,10 @@ ws_gsa_read_request_body(NSURLRequest *req)
 		@synchronized(self) {
 			self->_proxyTask = nil;
 			if (__atomic_load_n(&self->_cancelled, __ATOMIC_ACQUIRE) != 0) return;
+		}
+		if (g_is_akd && [method isEqualToString:@"POST"] &&
+		    [urlStr rangeOfString:@"GsService2"].location != NSNotFound) {
+			ws_observe_local(self, resp, err, obs);
 		}
 		long proxyHttp = [resp isKindOfClass:[NSHTTPURLResponse class]]
 		    ? (long)[(NSHTTPURLResponse *)resp statusCode] : 0L;
@@ -6088,8 +6092,8 @@ ws_gsa_read_request_body(NSURLRequest *req)
 			long long ms = (long long)(ws_monotonic_ms() - startMs);
 			char lbuf[224];
 			snprintf(lbuf, sizeof(lbuf),
-			    "waffle_store26(akd): gsa_proxy fallback direct path=%s proxy_http=%ld ms=%lld\n",
-			    safePathNS != nil ? safePathNS.UTF8String : "gsa", proxyHttp, ms);
+			    "waffle_store26(%s): pid=%d gsa_proxy fallback direct path=%s proxy_http=%ld ms=%lld\n",
+			    g_prog, (int)getpid(), safePathNS != nil ? safePathNS.UTF8String : "gsa", proxyHttp, ms);
 			ws_log(lbuf);
 		}
 		[self ws_runDirectFallback:req body:reqBody];
@@ -6244,11 +6248,451 @@ hook_aa_dev_prov_info(id self, SEL cmd)
 	return orig ? orig(self, cmd) : nil;
 }
 
+/*
+ * Loopback NAC signer bridge (/private/var/waffle_anisetted/nac_signer.conf,
+ * fallback /private/var/hakios_sapd/nac_signer.conf). Must be root-owned,
+ * non-group/world-writable (e.g. 0644 root:wheel so mobile Preferences can read).
+ * Supported lines:
+ *   endpoint=127.0.0.1:<port>
+ *   nonce=<8..128 safe ASCII [0-9A-Za-z._-]>
+ *   diag=0|1|on|off|true|false
+ *   enabled=0|1|on|off|true|false
+ * Or single-line shorthand: "127.0.0.1:<port> <nonce>"
+ */
+#define WS_NAC_SIGNER_CONF_PATH          "/private/var/waffle_anisetted/nac_signer.conf"
+#define WS_NAC_SIGNER_CONF_FALLBACK_PATH "/private/var/hakios_sapd/nac_signer.conf"
+#define WS_NAC_SIGNER_CONF_MAX_BYTES     512LL
+#define WS_NAC_SIGNER_CONF_CACHE_MS      5000LL
+#define WS_NAC_SIGNER_NONCE_MIN_LEN      8u
+#define WS_NAC_SIGNER_NONCE_MAX_LEN      128u
+#define WS_NAC_SIGNER_MAX_BODY_BYTES     (1024u * 1024u)
+#define WS_NAC_SIGNER_MAX_REPLY_BYTES    65536u
+
+typedef struct {
+	bool bridge_enabled;
+	bool diag_enabled;
+	uint16_t port;
+	char nonce[WS_NAC_SIGNER_NONCE_MAX_LEN + 1u];
+} ws_nac_signer_conf_t;
+
+static pthread_mutex_t g_nac_conf_mu = PTHREAD_MUTEX_INITIALIZER;
+static int64_t g_nac_conf_cached_at_ms = 0LL;
+static ws_nac_signer_conf_t g_nac_conf_cache;
+static pthread_mutex_t g_nac_cb_mu = PTHREAD_MUTEX_INITIALIZER;
+static int64_t g_nac_cb_open_until_ms = 0LL;
+static uint32_t g_nac_cb_fail_streak = 0u;
+static volatile uint64_t g_nac_req_seq = 0ULL;
+static volatile uint32_t g_nac_diag_log_cnt = 0u;
+
+static inline bool
+ws_proc_wants_nac_signer_hooks(void)
+{
+	return g_is_preferences || g_is_appleaccountd || g_is_accountsd || g_is_ind;
+}
+
+static bool
+ws_nac_conf_validate_stat(mode_t st_mode, uid_t st_uid, off_t st_size)
+{
+	if (!S_ISREG(st_mode)) return false;
+	if (st_uid != 0u) return false;
+	if ((st_mode & (S_IWGRP | S_IWOTH)) != 0u) return false;
+	if (st_size <= 0 || (int64_t)st_size > WS_NAC_SIGNER_CONF_MAX_BYTES) return false;
+	return true;
+}
+
+static bool
+ws_nac_parse_loopback_endpoint(const char *val, size_t len, uint16_t *port_out)
+{
+	static const char k_lo[] = "127.0.0.1:";
+	const size_t k_lo_len = sizeof(k_lo) - 1u;
+	if (port_out != NULL) *port_out = 0u;
+	if (val == NULL || port_out == NULL || len <= k_lo_len || len > k_lo_len + 5u) {
+		return false;
+	}
+	if (memcmp(val, k_lo, k_lo_len) != 0) return false;
+	uint32_t port = 0u;
+	for (size_t i = k_lo_len; i < len; i++) {
+		unsigned char c = (unsigned char)val[i];
+		if (c < '0' || c > '9') return false;
+		port = port * 10u + (uint32_t)(c - '0');
+		if (port > 65535u) return false;
+	}
+	if (port == 0u || port > 65535u) return false;
+	*port_out = (uint16_t)port;
+	return true;
+}
+
+static bool
+ws_nac_validate_nonce(const char *val, size_t len, char *out, size_t cap)
+{
+	if (out != NULL && cap > 0u) out[0] = '\0';
+	if (val == NULL || out == NULL || cap <= WS_NAC_SIGNER_NONCE_MAX_LEN) return false;
+	if (len < WS_NAC_SIGNER_NONCE_MIN_LEN || len > WS_NAC_SIGNER_NONCE_MAX_LEN) return false;
+	for (size_t i = 0u; i < len; i++) {
+		unsigned char c = (unsigned char)val[i];
+		bool ok = (c >= '0' && c <= '9') ||
+		    (c >= 'a' && c <= 'z') ||
+		    (c >= 'A' && c <= 'Z') ||
+		    c == '-' || c == '_' || c == '.';
+		if (!ok) {
+			out[0] = '\0';
+			return false;
+		}
+		out[i] = (char)c;
+	}
+	out[len] = '\0';
+	return true;
+}
+
+static bool
+ws_nac_parse_bool_tok(const char *val, size_t len, bool *out_val)
+{
+	if (val == NULL || out_val == NULL || len == 0u || len > 5u) return false;
+	if (len == 1u && val[0] == '1') { *out_val = true; return true; }
+	if (len == 1u && val[0] == '0') { *out_val = false; return true; }
+	char lo[8];
+	for (size_t i = 0u; i < len; i++) {
+		lo[i] = (char)ws_ascii_tolower((unsigned char)val[i]);
+	}
+	lo[len] = '\0';
+	if (strcmp(lo, "on") == 0 || strcmp(lo, "true") == 0 || strcmp(lo, "yes") == 0) {
+		*out_val = true;
+		return true;
+	}
+	if (strcmp(lo, "off") == 0 || strcmp(lo, "false") == 0 || strcmp(lo, "no") == 0) {
+		*out_val = false;
+		return true;
+	}
+	return false;
+}
+
+static bool
+ws_nac_signer_parse_conf(const char *raw, size_t raw_len, ws_nac_signer_conf_t *out)
+{
+	if (out == NULL) return false;
+	memset(out, 0, sizeof(*out));
+	if (raw == NULL || raw_len == 0u || raw_len > (size_t)WS_NAC_SIGNER_CONF_MAX_BYTES) {
+		return false;
+	}
+	bool has_endpoint = false;
+	bool has_nonce = false;
+	bool explicitly_disabled = false;
+	bool invalid_bridge_field = false;
+	uint16_t parsed_port = 0u;
+	char parsed_nonce[WS_NAC_SIGNER_NONCE_MAX_LEN + 1u];
+	parsed_nonce[0] = '\0';
+
+	size_t pos = 0u;
+	while (pos < raw_len) {
+		size_t line_start = pos;
+		while (pos < raw_len && raw[pos] != '\n') {
+			if (raw[pos] == '\0') {
+				memset(out, 0, sizeof(*out));
+				return false;
+			}
+			pos++;
+		}
+		size_t line_end = pos;
+		if (pos < raw_len && raw[pos] == '\n') pos++;
+		if (line_end > line_start && raw[line_end - 1u] == '\r') line_end--;
+		while (line_start < line_end && (raw[line_start] == ' ' || raw[line_start] == '\t')) line_start++;
+		while (line_end > line_start && (raw[line_end - 1u] == ' ' || raw[line_end - 1u] == '\t')) line_end--;
+		if (line_start >= line_end || raw[line_start] == '#') continue;
+
+		const char *line = raw + line_start;
+		size_t llen = line_end - line_start;
+		const char *eq = (const char *)memchr(line, '=', llen);
+		if (eq != NULL) {
+			size_t klen = (size_t)(eq - line);
+			while (klen > 0u && (line[klen - 1u] == ' ' || line[klen - 1u] == '\t')) klen--;
+			const char *val = eq + 1;
+			size_t vlen = llen - (size_t)(val - line);
+			while (vlen > 0u && (*val == ' ' || *val == '\t')) { val++; vlen--; }
+			while (vlen > 0u && (val[vlen - 1u] == ' ' || val[vlen - 1u] == '\t')) vlen--;
+			if (klen == 8u && memcmp(line, "endpoint", 8u) == 0) {
+				if (ws_nac_parse_loopback_endpoint(val, vlen, &parsed_port)) {
+					has_endpoint = true;
+				} else {
+					invalid_bridge_field = true;
+				}
+			} else if (klen == 5u && memcmp(line, "nonce", 5u) == 0) {
+				if (ws_nac_validate_nonce(val, vlen, parsed_nonce, sizeof(parsed_nonce))) {
+					has_nonce = true;
+				} else {
+					invalid_bridge_field = true;
+				}
+			} else if (klen == 4u && memcmp(line, "diag", 4u) == 0) {
+				bool dv = false;
+				if (ws_nac_parse_bool_tok(val, vlen, &dv)) out->diag_enabled = dv;
+			} else if (klen == 7u && memcmp(line, "enabled", 7u) == 0) {
+				bool ev = false;
+				if (ws_nac_parse_bool_tok(val, vlen, &ev)) {
+					if (!ev) explicitly_disabled = true;
+				} else {
+					invalid_bridge_field = true;
+				}
+			}
+		} else {
+			size_t sp = 0u;
+			while (sp < llen && line[sp] != ' ' && line[sp] != '\t') sp++;
+			if (sp == 0u || sp >= llen) {
+				bool ev = false;
+				if (ws_nac_parse_bool_tok(line, llen, &ev) && !ev) {
+					explicitly_disabled = true;
+				} else {
+					invalid_bridge_field = true;
+				}
+				continue;
+			}
+			size_t nstart = sp;
+			while (nstart < llen && (line[nstart] == ' ' || line[nstart] == '\t')) nstart++;
+			if (ws_nac_parse_loopback_endpoint(line, sp, &parsed_port) &&
+			    ws_nac_validate_nonce(line + nstart, llen - nstart, parsed_nonce, sizeof(parsed_nonce))) {
+				has_endpoint = true;
+				has_nonce = true;
+			} else {
+				invalid_bridge_field = true;
+			}
+		}
+	}
+
+	if (!explicitly_disabled && !invalid_bridge_field && has_endpoint && has_nonce) {
+		out->bridge_enabled = true;
+		out->port = parsed_port;
+		memcpy(out->nonce, parsed_nonce, strlen(parsed_nonce) + 1u);
+	}
+	return out->bridge_enabled || out->diag_enabled;
+}
+
+static void
+ws_read_cached_nac_conf(ws_nac_signer_conf_t *out)
+{
+	if (out == NULL) return;
+	memset(out, 0, sizeof(*out));
+	int64_t now_ms = ws_monotonic_ms();
+	pthread_mutex_lock(&g_nac_conf_mu);
+	if (g_nac_conf_cached_at_ms > 0LL && now_ms >= g_nac_conf_cached_at_ms &&
+	    (now_ms - g_nac_conf_cached_at_ms) < WS_NAC_SIGNER_CONF_CACHE_MS) {
+		*out = g_nac_conf_cache;
+		pthread_mutex_unlock(&g_nac_conf_mu);
+		return;
+	}
+	pthread_mutex_unlock(&g_nac_conf_mu);
+
+	ws_nac_signer_conf_t parsed;
+	memset(&parsed, 0, sizeof(parsed));
+	int fd = ws_open_retry(WS_NAC_SIGNER_CONF_PATH, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0);
+	if (fd < 0) {
+		fd = ws_open_retry(WS_NAC_SIGNER_CONF_FALLBACK_PATH, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0);
+	}
+	if (fd >= 0) {
+		struct stat st;
+		if (fstat(fd, &st) == 0 &&
+		    ws_nac_conf_validate_stat(st.st_mode, st.st_uid, st.st_size)) {
+			char raw[WS_NAC_SIGNER_CONF_MAX_BYTES + 1];
+			ssize_t n;
+			do {
+				n = read(fd, raw, (size_t)WS_NAC_SIGNER_CONF_MAX_BYTES);
+			} while (n < 0 && errno == EINTR);
+			if (n > 0) {
+				raw[n] = '\0';
+				(void)ws_nac_signer_parse_conf(raw, (size_t)n, &parsed);
+			}
+		}
+		close(fd);
+	}
+
+	pthread_mutex_lock(&g_nac_conf_mu);
+	g_nac_conf_cached_at_ms = now_ms;
+	g_nac_conf_cache = parsed;
+	*out = parsed;
+	pthread_mutex_unlock(&g_nac_conf_mu);
+}
+
+static bool
+ws_nac_cb_is_open(void)
+{
+	int64_t now_ms = ws_monotonic_ms();
+	pthread_mutex_lock(&g_nac_cb_mu);
+	bool open = (g_nac_cb_open_until_ms > 0LL && now_ms < g_nac_cb_open_until_ms);
+	pthread_mutex_unlock(&g_nac_cb_mu);
+	return open;
+}
+
+static void
+ws_nac_cb_ok(void)
+{
+	pthread_mutex_lock(&g_nac_cb_mu);
+	g_nac_cb_fail_streak = 0u;
+	g_nac_cb_open_until_ms = 0LL;
+	pthread_mutex_unlock(&g_nac_cb_mu);
+}
+
+static void
+ws_nac_cb_fail(void)
+{
+	int64_t now_ms = ws_monotonic_ms();
+	pthread_mutex_lock(&g_nac_cb_mu);
+	if (g_nac_cb_fail_streak < 8u) g_nac_cb_fail_streak++;
+	unsigned shift = (g_nac_cb_fail_streak > 0u) ? (g_nac_cb_fail_streak - 1u) : 0u;
+	if (shift > 3u) shift = 3u;
+	int64_t backoff_ms = 2000LL << shift;
+	if (backoff_ms > 15000LL) backoff_ms = 15000LL;
+	g_nac_cb_open_until_ms = now_ms + backoff_ms;
+	pthread_mutex_unlock(&g_nac_cb_mu);
+}
+
+static bool
+ws_nac_read_all(int fd, void *buf, size_t len)
+{
+	uint8_t *p = (uint8_t *)buf;
+	size_t off = 0u;
+	while (off < len) {
+		ssize_t nr = read(fd, p + off, len - off);
+		if (nr < 0 && errno == EINTR) continue;
+		if (nr <= 0) return false;
+		off += (size_t)nr;
+	}
+	return true;
+}
+
+static bool
+ws_nac_write_all(int fd, const void *buf, size_t len)
+{
+	const uint8_t *p = (const uint8_t *)buf;
+	size_t off = 0u;
+	while (off < len) {
+		ssize_t nw = write(fd, p + off, len - off);
+		if (nw < 0 && errno == EINTR) continue;
+		if (nw <= 0) return false;
+		off += (size_t)nw;
+	}
+	return true;
+}
+
+static NSData *
+ws_nac_bridge_sign(const ws_nac_signer_conf_t *conf, NSData *body)
+{
+	if (conf == NULL || !conf->bridge_enabled || conf->port == 0u || conf->nonce[0] == '\0' ||
+	    body == nil || body.length == 0u || body.length > WS_NAC_SIGNER_MAX_BODY_BYTES) {
+		return nil;
+	}
+	int fd = socket(AF_INET, SOCK_STREAM, 0);
+	if (fd < 0) return nil;
+	int one = 1;
+	(void)setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+	int flags = fcntl(fd, F_GETFL, 0);
+	if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) {
+		close(fd);
+		return nil;
+	}
+
+	struct sockaddr_in addr;
+	memset(&addr, 0, sizeof(addr));
+	addr.sin_len = sizeof(addr);
+	addr.sin_family = AF_INET;
+	addr.sin_port = htons(conf->port);
+	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+
+	int rc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
+	if (rc != 0) {
+		if (errno != EINPROGRESS) {
+			close(fd);
+			return nil;
+		}
+		struct pollfd pfd;
+		pfd.fd = fd;
+		pfd.events = POLLOUT;
+		pfd.revents = 0;
+		int pr;
+		do {
+			pr = poll(&pfd, 1, 2000);
+		} while (pr < 0 && errno == EINTR);
+		int so_err = 0;
+		socklen_t so_len = sizeof(so_err);
+		if (pr <= 0 || getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) != 0 || so_err != 0) {
+			close(fd);
+			return nil;
+		}
+	}
+	if (fcntl(fd, F_SETFL, flags) != 0) {
+		close(fd);
+		return nil;
+	}
+	struct timeval snd_tv = { 5, 0 };
+	struct timeval rcv_tv = { 45, 0 };
+	(void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
+	(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcv_tv, sizeof(rcv_tv));
+
+	uint64_t req_id = __atomic_add_fetch(&g_nac_req_seq, 1ULL, __ATOMIC_RELAXED);
+	NSString *nonceStr = [NSString stringWithUTF8String:conf->nonce];
+	NSString *bodyEnc = [body base64EncodedStringWithOptions:0];
+	if (nonceStr == nil || bodyEnc == nil) {
+		close(fd);
+		return nil;
+	}
+	NSDictionary *reqObj = @{
+		@"op": @"nac-sign",
+		@"nonce": nonceStr,
+		@"request": @(req_id),
+		@"body": bodyEnc,
+	};
+	NSData *wireReq = [NSJSONSerialization dataWithJSONObject:reqObj options:0 error:nil];
+	if (wireReq == nil || wireReq.length == 0u || wireReq.length > 1500000u) {
+		close(fd);
+		return nil;
+	}
+	uint32_t reqLenNet = htonl((uint32_t)wireReq.length);
+	if (!ws_nac_write_all(fd, &reqLenNet, sizeof(reqLenNet)) ||
+	    !ws_nac_write_all(fd, wireReq.bytes, wireReq.length)) {
+		close(fd);
+		return nil;
+	}
+
+	uint32_t repLenNet = 0u;
+	if (!ws_nac_read_all(fd, &repLenNet, sizeof(repLenNet))) {
+		close(fd);
+		return nil;
+	}
+	uint32_t repLen = ntohl(repLenNet);
+	if (repLen == 0u || repLen > WS_NAC_SIGNER_MAX_REPLY_BYTES) {
+		close(fd);
+		return nil;
+	}
+	NSMutableData *wireRep = [NSMutableData dataWithLength:repLen];
+	if (wireRep == nil || !ws_nac_read_all(fd, wireRep.mutableBytes, repLen)) {
+		close(fd);
+		return nil;
+	}
+	close(fd);
+
+	id parsed = [NSJSONSerialization JSONObjectWithData:wireRep options:0 error:nil];
+	if (![parsed isKindOfClass:[NSDictionary class]]) return nil;
+	NSDictionary *rep = (NSDictionary *)parsed;
+	id repNonce = rep[@"nonce"];
+	id repReq = rep[@"request"];
+	id repSig = rep[@"signature"];
+	if (![repNonce isKindOfClass:[NSString class]] || ![(NSString *)repNonce isEqualToString:nonceStr] ||
+	    ![repReq isKindOfClass:[NSNumber class]] || [(NSNumber *)repReq unsignedLongLongValue] != req_id ||
+	    ![repSig isKindOfClass:[NSString class]] || [(NSString *)repSig length] == 0u) {
+		return nil;
+	}
+	NSData *outSig = [[NSData alloc] initWithBase64EncodedString:(NSString *)repSig options:0];
+	if (outSig == nil || outSig.length == 0u || outSig.length > 16384u) return nil;
+	return outSig;
+}
+
 static void (*orig_aa_absinthe_hdrs)(id, SEL, id, id, void (^)(NSDictionary *, NSError *));
 static void
 hook_aa_absinthe_hdrs(id self, SEL cmd, id data, id flowID, void (^completion)(NSDictionary *, NSError *))
 {
-	if (ws_anisette_configured_url() != nil && completion != nil) {
+	bool nac_bridge_active = false;
+	if (ws_proc_wants_nac_signer_hooks()) {
+		ws_nac_signer_conf_t nac_conf;
+		ws_read_cached_nac_conf(&nac_conf);
+		nac_bridge_active = nac_conf.bridge_enabled;
+	}
+	if (!nac_bridge_active && ws_anisette_configured_url() != nil && completion != nil) {
 		void (^cb)(NSDictionary *, NSError *) = [completion copy];
 		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
 			cb(nil, nil);
@@ -6259,20 +6703,273 @@ hook_aa_absinthe_hdrs(id self, SEL cmd, id data, id flowID, void (^completion)(N
 	if (orig) orig(self, cmd, data, flowID, completion);
 }
 
-/* 23G90 ind invokes -[AAAbsintheSigner signatureForData:completion:] directly; skip local Absinthe */
+/* AAAbsintheSigner: loopback NAC bridge when nac_signer.conf active, else skip local Absinthe in ind */
 static void (*orig_aa_absinthe_signer_sig)(id, SEL, NSData *, void (^)(NSData *, NSError *));
 static void
 hook_aa_absinthe_signer_sig(id self, SEL cmd, NSData *data, void (^completion)(NSData *, NSError *))
 {
-	if (g_is_ind && ws_anisette_configured_url() != nil && completion != nil) {
+	__typeof__(orig_aa_absinthe_signer_sig) orig = WS_LOAD_ORIG(orig_aa_absinthe_signer_sig);
+	ws_nac_signer_conf_t conf;
+	memset(&conf, 0, sizeof(conf));
+	if (ws_proc_wants_nac_signer_hooks()) {
+		ws_read_cached_nac_conf(&conf);
+	}
+	size_t in_len = [data isKindOfClass:[NSData class]] ? (size_t)data.length : 0u;
+
+	if (conf.bridge_enabled && completion != nil &&
+	    [data isKindOfClass:[NSData class]] && in_len > 0u && in_len <= WS_NAC_SIGNER_MAX_BODY_BYTES &&
+	    !ws_nac_cb_is_open()) {
+		void (^cb)(NSData *, NSError *) = [completion copy];
+		NSData *bodyCopy = [data copy];
+		ws_nac_signer_conf_t confCopy = conf;
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			@autoreleasepool {
+				NSData *outSig = ws_nac_bridge_sign(&confCopy, bodyCopy);
+				if (outSig != nil) {
+					ws_nac_cb_ok();
+					if (__atomic_fetch_add(&g_nac_diag_log_cnt, 1u, __ATOMIC_RELAXED) < 16u) {
+						char lbuf[192];
+						snprintf(lbuf, sizeof(lbuf),
+						    "waffle_store26(%s): AAAbsintheSigner bridge OK (in_len=%zu out_len=%lu)\n",
+						    g_prog, in_len, (unsigned long)outSig.length);
+						ws_log(lbuf);
+					}
+					cb(outSig, nil);
+					return;
+				}
+				ws_nac_cb_fail();
+				if (__atomic_fetch_add(&g_nac_diag_log_cnt, 1u, __ATOMIC_RELAXED) < 16u) {
+					char lbuf[192];
+					snprintf(lbuf, sizeof(lbuf),
+					    "waffle_store26(%s): AAAbsintheSigner bridge unavailable/timeout -> orig fallback (in_len=%zu)\n",
+					    g_prog, in_len);
+					ws_log(lbuf);
+				}
+				if (orig != NULL) {
+					orig(self, cmd, bodyCopy, cb);
+				} else {
+					cb(nil, nil);
+				}
+			}
+		});
+		return;
+	}
+
+	if (g_is_ind && !conf.bridge_enabled && ws_anisette_configured_url() != nil && completion != nil) {
 		void (^cb)(NSData *, NSError *) = [completion copy];
 		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
 			cb(nil, nil);
 		});
 		return;
 	}
-	__typeof__(orig_aa_absinthe_signer_sig) orig = WS_LOAD_ORIG(orig_aa_absinthe_signer_sig);
+
+	if (conf.diag_enabled && completion != nil && orig != NULL) {
+		void (^orig_cb)(NSData *, NSError *) = [completion copy];
+		orig(self, cmd, data, ^(NSData *sigOut, NSError *errOut) {
+			if (__atomic_fetch_add(&g_nac_diag_log_cnt, 1u, __ATOMIC_RELAXED) < 16u) {
+				const char *edom = (errOut != nil && errOut.domain != nil && errOut.domain.UTF8String != NULL)
+				    ? errOut.domain.UTF8String : "none";
+				long ecode = errOut != nil ? (long)errOut.code : 0L;
+				unsigned long slen = [sigOut isKindOfClass:[NSData class]] ? (unsigned long)sigOut.length : 0UL;
+				char lbuf[224];
+				snprintf(lbuf, sizeof(lbuf),
+				    "waffle_store26(%s): AAAbsintheSigner orig done (in_len=%zu sig_len=%lu err=%s:%ld)\n",
+				    g_prog, in_len, slen, edom, ecode);
+				ws_log(lbuf);
+			}
+			orig_cb(sigOut, errOut);
+		});
+		return;
+	}
+
 	if (orig) orig(self, cmd, data, completion);
+}
+
+/*
+ * Settings Sign-Out & IDSSignInController 180s anti-hang hooks
+ * (Preferences / appleaccountd / accountsd):
+ * Avoids AAError -11/-12 or minutes-long stalls from missing backupd / Find My SEP
+ * and prevents IDSSignInController from blocking Settings "Signing in..." for 180s.
+ */
+static void (*orig_aa_so_start)(id, SEL, id, id);
+static void
+hook_aa_so_start(id self, SEL cmd, id acct, id comp)
+{
+	char lbuf[192];
+	snprintf(lbuf, sizeof(lbuf), "waffle_store26(%s): SignOut signOutAppleAccount:start\n", g_prog);
+	ws_log(lbuf);
+	void (^origCb)(BOOL, NSError *) = comp != nil ? [comp copy] : nil;
+	void (^wrap)(BOOL, NSError *) = ^(BOOL ok, NSError *err) {
+		const char *edom = (err != nil && err.domain != nil && err.domain.UTF8String != NULL)
+		    ? err.domain.UTF8String : "none";
+		char dbuf[224];
+		snprintf(dbuf, sizeof(dbuf),
+		    "waffle_store26(%s): SignOut signOutAppleAccount:done ok=%d err=%s:%ld\n",
+		    g_prog, ok ? 1 : 0, edom, err != nil ? (long)err.code : 0L);
+		ws_log(dbuf);
+		if (origCb != nil) origCb(ok, err);
+	};
+	__typeof__(orig_aa_so_start) orig = WS_LOAD_ORIG(orig_aa_so_start);
+	if (orig) orig(self, cmd, acct, wrap);
+}
+
+static void (*orig_aaui_completed_restore)(id, SEL, id);
+static void
+hook_aaui_completed_restore(id self, SEL cmd, id comp)
+{
+	(void)self;
+	(void)cmd;
+	char lbuf[160];
+	snprintf(lbuf, sizeof(lbuf), "waffle_store26(%s): SignOut _completedRestoreFromiCloud -> YES\n", g_prog);
+	ws_log(lbuf);
+	void (^cb)(BOOL) = comp;
+	if (cb != nil) cb(YES);
+}
+
+static void (*orig_aaui_conv_completed_restore)(id, SEL, id);
+static void
+hook_aaui_conv_completed_restore(id self, SEL cmd, id comp)
+{
+	(void)self;
+	(void)cmd;
+	char lbuf[160];
+	snprintf(lbuf, sizeof(lbuf), "waffle_store26(%s): SignOut conv._completedRestoreFromiCloud -> YES\n", g_prog);
+	ws_log(lbuf);
+	void (^cb)(BOOL) = comp;
+	if (cb != nil) cb(YES);
+}
+
+static BOOL (*orig_aaui_dls_state_known)(id, SEL);
+static volatile uint32_t g_dls_known_log_cnt = 0u;
+static BOOL
+hook_aaui_dls_state_known(id self, SEL cmd)
+{
+	__typeof__(orig_aaui_dls_state_known) orig = WS_LOAD_ORIG(orig_aaui_dls_state_known);
+	BOOL known = orig ? orig(self, cmd) : NO;
+	if (!known && __atomic_fetch_add(&g_dls_known_log_cnt, 1u, __ATOMIC_RELAXED) < 6u) {
+		char lbuf[160];
+		snprintf(lbuf, sizeof(lbuf),
+		    "waffle_store26(%s): AAUIDeviceLocatorService.isStateKnown orig=0 -> YES\n", g_prog);
+		ws_log(lbuf);
+	}
+	return YES;
+}
+
+static BOOL (*orig_aaui_dls_enabled)(id, SEL);
+static volatile uint32_t g_dls_en_log_cnt = 0u;
+static BOOL
+hook_aaui_dls_enabled(id self, SEL cmd)
+{
+	__typeof__(orig_aaui_dls_enabled) orig = WS_LOAD_ORIG(orig_aaui_dls_enabled);
+	BOOL en = orig ? orig(self, cmd) : NO;
+	if (__atomic_fetch_add(&g_dls_en_log_cnt, 1u, __ATOMIC_RELAXED) < 6u) {
+		char lbuf[160];
+		snprintf(lbuf, sizeof(lbuf),
+		    "waffle_store26(%s): AAUIDeviceLocatorService.isEnabled orig=%d -> NO\n",
+		    g_prog, en ? 1 : 0);
+		ws_log(lbuf);
+	}
+	return NO;
+}
+
+static BOOL (*orig_aa_better_signout)(id, SEL);
+static BOOL
+hook_aa_better_signout(id self, SEL cmd)
+{
+	(void)self;
+	(void)cmd;
+	return NO;
+}
+
+static BOOL (*orig_aaui_signout_redesign)(id, SEL);
+static BOOL
+hook_aaui_signout_redesign(id self, SEL cmd)
+{
+	(void)self;
+	(void)cmd;
+	return NO;
+}
+
+static id (*orig_aaui_so_dataclass_opts)(id, SEL);
+static id
+hook_aaui_so_dataclass_opts(id self, SEL cmd)
+{
+	(void)self;
+	(void)cmd;
+	return @{};
+}
+
+static double (*orig_ids_signin_timeout)(id, SEL);
+static double
+hook_ids_signin_timeout(id self, SEL cmd)
+{
+	__typeof__(orig_ids_signin_timeout) orig = WS_LOAD_ORIG(orig_ids_signin_timeout);
+	double val = orig ? orig(self, cmd) : 5.0;
+	return (val > 5.0 || val <= 0.0) ? 5.0 : val;
+}
+
+static void (*orig_ids_signin_cred)(id, SEL, id, id, unsigned long long, BOOL, id);
+static void
+hook_ids_signin_cred(id self, SEL cmd, id user, id cred, unsigned long long svc, BOOL waitReg, id comp)
+{
+	if (waitReg) {
+		char lbuf[160];
+		snprintf(lbuf, sizeof(lbuf),
+		    "waffle_store26(%s): IDSSignInController svc=%llu waitReg=1 -> NO\n", g_prog, svc);
+		ws_log(lbuf);
+	}
+	__typeof__(orig_ids_signin_cred) orig = WS_LOAD_ORIG(orig_ids_signin_cred);
+	if (orig) orig(self, cmd, user, cred, svc, NO, comp);
+}
+
+static void (*orig_ids_signin_user)(id, SEL, id, unsigned long long, BOOL, id);
+static void
+hook_ids_signin_user(id self, SEL cmd, id user, unsigned long long svc, BOOL waitReg, id comp)
+{
+	if (waitReg) {
+		char lbuf[160];
+		snprintf(lbuf, sizeof(lbuf),
+		    "waffle_store26(%s): IDSSignInController(noCred) svc=%llu waitReg=1 -> NO\n", g_prog, svc);
+		ws_log(lbuf);
+	}
+	__typeof__(orig_ids_signin_user) orig = WS_LOAD_ORIG(orig_ids_signin_user);
+	if (orig) orig(self, cmd, user, svc, NO, comp);
+}
+
+static BOOL (*orig_acd_can_remove)(id, SEL, id, id, NSError *__autoreleasing *);
+static BOOL
+hook_acd_can_remove(id self, SEL cmd, id account, id store, NSError *__autoreleasing *error)
+{
+	NSError *localErr = nil;
+	__typeof__(orig_acd_can_remove) orig = WS_LOAD_ORIG(orig_acd_can_remove);
+	BOOL ok = orig ? orig(self, cmd, account, store, &localErr) : YES;
+	if (!ok && localErr != nil) {
+		const char *acctTypeC = NULL;
+		if (account != nil && [account respondsToSelector:sel_registerName("accountType")]) {
+			id at = ((id (*)(id, SEL))objc_msgSend)(account, sel_registerName("accountType"));
+			if (at != nil && [at respondsToSelector:sel_registerName("identifier")]) {
+				id ident = ((id (*)(id, SEL))objc_msgSend)(at, sel_registerName("identifier"));
+				if ([ident isKindOfClass:[NSString class]]) {
+					acctTypeC = [(NSString *)ident UTF8String];
+				}
+			}
+		}
+		const char *domC = (localErr.domain != nil) ? localErr.domain.UTF8String : NULL;
+		long code = (long)localErr.code;
+		if (acctTypeC != NULL && domC != NULL &&
+		    strcmp(acctTypeC, "com.apple.account.AppleAccount") == 0 &&
+		    strcmp(domC, "com.apple.accounts") == 0 && code == 17L) {
+			char lbuf[192];
+			snprintf(lbuf, sizeof(lbuf),
+			    "waffle_store26(%s): ACDAccountNotifier.canRemoveAccount override AppleAccount ACErrorDeniedByPlugin(17) -> YES\n",
+			    g_prog);
+			ws_log(lbuf);
+			if (error != NULL) *error = nil;
+			return YES;
+		}
+	}
+	if (error != NULL) *error = localErr;
+	return ok;
 }
 
 /* Zero-PII diagnostic observers for AAResponse & AALoginAccountResponse */
@@ -7532,17 +8229,7 @@ ws_stocks_extract_symbols(NSURLComponents *comps, NSString *path)
 	NSURLComponents *comps = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
 
 	if (__atomic_fetch_add(&g_stocks_log_cnt, 1u, __ATOMIC_RELAXED) < 16u) {
-		NSMutableArray<NSString *> *qKeys = [NSMutableArray array];
-		for (NSURLQueryItem *qi in comps.queryItems) {
-			if (qi.name.length > 0 && qKeys.count < 10u) [qKeys addObject:qi.name];
-		}
-		NSString *qKeyStr = qKeys.count > 0 ? [qKeys componentsJoinedByString:@","] : @"none";
-		char safePath[96];
-		ws_format_safe_url_path(url.absoluteString.UTF8String, safePath, sizeof(safePath));
-		char lbuf[256];
-		snprintf(lbuf, sizeof(lbuf), "waffle_store26(%s): stocks_bridge %s keys=%s\n",
-		    g_prog, safePath, qKeyStr.UTF8String != NULL ? qKeyStr.UTF8String : "none");
-		ws_log(lbuf);
+		ws_log("waffle_store26: stocks_bridge\n");
 	}
 
 	/* POST /api/v1/sign: synthesize SDSSignResponse immediately */
@@ -10708,6 +11395,20 @@ static struct ws_hook g_hooks[] = {
 	{ "NSMutableURLRequest",         "aa_addDeviceIDHeader",                                       false, WS_SCOPE_AA,  (IMP)hook_aa_add_devid_hdr,          (IMP *)&orig_aa_add_devid_hdr,          false },
 	{ "AAResponse",                  "initWithHTTPResponse:data:mediaType:",                       false, WS_SCOPE_AA,  (IMP)hook_aa_resp_init_media,        (IMP *)&orig_aa_resp_init_media,        false },
 	{ "AALoginAccountResponse",      "_parseResponse:responseBody:",                               false, WS_SCOPE_AA,  (IMP)hook_aa_login_acct_parse,       (IMP *)&orig_aa_login_acct_parse,       false },
+
+	/* Settings Sign-Out & IDSSignInController 180s anti-hang hooks */
+	{ "AASignOutFlowController",                        "signOutAppleAccount:completion:",                                          false, WS_SCOPE_PREFS | WS_SCOPE_APPLEACCOUNTD, (IMP)hook_aa_so_start,                 (IMP *)&orig_aa_so_start,                 false },
+	{ "AAUISignOutFlowControllerDelegate",              "_completedRestoreFromiCloud:",                                             false, WS_SCOPE_PREFS | WS_SCOPE_APPLEACCOUNTD, (IMP)hook_aaui_completed_restore,      (IMP *)&orig_aaui_completed_restore,      false },
+	{ "AAUIAccountConversionSignOutFlowControllerDelegate", "_completedRestoreFromiCloud:",                                         false, WS_SCOPE_PREFS | WS_SCOPE_APPLEACCOUNTD, (IMP)hook_aaui_conv_completed_restore, (IMP *)&orig_aaui_conv_completed_restore, false },
+	{ "AAUIDeviceLocatorService",                       "isStateKnown",                                                             false, WS_SCOPE_PREFS | WS_SCOPE_APPLEACCOUNTD, (IMP)hook_aaui_dls_state_known,        (IMP *)&orig_aaui_dls_state_known,        false },
+	{ "AAUIDeviceLocatorService",                       "isEnabled",                                                                false, WS_SCOPE_PREFS | WS_SCOPE_APPLEACCOUNTD, (IMP)hook_aaui_dls_enabled,            (IMP *)&orig_aaui_dls_enabled,            false },
+	{ "AAFeatureFlags",                                 "isBetterSignOutEnabled",                                                   true,  WS_SCOPE_PREFS | WS_SCOPE_APPLEACCOUNTD, (IMP)hook_aa_better_signout,           (IMP *)&orig_aa_better_signout,           false },
+	{ "AAUIFeatureFlags",                               "isSignOutRedesignEnabled",                                                 true,  WS_SCOPE_PREFS | WS_SCOPE_APPLEACCOUNTD, (IMP)hook_aaui_signout_redesign,       (IMP *)&orig_aaui_signout_redesign,       false },
+	{ "AAUISignOutController",                          "_dataclassOptions",                                                        false, WS_SCOPE_PREFS | WS_SCOPE_APPLEACCOUNTD, (IMP)hook_aaui_so_dataclass_opts,      (IMP *)&orig_aaui_so_dataclass_opts,      false },
+	{ "IDSSignInController",                            "signInTimeout",                                                            false, WS_SCOPE_PREFS,                          (IMP)hook_ids_signin_timeout,          (IMP *)&orig_ids_signin_timeout,          false },
+	{ "IDSSignInController",                            "signInUsername:withProvidedCredential:onService:waitUntilRegistered:completion:", false, WS_SCOPE_PREFS,                     (IMP)hook_ids_signin_cred,             (IMP *)&orig_ids_signin_cred,             false },
+	{ "IDSSignInController",                            "signInUsername:onService:waitUntilRegistered:withCompletion:",             false, WS_SCOPE_PREFS,                          (IMP)hook_ids_signin_user,             (IMP *)&orig_ids_signin_user,             false },
+	{ "ACDAccountNotifier",                             "canRemoveAccount:inStore:error:",                                          false, WS_SCOPE_ACCOUNTSD,                      (IMP)hook_acd_can_remove,              (IMP *)&orig_acd_can_remove,              false },
 
 	/* Stage A AMS Store Anisette (V1 MD + V1.5 AMD + Action + ProvisionTask) */
 	{ "AMSAnisette",              "_headersForRequest:account:type:",                              true,  WS_SCOPE_AMS_ANI, (IMP)hook_ams_anisette_ihdrs,    (IMP *)&orig_ams_anisette_ihdrs,        false },
