@@ -1,0 +1,173 @@
+diff --git a/userland/src/inject/inject_media.c b/userland/src/inject/inject_media.c
+index bee1435..e6ae2b4 100644
+--- a/userland/src/inject/inject_media.c
++++ b/userland/src/inject/inject_media.c
+@@ -713,6 +713,95 @@ ms_configure(id self, SEL selector, id *error)
+ 	return err;
+ }
+ 
++extern void annibale_camera_clear_expected_color_info(void);
++extern void annibale_camera_set_expected_color_info(int output_index, int csp, CFDictionaryRef attachments);
++
++static int
++map_output_name_to_index(const char *nm)
++{
++	if (nm == NULL) return -1;
++	if (strstr(nm, "PrimaryScaler") != NULL || strcmp(nm, "Preview") == 0 || strncmp(nm, "VideoCapture", 12) == 0) return 0;
++	if (strstr(nm, "SecondaryScaler") != NULL) return 1;
++	if (strstr(nm, "IntermediateTap") != NULL) return 2;
++	if (strstr(nm, "StillImageSensorRaw") != NULL || strcmp(nm, "StillImageRaw") == 0) return 4;
++	if (strncmp(nm, "StillImage", 10) == 0) return 3;
++	return -1;
++}
++
++static void
++sync_node_output_color_info(id self)
++{
++	annibale_camera_clear_expected_color_info();
++	Class self_cls = self != nil ? object_getClass(self) : Nil;
++	Class bwf_cls = objc_getClass("BWVideoFormat");
++	SEL s_outputs = sel_registerName("outputs");
++	SEL s_att_for_csp = sel_registerName("pixelBufferAttachmentsForColorSpaceProperties:");
++	if (self_cls == Nil || bwf_cls == Nil ||
++	    !class_respondsToSelector(self_cls, s_outputs) ||
++	    class_getClassMethod(bwf_cls, s_att_for_csp) == NULL) {
++		return;
++	}
++	id outputs = ((id (*)(id, SEL))objc_msgSend)(self, s_outputs);
++	Class arr_cls = outputs != nil ? object_getClass(outputs) : Nil;
++	SEL s_count = sel_registerName("count");
++	SEL s_obj_at = sel_registerName("objectAtIndex:");
++	if (arr_cls == Nil || !class_respondsToSelector(arr_cls, s_count) ||
++	    !class_respondsToSelector(arr_cls, s_obj_at)) {
++		return;
++	}
++	unsigned long n = ((unsigned long (*)(id, SEL))objc_msgSend)(outputs, s_count);
++	SEL s_name = sel_registerName("name");
++	SEL s_utf8 = sel_registerName("UTF8String");
++	SEL s_pmp = sel_registerName("primaryMediaProperties");
++	SEL s_mp = sel_registerName("mediaProperties");
++	SEL s_rvf = sel_registerName("resolvedVideoFormat");
++	SEL s_rf = sel_registerName("resolvedFormat");
++	SEL s_csp = sel_registerName("colorSpaceProperties");
++	static unsigned sync_logs;
++	for (unsigned long i = 0; i < n; i++) {
++		id o = ((id (*)(id, SEL, unsigned long))objc_msgSend)(outputs, s_obj_at, i);
++		Class oc = o != nil ? object_getClass(o) : Nil;
++		if (oc == Nil) continue;
++		const char *nm = NULL;
++		if (class_respondsToSelector(oc, s_name)) {
++			id ns = ((id (*)(id, SEL))objc_msgSend)(o, s_name);
++			if (ns != nil && class_respondsToSelector(object_getClass(ns), s_utf8)) {
++				nm = ((const char *(*)(id, SEL))objc_msgSend)(ns, s_utf8);
++			}
++		}
++		int idx = map_output_name_to_index(nm);
++		if (idx < 0) continue;
++		id mp = nil;
++		if (class_respondsToSelector(oc, s_pmp)) {
++			mp = ((id (*)(id, SEL))objc_msgSend)(o, s_pmp);
++		}
++		if (mp == nil && class_respondsToSelector(oc, s_mp)) {
++			mp = ((id (*)(id, SEL))objc_msgSend)(o, s_mp);
++		}
++		if (mp == nil) continue;
++		Class mpc = object_getClass(mp);
++		id vf = nil;
++		if (mpc != Nil && class_respondsToSelector(mpc, s_rvf)) {
++			vf = ((id (*)(id, SEL))objc_msgSend)(mp, s_rvf);
++		}
++		if (vf == nil && mpc != Nil && class_respondsToSelector(mpc, s_rf)) {
++			vf = ((id (*)(id, SEL))objc_msgSend)(mp, s_rf);
++		}
++		Class vfc = vf != nil ? object_getClass(vf) : Nil;
++		if (vfc == Nil || !class_respondsToSelector(vfc, s_csp)) continue;
++		int csp = ((int (*)(id, SEL))objc_msgSend)(vf, s_csp);
++		if (csp <= 0) continue;
++		id att = ((id (*)(id, SEL, int))objc_msgSend)((id)bwf_cls, s_att_for_csp, csp);
++		if (att != nil && CFGetTypeID((CFTypeRef)att) == CFDictionaryGetTypeID()) {
++			annibale_camera_set_expected_color_info(idx, csp, (CFDictionaryRef)att);
++			if (sync_logs < 16u) {
++				sync_logs++;
++				say("annibale: media: synced VideoOutputsColorInfo out[%d] (%.24s) csp=%d\n", idx, nm, csp);
++			}
++		}
++	}
++}
++
+ extern void annibale_camera_diag_snapshot(uint32_t *sensor, int *fmt_idx, int *color_space,
+     uint32_t out_pf[5], uint32_t out_w[5], uint32_t out_h[5], uint8_t out_en[5], uint8_t out_pool[5]);
+ 
+@@ -862,6 +951,7 @@ ms_allocate_pools(id self, SEL selector, id node)
+ 			}
+ 		}
+ 	}
++	sync_node_output_color_info(self);
+ 	g_in_alloc_pools = true;
+ 	int err = ((int (*)(id, SEL, id))original_ms_allocate_pools)(self, selector, node);
+ 	g_in_alloc_pools = false;
+diff --git a/userland/src/services/camera_device.c b/userland/src/services/camera_device.c
+index b8aae80..4eafa68 100644
+--- a/userland/src/services/camera_device.c
++++ b/userland/src/services/camera_device.c
+@@ -423,6 +423,43 @@ static const char *const output_names[OUTPUTS] = {
+  *   full-range ('420f'): BT.601 matrix; video-range ('420v'/'x420'/'x422'): BT.709 matrix;
+  *   primaries: P3_D65 for Display-P3 (1), ITU_R_709_2 for sRGB (0); transfer: ITU_R_709_2.
+  */
++static pthread_mutex_t expected_ci_lock = PTHREAD_MUTEX_INITIALIZER;
++static CFDictionaryRef expected_ci[5];
++static int expected_ci_csp[5];
++
++void
++annibale_camera_clear_expected_color_info(void)
++{
++	pthread_mutex_lock(&expected_ci_lock);
++	for (int i = 0; i < 5; i++) {
++		if (expected_ci[i] != NULL) {
++			CFRelease(expected_ci[i]);
++			expected_ci[i] = NULL;
++		}
++		expected_ci_csp[i] = 0;
++	}
++	pthread_mutex_unlock(&expected_ci_lock);
++}
++
++void
++annibale_camera_set_expected_color_info(int output_index, int csp, CFDictionaryRef attachments)
++{
++	if (output_index < 0 || output_index >= 5 || attachments == NULL) {
++		return;
++	}
++	CFDictionaryRef copy = CFDictionaryCreateCopy(NULL, attachments);
++	if (copy == NULL) {
++		return;
++	}
++	pthread_mutex_lock(&expected_ci_lock);
++	if (expected_ci[output_index] != NULL) {
++		CFRelease(expected_ci[output_index]);
++	}
++	expected_ci[output_index] = copy;
++	expected_ci_csp[output_index] = csp;
++	pthread_mutex_unlock(&expected_ci_lock);
++}
++
+ static CFDictionaryRef
+ colour_attachments(int color_space, bool video_range)
+ {
+@@ -865,7 +902,15 @@ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocato
+ 
+ 		for (int i = 0; i < PICTURE_OUTPUTS; i++) {
+ 			bool vr = (out_pf[i] == PF_420V || out_pf[i] == PF_X420 || out_pf[i] == PF_X422);
+-			put(d, output_names[i], CFRetain(colour_attachments(cs, vr)));
++			CFDictionaryRef synced = NULL;
++			if (i < 5) {
++				pthread_mutex_lock(&expected_ci_lock);
++				if (expected_ci[i] != NULL) {
++					synced = (CFDictionaryRef)CFRetain(expected_ci[i]);
++				}
++				pthread_mutex_unlock(&expected_ci_lock);
++			}
++			put(d, output_names[i], synced != NULL ? synced : CFRetain(colour_attachments(cs, vr)));
+ 		}
+ 		static unsigned ci_logs;
+ 		if (ci_logs < 24) {
