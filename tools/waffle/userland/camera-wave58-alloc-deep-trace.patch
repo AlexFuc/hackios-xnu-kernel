@@ -1,0 +1,159 @@
+diff --git a/userland/src/inject/inject_media.c b/userland/src/inject/inject_media.c
+index a42346f..0c73157 100644
+--- a/userland/src/inject/inject_media.c
++++ b/userland/src/inject/inject_media.c
+@@ -194,6 +194,42 @@ static _Thread_local int32_t g_cvpool_last_rc;
+ static _Thread_local uint32_t g_cvpool_last_pf;
+ static _Thread_local int32_t g_cvpool_last_w;
+ static _Thread_local int32_t g_cvpool_last_h;
++static _Thread_local char g_prop_trace[240];
++static _Thread_local size_t g_prop_trace_len;
++static _Thread_local unsigned g_vf_calls;
++static _Thread_local unsigned g_vf_nils;
++static IMP original_vf_resolve;
++
++void
++annibale_camera_trace_prop(const char *op, CFStringRef key, OSStatus rc)
++{
++	if (!g_in_alloc_pools || g_prop_trace_len >= sizeof(g_prop_trace) - 24u) {
++		return;
++	}
++	char kbuf[48] = "?";
++	if (key != NULL) {
++		CFStringGetCString(key, kbuf, sizeof(kbuf), kCFStringEncodingUTF8);
++	}
++	int n = snprintf(g_prop_trace + g_prop_trace_len, sizeof(g_prop_trace) - g_prop_trace_len,
++	    "%s:%.24s=%d ", op, kbuf, (int)rc);
++	if (n > 0) {
++		size_t avail = sizeof(g_prop_trace) - 1u - g_prop_trace_len;
++		g_prop_trace_len += (size_t)n < avail ? (size_t)n : avail;
++	}
++}
++
++static id
++traced_vf_resolve(id cls, SEL selector, id reqs)
++{
++	id res = ((id (*)(id, SEL, id))original_vf_resolve)(cls, selector, reqs);
++	if (g_in_alloc_pools) {
++		g_vf_calls++;
++		if (res == nil) {
++			g_vf_nils++;
++		}
++	}
++	return res;
++}
+ 
+ static CVReturn
+ watched_CVPixelBufferPoolCreate(CFAllocatorRef allocator, CFDictionaryRef poolAttributes,
+@@ -719,6 +755,7 @@ log_node_outputs_diag(id self, unsigned count)
+ 	unsigned long lim = n < 8ul ? n : 8ul;
+ 	SEL s_name = sel_registerName("name");
+ 	SEL s_utf8 = sel_registerName("UTF8String");
++	SEL s_pmp = sel_registerName("primaryMediaProperties");
+ 	SEL s_mp = sel_registerName("mediaProperties");
+ 	SEL s_rvf = sel_registerName("resolvedVideoFormat");
+ 	SEL s_rf = sel_registerName("resolvedFormat");
+@@ -739,8 +776,14 @@ log_node_outputs_diag(id self, unsigned count)
+ 			}
+ 		}
+ 		id vf = nil;
+-		if (class_respondsToSelector(oc, s_mp)) {
+-			id mp = ((id (*)(id, SEL))objc_msgSend)(o, s_mp);
++		id mp = nil;
++		if (class_respondsToSelector(oc, s_pmp)) {
++			mp = ((id (*)(id, SEL))objc_msgSend)(o, s_pmp);
++		}
++		if (mp == nil && class_respondsToSelector(oc, s_mp)) {
++			mp = ((id (*)(id, SEL))objc_msgSend)(o, s_mp);
++		}
++		if (mp != nil) {
+ 			Class mpc = mp != nil ? object_getClass(mp) : Nil;
+ 			if (mpc != Nil && class_respondsToSelector(mpc, s_rvf)) {
+ 				vf = ((id (*)(id, SEL))objc_msgSend)(mp, s_rvf);
+@@ -764,10 +807,7 @@ log_node_outputs_diag(id self, unsigned count)
+ 		int mp_ok = 0;
+ 		unsigned long rw = 0, rh = 0;
+ 		uint32_t rpf = 0;
+-		if (class_respondsToSelector(oc, s_mp)) {
+-			id mp = ((id (*)(id, SEL))objc_msgSend)(o, s_mp);
+-			mp_ok = (mp != nil) ? 1 : 0;
+-		}
++		mp_ok = (mp != nil) ? 1 : 0;
+ 		SEL s_freq = sel_registerName("formatRequirements");
+ 		if (vf == nil && class_respondsToSelector(oc, s_freq)) {
+ 			id fr = ((id (*)(id, SEL))objc_msgSend)(o, s_freq);
+@@ -805,6 +845,22 @@ ms_allocate_pools(id self, SEL selector, id node)
+ 	g_cvpool_last_pf = 0;
+ 	g_cvpool_last_w = 0;
+ 	g_cvpool_last_h = 0;
++	g_prop_trace[0] = '\0';
++	g_prop_trace_len = 0;
++	g_vf_calls = 0;
++	g_vf_nils = 0;
++	{
++		static bool vf_hooked;
++		if (!vf_hooked) {
++			Class vfc = objc_getClass("BWVideoFormat");
++			Method m = vfc != Nil ? class_getClassMethod(vfc, sel_registerName("formatByResolvingRequirements:")) : NULL;
++			if (m != NULL) {
++				original_vf_resolve = method_getImplementation(m);
++				method_setImplementation(m, (IMP)traced_vf_resolve);
++				vf_hooked = true;
++			}
++		}
++	}
+ 	g_in_alloc_pools = true;
+ 	int err = ((int (*)(id, SEL, id))original_ms_allocate_pools)(self, selector, node);
+ 	g_in_alloc_pools = false;
+@@ -833,6 +889,7 @@ ms_allocate_pools(id self, SEL selector, id node)
+ 			    f4, out_w[4], out_h[4], out_en[4], out_pool[4]);
+ 			char lfcc[5];
+ 			format_fourcc_safe(g_cvpool_last_pf, lfcc);
++			say("annibale: media: pool-diag #%u props=[%.180s] vf=(%u/%u)\n", cnt, g_prop_trace, g_vf_calls, g_vf_nils);
+ 			say("annibale: media: pool-diag #%u trace comp=(%d,%d,%d,%d) cvpool_calls=%u fails=%u last=(%s/%08x,%dx%d,rc=%d)\n",
+ 			    cnt, g_comp_caps[0], g_comp_caps[1], g_comp_caps[2], g_comp_caps[3],
+ 			    g_cvpool_calls, g_cvpool_fails, lfcc, g_cvpool_last_pf,
+diff --git a/userland/src/services/camera_device.c b/userland/src/services/camera_device.c
+index a5e5c42..e022588 100644
+--- a/userland/src/services/camera_device.c
++++ b/userland/src/services/camera_device.c
+@@ -715,8 +715,20 @@ discard_stale_pool(CFMutableDictionaryRef merged, CFDictionaryRef patch)
+ 		CFDictionaryRemoveValue(merged, CFSTR("PixelFormat"));
+ }
+ 
++extern void annibale_camera_trace_prop(const char *op, CFStringRef key, OSStatus rc);
++
++static OSStatus stream_copy_property_impl(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocator, void *out);
++
+ static OSStatus
+ stream_copy_property(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocator, void *out)
++{
++	OSStatus rc = stream_copy_property_impl(o, key, allocator, out);
++	annibale_camera_trace_prop("G", key, rc);
++	return rc;
++}
++
++static OSStatus
++stream_copy_property_impl(CMBaseObjectRef o, CFStringRef key, CFAllocatorRef allocator, void *out)
+ {
+ 	struct stream *s = stream_of(o);
+ 	CFTypeRef value = NULL;
+@@ -1101,8 +1113,18 @@ set_output_handlers(struct stream *s, CFTypeRef value)
+ 	return 0;
+ }
+ 
++static OSStatus stream_set_property_impl(CMBaseObjectRef o, CFStringRef key, CFTypeRef value);
++
+ static OSStatus
+ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
++{
++	OSStatus rc = stream_set_property_impl(o, key, value);
++	annibale_camera_trace_prop("S", key, rc);
++	return rc;
++}
++
++static OSStatus
++stream_set_property_impl(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
+ {
+ 	struct stream *s = stream_of(o);
+ 
