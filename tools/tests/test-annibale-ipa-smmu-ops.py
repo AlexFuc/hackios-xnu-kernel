@@ -32,6 +32,10 @@ def extract(src: str, sig: str) -> str:
 
 HARNESS = r'''
 #include <assert.h>
+#if !defined(__aarch64__)
+/* Host ordering only. This fixture does not model device memory. */
+#define __builtin_arm_dsb(scope) __atomic_thread_fence(__ATOMIC_SEQ_CST)
+#endif
 #include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>

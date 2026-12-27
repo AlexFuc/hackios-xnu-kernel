@@ -42,6 +42,8 @@ void annibale_bb_modem_reset(void);
 void annibale_bb_report(void);
 int annibale_bb_sahara_status(char *text, unsigned size);
 int annibale_bb_ims_status(char *text, unsigned size);
+int annibale_bb_nas_delivery_status(char *text, unsigned size);
+int annibale_bb_imsa_probe_status(char *text, unsigned size);
 int annibale_bb_tel_status(char *text, unsigned size);
 int annibale_bb_radio_status(char *text, unsigned size);
 int annibale_bb_wms_binding_status(char *text, unsigned size);
@@ -74,7 +76,14 @@ struct bb_frame {
 	int modem_slot;
 	uint64_t generation;
 	void *owner;                       /* non-NULL: readable only by this user client */
+    uint8_t nas_tag; /* 0 unrelated, 1/2 primary/secondary NAS indication */
 };
+/* Per-boot NAS indication counters. The mux tag travels with the copy,
+ * never recompute it from a possibly rebound/reused slot at completion. */
+static struct bb_nas_delivery_counts {
+    uint32_t frames, eligible, queued, stale, sync_ok, async_ok, read_error, same_owner, split_owner;
+} bb_nas_delivery[2];
+
 struct bb_read {
 	OSAsyncReference64 reference;
 	IOMemoryDescriptor *memory;
@@ -314,7 +323,7 @@ bb_trace(const char *dir, uint32_t channel, uint32_t service, uint32_t cid, cons
 /* ------------------------------------------------------------------ frame queues (bb_lock held) */
 
 static bool
-bb_push(uint32_t channel, const uint8_t *data, uint32_t len, int modem_slot = -1, void *owner = NULL)
+bb_push(uint32_t channel, const uint8_t *data, uint32_t len, int modem_slot = -1, void *owner = NULL, uint8_t nas_tag = 0)
 {
 	bb_channel *c = &bb_ch[channel];
 	uint8_t *copy = len != 0 && len <= BB_FRAME_MAX ? static_cast<uint8_t *>(IOMallocData(len)) : NULL;
@@ -331,7 +340,7 @@ bb_push(uint32_t channel, const uint8_t *data, uint32_t len, int modem_slot = -1
 	}
 	memcpy(copy, data, len);
 	uint64_t generation = modem_slot >= 0 ? bb_qmux.client[modem_slot].generation : 0;
-	c->frames[(c->head + c->count++) % BB_QUEUE] = { len, copy, modem_slot, generation, owner };
+	c->frames[(c->head + c->count++) % BB_QUEUE] = { len, copy, modem_slot, generation, owner, nas_tag };
 	c->frames_out++;
 	c->bytes_out += len;
 	IOLockWakeup(bb_lock, c, false);
@@ -392,6 +401,7 @@ bb_frame_ready(uint32_t channel, void *owner = NULL)
 	for (uint32_t i = 0; i < c->count;) {
 		bb_frame &f = c->frames[(c->head + i) % BB_QUEUE];
 		if (!bb_frame_current(f)) {
+            if (f.nas_tag) bb_nas_delivery[f.nas_tag - 1].stale++;
 			IOFreeData(f.data, f.len);
 			for (uint32_t j = i + 1; j < c->count; j++) {
 				c->frames[(c->head + j - 1u) % BB_QUEUE] = c->frames[(c->head + j) % BB_QUEUE];
@@ -418,6 +428,7 @@ bb_take_frame(uint32_t channel, void *owner)
 	for (uint32_t i = 0; i < c->count;) {
 		uint32_t at = (c->head + i) % BB_QUEUE;
 		if (!bb_frame_current(c->frames[at])) {
+            if (c->frames[at].nas_tag) bb_nas_delivery[c->frames[at].nas_tag - 1].stale++;
 			IOFreeData(c->frames[at].data, c->frames[at].len);
 			for (uint32_t j = i + 1; j < c->count; j++) {
 				c->frames[(c->head + j - 1u) % BB_QUEUE] = c->frames[(c->head + j) % BB_QUEUE];
@@ -432,6 +443,14 @@ bb_take_frame(uint32_t channel, void *owner)
 			continue;
 		}
 		f = c->frames[at];
+        /* Split openers are legal. Count at dequeue without changing matching
+         * or exporting any owner pointer. Unknown owners count in neither. */
+        if (f.nas_tag && f.modem_slot >= 0 && owner) {
+            uint64_t allocated = bb_qmux.client[f.modem_slot].owner;
+            auto &d = bb_nas_delivery[f.nas_tag - 1];
+            if (allocated == (uint64_t)(uintptr_t)owner) d.same_owner++;
+            else if (allocated) d.split_owner++;
+        }
 		for (uint32_t j = i + 1; j < c->count; j++) {
 			c->frames[(c->head + j - 1u) % BB_QUEUE] = c->frames[(c->head + j) % BB_QUEUE];
 		}
@@ -1224,6 +1243,8 @@ static void bb_wds_modem_reset(void);
 
 /* ------------------------------------------------------------------ the modem side (the worker thread) */
 
+#include "AnnibaleBasebandImsa.inc"
+
 static void bb_wds_format_step(void);
 
 /* Called only for a successfully routed message under bb_lock.
@@ -1356,7 +1377,7 @@ bb_qrtr_receive(void *context, uint32_t node, uint32_t port, const void *data, s
  * The shared port's actual subscription is routing state, not an app signal
  * estimate. A structurally valid result alone does not identify its request. */
 static bool
-bb_nas_bind_result(const uint8_t *sdu, uint32_t len, bool *success)
+bb_nas_bind_result(const uint8_t *sdu, uint32_t len, bool *success, uint16_t *wire_error)
 {
     if (len < BBQ_SDU_HDR || BBQ_SDU_HDR + bbq_rd16(sdu + 5) != len) return false;
     bool seen = false;
@@ -1379,6 +1400,7 @@ bb_nas_bind_result(const uint8_t *sdu, uint32_t len, bool *success)
     if (!seen) return false;
     /* Preserve the existing modem-specific idempotent NO_EFFECT policy
      * only for a correctly correlated response, not arbitrary frames. */
+    *wire_error = error;
     *success = result == 0u || error == 0x001au;
     return true;
 }
@@ -1440,13 +1462,15 @@ bb_qrtr_mux_receive(void *context, uint32_t node, uint32_t port, const void *dat
             !bb_nas_port_rebind_inflight[m] && bb_nas_host_bind_pending(m, node, port, rx_txn);
         if (bridge_rebind || host_bind) {
             bool success = false;
-            if (!bb_nas_bind_result(sdu, (uint32_t)length, &success)) {
+            uint16_t wire_error = 0;
+            if (!bb_nas_bind_result(sdu, (uint32_t)length, &success, &wire_error)) {
                 /* Malformed result is neither success nor a trustworthy
                  * modem rejection. Retain the real outstanding request. */
                 bb_qmux.mux[m].dropped++;
                 IOLockUnlock(bb_lock);
                 return;
             }
+            bb_bind_complete(m, wire_error);
             if (bridge_rebind) {
                 bb_nas_port_rebind_inflight[m] = false;
                 bb_nas_port_rebind_due[m] = 0u;
@@ -1472,6 +1496,16 @@ bb_qrtr_mux_receive(void *context, uint32_t node, uint32_t port, const void *dat
 	}
 	int serving_slot = -1;
 	bool radio_observed = false;
+    uint8_t nas_tag = 0;
+    if (annibale_platform_is_waffle() && m < 2u && length >= BBQ_SDU_HDR &&
+        sdu[0] == BBQ_INDICATION && bbq_rd16(sdu + 5) == length - BBQ_SDU_HDR) {
+        uint32_t current_node, current_port;
+        if (annibale_qrtr_mpss_server_find(3, &current_node, &current_port) &&
+            current_node == node && current_port == port) {
+            nas_tag = (uint8_t)(m + 1u);
+            bb_nas_delivery[m].frames++;
+        }
+    }
 	for (unsigned next = 0, copies = 0;; copies++) {
 		struct bbq_result r = bbq_mux_modem(&bb_qmux, m, node, port, sdu, (uint32_t)length, &next, bb_out, sizeof(bb_out));
 		if (r.action != BBQ_REPLY) {
@@ -1501,7 +1535,11 @@ bb_qrtr_mux_receive(void *context, uint32_t node, uint32_t port, const void *dat
 				bb_nas_serving(0u, r.slot, sdu, (uint32_t)length);
 			}
 		}
-		const bool queued = bb_push(bb_qmux_channel(r.channel), bb_out, r.len, r.slot);
+		const bool queued = bb_push(bb_qmux_channel(r.channel), bb_out, r.len, r.slot, NULL, nas_tag);
+        if (nas_tag) {
+            bb_nas_delivery[m].eligible++;
+            if (queued) bb_nas_delivery[m].queued++;
+        }
         if (queued && !radio_observed && annibale_platform_is_waffle() && m < 2u && r.service == 0x03u) {
             /* Once per genuine modem frame admitted to at least one host
              * queue. Never label fanout copies as independent observations. */
@@ -1852,6 +1890,10 @@ annibale_bb_poll(void)
 	bb_waffle_dms_recover_poll();
 	bb_wds_format_step();
 	bb_pds_reconcile_modem();
+    if (bb_imsa_probe_arg == 1) {
+        bb_probe_poll(0);
+        bb_probe_poll(1);
+    }
 }
 
 /* The MPSS has stopped or restarted: every client is released and ABM is told with CTL Sync on both channels. */
@@ -1864,7 +1906,11 @@ annibale_bb_modem_reset(void)
 		return;
 	}
 	IOLockLock(bb_lock);
-	/* CommCenter registers again after the Sync; the card's ICCID and IMSI are kept. */
+	for (auto &p : bb_probes) {
+        bb_probe_forget(p);
+        p.generation = 0;
+    }
+    /* CommCenter registers again after the Sync; the card's ICCID and IMSI are kept. */
 	bb_act.registered = false;
 	memset(bb_sim_reads, 0, sizeof(bb_sim_reads));
 	memset(bb_pending, 0, sizeof(bb_pending));
@@ -2054,9 +2100,15 @@ bb_complete(thread_call_param_t, thread_call_param_t)
 		if (channel == NULL) {
 			return;
 		}
-		if (bb_finish_read(&read, kIOReturnSuccess, frame.data, frame.len) && channel == &bb_ch[BBB_SAHARA]) {
-			IOLockLock(bb_lock);
-			channel->reads_completed++;
+		const bool ok = bb_finish_read(&read, kIOReturnSuccess, frame.data, frame.len);
+        if (frame.nas_tag || (ok && channel == &bb_ch[BBB_SAHARA])) {
+            IOLockLock(bb_lock);
+            if (frame.nas_tag) {
+                auto &d = bb_nas_delivery[frame.nas_tag - 1];
+                if (ok) d.async_ok++;
+                else d.read_error++;
+            }
+            if (ok && channel == &bb_ch[BBB_SAHARA]) channel->reads_completed++;
 			IOLockUnlock(bb_lock);
 		}
 		IOFreeData(frame.data, frame.len);
@@ -2263,6 +2315,50 @@ annibale_bb_ims_status(char *text, unsigned size)
 
 /* Status is an aggregate snapshot of local bridge traffic, never a
  * claim of network registration, bearer establishment, or SMS/voice readiness. */
+int
+annibale_bb_nas_delivery_status(char *text, unsigned size)
+{
+    if (!bb_published || !annibale_platform_is_waffle() || !text || !size) return -1;
+    IOLockLock(bb_lock);
+    int n = snprintf(text, size, "schema=1 fields=frames,eligible,queued,stale,sync_ok,async_ok,read_error,same_owner,split_owner");
+    for (unsigned m = 0; m < 2 && n >= 0 && (unsigned)n < size; ++m) {
+        const auto &d = bb_nas_delivery[m];
+        int part = snprintf(text + n, size - n, " mux%u=%u,%u,%u,%u,%u,%u,%u,%u,%u",
+            m, d.frames, d.eligible, d.queued, d.stale, d.sync_ok, d.async_ok, d.read_error, d.same_owner, d.split_owner);
+        if (part < 0) { n = -1; break; }
+        n += part;
+    }
+    IOLockUnlock(bb_lock);
+    return n < 0 || (unsigned)n >= size ? -1 : n;
+}
+
+int
+annibale_bb_imsa_probe_status(char *text, unsigned size)
+{
+    if (!bb_published || !annibale_platform_is_waffle() || !text || !size) return -1;
+    IOLockLock(bb_lock);
+    int n = snprintf(text, size, "schema=1 enabled=%u fields=bound,reg,sms,voice,reg_age_ms,svc_age_ms,ims_error,last_op,qmi_error,failures,pending",
+        bb_imsa_probe_arg == 1 ? 1u : 0u);
+    uint64_t now = mach_absolute_time();
+    for (unsigned sub = 0; sub < 2 && n >= 0 && (unsigned)n < size; ++sub) {
+        const auto &p = bb_probes[sub];
+        bool live = bb_probe_current(p);
+        bool bound = live && p.bound;
+        uint64_t reg = 0, svc = 0;
+        if (bound && p.reg_at) absolutetime_to_nanoseconds(now - p.reg_at, &reg);
+        if (bound && p.svc_at) absolutetime_to_nanoseconds(now - p.svc_at, &svc);
+        int part = snprintf(text + n, size - n, " sub%u=%u,%d,%d,%d,%lld,%lld,%d,%u,%u,%u,%u",
+            sub, bound ? 1u : 0u, bound ? p.reg : -1, bound ? p.sms : -1, bound ? p.voice : -1,
+            bound && p.reg_at ? (long long)(reg / 1000000u) : -1LL,
+            bound && p.svc_at ? (long long)(svc / 1000000u) : -1LL, bound ? p.ims_error : -1,
+            live ? p.last_op : 0u, live ? p.error : 0u, p.failures, live ? p.pending : 0u);
+        if (part < 0) { n = -1; break; }
+        n += part;
+    }
+    IOLockUnlock(bb_lock);
+    return n < 0 || (unsigned)n >= size ? -1 : n;
+}
+
 int
 annibale_bb_tel_status(char *text, unsigned size)
 {

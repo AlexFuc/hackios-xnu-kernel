@@ -107,6 +107,10 @@ ipa_loader_slice, n_smc = re.subn(
     ipa_loader_slice, count=1, flags=re.S,
 )
 assert n_smc == 1
+# Exercise the ARM cache loop with host_cacheclean instead of compiling out the witness.
+ipa_loader_slice = ipa_loader_slice.replace(
+    "#ifdef __aarch64__\n\t\tuintptr_t line = (uintptr_t)hdr_va",
+    "#if 1\n\t\tuintptr_t line = (uintptr_t)hdr_va")
 ipa_loader_slice = re.sub(
     r'__asm__ volatile\("dc civac, %0"[^;]*\);',
     'host_cacheclean(line);',
@@ -194,7 +198,16 @@ typedef int kern_return_t;
 typedef uint32_t ppnum_t;
 typedef void *vfs_context_t;
 typedef void *vnode_t;
-typedef void *caddr_t;
+/* Match Darwin's 64-bit printf ABI in the extracted kernel code. */
+#define uint64_t unsigned long long
+#define int64_t long long
+#define caddr_t void *
+#define __unused __attribute__((unused))
+static int memset_s(void *buf, size_t cap, int value, size_t n) {{
+    assert(n <= cap);
+    memset(buf, value, n);
+    return 0;
+}}
 typedef void *thread_t;
 struct vnode_attr {{ uint64_t va_data_size; }};
 struct ipa_elf32_phdr {{ uint32_t type, offset, vaddr, paddr, filesz, memsz, flags, align; }};
@@ -424,7 +437,7 @@ static int64_t host_tz_smc(uint64_t fn, uint64_t arginfo, uint64_t a0, uint64_t 
             return scm_script.calls++ == 0 ? scm_script.first : scm_script.next;
         }}
         if (a0 == resume_init_pas) return 1;
-        if (a0 == unknown_init_pas) return 3;
+        if (a0 == unknown_init_pas) return -100; /* 3 now means WAITQ_WAKE */
         if (a0 == reject_init_pas || (reject_init_0x82 && arginfo == (2u | (2u << 6)))) {{
             if (res1_out) *res1_out = 1;
             return -1;
@@ -476,6 +489,12 @@ static int64_t host_tz_smc(uint64_t fn, uint64_t arginfo, uint64_t a0, uint64_t 
     return -1;
 }}
 
+/* No hardware WAITQ sleep/wake in these scripted PAS fixtures. */
+static bool annibale_scm_waitq(int64_t answer, uint64_t queue, uint64_t *function) {{
+    assert(answer != 3); /* no wake, sleep cannot be serviced */
+    (void)queue; (void)function;
+    return false;
+}}
 {ipa_loader_slice}
 {sanitize_fn}
 

@@ -233,9 +233,14 @@ AppleBasebandPCIUserClient::read(IOExternalMethodArguments *args)
 	}
 	IOReturn result = bb_copy_out(args, frame.data, frame.len);
 	IOFreeData(frame.data, frame.len);
-	if (result == kIOReturnSuccess && fChannel == BBB_SAHARA) {
-		IOLockLock(bb_lock);
-		ch->reads_completed++;
+	if (frame.nas_tag || (result == kIOReturnSuccess && fChannel == BBB_SAHARA)) {
+        IOLockLock(bb_lock);
+        if (frame.nas_tag) {
+            auto &d = bb_nas_delivery[frame.nas_tag - 1];
+            if (result == kIOReturnSuccess) d.sync_ok++;
+            else d.read_error++;
+        }
+        if (result == kIOReturnSuccess && fChannel == BBB_SAHARA) ch->reads_completed++;
 		IOLockUnlock(bb_lock);
 	}
 	return result;
@@ -1007,6 +1012,7 @@ annibale_bb_start(void)
 	}
 	PE_parse_boot_argn("modem_nas_usage", &bb_usage_arg, sizeof(bb_usage_arg));
 	PE_parse_boot_argn("bb_wds_selftest", &bb_wds_selftest_arg, sizeof(bb_wds_selftest_arg));
+	PE_parse_boot_argn("bb_imsa_probe", &bb_imsa_probe_arg, sizeof(bb_imsa_probe_arg));
 	PE_parse_boot_argn("bb_radio_diag", &bb_radio_diag_arg, sizeof(bb_radio_diag_arg));
 	bb_act.extended = sim_activation == 1;
 	bbb_control_init(&bb_board);

@@ -215,7 +215,11 @@ int main(void) {
     test_pas_metadata();
 
     /* 1c. With lowdma enabled, three distinct < 4 GiB slots (pas=38 slot 0, pas=4 slot 1, assign slot 2) with VM_WIMG_DEFAULT. */
-    for (unsigned s = 0; s < IPA_TZ_HDR_SLOTS; s++) { ipa_tz_hdr_va[s] = 0; ipa_tz_hdr_pa[s] = 0; }
+    for (unsigned s = 0; s < IPA_TZ_HDR_SLOTS; s++) {
+        free((void *)ipa_tz_hdr_va[s]);
+        ipa_tz_hdr_va[s] = 0;
+        ipa_tz_hdr_pa[s] = 0;
+    }
     lowdma_enabled = true; lowdma_map_calls = 0; smc_count = 0; last_init_count = 0; map_calls = 0; unmap_calls = 0;
     assert(annibale_load_mdt_image("modem", 38, 0, 0x9b080000ULL, 0x10000ULL, &used_pas) && used_pas == 38);
     assert(lowdma_map_calls == 1 && lowdma_map_fl == VM_WIMG_DEFAULT);
