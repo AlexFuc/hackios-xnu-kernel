@@ -32,10 +32,14 @@ diff --git a/userland/src/inject/inject_media.c b/userland/src/inject/inject_med
  struct method_spec {
  	const char *selector, *types;
  	IMP imp;
-@@ -957,7 +972,12 @@
+@@ -957,7 +972,16 @@
  	{ "FigCaptureSourceConfiguration", "cinematicAudioCaptureEnabled", 0UL, (IMP)v57_feature_disabled, NULL, true, false },
  	{ "FigCaptureSourceConfiguration", "isCinematicAudioCaptureEnabled", 0UL, (IMP)v57_feature_disabled, NULL, true, false },
  	{ "FigCaptureSourceConfiguration", "spatialAudioCaptureEnabled", 0UL, (IMP)v57_feature_disabled, NULL, true, false },
++	{ "FigCaptureSourceConfiguration", "audioCaptureMode", 0UL, (IMP)waffle_audio_capture_mode_mono, NULL, true, false },
++	{ "FigCaptureMovieFileRecordingSettings", "spatialAudioEnabled", 0UL, (IMP)v57_feature_disabled, NULL, true, false },
++	{ "FigCaptureMovieFileRecordingSettings", "isSpatialAudioEnabled", 0UL, (IMP)v57_feature_disabled, NULL, true, false },
++	{ "FigCaptureMovieFileRecordingSettings", "videoOrientation", 0UL, (IMP)waffle_movie_video_orientation, &original_movie_video_orientation, true, false },
  	{ "BWFigCaptureDevice", "cinematicAudioCaptureSupported", 0UL, (IMP)v57_feature_disabled, NULL, true, false },
 +	{ "FigCaptureSourceBacking",
 +	  "initWithMediaType:attributes:cachedProperties:formats:missingFormatNames:synchronizedStreamUniqueIDs:unsynchronizedStreamUniqueIDs:",
@@ -45,14 +49,14 @@ diff --git a/userland/src/inject/inject_media.c b/userland/src/inject/inject_med
  };
  
  /* ---- the Metal device leaves this process on iOS 16.5 when cvadepth-iOS.metallib is absent -------- */
-@@ -1134,5 +1154,6 @@
+@@ -1134,5 +1158,6 @@
  	if (strcmp(name, "deferredmediad") == 0) {
  		say_via_sysctl = true;
  		register_hevc_encoder();
 +		register_avc_encoder();
  		(void)dlopen("/System/Library/PrivateFrameworks/CMCapture.framework/CMCapture", RTLD_LAZY | RTLD_GLOBAL);
  		align_cmcapture_compression_caps();
-@@ -1177,6 +1198,7 @@
+@@ -1177,6 +1202,7 @@
  	if (camera) {
  		say("annibale: %s: the kernel has a camera (/dev/annibale-camera)\n", name);
  		register_hevc_encoder();

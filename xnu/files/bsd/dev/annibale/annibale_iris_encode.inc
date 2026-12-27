@@ -31,6 +31,8 @@ iris_start_encoder(struct iris_session *s)
 	uint32_t layout[2] = { (s->y_stride << 16) | s->y_scanlines,
 	    (s->uv_stride << 16) | s->uv_scanlines };
 	struct iris_pkt_buf b;
+	iris_say("AVC start sid=%u %ux%u fps=%u br=%u gop=%u rc=vbr\n",
+	    s->wire_session_id, s->width, s->height, s->fps, s->bitrate, s->key_interval);
 	pkt_begin(&b, s->wire_session_id);
 	if (!pkt_add_u32(&b, HFI_PROP_CODEC, 0, HFI_PAYLOAD_U32_ENUM, HFI_PORT_NONE, HFI_CODEC_ENCODE_AVC) ||
 	    !pkt_add_u32(&b, HFI_PROP_COLOR_FORMAT, 0, HFI_PAYLOAD_U32_ENUM, raw, HFI_COLOR_FMT_NV12) ||
@@ -50,7 +52,7 @@ iris_start_encoder(struct iris_session *s)
 	if (!pkt_add_u32(&b, HFI_PROP_BITSTREAM_RESOLUTION, 0, HFI_PAYLOAD_32_PACKED, bs, (w << 16) | h) ||
 	    !pkt_add(&b, HFI_PROP_CROP_OFFSETS, 0, HFI_PAYLOAD_64_PACKED, bs, crop, sizeof(crop)) ||
 	    !pkt_add_u32(&b, HFI_PROP_FRAME_RATE, 0, HFI_PAYLOAD_Q16, bs, s->fps << 16) ||
-	    !pkt_add_u32(&b, HFI_PROP_RATE_CONTROL, 0, HFI_PAYLOAD_U32_ENUM, bs, 1u) ||
+	    !pkt_add_u32(&b, HFI_PROP_RATE_CONTROL, 0, HFI_PAYLOAD_U32_ENUM, bs, 0u) ||
 	    !pkt_add_u32(&b, HFI_PROP_MAX_B_FRAMES, 0, HFI_PAYLOAD_U32, bs, 0u) ||
 	    !pkt_add_u32(&b, HFI_PROP_SEQ_HEADER_MODE, 0, HFI_PAYLOAD_U32_ENUM, bs, 4u) ||
 	    !pkt_add_u32(&b, HFI_PROP_COMV_BUFFER_COUNT, 0, HFI_PAYLOAD_U32, bs, 4u) ||
@@ -85,7 +87,7 @@ iris_hfi_encode_frame(struct iris_session *s, struct iris_encode_frame *req)
 	if (!s->bitrate || s->closing || !s->opened || !req->y || !req->uv || !req->output ||
 	    req->y_stride < s->width || req->uv_stride < s->width || !req->capacity ||
 	    (req->flags & ~IRIS_ENCODE_FORCE_IDR) != 0) return EINVAL;
-	if (s->input_queued || s->bitstream_queued) return EBUSY;
+	if (s->input_queued) return EBUSY;
 	const struct iris_dma_buf *in = &s->raw[0], *out = &s->bitstream;
 	uint32_t ybytes = s->y_stride * s->y_scanlines;
 	int err = iris_copy_plane(in->kva, s->y_stride, req->y, req->y_stride, s->width, s->height);
@@ -100,9 +102,12 @@ iris_hfi_encode_frame(struct iris_session *s, struct iris_encode_frame *req)
 		if (!pkt_add_u32(&b, HFI_PROP_REQUEST_SYNC_FRAME, 0, HFI_PAYLOAD_U32_ENUM,
 		    HFI_PORT_RAW, 2u) || !iris_cmdq_write(&b)) return EIO;
 	}
-	if (!iris_queue_buffer(sid, HFI_PORT_BITSTREAM, HFI_BUFFER_BITSTREAM, index,
-	    out->iova, out->size, 0, 0)) return EIO;
-	s->bitstream_queued = true;
+	if (!s->bitstream_queued) {
+		if (!iris_queue_buffer(sid, HFI_PORT_BITSTREAM, HFI_BUFFER_BITSTREAM, index,
+		    out->iova, out->size, 0, 0)) return EIO;
+		s->bitstream_idx = index;
+		s->bitstream_queued = true;
+	}
 	s->next_input_idx++;
 	if (!iris_queue_buffer_ts(sid, HFI_PORT_RAW, HFI_BUFFER_RAW, index, in->iova,
 	    in->size, ybytes + s->uv_stride * s->uv_scanlines, (uint64_t)index * 1000000u / s->fps, 0)) return EIO;

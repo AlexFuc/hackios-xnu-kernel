@@ -406,6 +406,7 @@ struct iris_session {
 	uint32_t            encoded_bytes;
 	uint32_t            encoded_offset;
 	bool                bitstream_queued;
+	uint32_t            bitstream_idx;
 	uint32_t            encoder_start_id;
 	bool                active;
 	bool                opened;

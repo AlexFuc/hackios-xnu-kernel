@@ -211,6 +211,51 @@ preview_sink_render_sample(id self, SEL cmd, CMSampleBufferRef sample, id input)
 	}
 	((void (*)(id, SEL, CMSampleBufferRef, id))original_preview_sink_render)(self, cmd, sample, input);
 }
+
+/*
+ * Track active front IMX615 stream (set by camera_device_worker.inc on stream start)
+ * so recorded front video orientation is rotated 180 degrees without flipping preview pixels.
+ */
+int g_annibale_front_imx615_active;
+
+static int
+waffle_audio_capture_mode_mono(id self, SEL cmd)
+{
+	(void)self;
+	(void)cmd;
+	return 0;
+}
+
+static IMP original_movie_video_orientation;
+
+static int
+waffle_flip_video_orientation_180(int orientation)
+{
+	switch (orientation) {
+	case 1: return 2;
+	case 2: return 1;
+	case 3: return 4;
+	case 4: return 3;
+	default: return orientation;
+	}
+}
+
+static int
+waffle_movie_video_orientation(id self, SEL cmd)
+{
+	typedef int (*orient_fn)(id, SEL);
+	int orientation = ((orient_fn)original_movie_video_orientation)(self, cmd);
+	if (__atomic_load_n(&g_annibale_front_imx615_active, __ATOMIC_ACQUIRE) != 0) {
+		int flipped = waffle_flip_video_orientation_180(orientation);
+		static int logged;
+		if (logged < 8) {
+			logged++;
+			say("annibale: media: IMX615 front videoOrientation %d -> %d\n", orientation, flipped);
+		}
+		return flipped;
+	}
+	return orientation;
+}
 #endif /* ANNIBALE_MEDIA_VIDEO_CAPS_HOST_TEST */
 
 #endif /* ANNIBALE_MEDIA_VIDEO_CAPS_INC */

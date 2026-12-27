@@ -59,14 +59,15 @@ iris_return_buffer(struct iris_session *s, const struct hfi_packet *pkt, bool da
 	if (hb->addr_offset != 0 || hb->data_offset > hb->buffer_size ||
 	    hb->data_size > hb->buffer_size - hb->data_offset) return EIO;
 	if (s->bitrate && (hb->type == HFI_BUFFER_RAW || hb->type == HFI_BUFFER_BITSTREAM)) {
-		if (data_corrupt || (hb->flags & HFI_BUF_FW_FLAG_READONLY) != 0 ||
-		    hb->index != s->next_input_idx - 1u) return EIO;
+		if (data_corrupt || (hb->flags & HFI_BUF_FW_FLAG_READONLY) != 0) return EIO;
 		if (hb->type == HFI_BUFFER_RAW) {
 			if (pkt->port != HFI_PORT_RAW || !s->input_queued ||
+			    hb->index != s->next_input_idx - 1u ||
 			    hb->base_address != s->raw[0].iova || hb->buffer_size != s->raw[0].size) return EIO;
 			s->input_queued = false;
 		} else {
 			if (pkt->port != HFI_PORT_BITSTREAM || !s->bitstream_queued ||
+			    hb->index != s->bitstream_idx ||
 			    hb->base_address != s->bitstream.iova || hb->buffer_size != s->bitstream.size) return EIO;
 			s->encoded_bytes = hb->data_size;
 			s->encoded_offset = hb->data_offset;
