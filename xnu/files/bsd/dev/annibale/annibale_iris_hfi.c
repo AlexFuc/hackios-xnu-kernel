@@ -762,10 +762,36 @@ static void
 iris_protocol_fault(void)
 {
 	g_iris.hw_ready = false;
+	g_iris.fault_recovery_pending = true;
 	for (uint32_t i = 0; i < IRIS_MAX_SESSIONS; i++) {
 		if (g_iris.sessions[i].active) g_iris.sessions[i].error = EIO;
 	}
 	iris_drain_dbgq();
+}
+
+bool
+iris_hfi_reclaim_faulted_sessions(void)
+{
+	if (g_iris.hw_ready || g_iris.pas_authed || g_iris.pas_shutdown_required ||
+	    g_iris.dma_shutdown_unconfirmed) {
+		return false;
+	}
+	for (uint32_t i = 0; i < IRIS_MAX_SESSIONS; i++) {
+		if (g_iris.sessions[i].active && !g_iris.sessions[i].closing) {
+			return false;
+		}
+	}
+	for (uint32_t i = 0; i < IRIS_MAX_SESSIONS; i++) {
+		struct iris_session *s = &g_iris.sessions[i];
+		if (!s->active) continue;
+		if (!iris_free_session_buffers(s)) {
+			iris_say("fault reclaim retained slot=%u: TLB synchronization failed\n",
+			    s->session_id);
+			return false;
+		}
+		memset(s, 0, sizeof(*s));
+	}
+	return true;
 }
 
 #include "annibale_iris_buffers.inc"

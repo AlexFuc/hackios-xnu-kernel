@@ -250,6 +250,7 @@ static inline bool iris_is_waffle(void) { return false; }
 #define HFI_PROP_FRAME_RATE             0x0300010cu
 #define HFI_PROP_RATE_CONTROL           0x0300012au
 #define HFI_PROP_TOTAL_BITRATE          0x0300013bu
+#define HFI_PROP_TOTAL_PEAK_BITRATE     0x0300017cu
 #define HFI_PROP_REQUEST_SYNC_FRAME     0x03000145u
 #define HFI_PROP_MAX_GOP_FRAMES         0x03000146u
 #define HFI_PROP_MAX_B_FRAMES           0x03000147u
@@ -304,6 +305,7 @@ static inline bool iris_is_waffle(void) { return false; }
 #define IRIS_RAW_RETURNED_CORRUPT        3u
 
 #define IRIS_MAX_SESSIONS               4u
+#define IRIS_MAX_RECOVERIES             4u
 #define IRIS_RAW_POOL_COUNT             4u
 #define IRIS_DPB_POOL_COUNT             6u
 #define IRIS_DEC_COMV_COUNT             8u
@@ -461,6 +463,8 @@ struct iris_controller {
 
 	bool                    hw_attempted;
 	bool                    hw_ready;
+	bool                    fault_recovery_pending;
+	uint32_t                recovery_count;
 	bool                    pas_authed;
 	volatile bool           pas_shutdown_required;
 	volatile bool           dma_shutdown_unconfirmed;
@@ -512,16 +516,19 @@ uint32_t waffle_iris_boot_mode(void);
 void     waffle_iris_boot_probe(void);
 bool     waffle_iris_hw_probe_firmware(void);
 bool     waffle_iris_hw_ensure_ready(void);
+bool     waffle_iris_hw_recover(void);
 bool     waffle_iris_return_power_off(void);
 #else
 static inline uint32_t waffle_iris_boot_mode(void) { return 0u; }
 static inline void     waffle_iris_boot_probe(void) {}
 static inline bool     waffle_iris_hw_probe_firmware(void) { return false; }
 static inline bool     waffle_iris_hw_ensure_ready(void) { return false; }
+static inline bool     waffle_iris_hw_recover(void) { return false; }
 static inline bool     waffle_iris_return_power_off(void) { return false; }
 #endif
 
 bool iris_hfi_sys_init(void);
+bool iris_hfi_reclaim_faulted_sessions(void);
 int  iris_hfi_session_open(struct iris_session *s);
 int  iris_hfi_decode_frame(struct iris_session *s, struct iris_decode_frame *req);
 int  iris_hfi_encode_frame(struct iris_session *s, struct iris_encode_frame *req);

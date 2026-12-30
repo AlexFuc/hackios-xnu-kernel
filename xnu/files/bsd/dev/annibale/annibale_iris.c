@@ -46,6 +46,14 @@ iris_dev_open(dev_t dev __unused, int flags __unused, int devtype __unused, stru
 	return 0;
 }
 
+static void
+iris_try_recover_after_fault(void)
+{
+	if (iris_is_waffle() && g_iris.fault_recovery_pending && !g_iris.hw_ready) {
+		(void)waffle_iris_hw_recover();
+	}
+}
+
 static int
 iris_dev_close(dev_t dev __unused, int flags __unused, int devtype __unused, struct proc *p)
 {
@@ -58,10 +66,14 @@ iris_dev_close(dev_t dev __unused, int flags __unused, int devtype __unused, str
 		if (s->active && (pid == 0 || s->owner_pid == pid)) {
 			int result = iris_hfi_session_close(s);
 			if (result == 0) memset(s, 0, sizeof(*s));
-			else {
-				if (error == 0) error = result;
-				iris_say("device close retained slot=%u error=%d\n", s->session_id, result);
-			}
+			else if (error == 0) error = result;
+		}
+	}
+	iris_try_recover_after_fault();
+	for (uint32_t i = 0; i < IRIS_MAX_SESSIONS; i++) {
+		struct iris_session *s = &g_iris.sessions[i];
+		if (s->active && s->closing && (pid == 0 || s->owner_pid == pid)) {
+			iris_say("device close retained slot=%u error=%d\n", s->session_id, error);
 		}
 	}
 	iris_lock_release();
@@ -108,6 +120,7 @@ iris_ioctl_open_session(struct iris_session_params *params, int pid, const struc
 	    params->height < IRIS_MIN_DIM || params->height > IRIS_MAX_HEIGHT) {
 		return EINVAL;
 	}
+	iris_try_recover_after_fault();
 	if (!iris_hw_ensure_ready()) {
 		return EOPNOTSUPP;
 	}
@@ -219,7 +232,10 @@ iris_dev_ioctl(dev_t dev __unused, u_long cmd, caddr_t data, int flags __unused,
 		} else {
 			err = iris_hfi_session_close(s);
 			if (err == 0) memset(s, 0, sizeof(*s));
-			else iris_say("ioctl close retained slot=%u error=%d\n", sid, err);
+			else {
+				iris_try_recover_after_fault();
+				if (s->active) iris_say("ioctl close retained slot=%u error=%d\n", sid, err);
+			}
 		}
 		break;
 	}

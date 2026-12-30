@@ -31,6 +31,8 @@ iris_start_encoder(struct iris_session *s)
 	uint32_t layout[2] = { (s->y_stride << 16) | s->y_scanlines,
 	    (s->uv_stride << 16) | s->uv_scanlines };
 	struct iris_pkt_buf b;
+	iris_say("AVC start sid=%u %ux%u fps=%u br=%u gop=%u rc=cbr_cfr\n",
+	    s->wire_session_id, s->width, s->height, s->fps, s->bitrate, s->key_interval);
 	pkt_begin(&b, s->wire_session_id);
 	if (!pkt_add_u32(&b, HFI_PROP_CODEC, 0, HFI_PAYLOAD_U32_ENUM, HFI_PORT_NONE, HFI_CODEC_ENCODE_AVC) ||
 	    !pkt_add_u32(&b, HFI_PROP_COLOR_FORMAT, 0, HFI_PAYLOAD_U32_ENUM, raw, HFI_COLOR_FMT_NV12) ||
@@ -38,7 +40,6 @@ iris_start_encoder(struct iris_session *s)
 	    !pkt_add(&b, HFI_PROP_CROP_OFFSETS, 0, HFI_PAYLOAD_64_PACKED, raw, crop, sizeof(crop)) ||
 	    !pkt_add(&b, HFI_PROP_LINEAR_STRIDE_SCANLINE, 0, HFI_PAYLOAD_64_PACKED, raw, layout, sizeof(layout)) ||
 	    !pkt_add_u32(&b, HFI_PROP_STAGE, 0, HFI_PAYLOAD_U32, HFI_PORT_NONE, 1u) ||
-	    !pkt_add_u32(&b, HFI_PROP_TOTAL_BITRATE, 0, HFI_PAYLOAD_U32, raw, s->bitrate) ||
 	    /* With B frames disabled, firmware counts only the P frames between IDRs. */
 	    !pkt_add_u32(&b, HFI_PROP_MAX_GOP_FRAMES, 0, HFI_PAYLOAD_U32, raw, s->key_interval - 1u) ||
 	    !iris_cmdq_write(&b)) return EIO;
@@ -51,6 +52,10 @@ iris_start_encoder(struct iris_session *s)
 	    !pkt_add(&b, HFI_PROP_CROP_OFFSETS, 0, HFI_PAYLOAD_64_PACKED, bs, crop, sizeof(crop)) ||
 	    !pkt_add_u32(&b, HFI_PROP_FRAME_RATE, 0, HFI_PAYLOAD_Q16, bs, s->fps << 16) ||
 	    !pkt_add_u32(&b, HFI_PROP_RATE_CONTROL, 0, HFI_PAYLOAD_U32_ENUM, bs, 1u) ||
+	    /* Set initial rate on BITSTREAM after mode; RAW is for live rate changes. */
+	    !pkt_add_u32(&b, HFI_PROP_TOTAL_BITRATE, 0, HFI_PAYLOAD_U32, bs, s->bitrate) ||
+	    /* In CBR mode the peak follows the target unless a separate peak is requested. */
+	    !pkt_add_u32(&b, HFI_PROP_TOTAL_PEAK_BITRATE, 0, HFI_PAYLOAD_U32, bs, s->bitrate) ||
 	    !pkt_add_u32(&b, HFI_PROP_MAX_B_FRAMES, 0, HFI_PAYLOAD_U32, bs, 0u) ||
 	    !pkt_add_u32(&b, HFI_PROP_SEQ_HEADER_MODE, 0, HFI_PAYLOAD_U32_ENUM, bs, 4u) ||
 	    !pkt_add_u32(&b, HFI_PROP_COMV_BUFFER_COUNT, 0, HFI_PAYLOAD_U32, bs, 4u) ||
@@ -104,8 +109,10 @@ iris_hfi_encode_frame(struct iris_session *s, struct iris_encode_frame *req)
 	    out->iova, out->size, 0, 0)) return EIO;
 	s->bitstream_queued = true;
 	s->next_input_idx++;
+	/* HFI rate control uses the RAW input's nanosecond timeline, as in vb2_buffer.timestamp. */
+	uint64_t timestamp_ns = (uint64_t)index * 1000000000ULL / s->fps;
 	if (!iris_queue_buffer_ts(sid, HFI_PORT_RAW, HFI_BUFFER_RAW, index, in->iova,
-	    in->size, ybytes + s->uv_stride * s->uv_scanlines, (uint64_t)index * 1000000u / s->fps, 0)) return EIO;
+	    in->size, ybytes + s->uv_stride * s->uv_scanlines, timestamp_ns, 0)) return EIO;
 	s->input_queued = true;
 	/* Neither DMA region can be reused until both matching returns arrive. */
 	for (unsigned i = 0; i < 2000u; i++) {
@@ -118,7 +125,8 @@ iris_hfi_encode_frame(struct iris_session *s, struct iris_encode_frame *req)
 			iris_cache_clean_inval(src, s->encoded_bytes);
 			err = copyout(src, (user_addr_t)req->output, s->encoded_bytes);
 			if (err == 0) req->bytes = s->encoded_bytes;
-			if (index < 3u) iris_say("AVC sid=%u index=%u bytes=%u\n", sid, index, req->bytes);
+			if (index < 3u) iris_say("AVC sid=%u index=%u bytes=%u target_bps=%u fps=%u timestamp_ns=%llu\n",
+			    sid, index, req->bytes, s->bitrate, s->fps, (unsigned long long)timestamp_ns);
 			return err;
 		}
 		if (!rc) iris_sleep_us(250u);

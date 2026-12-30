@@ -172,21 +172,32 @@ jobs:
         working-directory: userland/userland
         run: |
           set -x
+          cp ../../tools/waffle/userland/src/{waffle_videotoolbox_avc.mm,annibale_avc_vui.h,media_video_caps.inc} src/inject/
+          cp ../../tools/waffle/userland/src/camera_pool_policy.h src/services/
           python3 ../../tools/waffle/tests/test_camera_exposure.py src/services/camera_isp.c
           python3 ../../tools/waffle/tests/test_camera_capture.py src/services
           python3 ../../tools/waffle/tests/test_camera_postprocess.py src/services
           python3 ../../tools/waffle/tests/test_camera_zsl.py src/services
           python3 ../../tools/waffle/tests/test_camera_focus_frames.py src/services
           python3 ../../tools/waffle/tests/test_camera_pd_read.py src/services
+          python3 ../../tools/waffle/tests/test_phase1_media_video_caps.py
+          xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 \
+            -Isrc/boot -Isrc/inject -Isrc/gfx -Isrc/services -Isrc/apps -Isrc/tests \
+            -iquote../../xnu/files/bsd/sys -DANNIBALE_AVC -Wno-four-char-constants \
+            -c -Os -Wall -Wextra -Werror src/inject/waffle_videotoolbox_avc.mm \
+            -o "$RUNNER_TEMP/waffle_videotoolbox_avc.o"
           xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 \
             -Isrc/boot -Isrc/inject -Isrc/gfx -Isrc/services -Isrc/apps -Isrc/tests \
             -dynamiclib -install_name /annibale/lib/libannibale-media.dylib -O2 \
             -framework CoreFoundation -framework CoreMedia -framework CoreVideo -framework IOSurface \
-            -lobjc -lMobileGestalt src/inject/inject_media.c src/services/camera_device.c \
-            src/services/camera_isp.c -o ../../out/libannibale-media.dylib
+            -framework VideoToolbox -framework Accelerate -framework Foundation \
+            -lobjc -lc++ -lMobileGestalt src/inject/inject_media.c src/services/camera_device.c \
+            src/services/camera_isp.c "$RUNNER_TEMP/waffle_videotoolbox_avc.o" \
+            -o ../../out/libannibale-media.dylib
           codesign --force --sign - ../../out/libannibale-media.dylib
           codesign --verify --strict ../../out/libannibale-media.dylib
           strings ../../out/libannibale-media.dylib | grep -q "AudioRemixSubscriber"
+          strings ../../out/libannibale-media.dylib | grep -q "Qualcomm Iris AVC"
           shasum -a 256 ../../out/libannibale-media.dylib | tee ../../out/libannibale-media.dylib.sha256
 
       - name: AnnibaleAudio HAL bundle

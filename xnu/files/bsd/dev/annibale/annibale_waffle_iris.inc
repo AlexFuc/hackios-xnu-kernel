@@ -846,7 +846,7 @@ waffle_iris_boot_controller(void)
 bool
 waffle_iris_return_power_off(void)
 {
-	if (!g_iris.mmio || !g_iris.vidcc || !g_iris.hw_ready) {
+	if (!g_iris.mmio || !g_iris.vidcc || (!g_iris.hw_ready && !g_iris.fault_recovery_pending)) {
 		return false;
 	}
 	/* Confirm power domains and controller clock are awake before reading VPU MMIO */
@@ -948,6 +948,81 @@ waffle_iris_return_power_off(void)
 		}
 	}
 	return collapsed;
+}
+
+bool
+waffle_iris_hw_recover(void)
+{
+	if (!g_iris.fault_recovery_pending || g_iris.hw_ready) {
+		return false;
+	}
+	if (g_iris.recovery_count >= IRIS_MAX_RECOVERIES) {
+		static bool budget_logged = false;
+		if (!budget_logged) {
+			budget_logged = true;
+			iris_say("waffle VPU33 fault recovery budget exhausted (%u/%u); retaining fault state\n",
+			    g_iris.recovery_count, IRIS_MAX_RECOVERIES);
+		}
+		return false;
+	}
+	for (uint32_t i = 0; i < IRIS_MAX_SESSIONS; i++) {
+		if (g_iris.sessions[i].active && !g_iris.sessions[i].closing) {
+			return false;
+		}
+	}
+
+	if (g_iris.pas_shutdown_required || g_iris.pas_authed) {
+		g_iris.dma_shutdown_unconfirmed = true;
+		if (!iris_pas_call(0x42000206ULL, 1ULL, 0, 0)) {
+			iris_say("waffle VPU33 recovery deferred: PAS 9 shutdown failed; DMA retained\n");
+			return false;
+		}
+		g_iris.pas_shutdown_required = false;
+		g_iris.pas_authed = false;
+		WAFFLE_IRIS_DSB();
+	}
+
+	bool powered_off = waffle_iris_return_power_off();
+	if (!powered_off && g_iris.vidcc != 0) {
+		uint32_t mvs0_cbcr = mmio_r32(g_iris.vidcc, WAFFLE_VIDCC_MVS0_CBCR);
+		if (mvs0_cbcr != UINT32_MAX) {
+			mmio_w32(g_iris.vidcc, WAFFLE_VIDCC_MVS0_CBCR, mvs0_cbcr & ~1u);
+		}
+		bool mvs0_off = iris_return_collapse(WAFFLE_VIDCC_MVS0_GDSCR);
+		if (g_iris.gcc != 0) {
+			(void)waffle_iris_pulse_ares(g_iris.gcc, WAFFLE_GCC_VIDEO_AXI0_CBCR, 1000u);
+		}
+		(void)waffle_iris_pulse_ares(g_iris.vidcc, WAFFLE_VIDCC_MVS0C_CBCR, 1000u);
+		uint32_t mvs0c_cbcr = mmio_r32(g_iris.vidcc, WAFFLE_VIDCC_MVS0C_CBCR);
+		if (mvs0c_cbcr != UINT32_MAX) {
+			mmio_w32(g_iris.vidcc, WAFFLE_VIDCC_MVS0C_CBCR, mvs0c_cbcr & ~1u);
+		}
+		bool mvs0c_off = iris_return_collapse(WAFFLE_VIDCC_MVS0C_GDSCR);
+		if (g_iris.gcc != 0) {
+			uint32_t axi0 = mmio_r32(g_iris.gcc, WAFFLE_GCC_VIDEO_AXI0_CBCR);
+			if (axi0 != UINT32_MAX) {
+				mmio_w32(g_iris.gcc, WAFFLE_GCC_VIDEO_AXI0_CBCR, axi0 & ~1u);
+			}
+		}
+		powered_off = mvs0_off && mvs0c_off;
+	}
+	if (!powered_off) {
+		iris_say("waffle VPU33 recovery deferred: MVS0/MVS0C collapse unconfirmed; DMA retained\n");
+		return false;
+	}
+	g_iris.dma_shutdown_unconfirmed = false;
+
+	if (!iris_hfi_reclaim_faulted_sessions()) {
+		iris_say("waffle VPU33 recovery deferred: session DMA reclaim failed\n");
+		return false;
+	}
+
+	g_iris.recovery_count++;
+	g_iris.fault_recovery_pending = false;
+	g_iris.hw_attempted = false;
+	iris_say("waffle VPU33 fault recovery #%u complete (PAS9 off, MVS0/MVS0C collapsed, slots reclaimed)\n",
+	    g_iris.recovery_count);
+	return true;
 }
 
 bool
