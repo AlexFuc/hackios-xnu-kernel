@@ -268,7 +268,7 @@ jobs:
               -DOSLOG_LINES=2000 \
               '-DOSLOG_FILE="/private/var/tmp/cc_oslog.log"' \
               '-DOSLOG_FALLBACK_FILE="/private/var/db/annibale-nircache/cc_oslog.log"' \
-              '-DOSLOG_MATCH="ImsStatus|IMSReg|ims.reg|ims.sip|IPTelephony|bambi|ipsec|IPSec|IKE|ike|P-CSCF|pcscf|SIP/|REGISTER|INVITE|BYE|CANCEL|401 |403 |404 |408 |480 |486 |488 |500 |503 |504 |VoLTE|VoNR|TransportFallback|WMS|wms|QMI.Voice|qmi.wms|qmi.voice|CallFailed|cs.call|call.ctrl|5wi.ctr|5wi.ims|5wi.reg|5wi.sip|5wi.call|5wi.sms|5wi.sec|5wi.net|5wi.ipsec|nw_path_evaluator|pdp_ip1|rd0|Entitlement|kSimStateReady|kSimStateDetected|StartNetwork|handleActivate|qmiOnline|kDataNot|kDataAttached|CarrierBundleChange|Resetting baseband|isDataAllowed|activation_gemini|Data is not"' \
+              '-DOSLOG_MATCH="ImsStatus|IMSReg|ims.reg|ims.sip|IPTelephony|bambi|ipsec|IPSec|IKE|ike|P-CSCF|pcscf|SIP/|REGISTER|INVITE|BYE|CANCEL|401 |403 |404 |408 |480 |486 |488 |500 |503 |504 |VoLTE|VoNR|TransportFallback|WMS|wms|QMI.Voice|qmi.wms|qmi.voice|CallFailed|cs.call|call.ctrl|5wi.ctr|5wi.ims|5wi.reg|5wi.sip|5wi.call|5wi.sms|5wi.sec|5wi.net|5wi.ipsec|nw_path_evaluator|pdp_ip1|rd0|Entitlement|kSimStateReady|kSimStateDetected|StartNetwork|handleActivate|qmiOnline|kDataNot|kDataAttached|CarrierBundle|cb.server|cb.mgr|cb.client|cb.sub|BundleSymlink|BundleLink|Resetting baseband|isDataAllowed|activation_gemini|Data is not"' \
               userland/userland/src/inject/oslogwatch.c -o out/libannibale-oslog.dylib
             codesign --force --sign - out/libannibale-oslog.dylib
             codesign --verify --strict out/libannibale-oslog.dylib

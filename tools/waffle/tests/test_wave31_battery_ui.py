@@ -172,7 +172,8 @@ class TestBatterySnapshot(unittest.TestCase):
             self.skipTest("no host C compiler")
         code = SRC.with_name("waffle_probe.m").read_text(encoding="utf-8")
         classify = section(code, "static const char *\nprobe_known_carrier_name", "static int\ncmd_carriers(")
-        harness = "#include <assert.h>\n#include <string.h>\n#include <strings.h>\n" + classify + r"""
+        sanitize = section(code, "static bool\nprobe_is_hex_char", "static void\nprobe_dump_tree(")
+        harness = "#include <assert.h>\n#include <stdbool.h>\n#include <stddef.h>\n#include <string.h>\n#include <strings.h>\n" + classify + "\n" + sanitize + r"""
 int main(void) {
     assert(!strcmp(probe_known_carrier_name(NULL), "not reported"));
     assert(!strcmp(probe_known_carrier_name(""), "not reported"));
@@ -180,6 +181,13 @@ int main(void) {
     assert(!strcmp(probe_known_carrier_name("CHN-CT"), "China Telecom"));
     assert(!strcmp(probe_known_carrier_name("中国联通"), "China Unicom"));
     assert(!strcmp(probe_known_carrier_name("untrusted service text"), "other"));
+    char out[256];
+    probe_sanitize_path("/System/Library/Carrier Bundles/iPhone/46000", out, sizeof(out));
+    assert(!strcmp(out, "/System/Library/Carrier Bundles/iPhone/46000"));
+    probe_sanitize_path("device+carrier+iPhone18,3+ChinaTelecom_USIM_cn+70.0.plist", out, sizeof(out));
+    assert(!strcmp(out, "device+carrier+iPhone18,3+ChinaTelecom_USIM_cn+70.0.plist"));
+    probe_sanitize_path("/tmp/8986001234567890f123_460001234567890.plist", out, sizeof(out));
+    assert(!strcmp(out, "/tmp/[ID]_[ID].plist"));
     return 0;
 }
 """

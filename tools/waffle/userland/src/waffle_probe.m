@@ -6,15 +6,18 @@
  *   audio          inspect AVAudioSession, AVOutputContext, and AVSystemController pickable routes/volume
  *   video [front]  run real AVCaptureSession video+audio capture for 2.5 s and count non-black frames
  *   photo [front]  capture and encode in memory, without saving or logging the picture
- *   carriers       compare service providers without printing subscriber identifiers
- *   telephony      observe public CoreTelephony radio/data service status only (no identifiers)
- *   open BUNDLEID  launch an iOS app via FBSOpenApplicationService / LSApplicationWorkspace
+ *   carriers             compare service providers without printing subscriber identifiers
+ *   telephony            observe public CoreTelephony radio/data service status only (no identifiers)
+ *   carrier-links        read-only inspection of Carrier Bundles symlinks/dirs/permissions (no identifiers)
+ *   carrier-links-reset  atomically back up Carrier Bundles to CarrierBundles.bak and recreate 501:501 dirs
+ *   open BUNDLEID        launch an iOS app via FBSOpenApplicationService / LSApplicationWorkspace
  */
 #import <AVFoundation/AVFoundation.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
 #import <CoreFoundation/CoreFoundation.h>
+#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -27,6 +30,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include "waffle_telephony_status.h"
 
@@ -505,6 +509,146 @@ cmd_video(bool front, bool photo)
 	return sink.nonBlack > 0 ? 0 : 1;
 }
 
+static bool
+probe_is_hex_char(char c)
+{
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+/* Redact any contiguous hex/digit run of length >= 10 with >= 6 decimal digits (ICCID/IMSI/IMEI)
+ * while preserving 5-digit PLMNs (46000/46011), bundle names, and version numbers. */
+static void
+probe_sanitize_path(const char *in, char *out, size_t out_sz)
+{
+	size_t w = 0;
+	if (out_sz == 0) return;
+	if (in == NULL) {
+		out[0] = '\0';
+		return;
+	}
+	for (size_t i = 0; in[i] != '\0' && w + 1 < out_sz;) {
+		if (probe_is_hex_char(in[i])) {
+			size_t j = i, digits = 0;
+			while (in[j] != '\0' && probe_is_hex_char(in[j])) {
+				if (in[j] >= '0' && in[j] <= '9') digits++;
+				j++;
+			}
+			size_t run = j - i;
+			if (run >= 10u && digits >= 6u) {
+				const char *tag = "[ID]";
+				for (size_t k = 0; tag[k] != '\0' && w + 1 < out_sz; k++)
+					out[w++] = tag[k];
+			} else {
+				for (size_t k = i; k < j && w + 1 < out_sz; k++)
+					out[w++] = in[k];
+			}
+			i = j;
+		} else {
+			out[w++] = in[i++];
+		}
+	}
+	out[w] = '\0';
+}
+
+static void
+probe_dump_tree(const char *path, int depth, int max_depth)
+{
+	struct stat st;
+	char spath[512];
+	probe_sanitize_path(path, spath, sizeof(spath));
+	if (lstat(path, &st) != 0) {
+		printf("waffle_probe: cb_entry err=%d (%s) %s\n", errno, strerror(errno), spath);
+		return;
+	}
+	char kind = S_ISDIR(st.st_mode) ? 'd' : S_ISLNK(st.st_mode) ? 'l' : S_ISREG(st.st_mode) ? '-' : '?';
+	if (S_ISLNK(st.st_mode)) {
+		char target[512], starget[512];
+		ssize_t n = readlink(path, target, sizeof(target) - 1);
+		if (n >= 0) {
+			target[n] = '\0';
+			probe_sanitize_path(target, starget, sizeof(starget));
+		} else {
+			snprintf(starget, sizeof(starget), "(readlink err=%d)", errno);
+		}
+		printf("waffle_probe: cb_entry %c %04o %u:%u %lld %ld %s -> %s\n",
+		    kind, (unsigned)(st.st_mode & 07777), (unsigned)st.st_uid, (unsigned)st.st_gid,
+		    (long long)st.st_size, (long)st.st_mtime, spath, starget);
+		return;
+	}
+	printf("waffle_probe: cb_entry %c %04o %u:%u %lld %ld %s\n",
+	    kind, (unsigned)(st.st_mode & 07777), (unsigned)st.st_uid, (unsigned)st.st_gid,
+	    (long long)st.st_size, (long)st.st_mtime, spath);
+	if (!S_ISDIR(st.st_mode) || depth >= max_depth) return;
+	DIR *dir = opendir(path);
+	if (!dir) {
+		printf("waffle_probe: cb_entry opendir err=%d (%s) %s\n", errno, strerror(errno), spath);
+		return;
+	}
+	struct dirent *de;
+	while ((de = readdir(dir)) != NULL) {
+		if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+		char child[1024];
+		int n = snprintf(child, sizeof(child), "%s/%s", path, de->d_name);
+		if (n > 0 && (size_t)n < sizeof(child))
+			probe_dump_tree(child, depth + 1, max_depth);
+	}
+	closedir(dir);
+}
+
+static int
+cmd_carrier_links(void)
+{
+	static const char *const sys_links[] = {
+		"/System/Library/Carrier Bundles/iPhone/46000",
+		"/System/Library/Carrier Bundles/iPhone/46011",
+	};
+	for (size_t i = 0; i < sizeof(sys_links) / sizeof(sys_links[0]); i++)
+		probe_dump_tree(sys_links[i], 0, 0);
+	probe_dump_tree("/private/var/mobile/Library/Carrier Bundles", 0, 4);
+	probe_dump_tree("/private/var/wireless/Library/Carrier Bundles", 0, 4);
+	return 0;
+}
+
+static int
+cmd_carrier_links_reset(void)
+{
+	static const char *const live_dir = "/private/var/mobile/Library/Carrier Bundles";
+	static const char *const bak_dir  = "/private/var/mobile/Library/CarrierBundles.bak";
+	static const char *const subdirs[] = {
+		"/private/var/mobile/Library/Carrier Bundles",
+		"/private/var/mobile/Library/Carrier Bundles/BundleLinks",
+		"/private/var/mobile/Library/Carrier Bundles/Library",
+		"/private/var/mobile/Library/Carrier Bundles/Library/Preferences",
+		"/private/var/mobile/Library/Carrier Bundles/Overlay",
+	};
+	struct stat st;
+	if (lstat(bak_dir, &st) == 0) {
+		printf("waffle_probe: carrier-links-reset refused: backup already exists (%s)\n", bak_dir);
+		return 1;
+	}
+	if (lstat(live_dir, &st) == 0) {
+		if (rename(live_dir, bak_dir) != 0) {
+			printf("waffle_probe: carrier-links-reset rename failed errno=%d (%s)\n", errno, strerror(errno));
+			return 1;
+		}
+		printf("waffle_probe: carrier-links-reset backed up -> %s\n", bak_dir);
+	}
+	for (size_t i = 0; i < sizeof(subdirs) / sizeof(subdirs[0]); i++) {
+		if (mkdir(subdirs[i], 0755) != 0 && errno != EEXIST) {
+			printf("waffle_probe: carrier-links-reset mkdir %s failed errno=%d (%s)\n",
+			    subdirs[i], errno, strerror(errno));
+			return 1;
+		}
+		if (chmod(subdirs[i], 0755) != 0 || chown(subdirs[i], 501, 501) != 0) {
+			printf("waffle_probe: carrier-links-reset chmod/chown %s failed errno=%d (%s)\n",
+			    subdirs[i], errno, strerror(errno));
+			return 1;
+		}
+	}
+	printf("waffle_probe: carrier-links-reset OK (recreated 501:501 Carrier Bundles tree)\n");
+	return 0;
+}
+
 static int
 cmd_open(const char *bid_c)
 {
@@ -549,13 +693,15 @@ main(int argc, char **argv)
 	@autoreleasepool {
 		setvbuf(stdout, NULL, _IONBF, 0);
 		if (argc < 2) {
-			printf("usage: waffle_probe sensors | audio | video [front] | photo [front] | carriers | telephony | open BUNDLEID\n");
+			printf("usage: waffle_probe sensors | audio | video [front] | photo [front] | carriers | telephony | carrier-links | carrier-links-reset | open BUNDLEID\n");
 			return 2;
 		}
 		if (strcmp(argv[1], "sensors") == 0) return cmd_sensors();
 		if (strcmp(argv[1], "audio") == 0) return cmd_audio();
 		if (strcmp(argv[1], "carriers") == 0) return cmd_carriers();
 		if (strcmp(argv[1], "telephony") == 0) return cmd_telephony();
+		if (strcmp(argv[1], "carrier-links") == 0) return cmd_carrier_links();
+		if (strcmp(argv[1], "carrier-links-reset") == 0) return cmd_carrier_links_reset();
 		if (strcmp(argv[1], "video") == 0 || strcmp(argv[1], "photo") == 0)
 			return cmd_video(argc > 2 && strcmp(argv[2], "front") == 0, strcmp(argv[1], "photo") == 0);
 		if (strcmp(argv[1], "open") == 0 && argc > 2) return cmd_open(argv[2]);
