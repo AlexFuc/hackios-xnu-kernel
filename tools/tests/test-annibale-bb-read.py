@@ -150,7 +150,7 @@ static IOReturn submit_async_read(AppleBasebandPCIUserClient &client) {
 static void enqueue_frame(uint8_t value = 0x5a, int slot = -1, uint64_t generation = 0, void *owner = nullptr) {
     auto *data = static_cast<uint8_t *>(malloc(1));
     *data = value;
-    channel.frames[(channel.head + channel.count++) % BB_QUEUE] = {1, data, slot, generation, owner};
+    channel.frames[(channel.head + channel.count++) % BB_QUEUE] = {1, data, slot, generation, owner, 2};
 }
 static void abort_first() { first.cancelReads(false); }
 
@@ -203,6 +203,7 @@ int main() {
     assert(pending_completions == 2 && async_status == kIOReturnSuccess && async_length == 1 && output[0] == 0x5a);
     assert(channel.reads_waiting == 0 && channel.count == 0 && live_memory == 0);
     assert(driver_releases == 2 && mig_releases == 2);
+    assert(bb_nas_delivery[1].async_ok && !bb_nas_delivery[0].async_ok);
 
     assert(submit_async_read(first) == kIOReturnSuccess);
     first.cancelReads(true);
@@ -216,6 +217,7 @@ int main() {
     fail_async_send = false;
     assert(driver_releases == 4 && live_memory == 0);
     assert(channel.reads_completed == completed_before_ipc_error);
+    assert(bb_nas_delivery[1].read_error==1);
 
     enqueue_frame();
     assert(submit_async_read(first) == kIOReturnSuccess);
@@ -262,6 +264,7 @@ int main() {
     const auto completions = pending_completions;
     bb_complete(nullptr, nullptr);
     assert(channel.count == 0 && channel.reads_waiting == 1 && pending_completions == completions);
+    assert(bb_nas_delivery[1].stale && bb_nas_delivery[1].sync_ok);
     enqueue_frame(0x5b, slot, bb_qmux.client[slot].generation);
     bb_complete(nullptr, nullptr);
     assert(channel.count == 0 && channel.reads_waiting == 0 && pending_completions == completions + 1 && output[0] == 0x5b);
@@ -308,6 +311,13 @@ int main() {
     enqueue_frame(0xdd, -1, 0, nullptr);
     assert(pds_uc.read(&sync_read) == kIOReturnSuccess && output[0] == 0xdd && channel.count == 0);
 
+    const auto before = bb_nas_delivery[1];
+    enqueue_frame(0x11, nas_slot, bb_qmux.client[nas_slot].generation);
+    assert(pds_uc.read(&sync_read)==kIOReturnSuccess);
+    enqueue_frame(0x12, nas_slot, bb_qmux.client[nas_slot].generation);
+    assert(second.read(&sync_read)==kIOReturnSuccess);
+    assert(bb_nas_delivery[1].same_owner==before.same_owner+1);
+    assert(bb_nas_delivery[1].split_owner==before.split_owner+1);
     pds_uc.cancelReads(true);
     first.cancelReads(true);
 }

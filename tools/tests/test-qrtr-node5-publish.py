@@ -15,6 +15,7 @@ HARNESS = r'''
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(__APPLE__)
 /* Host libc does not provide C11 Annex K. Preserve production's initial
  * zeroing semantics and bounds in the fixture, not in the kernel. */
 static int memset_s(void *p, size_t capacity, int c, size_t n) {
@@ -23,6 +24,7 @@ static int memset_s(void *p, size_t capacity, int c, size_t n) {
     while (n--) *v++ = (unsigned char)c;
     return 0;
 }
+#endif
 
 typedef int lck_mtx_t;
 typedef void *thread_t;

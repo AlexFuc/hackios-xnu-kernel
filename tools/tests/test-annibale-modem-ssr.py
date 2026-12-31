@@ -388,6 +388,12 @@ static void annibale_qrtr_attach_node(uint32_t node, int (*send)(const void *, u
     ev("attach %u %s", node, send == NULL ? "none" : "send");
 }}
 {tz_infra}
+/* No hardware WAITQ sleep/wake in these scripted PAS fixtures. */
+static bool annibale_scm_waitq(int64_t answer, uint64_t queue, uint64_t *function) {{
+    assert(answer != 3); /* no wake, sleep cannot be serviced */
+    (void)queue; (void)function;
+    return false;
+}}
 {tz_smc}
 {tz_mock}
 static bool annibale_aoss_send_msg(const char *m) {{ ev("aoss %s", strstr(m, "val: off") ? "off" : "on"); return true; }}

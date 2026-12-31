@@ -233,9 +233,14 @@ AppleBasebandPCIUserClient::read(IOExternalMethodArguments *args)
 	}
 	IOReturn result = bb_copy_out(args, frame.data, frame.len);
 	IOFreeData(frame.data, frame.len);
-	if (result == kIOReturnSuccess && fChannel == BBB_SAHARA) {
-		IOLockLock(bb_lock);
-		ch->reads_completed++;
+	if (frame.nas_tag || (result == kIOReturnSuccess && fChannel == BBB_SAHARA)) {
+        IOLockLock(bb_lock);
+        if (frame.nas_tag) {
+            auto &d = bb_nas_delivery[frame.nas_tag - 1];
+            if (result == kIOReturnSuccess) d.sync_ok++;
+            else d.read_error++;
+        }
+        if (result == kIOReturnSuccess && fChannel == BBB_SAHARA) ch->reads_completed++;
 		IOLockUnlock(bb_lock);
 	}
 	return result;
@@ -983,7 +988,7 @@ void
 annibale_bb_start(void)
 {
 	IOService *provider = IOService::getPlatform();
-	uint32_t no_wds = 0, sim_activation = 0, made = 0, wanted = 4u + BBB_CHANNEL_COUNT;
+	uint32_t modem = 0, waffle_modem = 0, no_wds = 0, sim_activation = 0, made = 0, wanted = 4u + BBB_CHANNEL_COUNT;
 
 	if (!bb_boot_enabled() || bb_published || provider == NULL) {
 		return;
@@ -999,6 +1004,9 @@ annibale_bb_start(void)
 	}
 	bbq_init(&bb_qmux, bb_find_server, NULL);
 	bb_qmux.find_loc = bb_find_loc;
+	PE_parse_boot_argn("modem", &modem, sizeof(modem));
+	PE_parse_boot_argn("waffle_modem", &waffle_modem, sizeof(waffle_modem));
+	bool hold_qmux = (modem == 3u) || (annibale_platform_is_waffle() && waffle_modem == 2u);
 	PE_parse_boot_argn("modem_no_wds", &no_wds, sizeof(no_wds));
 	bb_qmux.no_wds = no_wds == 1;
 	PE_parse_boot_argn("bb_sim_activation", &sim_activation, sizeof(sim_activation));
@@ -1007,6 +1015,7 @@ annibale_bb_start(void)
 	}
 	PE_parse_boot_argn("modem_nas_usage", &bb_usage_arg, sizeof(bb_usage_arg));
 	PE_parse_boot_argn("bb_wds_selftest", &bb_wds_selftest_arg, sizeof(bb_wds_selftest_arg));
+	PE_parse_boot_argn("bb_imsa_probe", &bb_imsa_probe_arg, sizeof(bb_imsa_probe_arg));
 	PE_parse_boot_argn("bb_radio_diag", &bb_radio_diag_arg, sizeof(bb_radio_diag_arg));
 	bb_act.extended = sim_activation == 1;
 	bbb_control_init(&bb_board);
@@ -1022,6 +1031,9 @@ annibale_bb_start(void)
 				if (c == BBB_SAHARA) {
 					bb_sahara_if = interface;   /* hold unregistered until SBL; counted so the node is made at boot */
 					interface = NULL;
+				} else if (hold_qmux && (c == BBB_QMUX1 || c == BBB_QMUX2)) {
+					bb_held_qmux[c == BBB_QMUX1 ? 0 : 1] = interface;
+					interface = NULL;
 				} else {
 					interface->registerService();
 				}
@@ -1035,7 +1047,7 @@ annibale_bb_start(void)
 	made += bb_publish(OSTypeAlloc(AppleBasebandPCIMAVPDPManager), provider, NULL);
 	made += bb_publish(OSTypeAlloc(AppleIPAppender), provider, "AppleIPAppenderUserClient");
 	bb_published = 1;
-	IOLog("annibale-bb: %u of %u services published (AppleBaseband, AppleBasebandPCIControl, %u channels, PDP manager, "
+	IOLog("annibale-bb: %u of %u services created (AppleBaseband, AppleBasebandPCIControl, %u channels, PDP manager, "
 	    "AppleIPAppender)\n", made, wanted, (unsigned)BBB_CHANNEL_COUNT);
 	/* the node sends CommCenter down the cellular path, which needs every one of these services */
 	if (made == wanted) {
@@ -1043,4 +1055,30 @@ annibale_bb_start(void)
 	} else {
 		IOLog("annibale-bb: services missing; no device tree node /" BBB_DT_NODE "\n");
 	}
+}
+
+/* CommCenter can exhaust Get Client ID retries before QRTR announces node 0.
+ * Publish both interfaces once MPSS offers DMS, NAS and UIM. Matching may
+ * reenter the bridge, so register without bb_lock or a QRTR lock. */
+static void
+bb_qmux_poll(void)
+{
+	if (bb_held_qmux[0] == NULL && bb_held_qmux[1] == NULL) {
+		return;
+	}
+	uint32_t node, port;
+	if (!bb_find_server(NULL, BBQ_SERVICE_DMS, &node, &port) ||
+	    !bb_find_server(NULL, BBQ_SERVICE_NAS, &node, &port) ||
+	    !bb_find_server(NULL, BBQ_SERVICE_UIM, &node, &port)) {
+		return;
+	}
+	for (unsigned i = 0; i < BBQ_CHANNELS; i++) {
+		IOService *interface = bb_held_qmux[i];
+		if (interface != NULL) {
+			bb_held_qmux[i] = NULL;
+			interface->registerService();
+			interface->release();
+		}
+	}
+	IOLog("annibale-bb: QMUX published after MPSS DMS, NAS and UIM ready\n");
 }

@@ -91,6 +91,30 @@ static struct {
 /* Waffle DSDS shared NAS port hygiene: per-port BindSubscription cache and monotonic 0x0003 indication mask. */
 static uint8_t bb_nas_port_bound[2];
 static bool bb_nas_port_bind_dedup[2];
+/* One pending follower per logical client. Preserve the original client
+ * transaction and generation across the single shared-port bind. */
+static struct bb_bind_waiter {
+    uint64_t generation;
+    uint16_t txn;
+} bb_bind_wait[2][BBQ_MAX_CLIENTS];
+
+static void
+bb_bind_complete(unsigned sub, uint16_t error)
+{
+    for (unsigned i = 0; i < BBQ_MAX_CLIENTS; i++) {
+        auto &w = bb_bind_wait[sub][i];
+        if (!w.generation) continue;
+        const auto &c = bb_qmux.client[i];
+        if (c.generation == w.generation && c.service == 3 && bbq_client_current(&bb_qmux, &c)) {
+            uint8_t frame[BBQ_HDR + BBQ_SDU_HDR + 7];
+            uint16_t status = bbq_client_mux_index(&c) == (int)sub ? error : BBQ_ERR_INTERNAL;
+            uint32_t n = bbq_service_message(BBQ_RESPONSE, w.txn, 0x45, c.service, c.cid,
+                status, NULL, 0, frame, sizeof(frame));
+            if (n) bb_push(bb_qmux_channel(c.channel), frame, n, (int)i);
+        }
+        w = {};
+    }
+}
 static bool bb_nas_port_rebind_want[2];
 static uint8_t bb_nas_port_rebind_tries[2];
 static bool bb_nas_port_rebind_inflight[2];
@@ -104,6 +128,7 @@ static void
 bb_nas_port_state_reset(unsigned m)
 {
 	if (m < 2u) {
+		memset(bb_bind_wait[m], 0, sizeof(bb_bind_wait[m]));
 		bb_nas_port_bound[m] = 0u;
 		memset(bb_nas_radio[m], 0, sizeof(bb_nas_radio[m]));
 		bb_nas_port_bind_dedup[m] = false;
@@ -121,6 +146,7 @@ bb_nas_port_bind_failed(uint8_t sub)
 	if (sub >= 2u) {
 		return;
 	}
+	bb_bind_complete(sub, BBQ_ERR_INTERNAL);
 	bb_nas_port_bound[sub] = 0u;
 	if (bb_nas_port_bind_dedup[sub] && !bbq_mux_idle(&bb_qmux, sub) &&
 	    bb_nas_port_rebind_tries[sub] < 4u) {
@@ -821,42 +847,58 @@ bb_nas_sub_local(uint32_t channel, struct bbq_result &r, const uint8_t *sdu,
 		return true;
 	}
 	uint64_t generation = bb_qmux.client[r.slot].generation;
+	uint32_t local_err = 0u;
 	if (message == 0x45u && (v = bbq_tlv(sdu + BBQ_SDU_HDR, bbq_rd16(sdu + 5), 0x01, &vlen)) != NULL && vlen >= 1u) {
 		bb_nas_sub[r.slot].generation = generation;
 		bb_nas_sub[r.slot].subscription = v[0];
-		if (annibale_platform_is_waffle()) {
+		if (v[0] >= 2u) {
+			/* Keep unsupported subscriptions (>= 2) isolated from SIM 1 and SIM 2 shared ports. */
+			bbq_mux_set_secondary(&bb_qmux, (unsigned)r.slot, 2u);
+		} else if (annibale_platform_is_waffle()) {
 			unsigned sub = v[0] == 1u ? 1u : 0u;
 			bbq_mux_set_secondary(&bb_qmux, (unsigned)r.slot, sub);
-			if (v[0] <= 1u) {
-				/* Cache BindSubscription per shared port so multiple CommCenter clients never
-				 * repeatedly re-bind and stall svc 0x3[sub 1] on SM8650 MPSS. */
-				if (bb_nas_port_bound[sub] >= 1u) {
-					if (bb_nas_port_bound[sub] == 1u) {
-						bb_nas_port_bind_dedup[sub] = true;
+			/* Cache BindSubscription per shared port so multiple CommCenter clients never
+			 * repeatedly re-bind and stall svc 0x3[sub 1] on SM8650 MPSS. */
+			if (bb_nas_port_bound[sub] >= 1u) {
+				if (bb_nas_port_bound[sub] == 1u) {
+					auto &w = bb_bind_wait[sub][r.slot];
+					uint16_t txn = (uint16_t)bbq_rd16(sdu + 1);
+					if (w.generation == generation && w.txn != txn) {
+						n = bbq_service_message(BBQ_RESPONSE, txn, message, r.service, r.cid,
+						    BBQ_ERR_INTERNAL, NULL, 0, bb_out, sizeof(bb_out));
+						if (n) bb_push(channel, bb_out, n, r.slot);
+						return true;
 					}
-					n = bbq_service_message(BBQ_RESPONSE, bbq_rd16(sdu + 1), message, r.service,
-					    r.cid, 0, NULL, 0, bb_out, sizeof(bb_out));
-					if (n != 0) {
-						bb_push(channel, bb_out, n);
-					}
+					w = { generation, txn };
+					bb_nas_port_bind_dedup[sub] = true;
 					return true;
 				}
-				bb_nas_port_bound[sub] = 1u;
-				bb_nas_port_rebind_want[sub] = false;
-				if (nas_bind_sub != NULL) {
-					*nas_bind_sub = (int8_t)sub;
+				n = bbq_service_message(BBQ_RESPONSE, bbq_rd16(sdu + 1), message, r.service,
+				    r.cid, 0, NULL, 0, bb_out, sizeof(bb_out));
+				if (n != 0) {
+					bb_push(channel, bb_out, n);
 				}
-				if (sub == 1u) {
-					bb_usage_pre_request_sub1(r.slot);
-				}
+				return true;
+			}
+			bb_nas_port_bound[sub] = 1u;
+			bb_nas_port_rebind_want[sub] = false;
+			if (nas_bind_sub != NULL) {
+				*nas_bind_sub = (int8_t)sub;
+			}
+			if (sub == 1u) {
+				bb_usage_pre_request_sub1(r.slot);
+			}
+			return false;
+		} else {
+			bbq_mux_set_secondary(&bb_qmux, (unsigned)r.slot, 0u);
+			if (v[0] == 0) {
 				return false;
 			}
 		}
-		if (v[0] == 0) {
-			return false;
-		}
-		if (annibale_platform_is_waffle() && v[0] == 1u) {
-			return false;
+	} else if (bb_nas_sub[r.slot].generation == generation && bb_nas_sub[r.slot].subscription >= 2u) {
+		/* Keep unsupported subscriptions (>= 2) off SIM 1's shared port. */
+		if (message != 0x33u && message != 0x03u) {
+			local_err = BBQ_ERR_NOT_SUPPORTED;
 		}
 	} else if (annibale_platform_is_waffle() && (message == 0x03u || message == 0x6cu)) {
 		/* Strip Apple extension TLVs (>=0x80) from NAS RegisterIndications (0x0003) and ConfigSigInfo2 (0x006C).
@@ -961,7 +1003,7 @@ bb_nas_sub_local(uint32_t channel, struct bbq_result &r, const uint8_t *sdu,
 			return false;
 		}
 	}
-	n = bbq_service_message(BBQ_RESPONSE, bbq_rd16(sdu + 1), message, r.service, r.cid, 0, NULL, 0, bb_out, sizeof(bb_out));
+	n = bbq_service_message(BBQ_RESPONSE, bbq_rd16(sdu + 1), message, r.service, r.cid, local_err, NULL, 0, bb_out, sizeof(bb_out));
 	if (n != 0) {
 		bb_push(channel, bb_out, n);
 	}

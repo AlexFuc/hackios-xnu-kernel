@@ -386,6 +386,7 @@ static void IOLog(const char *format, ...) {
     logged += line;
 }
 static uint32_t bb_exec_stage;
+#include "annibale-bb-startup.inc"
 /* The clock: nanoseconds the test moves on by hand. */
 constexpr uint32_t kSecondScale = 1000000000u;
 static uint64_t now_abs = 1000000000u;     /* never 0, as on the device */
@@ -421,6 +422,7 @@ extern "C" const struct annibale_qrtr_ops annibale_qrtr = { fake_open, fake_send
 static uint64_t mpss_generation = 1;
 static bool imsa_available, telephony_available;
 extern "C" uint64_t annibale_qrtr_mpss_server_find(uint32_t service, uint32_t *node, uint32_t *port) {
+    if (missing_service && service == missing_service) return 0;
     switch (service) {
     case 0x01: *node = 0; *port = 40; return mpss_generation;
     case 0x02: *node = 0; *port = 46; return mpss_generation;
@@ -1231,8 +1233,10 @@ static void telephony_timeout_delivery() {
     puts("undelivered timeout, accurate late reply admission, duplicate and txn reuse isolation: PASS");
 }
 
-int main() {
+#include "annibale-bb-startup-cases.inc"
+int main(int argc, char **argv) {
     got_t got[128];
+    if (argc == 2) return check_startup(argv[1]);
     bb_lock = &lock_object;
     bb_published = 1;
     bbq_init(&bb_qmux, bb_find_server, NULL);
@@ -1673,8 +1677,11 @@ int main() {
         assert(bind(s1, 81, 0x45, 1) == 0 && sends == b0 + 2);
         annibale_qrtr_port *sec_port = sent[b0 + 1].port;
         assert(sec_port != pri_port && sec_port->open && pri_port->open);
-        /* Fix 3: second 0x45 while first is in flight (== 1u) is deduplicated locally with OK */
-        assert(bind(s2, 82, 0x45, 1) == 1 && got[0].message == 0x45 && got[0].txn == 82 && got[0].err == 0 && sends == b0 + 2);
+        /* Do not complete the follower before a real bind result. */
+        assert(bind(s2, 82, 0x45, 1) == 0 && sends == b0 + 2);
+        deliver(sec_port, 41, BBQ_RESPONSE, bbq_rd16(sent[b0+1].data + 1), 0x45);
+        assert(drain(got)==2 && got[0].err==0 && got[1].err==0);
+        assert((got[0].txn==81 && got[1].txn==82) || (got[1].txn==81 && got[0].txn==82));
         /* secondary mixed 0x33 strips Apple TLV 0xa5 and sends standard TLV 0x31 on sec_port; Apple-only stays local */
         assert(prefs(s1, 83, 0xa4) == 1 && got[0].message == 0x33 && got[0].txn == 83 && sends == b0 + 2);
         assert(prefs(s1, 84, 0x31) == 0 && sends == b0 + 3 && sent[b0 + 2].port == sec_port);
@@ -1685,9 +1692,20 @@ int main() {
         /* indications on pri_port reach ONLY p1; indications on sec_port reach ONLY s1 and s2 */
         deliver(pri_port, 41, BBQ_INDICATION, 0);
         assert(drain(got) == 1 && got[0].cid == p1.cid && got[0].type == BBQ_INDICATION);
+        auto before_ind = bb_nas_delivery[1];
         deliver(sec_port, 41, BBQ_INDICATION, 0);
+        assert(bb_nas_delivery[1].frames==before_ind.frames+1 &&
+               bb_nas_delivery[1].eligible==before_ind.eligible+2 &&
+               bb_nas_delivery[1].queued==before_ind.queued+2);
         unsigned sn = drain(got);
         assert(sn == 2 && ((got[0].cid == s1.cid && got[1].cid == s2.cid) || (got[0].cid == s2.cid && got[1].cid == s1.cid)));
+        fail_alloc_once = true;
+        deliver(sec_port, 41, BBQ_INDICATION, 0);
+        assert(drain(got)==1 && bb_nas_delivery[1].eligible==before_ind.eligible+4 &&
+               bb_nas_delivery[1].queued==before_ind.queued+3);
+        char report[512];
+        assert(annibale_bb_nas_delivery_status(report,sizeof report)>0 && strstr(report," mux1="));
+        assert(annibale_bb_nas_delivery_status(report,4)<0);
         /* closing all secondary clients closes sec_port while keeping pri_port open */
         close_client(s1);
         close_client(s2);
@@ -2331,14 +2349,15 @@ int main() {
         annibale_qrtr_port *sec_port = sent[b0].port;
         uint16_t c1_mtxn = (uint16_t)bbq_rd16(sent[b0].data + 1);
         assert(bb_nas_port_bound[1] == 1u && !bb_nas_port_bind_dedup[1]);
-        /* C2 sends concurrent 0x0045 (sub=1): deduplicated locally OK and marks dedup=true */
-        assert(bind(c2, 311, 0x45, 1) == 1 && got[0].cid == c2.cid && got[0].txn == 311 && got[0].err == 0u);
+        /* C2 sends concurrent 0x0045 (sub=1): waits on the same wire operation */
+        assert(bind(c2, 311, 0x45, 1) == 0);
         assert(sends == b0 + 1 && bb_nas_port_bind_dedup[1]);
         /* MPSS rejects C1's 0x0045 with QMI error 0x0003 */
         uint8_t err45[BBQ_SDU_HDR + 7] = { BBQ_RESPONSE, (uint8_t)c1_mtxn, (uint8_t)(c1_mtxn >> 8), 0x45, 0, 7, 0,
             0x02, 4, 0, 1, 0, 0x03, 0 };
         sec_port->receive(sec_port->context, 0, 41, err45, sizeof(err45));
-        assert(drain(got) == 1 && got[0].cid == c1.cid && got[0].txn == 310 && got[0].err == 0x0003u);
+        assert(drain(got) == 2 && got[0].cid == c1.cid && got[0].txn == 310 && got[0].err == 0x0003u);
+        assert(got[1].cid == c2.cid && got[1].txn == 311 && got[1].err == 0x0003u);
         assert(bb_nas_port_bound[1] == 0u && bb_nas_port_rebind_want[1] && annibale_bb_pending() != 0);
         /* Next poll sends bridge-originated recovery 0x0045 (txn 0xfff1) on sec_port */
         uint32_t mux_drops0 = bb_qmux.mux[1].dropped;
@@ -2386,7 +2405,7 @@ int main() {
         /* C1 sends 0x0045 (sub=1) at time T (due T + 20s); C2 deduplicates on sub=1 to keep sec_port open */
         assert(bind(c1, 320, 0x45, 1) == 0 && sends == b0 + 1);
         annibale_qrtr_port *sec_port = sent[b0].port;
-        assert(bind(c2, 321, 0x45, 1) == 1 && got[0].err == 0u && bb_nas_port_bind_dedup[1]);
+        assert(bind(c2, 321, 0x45, 1) == 0 && bb_nas_port_bind_dedup[1]);
         /* Close C1 and poll: C1's slot is freed while its pending 0x0045 (nas_sub=1) remains due at T + 20s */
         close_client(c1);
         annibale_bb_poll();
@@ -2404,6 +2423,7 @@ int main() {
         bb_pending_expire();
         IOLockUnlock(bb_lock);
         assert(bb_nas_port_bound[1] == 0u && bb_nas_port_bound[0] == 1u && bb_nas_port_rebind_want[1]);
+        assert(drain(got)==1 && got[0].txn==321 && got[0].err==BBQ_ERR_INTERNAL);
         /* Poll triggers recovery 0x0045 on sec_port; complete it to bound[1] = 2u */
         annibale_bb_poll();
         assert(sends == b0 + 3 && sent[b0 + 2].port == sec_port && bbq_rd16(sent[b0 + 2].data + 1) == 0xfff1u);
@@ -3252,6 +3272,105 @@ int main() {
     wms_observation();
     telephony_client_ack_delivery();
     telephony_timeout_delivery();
+    {
+    /* No CC client ID, host frame or passive witness is consumed by the probe. */
+    waffle_stub = true;
+    telephony_available = false;
+    imsa_available = true;
+    annibale_bb_modem_reset(); drain(got); annibale_bb_poll();
+    client cc = open_client(0,BB_IMSA_SERVICE);
+    request(cc, 201); annibale_bb_poll();
+    auto *cc_port = sent[sends-1].port;
+    unsigned start = sends, observed = bb_imsa_observed;
+    char probe[1024];
+    auto report = [&]() {
+        unsigned before = sends;
+        assert(annibale_bb_imsa_probe_status(probe,sizeof probe)>0 && sends==before);
+    };
+    report(); assert(strstr(probe,"enabled=0"));
+    bb_imsa_probe_arg = 1;
+    annibale_bb_poll();
+    assert(sends==start+2 && sent[start].port!=sent[start+1].port);
+    auto answer = [](const sent_t &q, int value, bool bad=false) {
+        uint8_t buf[40];
+        unsigned msg=bbq_rd16(q.data+3);
+        unsigned n=modem_sdu(buf,BBQ_RESPONSE,bbq_rd16(q.data+1),msg);
+        if (value>=0) {
+            buf[n++]=msg==0x20?0x12:0x10;
+            bbq_wr16(buf+n,bad?1:4); n+=2;
+            bbq_wr32(buf+n,value); n+=bad?1:4;
+            bbq_wr16(buf+5,n-7);
+        }
+        q.port->receive(q.port->context,0,47,buf,n);
+    };
+    const unsigned messages[]={0x33,0x34,0x22,0x20,0x21};
+    for (unsigned step=0;step<5;step++) {
+        assert(sends==start+2*(step+1));
+        for(unsigned sub=0;sub<2;sub++) {
+            auto &q=sent[start+2*step+sub];
+            assert(q.node==0 && q.to==47 && q.port==sent[start+sub].port && q.data[0]==BBQ_REQUEST);
+            assert(bbq_rd16(q.data+3)==messages[step] && bbq_rd16(q.data+5)==q.len-7);
+            if (!step) {
+                assert(q.len==14 && q.data[7]==0x10 && bbq_rd16(q.data+8)==4 && bbq_rd32(q.data+10)==sub);
+                deliver(q.port,48,BBQ_RESPONSE,bbq_rd16(q.data+1),0x33);
+                deliver(q.port,47,BBQ_RESPONSE,bbq_rd16(q.data+1)+1,0x33);
+                annibale_bb_poll(); assert(sends==start+2);
+            } else if(step==2) {
+                const uint8_t opt[]={16,1,0,1,17,1,0,1};
+                assert(q.len==15 && !memcmp(q.data+7,opt,8));
+            } else assert(q.len==7);
+        }
+        for(int sub=1;sub>=0;sub--) answer(sent[start+step*2+sub],step==1?sub:step>=3?2-sub:-1);
+        annibale_bb_poll();
+    }
+    report();
+    assert(strstr(probe,"sub0=1,2,2,-1,") && strstr(probe,"sub1=1,1,1,-1,"));
+    assert(drain(got)==0 && bb_imsa_observed==observed && sends==start+10);
+    uint8_t ind[14]; modem_sdu(ind,BBQ_INDICATION,0,0x23); bbq_wr32(ind+10,0);
+    auto *old=sent[start].port;
+    old->receive(old->context,0,47,ind,sizeof ind);
+    report(); assert(strstr(probe,"sub0=1,0,2,-1,"));
+    assert(cc_port->open && cc_port!=old && cc_port!=sent[start+1].port);
+    deliver(cc_port,47,BBQ_RESPONSE,201);
+    assert(drain(got)==1 && got[0].cid==cc.cid && got[0].txn==201);
+    close_client(cc);
+    imsa_available=false;
+    report(); assert(strstr(probe,"sub0=0,-1,-1,-1,"));
+    imsa_available=true;
+    mpss_generation++;
+    report(); assert(strstr(probe,"sub0=0,-1,-1,-1,"));
+    annibale_bb_poll(); annibale_bb_poll();
+    assert(!old->open);
+    start=sends-2;
+    answer(sent[start],-1); answer(sent[start+1],-1); annibale_bb_poll();
+    answer(sent[start+2],1); answer(sent[start+3],1,true);
+    annibale_bb_poll(); report();
+    assert(sends==start+4 && strstr(probe,"sub0=0,-1,-1,-1,") && strstr(probe,"sub1=0,-1,-1,-1,"));
+    imsa_available=false; annibale_bb_poll();
+    imsa_available=true; ++mpss_generation; annibale_bb_poll();
+    start=sends-2;
+    answer(sent[start],-1); answer(sent[start+1],-1); annibale_bb_poll();
+    answer(sent[start+2],0); answer(sent[start+3],1); annibale_bb_poll();
+    report(); assert(strstr(probe,"sub1=1,"));
+    answer(sent[start+4],-1); answer(sent[start+5],-1); annibale_bb_poll();
+    answer(sent[start+6],2); answer(sent[start+7],2); annibale_bb_poll();
+    answer(sent[start+8],2); answer(sent[start+9],2);
+    report(); assert(strstr(probe,"sub0=1,2,2,-1,"));
+    annibale_bb_modem_reset(); drain(got);
+    report(); assert(strstr(probe,"sub0=0,-1,-1,-1,"));
+    annibale_bb_poll();
+    assert(!sent[start+8].port->open);
+    auto *timed_port = sent[sends-1].port;
+    now_abs+=30ull*kSecondScale; annibale_bb_poll();
+    report(); assert(strstr(probe,"sub1=0,-1,-1,-1,"));
+    annibale_bb_modem_reset(); drain(got);
+    report(); assert(strstr(probe,"sub0=0,-1,-1,-1,"));
+    annibale_bb_poll();
+    assert(!timed_port->open);
+    imsa_available=false; annibale_bb_poll();
+    bb_imsa_probe_arg=0; annibale_bb_poll();
+    puts("independent IMSA bind, status, negative paths and lifecycle: PASS");
+    }
     puts("bb shared port worker path: PASS");
     return 0;
 }
@@ -3267,6 +3386,9 @@ FLAGS = ["-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-Wno-type-limit
 
 # Each of these breaks one part of the design; the tests must reject every one.
 MUTATIONS = (
+    ("AnnibaleBaseband.cpp", "bbq_rd32(s + at) != sub", "(bbq_rd32(s + at) != sub && false)"),
+    ("AnnibaleBaseband.cpp", "bb_bind_complete(m, wire_error);", "bb_bind_complete(m, 0);"),
+    ("AnnibaleBaseband.cpp", "if (queued) bb_nas_delivery[m].queued++;", "bb_nas_delivery[m].queued++;"),
     ("AnnibaleBaseband.cpp", "c.node != node || c.port != port) return false;", "(false && (c.node != node || c.port != port))) return false;"),
     ("AnnibaleBaseband.cpp", "bb_nas_port_bound[m] == 1u && bb_nas_rebind_endpoint_current(m, node, port);", "bb_nas_port_bound[m] == 1u && (true || bb_nas_rebind_endpoint_current(m, node, port));"),
     ("AnnibaleBaseband.cpp", "if (seen || n != 4u) return false;", "if (n != 4u) return false;"),
@@ -3288,7 +3410,7 @@ MUTATIONS = (
     ("AnnibaleBaseband.cpp", "\n\t\t\t\tbb_usage[sub].close = true;\n\t\t\t\tif (sub == 1u) {",
      "\n\t\t\t\tif (sub == 1u) {"),
     ("AnnibaleBaseband.cpp", "message != 0x55u && message != 0x58u", "message != 0x58u"),
-    ("AnnibaleBaseband.cpp", "\t\tif (v[0] == 0) {\n\t\t\treturn false;\n\t\t}\n", "\n"),
+    ("AnnibaleBaseband.cpp", "\t\t\tif (v[0] == 0) {\n\t\t\t\treturn false;\n\t\t\t}\n", "\n"),
     ("AnnibaleBaseband.cpp", "if (tlvs[i] < 0xa0u ||", "if (tlvs[i] < 0x10u ||"),
     ("AnnibaleBaseband.cpp", "if (new_len != 0) {", "if (false && new_len != 0) {"),
     ("AnnibaleBaseband.cpp", "bbq_rd16(tx.data + 3) == BBQ_WDS_START_NETWORK && !annibale_ipa_data_ready()", "false"),
@@ -3317,7 +3439,7 @@ MUTATIONS = (
     ("annibale_bb_wms_binding.h", "s->sub = -1;\n        s->bind_at = 0;\n        bb_wms_assoc_clear_ready(s);", "s->sub = -1;\n        s->bind_at = 0;"),
     ("annibale_bb_wms_binding.h", "if (raw <= max) e.value = (int32_t)raw;", "if (raw <= max) e.value = 0;"),
     ("AnnibaleBaseband.cpp", "bb_nas_radio_count(m, sdu, (uint32_t)length);", "bb_nas_radio_count(0, sdu, (uint32_t)length);"),
-    ("AnnibaleBaseband.cpp", "if (queued && !radio_observed && annibale_platform_is_waffle()", "if (queued && (!radio_observed || radio_observed) && annibale_platform_is_waffle()"),
+    ("AnnibaleBaseband.cpp", "if (queued && !radio_observed && annibale_platform_is_waffle()", "if (queued && (void(radio_observed), true) && annibale_platform_is_waffle()"),
     ("AnnibaleBaseband.cpp", "w.invalid++; w.have_last = false;", "w.invalid++; w.have_last = true;"),
     ("annibale_bb_wms_observe.h", "report ? BB_WMS_CTL_IND_ENABLE : BB_WMS_CTL_IND_DISABLE;", "report ? BB_WMS_CTL_IND_DISABLE : BB_WMS_CTL_IND_ENABLE;"),
     ("annibale_bb_wms_observe.h", "return route ? BB_WMS_REQ_IMS : BB_WMS_REQ_NONIMS;", "return route ? BB_WMS_REQ_NONIMS : BB_WMS_REQ_IMS;"),
@@ -3326,11 +3448,14 @@ MUTATIONS = (
     ("AnnibaleBaseband.cpp", "if (r.slot >= 0 && !r.rewritten &&\n\t\t    bb_telephony_reuse_blocked", "if (false && r.slot >= 0 && !r.rewritten &&\n\t\t    bb_telephony_reuse_blocked"),
     ("AnnibaleBaseband.cpp", "if (live && tx.tries == 0 && bb_telephony_reuse_blocked", "if (false && live && tx.tries == 0 && bb_telephony_reuse_blocked"),
     ("AnnibaleBaseband.cpp", "if (bb_telephony_unsent_error(slot, generation, service, cid, sdu, len, owner)) {", "if ((bb_telephony_unsent_error(slot, generation, service, cid, sdu, len, owner), true)) {"),
+    ("AnnibaleBaseband.cpp", "if (bb_held_qmux[0] == NULL && bb_held_qmux[1] == NULL) {\n\t\tn = bbq_restart", "if (true) {\n\t\tn = bbq_restart"),
+    ("AnnibaleBaseband.cpp", "\tbb_qmux_poll();\n}", "\n}"),
 )
 
 
 def build(tmp, dev, bridge, quiet=False):
     """Compile and run both programs against the headers in `dev` and the bridge source text; True if all pass."""
+    clients = (IOKIT / "AnnibaleBasebandClients.inc").read_text()
     kernel = "\n".join((
         KERNEL_STUBS,
         excerpt(bridge, "#define BB_FRAME_MAX", "namespace {"),
@@ -3341,6 +3466,7 @@ def build(tmp, dev, bridge, quiet=False):
         excerpt(bridge, "/* ------------------------------------------------------------------ the modem side",
                 "/* ------------------------------------------------------------------ asynchronous completions"),
         bridge[bridge.index("int\nannibale_bb_sahara_status"):],
+        clients[clients.index("static bool\nbb_boot_enabled(void)"):],
         KERNEL_CASES))
     src, exe = Path(tmp) / "core.c", Path(tmp) / "core"
     src.write_text(CORE)
@@ -3349,10 +3475,17 @@ def build(tmp, dev, bridge, quiet=False):
     wsrc, wexe = Path(tmp) / "worker.cpp", Path(tmp) / "worker"
     wsrc.write_text(kernel)
     runs.append((["c++", "-std=c++17", *FLAGS, "-Wno-unused-variable", "-Wno-unused-const-variable",
-                  "-I", str(dev), "-I", str(SYS), str(wsrc), "-o", str(wexe)], wexe))
+                  "-I", str(dev), "-I", str(SYS), "-I", str(ROOT / "tools/tests"), str(wsrc), "-o", str(wexe)], wexe))
     for cmd, binary in runs:
         subprocess.run(cmd, check=True)
         result = subprocess.run([str(binary)], capture_output=True, text=True)
+        if not quiet:
+            sys.stdout.write(result.stdout)
+            sys.stderr.write(result.stderr)
+        if result.returncode != 0:
+            return False
+    for scenario in ("late", "early", "reset", "disabled", "waffle_late"):
+        result = subprocess.run([str(wexe), scenario], capture_output=True, text=True)
         if not quiet:
             sys.stdout.write(result.stdout)
             sys.stderr.write(result.stderr)
@@ -3379,6 +3512,7 @@ def main():
     bridge = bridge.replace(
         '#include "AnnibaleBasebandPds.inc"\n', (IOKIT / "AnnibaleBasebandPds.inc").read_text())
     bridge = bridge.replace('#include "AnnibaleBasebandRadio.inc"\n', (IOKIT / "AnnibaleBasebandRadio.inc").read_text())
+    bridge = bridge.replace('#include "AnnibaleBasebandImsa.inc"', (IOKIT / "AnnibaleBasebandImsa.inc").read_text())
     with tempfile.TemporaryDirectory() as tmp:
         if not build(tmp, DEV, bridge):
             sys.exit("bb shared port: FAILED")

@@ -54,12 +54,19 @@ helpers_src = "\n\n".join([
 
 harness = f'''
 #include <assert.h>
+#if !defined(__aarch64__)
+/* Host ordering only. This fixture does not model device memory. */
+#define __builtin_arm_dsb(scope) __atomic_thread_fence(__ATOMIC_SEQ_CST)
+#endif
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+/* Match Darwin's 64-bit printf ABI for the embedded MDT source. */
+#define uint64_t unsigned long long
+#define int64_t long long
 typedef uintptr_t vm_offset_t;
 typedef size_t vm_size_t;
 
