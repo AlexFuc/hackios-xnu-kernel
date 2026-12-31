@@ -40,6 +40,13 @@ waffle_flip_video_orientation_180(int orientation)
 	}
 }
 
+static inline int
+waffle_flip_video_rotation_degrees_180(int degrees)
+{
+	int64_t norm = (((int64_t)degrees % 360) + 360) % 360;
+	return (int)((norm + 180) % 360);
+}
+
 #ifndef ANNIBALE_MEDIA_VIDEO_CAPS_PURE_C_TEST
 #include <CoreFoundation/CoreFoundation.h>
 
@@ -264,6 +271,43 @@ waffle_movie_video_orientation(id self, SEL cmd)
 		return flipped;
 	}
 	return orientation;
+}
+
+static IMP original_movie_video_rotation_degrees;
+
+static int
+waffle_movie_video_rotation_degrees(id self, SEL cmd)
+{
+	typedef int (*rot_fn)(id, SEL);
+	int degrees = ((rot_fn)original_movie_video_rotation_degrees)(self, cmd);
+	if (__atomic_load_n(&g_annibale_front_imx615_active, __ATOMIC_ACQUIRE) != 0) {
+		int flipped = waffle_flip_video_rotation_degrees_180(degrees);
+		static int logged;
+		if (logged < 16) {
+			logged++;
+			say("annibale: media: IMX615 front videoRotationDegrees %d -> %d\n", degrees, flipped);
+		}
+		return flipped;
+	}
+	return degrees;
+}
+
+static IMP original_orient_node_update_rotation_degrees;
+
+static void
+waffle_orient_node_update_rotation_degrees(id self, SEL cmd, int degrees)
+{
+	typedef void (*update_rot_fn)(id, SEL, int);
+	if (__atomic_load_n(&g_annibale_front_imx615_active, __ATOMIC_ACQUIRE) != 0) {
+		int flipped = waffle_flip_video_rotation_degrees_180(degrees);
+		static int logged;
+		if (logged < 16) {
+			logged++;
+			say("annibale: media: IMX615 front updateRotationDegrees %d -> %d\n", degrees, flipped);
+		}
+		degrees = flipped;
+	}
+	((update_rot_fn)original_orient_node_update_rotation_degrees)(self, cmd, degrees);
 }
 #endif /* ANNIBALE_MEDIA_VIDEO_CAPS_HOST_TEST */
 #endif /* ANNIBALE_MEDIA_VIDEO_CAPS_PURE_C_TEST */

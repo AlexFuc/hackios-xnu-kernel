@@ -315,6 +315,8 @@ annibale_iris_init(void)
 		iris_say("warning: failed to allocate cdevsw major for iris\n");
 	}
 
+	iris_hw_prealloc_queues();
+
 	if (iris_is_waffle()) {
 		waffle_iris_boot_probe();
 	}

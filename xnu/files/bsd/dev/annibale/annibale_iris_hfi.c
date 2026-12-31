@@ -48,17 +48,21 @@ iris_diag_text(const char *kind, const char *text, uint32_t capacity)
 static void
 iris_dump_sfr(void)
 {
+	static uint32_t sfr_copy[IRIS_IOVA_SFR_SIZE / 4u];
 	if (g_iris.sfr_region.kva == 0 || g_iris.sfr_region.size < 4u) return;
 	uint32_t capacity = g_iris.sfr_region.size;
 	if (capacity > IRIS_IOVA_SFR_SIZE) capacity = IRIS_IOVA_SFR_SIZE;
-	iris_cache_clean_inval((const void *)g_iris.sfr_region.kva, capacity);
-	const uint32_t *sfr = (const uint32_t *)g_iris.sfr_region.kva;
-	uint32_t size = sfr[0];
+	iris_uc_sync_if_cached(&g_iris.sfr_region, (const void *)g_iris.sfr_region.kva, capacity);
+	const volatile uint32_t *sfr = (const volatile uint32_t *)g_iris.sfr_region.kva;
+	uint32_t size = iris_uc_r32(sfr);
 	if (size <= 4u || size > capacity) {
 		iris_say("VPU SFR: invalid size=%u capacity=%u\n", size, capacity);
 		return;
 	}
-	iris_diag_text("SFR", (const char *)(sfr + 1), size - 4u);
+	uint32_t words = (size + 3u) / 4u;
+	if (words > IRIS_IOVA_SFR_SIZE / 4u) words = IRIS_IOVA_SFR_SIZE / 4u;
+	iris_uc_read_words(sfr_copy, sfr, words);
+	iris_diag_text("SFR", (const char *)(sfr_copy + 1), size - 4u);
 }
 
 static void
@@ -70,9 +74,9 @@ iris_drain_dbgq(void)
 	if (g_iris.uc_region.kva == 0 ||
 	    g_iris.uc_region.size < IRIS_HFI_DBGQ_OFF + IRIS_HFI_Q_BYTES) return;
 	struct hfi_queue_header *qh = iris_qhdr(2u);
-	uint32_t *ring = iris_qring(IRIS_HFI_DBGQ_OFF);
-	iris_cache_clean_inval(qh, sizeof(*qh));
-	uint32_t rd = qh->read_idx, wr = qh->write_idx;
+	volatile uint32_t *ring = iris_qring(IRIS_HFI_DBGQ_OFF);
+	iris_uc_sync_if_cached(&g_iris.uc_region, qh, sizeof(*qh));
+	uint32_t rd = iris_uc_r32(iris_qhdr_read_ptr(qh)), wr = iris_uc_r32(iris_qhdr_write_ptr(qh));
 	if (rd >= IRIS_HFI_Q_DWORDS || wr >= IRIS_HFI_Q_DWORDS) {
 		iris_say("VPU debug: invalid indices rd=%u wr=%u\n", rd, wr);
 		return;
@@ -80,8 +84,8 @@ iris_drain_dbgq(void)
 	/* Freeze the producer limit; at most 16 complete records (under 64 KiB) per call. */
 	uint32_t avail = wr >= rd ? wr - rd : IRIS_HFI_Q_DWORDS - rd + wr;
 	for (uint32_t records = 0; avail != 0 && records < 16u; records++) {
-		iris_cache_clean_inval(&ring[rd], sizeof(uint32_t));
-		uint32_t bytes = ring[rd];
+		iris_uc_sync_if_cached(&g_iris.uc_region, (const void *)&ring[rd], sizeof(uint32_t));
+		uint32_t bytes = iris_uc_r32(&ring[rd]);
 		/* Native __flush_debug_queue accepts 16..4095 bytes; __read_queue uses words. */
 		if (bytes < 16u || bytes >= sizeof(packet) || (bytes & 3u) != 0) {
 			iris_say("VPU debug: invalid length=%u rd=%u wr=%u\n", bytes, rd, wr);
@@ -95,18 +99,18 @@ iris_drain_dbgq(void)
 		}
 		uint32_t first = IRIS_HFI_Q_DWORDS - rd;
 		if (first > words) first = words;
-		iris_cache_clean_inval(&ring[rd], first * 4u);
-		memcpy(packet, &ring[rd], first * 4u);
+		iris_uc_sync_if_cached(&g_iris.uc_region, (const void *)&ring[rd], first * 4u);
+		iris_uc_read_words(packet, &ring[rd], first);
 		if (words > first) {
-			iris_cache_clean_inval(ring, (words - first) * 4u);
-			memcpy((uint8_t *)packet + first * 4u, ring, (words - first) * 4u);
+			iris_uc_sync_if_cached(&g_iris.uc_region, (const void *)ring, (words - first) * 4u);
+			iris_uc_read_words((uint8_t *)packet + first * 4u, ring, words - first);
 		}
 		/* Firmware may reuse consumed words as soon as read_idx is published. */
 		uint32_t start = rd;
 		rd = (rd + words) % IRIS_HFI_Q_DWORDS;
 		avail -= words;
-		qh->read_idx = rd;
-		iris_cache_clean_inval(qh, sizeof(*qh));
+		iris_uc_w32(iris_qhdr_read_ptr(qh), rd);
+		iris_uc_sync_if_cached(&g_iris.uc_region, qh, sizeof(*qh));
 		iris_say("VPU debug: rd=%u bytes=%u type=0x%x\n", start, bytes, packet[1]);
 		/* Native text starts at byte 0x11, after the 16-byte header and marker. */
 		if (bytes > 17u) iris_diag_text("debug", (const char *)packet + 17u, bytes - 17u);
@@ -165,13 +169,13 @@ static bool
 iris_cmdq_write(const struct iris_pkt_buf *b)
 {
 	struct hfi_queue_header *qh = iris_qhdr(0u);
-	uint32_t *ring = iris_qring(IRIS_HFI_CMDQ_OFF);
+	volatile uint32_t *ring = iris_qring(IRIS_HFI_CMDQ_OFF);
 	uint32_t dwords = b->used / 4u;
 	const uint32_t *src = (const uint32_t *)b->bytes;
 
-	iris_cache_clean_inval(qh, sizeof(*qh));
-	uint32_t rd = qh->read_idx;
-	uint32_t wr = qh->write_idx;
+	iris_uc_sync_if_cached(&g_iris.uc_region, qh, sizeof(*qh));
+	uint32_t rd = iris_uc_r32(iris_qhdr_read_ptr(qh));
+	uint32_t wr = iris_uc_r32(iris_qhdr_write_ptr(qh));
 	if (rd >= IRIS_HFI_Q_DWORDS || wr >= IRIS_HFI_Q_DWORDS) {
 		return false;
 	}
@@ -184,15 +188,16 @@ iris_cmdq_write(const struct iris_pkt_buf *b)
 	if (first > dwords) {
 		first = dwords;
 	}
-	memcpy(&ring[wr], src, first * 4u);
-	iris_cache_clean_inval(&ring[wr], first * 4u);
+	iris_uc_write_words(&ring[wr], src, first);
+	iris_uc_sync_if_cached(&g_iris.uc_region, (const void *)&ring[wr], first * 4u);
 	if (dwords > first) {
-		memcpy(&ring[0], src + first, (dwords - first) * 4u);
-		iris_cache_clean_inval(&ring[0], (dwords - first) * 4u);
+		iris_uc_write_words(&ring[0], src + first, dwords - first);
+		iris_uc_sync_if_cached(&g_iris.uc_region, (const void *)&ring[0], (dwords - first) * 4u);
 	}
 
-	qh->write_idx = (wr + dwords) % IRIS_HFI_Q_DWORDS;
-	iris_cache_clean_inval(qh, sizeof(*qh));
+	uint32_t new_wr = (wr + dwords) % IRIS_HFI_Q_DWORDS;
+	iris_uc_w32(iris_qhdr_write_ptr(qh), new_wr);
+	iris_uc_sync_if_cached(&g_iris.uc_region, qh, sizeof(*qh));
 	mmio_w32(g_iris.mmio, VPU_HOST2XTENSA_INTR, 1u);
 	const struct hfi_header *hdr = (const struct hfi_header *)b->bytes;
 	for (uint32_t off = sizeof(*hdr); off < b->used; ) {
@@ -200,7 +205,7 @@ iris_cmdq_write(const struct iris_pkt_buf *b)
 		if (p->type != HFI_CMD_BUFFER) {
 			iris_say("tx sid=%u hdr=%u type=0x%08x id=%u port=%u flags=0x%x info=%u cmdq=%u/%u\n",
 			    hdr->session_id, hdr->header_id, p->type, p->packet_id, p->port,
-			    p->flags, p->payload_info, rd, qh->write_idx);
+			    p->flags, p->payload_info, rd, new_wr);
 		}
 		off += p->size;
 	}
@@ -211,27 +216,29 @@ static uint32_t
 iris_msgq_read_one(uint8_t *dst, uint32_t dst_cap)
 {
 	struct hfi_queue_header *qh = iris_qhdr(1u);
-	uint32_t *ring = iris_qring(IRIS_HFI_MSGQ_OFF);
+	volatile uint32_t *ring = iris_qring(IRIS_HFI_MSGQ_OFF);
 
 	uint32_t intr = mmio_r32(g_iris.mmio, VPU_WRAPPER_INTR_STATUS);
 	if (intr != 0) {
 		mmio_w32(g_iris.mmio, VPU_WRAPPER_INTR_CLEAR, 1u);
 	}
 
-	iris_cache_clean_inval(qh, sizeof(*qh));
-	uint32_t rd = qh->read_idx;
-	uint32_t wr = qh->write_idx;
+	iris_uc_sync_if_cached(&g_iris.uc_region, qh, sizeof(*qh));
+	uint32_t rd = iris_uc_r32(iris_qhdr_read_ptr(qh));
+	uint32_t wr = iris_uc_r32(iris_qhdr_write_ptr(qh));
 	if (rd == wr || rd >= IRIS_HFI_Q_DWORDS || wr >= IRIS_HFI_Q_DWORDS) {
 		return 0;
 	}
 
-	iris_cache_clean_inval(&ring[rd], 64u);
-	uint32_t byte_len = ring[rd];
+	iris_uc_sync_if_cached(&g_iris.uc_region, (const void *)&ring[rd], 64u);
+	uint32_t byte_len = iris_uc_r32(&ring[rd]);
 	uint32_t dwords = iris_align(byte_len, 4u) / 4u;
 	uint32_t avail = (wr >= rd) ? (wr - rd) : (IRIS_HFI_Q_DWORDS - rd + wr);
 	if (byte_len < sizeof(struct hfi_header) || dwords > avail || dwords * 4u > dst_cap) {
-		qh->read_idx = wr;
-		iris_cache_clean_inval(qh, sizeof(*qh));
+		iris_say("msgq drop: byte_len=%u dwords=%u avail=%u rd=%u wr=%u cap=%u\n",
+		    byte_len, dwords, avail, rd, wr, dst_cap);
+		iris_uc_w32(iris_qhdr_read_ptr(qh), wr);
+		iris_uc_sync_if_cached(&g_iris.uc_region, qh, sizeof(*qh));
 		return 0;
 	}
 
@@ -239,14 +246,14 @@ iris_msgq_read_one(uint8_t *dst, uint32_t dst_cap)
 	if (first > dwords) {
 		first = dwords;
 	}
-	iris_cache_clean_inval(&ring[rd], first * 4u);
-	memcpy(dst, &ring[rd], first * 4u);
+	iris_uc_sync_if_cached(&g_iris.uc_region, (const void *)&ring[rd], first * 4u);
+	iris_uc_read_words(dst, &ring[rd], first);
 	if (dwords > first) {
-		iris_cache_clean_inval(&ring[0], (dwords - first) * 4u);
-		memcpy(dst + first * 4u, &ring[0], (dwords - first) * 4u);
+		iris_uc_sync_if_cached(&g_iris.uc_region, (const void *)&ring[0], (dwords - first) * 4u);
+		iris_uc_read_words(dst + first * 4u, &ring[0], dwords - first);
 	}
-	qh->read_idx = (rd + dwords) % IRIS_HFI_Q_DWORDS;
-	iris_cache_clean_inval(qh, sizeof(*qh));
+	iris_uc_w32(iris_qhdr_read_ptr(qh), (rd + dwords) % IRIS_HFI_Q_DWORDS);
+	iris_uc_sync_if_cached(&g_iris.uc_region, qh, sizeof(*qh));
 	return dwords * 4u;
 }
 
@@ -849,10 +856,10 @@ iris_dispatch_message(const uint8_t *msg, uint32_t len, struct iris_session *tar
 		const struct hfi_packet *pkt = (const struct hfi_packet *)(msg + off);
 		if (s->response_logs < 32u || pkt->type == HFI_CMD_STOP || pkt->type == HFI_CMD_CLOSE) {
 			struct hfi_queue_header *qh = iris_qhdr(0u);
-			iris_cache_clean_inval(qh, sizeof(*qh));
+			iris_uc_sync_if_cached(&g_iris.uc_region, qh, sizeof(*qh));
 			iris_say("rx sid=%u hdr=%u type=0x%08x id=%u port=%u flags=0x%x info=%u cmdq=%u/%u\n",
 			    hdr->session_id, hdr->header_id, pkt->type, pkt->packet_id, pkt->port,
-			    pkt->flags, pkt->payload_info, qh->read_idx, qh->write_idx);
+			    pkt->flags, pkt->payload_info, iris_uc_r32(iris_qhdr_read_ptr(qh)), iris_uc_r32(iris_qhdr_write_ptr(qh)));
 			s->response_logs++;
 		}
 		int error = iris_read_property(s, pkt);
@@ -937,9 +944,9 @@ iris_wait_reply(struct iris_session *s, uint32_t type, uint32_t id, uint32_t por
 		iris_sleep_us(250u);
 	}
 	struct hfi_queue_header *qh = iris_qhdr(0u);
-	iris_cache_clean_inval(qh, sizeof(*qh));
+	iris_uc_sync_if_cached(&g_iris.uc_region, qh, sizeof(*qh));
 	iris_say("timeout sid=%u type=0x%x id=%u port=%u cmdq=%u/%u; DMA retained\n",
-	    s->wire_session_id, type, id, port, qh->read_idx, qh->write_idx);
+	    s->wire_session_id, type, id, port, iris_uc_r32(iris_qhdr_read_ptr(qh)), iris_uc_r32(iris_qhdr_write_ptr(qh)));
 	return ETIMEDOUT;
 }
 

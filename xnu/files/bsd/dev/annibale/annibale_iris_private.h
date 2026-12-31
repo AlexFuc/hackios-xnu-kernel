@@ -390,8 +390,12 @@ typedef uintptr_t vm_offset_t;
 
 struct iris_dma_buf {
 	vm_offset_t kva;
+	vm_offset_t backing_kva;
+	uint64_t    phys;
 	uint32_t    iova;
 	uint32_t    size;
+	bool        uncached;
+	bool        smmu_mapped;
 };
 
 struct iris_smmu_table {
@@ -502,6 +506,91 @@ extern struct iris_controller g_iris;
 
 void iris_sleep_us(uint32_t us);
 void iris_cache_clean_inval(const void *addr, size_t len);
+#ifdef ANNIBALE_IRIS_HOST_TEST
+static inline void iris_dsb_ld(void) { __atomic_thread_fence(__ATOMIC_ACQUIRE); }
+static inline void iris_dsb_sy(void) { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
+static inline void iris_hw_prealloc_queues(void) {}
+#else
+static inline void iris_dsb_ld(void) { __asm__ volatile("dsb ld" ::: "memory"); }
+static inline void iris_dsb_sy(void) { __asm__ volatile("dsb sy" ::: "memory"); }
+void iris_hw_prealloc_queues(void);
+#endif
+
+static inline void
+iris_uc_sync_if_cached(const struct iris_dma_buf *buf, const void *addr, size_t len)
+{
+	if (!buf->uncached) {
+		iris_cache_clean_inval(addr, len);
+	}
+}
+
+static inline uint32_t
+iris_uc_r32(const volatile uint32_t *p)
+{
+	uint32_t v = *p;
+	iris_dsb_ld();
+	return v;
+}
+
+static inline void
+iris_uc_w32(volatile uint32_t *p, uint32_t v)
+{
+	iris_dsb_sy();
+	*p = v;
+	iris_dsb_sy();
+}
+
+static inline volatile uint32_t *
+iris_qhdr_read_ptr(struct hfi_queue_header *qh)
+{
+	_Static_assert(__builtin_offsetof(struct hfi_queue_header, read_idx) == 48u, "read_idx offset");
+	return (volatile uint32_t *)((uintptr_t)qh + 48u);
+}
+
+static inline volatile uint32_t *
+iris_qhdr_write_ptr(struct hfi_queue_header *qh)
+{
+	_Static_assert(__builtin_offsetof(struct hfi_queue_header, write_idx) == 52u, "write_idx offset");
+	return (volatile uint32_t *)((uintptr_t)qh + 52u);
+}
+
+static inline void
+iris_uc_zero32(vm_offset_t kva, uint32_t bytes)
+{
+	uint32_t off = 0u;
+	while (off + 8u <= bytes) {
+		*(volatile uint64_t *)(kva + off) = 0ULL;
+		off += 8u;
+	}
+	if (off + 4u <= bytes) {
+		*(volatile uint32_t *)(kva + off) = 0u;
+	}
+	iris_dsb_sy();
+}
+
+static inline void
+iris_uc_write_words(volatile uint32_t *dst, const void *src, uint32_t count)
+{
+	const uint8_t *s = (const uint8_t *)src;
+	for (uint32_t i = 0u; i < count; i++) {
+		uint32_t w;
+		memcpy(&w, s + (size_t)i * 4u, 4u);
+		dst[i] = w;
+	}
+	iris_dsb_sy();
+}
+
+static inline void
+iris_uc_read_words(void *dst, const volatile uint32_t *src, uint32_t count)
+{
+	uint8_t *d = (uint8_t *)dst;
+	iris_dsb_ld();
+	for (uint32_t i = 0u; i < count; i++) {
+		uint32_t w = src[i];
+		memcpy(d + (size_t)i * 4u, &w, 4u);
+	}
+	iris_dsb_ld();
+}
 /* A failed allocation may retain pages (kva != 0); cleanup must succeed before reuse. */
 bool iris_dma_alloc_map(struct iris_dma_buf *buf, uint32_t iova, uint32_t size, bool cached);
 /* False retains the pages and descriptor until TLB invalidation completes. */

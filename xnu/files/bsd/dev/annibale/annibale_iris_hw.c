@@ -394,6 +394,95 @@ iris_smmu_unmap_range(uint32_t iova, uint32_t size)
 	return iris_smmu_tlb_sync();
 }
 
+static bool
+iris_dma_alloc_uncached(struct iris_dma_buf *buf, uint32_t size, const char *name)
+{
+	uint32_t aligned = (size + (uint32_t)PAGE_MASK) & ~(uint32_t)PAGE_MASK;
+	vm_offset_t backing = 0;
+
+	if (aligned == 0u || aligned > 0x400000u) {
+		return false;
+	}
+	if (kmem_alloc_contig(kernel_map, &backing, aligned, PAGE_MASK,
+	    (ppnum_t)((1ULL << (36 - PAGE_SHIFT)) - 1u), 0,
+	    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_BSD) != KERN_SUCCESS || backing == 0) {
+		iris_say("%s uncached contig alloc failed (size=%#x)\n", name, aligned);
+		return false;
+	}
+	uint64_t pa = kvtophys(backing);
+	bool contig = (pa != 0 && (pa & 0xfffULL) == 0 && (pa & ~IRIS_PTE_ADDR_MASK) == 0 &&
+	    pa < (1ULL << 36) && aligned <= (1ULL << 36) - pa);
+	for (uint32_t off = 4096u; contig && off < aligned; off += 4096u) {
+		if (kvtophys(backing + off) != pa + off) {
+			contig = false;
+		}
+	}
+	if (!contig) {
+		iris_say("%s uncached backing invalid or non-contiguous (pa=%#llx size=%#x)\n",
+		    name, (unsigned long long)pa, aligned);
+		kmem_free(kernel_map, backing, aligned);
+		return false;
+	}
+	iris_cache_clean_inval((const void *)backing, aligned);
+	vm_offset_t nc_va = ml_io_map_unmappable((vm_offset_t)pa, aligned, VM_WIMG_WCOMB);
+	if (nc_va == 0) {
+		iris_say("%s VM_WIMG_WCOMB map failed (pa=%#llx size=%#x)\n",
+		    name, (unsigned long long)pa, aligned);
+		kmem_free(kernel_map, backing, aligned);
+		return false;
+	}
+	memset(buf, 0, sizeof(*buf));
+	buf->kva = nc_va;
+	buf->backing_kva = backing;
+	buf->phys = pa;
+	buf->iova = 0u;
+	buf->size = aligned;
+	buf->uncached = true;
+	buf->smmu_mapped = false;
+	iris_say("%s preallocated uncached pa=%#llx size=%#x (VM_WIMG_WCOMB)\n",
+	    name, (unsigned long long)pa, aligned);
+	return true;
+}
+
+void
+iris_hw_prealloc_queues(void)
+{
+	if (g_iris.uc_region.kva == 0) {
+		(void)iris_dma_alloc_uncached(&g_iris.uc_region, IRIS_IOVA_UC_SIZE, "uc_region");
+	}
+	if (g_iris.sfr_region.kva == 0) {
+		(void)iris_dma_alloc_uncached(&g_iris.sfr_region, IRIS_IOVA_SFR_SIZE, "sfr_region");
+	}
+}
+
+static bool
+iris_dma_ensure_uncached_mapped(struct iris_dma_buf *buf, uint32_t iova, uint32_t size, const char *name)
+{
+	if (buf->kva == 0 && !iris_dma_alloc_uncached(buf, size, name)) {
+		return false;
+	}
+	if (!buf->uncached || buf->phys == 0 || buf->size < size) {
+		iris_say("%s uncached descriptor invalid (uncached=%u pa=%#llx size=%#x need=%#x)\n",
+		    name, (unsigned)buf->uncached, (unsigned long long)buf->phys, buf->size, size);
+		return false;
+	}
+	if (buf->smmu_mapped && buf->iova == iova) {
+		return true;
+	}
+	for (uint32_t off = 0u; off < buf->size; off += 4096u) {
+		if (!iris_smmu_map_page(iova + off, buf->phys + off, IRIS_PTE_NORMAL_NC)) {
+			(void)iris_smmu_unmap_range(iova, off);
+			return false;
+		}
+	}
+	if (!iris_smmu_tlb_sync()) {
+		return false;
+	}
+	buf->iova = iova;
+	buf->smmu_mapped = true;
+	return true;
+}
+
 bool
 iris_dma_alloc_map(struct iris_dma_buf *buf, uint32_t iova, uint32_t size, bool cached)
 {
@@ -1068,27 +1157,29 @@ iris_boot_controller(void)
 		{ 0xa013cu, 0x00000099u },
 	};
 
-	if (g_iris.uc_region.kva == 0 &&
-	    !iris_dma_alloc_map(&g_iris.uc_region, IRIS_IOVA_UC_BASE, IRIS_IOVA_UC_SIZE, false)) {
+	if (!iris_dma_ensure_uncached_mapped(&g_iris.uc_region, IRIS_IOVA_UC_BASE, IRIS_IOVA_UC_SIZE, "uc_region")) {
 		return false;
 	}
-	if (g_iris.sfr_region.kva == 0 &&
-	    !iris_dma_alloc_map(&g_iris.sfr_region, IRIS_IOVA_SFR_BASE, IRIS_IOVA_SFR_SIZE, false)) {
+	if (!iris_dma_ensure_uncached_mapped(&g_iris.sfr_region, IRIS_IOVA_SFR_BASE, IRIS_IOVA_SFR_SIZE, "sfr_region")) {
 		return false;
 	}
 
-	memset((void *)g_iris.uc_region.kva, 0, g_iris.uc_region.size);
-	memset((void *)g_iris.sfr_region.kva, 0, g_iris.sfr_region.size);
+	iris_uc_zero32(g_iris.uc_region.kva, g_iris.uc_region.size);
+	iris_uc_zero32(g_iris.sfr_region.kva, g_iris.sfr_region.size);
 
-	struct hfi_queue_table_header *tbl = (struct hfi_queue_table_header *)g_iris.uc_region.kva;
-	tbl->version = 0;
-	tbl->size = 0x1c8u;
-	tbl->qhdr0_offset = 0x120u;
-	tbl->qhdr_size = sizeof(struct hfi_queue_header);
-	tbl->num_q = 3u;
-	tbl->num_active_q = 3u;
+	_Static_assert(sizeof(struct hfi_queue_table_header) == 0x120u, "HFI queue table header size");
+	_Static_assert(sizeof(struct hfi_queue_header) == 0x38u, "HFI queue header size");
+	struct hfi_queue_table_header tbl;
+	memset(&tbl, 0, sizeof(tbl));
+	tbl.version = 0;
+	tbl.size = 0x1c8u;
+	tbl.qhdr0_offset = 0x120u;
+	tbl.qhdr_size = sizeof(struct hfi_queue_header);
+	tbl.num_q = 3u;
+	tbl.num_active_q = 3u;
 
-	struct hfi_queue_header *qhdr = (struct hfi_queue_header *)(g_iris.uc_region.kva + 0x120u);
+	struct hfi_queue_header qhdr[3];
+	memset(qhdr, 0, sizeof(qhdr));
 	const uint32_t q_starts[3] = {
 		IRIS_IOVA_UC_BASE + IRIS_HFI_CMDQ_OFF,
 		IRIS_IOVA_UC_BASE + IRIS_HFI_MSGQ_OFF,
@@ -1105,9 +1196,11 @@ iris_boot_controller(void)
 		qhdr[i].rx_req = 1u;
 		qhdr[i].tx_req = 0u;
 	}
-	*(uint32_t *)g_iris.sfr_region.kva = IRIS_IOVA_SFR_SIZE;
-	iris_cache_clean_inval((const void *)g_iris.uc_region.kva, g_iris.uc_region.size);
-	iris_cache_clean_inval((const void *)g_iris.sfr_region.kva, g_iris.sfr_region.size);
+	iris_uc_write_words((volatile uint32_t *)g_iris.uc_region.kva, &tbl, (uint32_t)(sizeof(tbl) / 4u));
+	iris_uc_write_words((volatile uint32_t *)(g_iris.uc_region.kva + 0x120u), qhdr, (uint32_t)(sizeof(qhdr) / 4u));
+	iris_uc_w32((volatile uint32_t *)g_iris.sfr_region.kva, IRIS_IOVA_SFR_SIZE);
+	iris_uc_sync_if_cached(&g_iris.uc_region, (const void *)g_iris.uc_region.kva, g_iris.uc_region.size);
+	iris_uc_sync_if_cached(&g_iris.sfr_region, (const void *)g_iris.sfr_region.kva, g_iris.sfr_region.size);
 
 	for (size_t i = 0; i < sizeof(presets) / sizeof(presets[0]); i++) {
 		mmio_w32(g_iris.mmio, presets[i].off, presets[i].val);

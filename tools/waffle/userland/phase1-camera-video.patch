@@ -126,7 +126,7 @@ index fed7f78..19dbe20 100644
  
  /*
   * Register Apple's software HEVC encoder in VCPHEVC.videocodec with VideoToolbox so CMPhoto can encode HEIC.
-@@ -960,7 +1067,16 @@ static struct replacement {
+@@ -960,7 +1067,18 @@ static struct replacement {
  	{ "FigCaptureSourceConfiguration", "cinematicAudioCaptureEnabled", 0UL, (IMP)v57_feature_disabled, NULL, true, false },
  	{ "FigCaptureSourceConfiguration", "isCinematicAudioCaptureEnabled", 0UL, (IMP)v57_feature_disabled, NULL, true, false },
  	{ "FigCaptureSourceConfiguration", "spatialAudioCaptureEnabled", 0UL, (IMP)v57_feature_disabled, NULL, true, false },
@@ -134,6 +134,8 @@ index fed7f78..19dbe20 100644
 +	{ "FigCaptureMovieFileRecordingSettings", "spatialAudioEnabled", 0UL, (IMP)v57_feature_disabled, NULL, true, false },
 +	{ "FigCaptureMovieFileRecordingSettings", "isSpatialAudioEnabled", 0UL, (IMP)v57_feature_disabled, NULL, true, false },
 +	{ "FigCaptureMovieFileRecordingSettings", "videoOrientation", 0UL, (IMP)waffle_movie_video_orientation, &original_movie_video_orientation, true, false },
++	{ "FigCaptureMovieFileRecordingSettings", "videoRotationDegrees", 0UL, (IMP)waffle_movie_video_rotation_degrees, &original_movie_video_rotation_degrees, true, false },
++	{ "BWVideoOrientationMetadataNode", "updateRotationDegrees:", 0UL, (IMP)waffle_orient_node_update_rotation_degrees, &original_orient_node_update_rotation_degrees, true, false },
  	{ "BWFigCaptureDevice", "cinematicAudioCaptureSupported", 0UL, (IMP)v57_feature_disabled, NULL, true, false },
 +	{ "FigCaptureSourceBacking",
 +	  "initWithMediaType:attributes:cachedProperties:formats:missingFormatNames:synchronizedStreamUniqueIDs:unsynchronizedStreamUniqueIDs:",
@@ -143,7 +145,7 @@ index fed7f78..19dbe20 100644
  };
  
  /* ---- the Metal device leaves this process on iOS 16.5 when cvadepth-iOS.metallib is absent -------- */
-@@ -1155,6 +1271,7 @@ annibale_media_init(void)
+@@ -1155,6 +1273,7 @@ annibale_media_init(void)
  	if (strcmp(name, "deferredmediad") == 0) {
  		say_via_sysctl = true;
  		register_hevc_encoder();
@@ -151,7 +153,7 @@ index fed7f78..19dbe20 100644
  		(void)dlopen("/System/Library/PrivateFrameworks/CMCapture.framework/CMCapture", RTLD_LAZY | RTLD_GLOBAL);
  		align_cmcapture_compression_caps();
  		{
-@@ -1196,6 +1313,7 @@ annibale_media_init(void)
+@@ -1196,6 +1315,7 @@ annibale_media_init(void)
  	if (camera) {
  		say("annibale: %s: the kernel has a camera (/dev/annibale-camera)\n", name);
  		register_hevc_encoder();

@@ -228,6 +228,7 @@ def write_fixtures(directory):
         cases.append(('wire-psc-' + label + '-native', native_path, output))
     default = directory / 'psc-1.bin'
     expected = directory / 'open-1.bin'
+    cases.append(('uc-uncached-concurrent-msgq', default, expected))
     for name in ('encode-normal', 'encode-20m', 'encode-wrong-address', 'encode-short', 'encode-wrong-stop'):
         cases.append((name, default, expected))
     for codec, width, height in [('h264', 320, 192), ('h264', 1280, 720),

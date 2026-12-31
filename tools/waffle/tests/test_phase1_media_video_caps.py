@@ -15,6 +15,7 @@ SRC_DIR = REPO_ROOT / "tools" / "waffle" / "userland" / "src"
 
 PURE_C_HARNESS = r"""
 #include <assert.h>
+#include <limits.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -37,6 +38,16 @@ test_orientation_and_audio_mode(void)
 	assert(waffle_flip_video_orientation_180(0) == 0);
 	assert(waffle_flip_video_orientation_180(7) == 7);
 	assert(waffle_flip_video_orientation_180(-1) == -1);
+	assert(waffle_flip_video_rotation_degrees_180(0) == 180);
+	assert(waffle_flip_video_rotation_degrees_180(90) == 270);
+	assert(waffle_flip_video_rotation_degrees_180(180) == 0);
+	assert(waffle_flip_video_rotation_degrees_180(270) == 90);
+	assert(waffle_flip_video_rotation_degrees_180(360) == 180);
+	assert(waffle_flip_video_rotation_degrees_180(-90) == 90);
+	assert(waffle_flip_video_rotation_degrees_180(-180) == 0);
+	assert(waffle_flip_video_rotation_degrees_180(450) == 270);
+	int min_flipped = waffle_flip_video_rotation_degrees_180(INT_MIN);
+	assert(min_flipped >= 0 && min_flipped < 360);
 }
 
 static void

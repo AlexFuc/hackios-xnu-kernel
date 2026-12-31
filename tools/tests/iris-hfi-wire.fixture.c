@@ -49,7 +49,7 @@ static void *devfs_make_node(dev_t d, int t, int u, int g, int m, const char *n)
 static size_t strlcpy(char *d, const char *s, size_t n)
 { size_t l = strlen(s); if (n) { size_t c = l < n - 1 ? l : n - 1; memcpy(d, s, c); d[c] = 0; } return l; }
 #endif
-static unsigned sleeps, alloc_calls, free_calls, free_attempts, copyin_calls, copyout_calls;
+static unsigned sleeps, alloc_calls, free_calls, free_attempts, copyin_calls, copyout_calls, uc_cache_inval_calls;
 static unsigned alloc_fail_at, free_fail_at, block_after, stop_port, stop_mode, close_mode;
 static bool alloc_retained, free_fail, copyout_fail;
 static uint32_t tx_cursor;
@@ -151,6 +151,13 @@ static void firmware_packet(uint32_t sid, const uint8_t *p)
 }
 void iris_cache_clean_inval(const void *address, size_t length)
 {
+	uintptr_t addr = (uintptr_t)address;
+	if ((g_iris.uc_region.kva && g_iris.uc_region.size &&
+	    addr >= g_iris.uc_region.kva && addr < g_iris.uc_region.kva + g_iris.uc_region.size) ||
+	    (g_iris.sfr_region.kva && g_iris.sfr_region.size &&
+	    addr >= g_iris.sfr_region.kva && addr < g_iris.sfr_region.kva + g_iris.sfr_region.size)) {
+		uc_cache_inval_calls++;
+	}
 	(void)length;
 	if (!g_iris.uc_region.kva || address != (void *)(g_iris.uc_region.kva + 0x120u)) return;
 	struct hfi_queue_header *q = (void *)address;
@@ -972,6 +979,83 @@ static void encode_check(struct iris_session *s, const char *name)
 }
 #endif
 
+static void uc_uncached_concurrent_msgq_check(void)
+{
+	g_iris.uc_region.size = IRIS_IOVA_UC_SIZE;
+	g_iris.uc_region.uncached = true;
+	g_iris.sfr_region.size = IRIS_IOVA_SFR_SIZE;
+	g_iris.sfr_region.uncached = true;
+	uc_cache_inval_calls = 0;
+
+	/* 1. CMDQ write wraparound with zero cache clean/inval calls */
+	struct hfi_queue_header *cmd_q = iris_qhdr(0u);
+	cmd_q->read_idx = IRIS_HFI_Q_DWORDS - 8u;
+	cmd_q->write_idx = IRIS_HFI_Q_DWORDS - 4u;
+	struct iris_pkt_buf b;
+	pkt_begin(&b, 1u);
+	assert(pkt_add_u32(&b, HFI_CMD_OPEN, 3u, HFI_PAYLOAD_U32, 0u, 1u));
+	uint32_t dwords = b.used / 4u;
+	assert(dwords > 4u);
+	assert(iris_cmdq_write(&b));
+	assert(cmd_q->write_idx == dwords - 4u);
+	uint32_t *cmd_ring = iris_qring(IRIS_HFI_CMDQ_OFF);
+	for (uint32_t i = 0; i < dwords; i++) {
+		uint32_t expect;
+		memcpy(&expect, b.bytes + i * 4u, 4u);
+		assert(cmd_ring[(IRIS_HFI_Q_DWORDS - 4u + i) % IRIS_HFI_Q_DWORDS] == expect);
+	}
+	assert(uc_cache_inval_calls == 0);
+
+	/* 2. MSGQ wraparound + concurrent producer write_idx preservation */
+	struct hfi_queue_header *msg_q = iris_qhdr(1u);
+	msg_q->read_idx = IRIS_HFI_Q_DWORDS - 8u;
+	msg_q->write_idx = IRIS_HFI_Q_DWORDS - 8u;
+	uint8_t msg1[64] = {0}, msg2[64] = {0}, msg3[64] = {0}, out[256] = {0};
+	put32(msg1, 64); put32(msg1 + 4, 7); put32(msg1 + 8, 101); put32(msg1 + 28, 1); put32(msg1 + 32, 32); put32(msg1 + 36, HFI_CMD_BUFFER);
+	put32(msg2, 64); put32(msg2 + 4, 7); put32(msg2 + 8, 102); put32(msg2 + 28, 1); put32(msg2 + 32, 32); put32(msg2 + 36, HFI_CMD_BUFFER);
+	put32(msg3, 64); put32(msg3 + 4, 7); put32(msg3 + 8, 103); put32(msg3 + 28, 1); put32(msg3 + 32, 32); put32(msg3 + 36, HFI_CMD_STOP);
+	push_message(msg1, sizeof(msg1));
+	push_message(msg2, sizeof(msg2));
+	assert(msg_q->write_idx == 24u);
+
+	assert(iris_msgq_read_one(out, sizeof(out)) == 64u);
+	assert(memcmp(out, msg1, 64u) == 0);
+	assert(msg_q->read_idx == 8u && msg_q->write_idx == 24u);
+	assert(uc_cache_inval_calls == 0);
+
+	push_message(msg3, sizeof(msg3));
+	assert(msg_q->write_idx == 40u);
+	assert(iris_msgq_read_one(out, sizeof(out)) == 64u);
+	assert(memcmp(out, msg2, 64u) == 0);
+	assert(msg_q->read_idx == 24u && msg_q->write_idx == 40u);
+	assert(iris_msgq_read_one(out, sizeof(out)) == 64u);
+	assert(memcmp(out, msg3, 64u) == 0);
+	assert(msg_q->read_idx == 40u && msg_q->write_idx == 40u);
+	assert(uc_cache_inval_calls == 0);
+
+	/* 3. SFR + DBGQ drain with zero cache clean/inval calls */
+	uint8_t *sfr = (uint8_t *)g_iris.sfr_region.kva;
+	put32(sfr, 16u);
+	memcpy(sfr + 4, "sfr-ok\0\0\0\0\0\0", 12);
+	struct hfi_queue_header *dbg_q = iris_qhdr(2u);
+	dbg_q->read_idx = IRIS_HFI_Q_DWORDS - 2u;
+	dbg_q->write_idx = IRIS_HFI_Q_DWORDS - 2u;
+	uint8_t dbg[24] = {0};
+	put32(dbg, 24u);
+	put32(dbg + 4, 1u);
+	memcpy(dbg + 17, "dbg-ok", 6);
+	uint32_t *dbg_ring = iris_qring(IRIS_HFI_DBGQ_OFF);
+	for (uint32_t i = 0; i < 6u; i++) {
+		uint32_t w;
+		memcpy(&w, dbg + i * 4u, 4u);
+		dbg_ring[(dbg_q->write_idx + i) % IRIS_HFI_Q_DWORDS] = w;
+	}
+	dbg_q->write_idx = (dbg_q->write_idx + 6u) % IRIS_HFI_Q_DWORDS;
+	iris_drain_dbgq();
+	assert(dbg_q->read_idx == dbg_q->write_idx);
+	assert(uc_cache_inval_calls == 0);
+}
+
 int main(int argc, char **argv)
 {
 	assert(argc == 4); const char *name = argv[1]; psc_path = argv[2];
@@ -985,6 +1069,7 @@ int main(int argc, char **argv)
 		wire_check(s, argv[3]);
 	}
 #ifndef IRIS_LEGACY_WIRE
+	else if (strcmp(name, "uc-uncached-concurrent-msgq") == 0) uc_uncached_concurrent_msgq_check();
 	else if (strncmp(name, "encode-", 7) == 0) encode_check(s, name);
 	else if (strncmp(name, "buffer-", 7) == 0) return_check(s, name);
 	else if (strcmp(name, "close-timeout-reuse") == 0) close_timeout_reuse_check(s);
