@@ -25,7 +25,7 @@ def main(root_path):
     block=block[:end]
     code=fixture.replace("CODEC\n",block+"\n").replace("AUDIO\n",function(audio,"speaker_ensure_sink_locked",True)+"\n"+function(audio,"initialize")+"\n"+function(audio,"start_io")+"\n"+function(audio,"stop_io")+"\n")
     cc=os.environ.get("CC") or shutil.which("clang") or shutil.which("gcc") or "cc"
-    cases=("multi","open-failure","open-stop","close-start","read-stop","parallel-read","speaker","speaker-fallback","speaker-failure","speaker-recover","speaker-open-stop")
+    cases=("multi","open-failure","open-stop","close-start","read-stop","parallel-read","speaker","speaker-fallback","speaker-failure","speaker-recover","receiver-recover","speaker-open-stop")
     fails=[]
     with tempfile.TemporaryDirectory(prefix="waffle-audio-lifecycle-") as tmp:
         p=Path(tmp);c=p/"t.c";exe=p/"t.exe";c.write_text(code,encoding="utf8")
@@ -46,13 +46,17 @@ fixture=r'''
 #include <string.h>
 #include <sys/types.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <time.h>
 #define __unused __attribute__((unused))
 #define ANNIBALE_AUDIO_RATE 48000u
 #define CODEC_CHANNELS 4
 #define ANNIBALE_AUDIO_DEVICE "mock fallback"
+#define ANNIBALE_AUDIO_ROUTE_SPEAKER 0u
+#define ANNIBALE_AUDIO_ROUTE_RECEIVER 1u
 #define OBJECT_CODEC 1
 #define OBJECT_SPEAKER 2
+#define OBJECT_RECEIVER 3
 #define kAudioHardwareBadObjectError -1
 #define kAudioHardwareUnspecifiedError -2
 #define O_RDONLY 1
@@ -65,19 +69,19 @@ typedef int OSStatus,AudioServerPlugInDriverRef;
 typedef int AudioServerPlugInHostRef;
 typedef struct {unsigned numer,denom;} mach_timebase_info_data_t;
 struct device {AudioObjectID object; unsigned running; UInt64 anchor,periods,seed;};
-static struct device codec_dev={.object=OBJECT_CODEC},speaker_dev={.object=OBJECT_SPEAKER};
-static struct device *device_of(AudioObjectID id) {return id==OBJECT_CODEC?&codec_dev:id==OBJECT_SPEAKER?&speaker_dev:NULL;}
+static struct device codec_dev={.object=OBJECT_CODEC},speaker_dev={.object=OBJECT_SPEAKER},receiver_dev={.object=OBJECT_RECEIVER};
+static struct device *device_of(AudioObjectID id) {return id==OBJECT_CODEC?&codec_dev:id==OBJECT_SPEAKER?&speaker_dev:id==OBJECT_RECEIVER?&receiver_dev:NULL;}
 static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t speaker_lifecycle_lock __attribute__((unused))=PTHREAD_MUTEX_INITIALIZER;
 static int sink=-1;
+static _Atomic uint32_t output_route=UINT32_MAX;
 static AudioServerPlugInHostRef host;
 static double ticks_per_frame;
-static unsigned volume_updates,other_initializations;
+static unsigned volume_updates,route_updates,other_initializations;
+static uint32_t last_route_sent=UINT32_MAX;
 static void mach_timebase_info(mach_timebase_info_data_t *t){t->numer=t->denom=1;}
-static void volume_to_kernel(void) __attribute__((unused));
-static void volume_to_kernel(void){assert(sink>=0);volume_updates++;}
-static void volume_to_fd(int fd) __attribute__((unused));
-static void volume_to_fd(int fd){assert(fd>=0&&sink<0);volume_updates++;}
+static bool output_route_to_fd(int fd,uint32_t route) __attribute__((unused));
+static bool output_route_to_fd(int fd,uint32_t route){assert(fd>=0&&sink<0);route_updates++;volume_updates++;last_route_sent=route;atomic_store_explicit(&output_route,route,memory_order_release);return true;}
 static void actuator_initialize(void){other_initializations++;}
 static void codec_initialize(void){other_initializations++;}
 static int mic=-1,mic_peak;
@@ -231,10 +235,14 @@ int main(int argc,char **argv){
         assert(stop_io(0,OBJECT_CODEC,1)==0);assert_idle();
     } else if(!strcmp(argv[1],"speaker-recover")){
         fail_open=true;assert(initialize(0,0)==0&&sink<0&&opens==2);
-        fail_open=false;assert(start_io(0,OBJECT_SPEAKER,1)==0&&sink>=10&&speaker_dev.running==1&&opens==3&&volume_updates==1);
+        fail_open=false;assert(start_io(0,OBJECT_SPEAKER,1)==0&&sink>=10&&speaker_dev.running==1&&opens==3&&volume_updates==1&&last_route_sent==ANNIBALE_AUDIO_ROUTE_SPEAKER);
         int fd=sink;assert(start_io(0,OBJECT_SPEAKER,2)==0&&sink==fd&&opens==3);
         assert(stop_io(0,OBJECT_SPEAKER,1)==0&&stop_io(0,OBJECT_SPEAKER,2)==0);
         assert(!speaker_dev.running&&sink==fd&&closes==0);
+    } else if(!strcmp(argv[1],"receiver-recover")){
+        fail_open=true;assert(initialize(0,0)==0&&sink<0&&opens==2);
+        fail_open=false;assert(start_io(0,OBJECT_RECEIVER,1)==0&&sink>=10&&receiver_dev.running==1&&opens==3&&route_updates==1&&last_route_sent==ANNIBALE_AUDIO_ROUTE_RECEIVER);
+        assert(stop_io(0,OBJECT_RECEIVER,1)==0&&!receiver_dev.running&&closes==0);
     } else if(!strcmp(argv[1],"speaker-open-stop")){
         fail_open=true;assert(initialize(0,0)==0&&sink<0);fail_open=false;
         open_entered=false;hold_open=true;hold_speaker_only=true;

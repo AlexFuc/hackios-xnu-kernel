@@ -57,6 +57,7 @@ typedef void *event_t;
 static uint32_t ring_head=960, ring_tail, in_flight_mask, reach_sent_count=100, reach_done_count=100;
 static uint32_t reach_sync_mode;
 static bool reach_write_failed, reach_stream_active, reach_streaming, reach_sound_wake, locked;
+static volatile uint32_t reach_vol_wake_gen;
 static unsigned reports, iterations, feeds, amp_on, amp_off;
 static bool loud, fail, second;
 static bool fail_start, fail_stop, fail_submission;

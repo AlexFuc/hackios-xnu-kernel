@@ -288,6 +288,7 @@ static uint32_t in_flight_mask = 0, reach_sent_count = 0, reach_done_count = 0;
 static uint32_t reach_sync_mode = 0;
 static bool reach_write_failed = false, reach_stream_active = false, locked = false;
 static bool reach_streaming = false, reach_sound_wake = false;
+static volatile uint32_t reach_vol_wake_gen = 0;
 static struct { uint32_t gaps, joint_at, written, last_chunk_frames; bool playing, joint; uint64_t written_at, last_chunk_at, submission; } stream;
 static uint64_t mach_absolute_time(void) { return 1; }
 static void absolutetime_to_nanoseconds(uint64_t ticks,uint64_t *ns) { *ns=ticks; }

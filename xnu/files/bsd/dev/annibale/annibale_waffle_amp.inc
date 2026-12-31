@@ -168,6 +168,9 @@ t74_channel_enabled(unsigned ch)
 			return ch == 1u;
 		}
 	}
+	if (amp_route == ANNIBALE_AUDIO_ROUTE_RECEIVER) {
+		return ch == 0u;
+	}
 	return true;
 }
 
@@ -421,12 +424,18 @@ t74_start_pair(bool *zero_out, bool *one_out)
 {
 	static bool first_readback_done;
 	uint16_t clks[2] = { 0, 0 }, state[2] = { 0, 0 };
-	bool want_amp[2];
+	bool enabled[2], want_amp[2];
 	bool ok[2] = { true, true };
 
 	for (unsigned ch = 0; ch < 2; ch++) {
 		uint8_t addr = waffle_amp_addr[ch];
-		want_amp[ch] = !current_muted && t74_channel_enabled(ch);
+		enabled[ch] = t74_channel_enabled(ch);
+		want_amp[ch] = !current_muted && enabled[ch];
+		if (!enabled[ch]) {
+			/* Keep disabled channel (e.g. bottom 0x35 on receiver route) fully powered down. */
+			ok[ch] = t74_powerdown(ch);
+			continue;
+		}
 		if (!waffle_amp_configured[ch] && !t74_configure(ch)) {
 			say("waffle: %#x: configuration failed\n", addr);
 			ok[ch] = false;
@@ -440,7 +449,7 @@ t74_start_pair(bool *zero_out, bool *one_out)
 	for (unsigned i = 0; i < 50 && (ok[0] || ok[1]); i++) {
 		bool all_ready = true;
 		for (unsigned ch = 0; ch < 2; ch++) {
-			if (!ok[ch] || clks[ch] == 1) {
+			if (!enabled[ch] || !ok[ch] || clks[ch] == 1) {
 				continue;
 			}
 			if (!tfa_get_bf(waffle_amp_addr[ch], T74_BF_CLKS, &clks[ch])) {
@@ -455,7 +464,7 @@ t74_start_pair(bool *zero_out, bool *one_out)
 		delay_for_interval(1, NSEC_PER_MSEC);
 	}
 	for (unsigned ch = 0; ch < 2; ch++) {
-		if (ok[ch] && clks[ch] != 1) {
+		if (enabled[ch] && ok[ch] && clks[ch] != 1) {
 			say("waffle: %#x: no stable clock (CLKS 0): is the I2S bit clock running?\n", waffle_amp_addr[ch]);
 			t74_readback(ch, "without a clock");
 			ok[ch] = false;
@@ -468,6 +477,9 @@ t74_start_pair(bool *zero_out, bool *one_out)
 	}
 	delay_for_interval(5, NSEC_PER_MSEC);
 	for (unsigned ch = 0; ch < 2; ch++) {
+		if (!enabled[ch]) {
+			continue;
+		}
 		if (!tfa_set_bf(waffle_amp_addr[ch], T74_BF_AMPE, want_amp[ch] ? 1 : 0)) {
 			ok[ch] = false;
 		}
@@ -475,6 +487,9 @@ t74_start_pair(bool *zero_out, bool *one_out)
 	for (unsigned i = 0; i < 100 && ok[0] && ok[1]; i++) {
 		bool all_ready = true;
 		for (unsigned ch = 0; ch < 2; ch++) {
+			if (!enabled[ch]) {
+				continue;
+			}
 			uint16_t target = want_amp[ch] ? 9u : 6u;
 			if (state[ch] >= target) {
 				continue;
@@ -497,7 +512,7 @@ t74_start_pair(bool *zero_out, bool *one_out)
 		delay_for_interval(2, NSEC_PER_MSEC);
 		for (unsigned ch = 0; ch < 2; ch++) {
 			uint8_t addr = waffle_amp_addr[ch];
-			if (state[ch] >= 9u && want_amp[ch]) {
+			if (enabled[ch] && state[ch] >= 9u && want_amp[ch]) {
 				uint16_t dummy = 0;
 				if (!t74_slew(addr, T74_TDMSPKG_MIN_GAIN, t74_ana_gain_for_channel(ch)) ||
 				    !tfa_get_bf(addr, T74_BF_CLKS, &clks[ch]) || clks[ch] != 1u) {
@@ -511,6 +526,9 @@ t74_start_pair(bool *zero_out, bool *one_out)
 		}
 	}
 	for (unsigned ch = 0; ch < 2; ch++) {
+		if (!enabled[ch]) {
+			continue;
+		}
 		bool reached = ok[ch] && state[ch] >= (want_amp[ch] ? 9u : 6u);
 		ok[ch] = reached;
 		if (!reached || !first_readback_done) {
@@ -594,6 +612,8 @@ waffle_amp_probe(void)
 static bool
 waffle_amp_power(bool on)
 {
+	bool receiver = amp_route == ANNIBALE_AUDIO_ROUTE_RECEIVER;
+
 	if (!waffle_amp_found[0] || !waffle_amp_found[1]) {
 		return false;
 	}
@@ -607,14 +627,21 @@ waffle_amp_power(bool on)
 		if (!zero || !one) {
 			bool off0 = t74_powerdown(0), off1 = t74_powerdown(1);
 			power_state = off0 && off1 ? AMP_POWER_OFF : AMP_POWER_UNKNOWN;
-			say("waffle: amplifier start failed (0x34 %d, 0x35 %d)\n", zero, one);
+			say("waffle: amplifier start failed (0x34 %d, 0x35 %d, route %s)\n",
+			    zero, one, receiver ? "receiver" : "speaker");
 			return false;
 		}
 		power_state = AMP_POWER_ON;
-		say("waffle: both amplifiers operating (muted %d)\n", current_muted);
+		say("waffle: %s operating (route %s, muted %d)\n",
+		    receiver ? "top receiver (0x34)" : "both amplifiers",
+		    receiver ? "receiver" : "speaker", current_muted);
 	} else {
-		t74_readback_tdm(0, "before powerdown");
-		t74_readback_tdm(1, "before powerdown");
+		if (t74_channel_enabled(0)) {
+			t74_readback_tdm(0, "before powerdown");
+		}
+		if (t74_channel_enabled(1)) {
+			t74_readback_tdm(1, "before powerdown");
+		}
 		bool zero = t74_powerdown(0), one = t74_powerdown(1);
 
 		power_state = zero && one ? AMP_POWER_OFF : AMP_POWER_UNKNOWN;
@@ -640,11 +667,16 @@ waffle_amp_set_volume(uint32_t below_eighths_db, bool muted)
 static void
 waffle_amp_status(const char *when)
 {
-	say("waffle: status (%s): power %d, bus %d, 0x34 rev %#x%s, 0x35 rev %#x%s\n", when, power_state,
+	say("waffle: status (%s): power %d, route %s, bus %d, 0x34 rev %#x%s, 0x35 rev %#x%s\n", when, power_state,
+	    amp_route == ANNIBALE_AUDIO_ROUTE_RECEIVER ? "receiver" : "speaker",
 	    amp_bus_online, waffle_amp_rev[0], waffle_amp_configured[0] ? " configured" : "",
 	    waffle_amp_rev[1], waffle_amp_configured[1] ? " configured" : "");
 	if (power_state == AMP_POWER_ON) {
-		t74_readback_tdm(0, when);
-		t74_readback_tdm(1, when);
+		if (t74_channel_enabled(0)) {
+			t74_readback_tdm(0, when);
+		}
+		if (t74_channel_enabled(1)) {
+			t74_readback_tdm(1, when);
+		}
 	}
 }

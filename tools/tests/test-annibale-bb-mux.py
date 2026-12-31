@@ -356,6 +356,7 @@ extern "C" {
 #include "annibale_bb_imsa_observe.h"
 #include "annibale_bb_wms_observe.h"
 #include "annibale_bb_nas_observe.h"
+#include "annibale_bb_waffle_ims.h"
 #include "annibale_bb_wms_binding.h"
 #include "annibale_bb_activation.h"
 #include "annibale_bb_sahara.h"

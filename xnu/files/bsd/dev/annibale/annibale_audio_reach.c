@@ -130,6 +130,7 @@ bool annibale_audio_reach_send_cfg_blob(uint32_t dst_port, const void *cfg_body,
 bool annibale_audio_reach_dma_info(volatile uint8_t **va_out, uint64_t *pa_out,
     uint64_t *dsp_addr_out, uint32_t *map_handle_out);
 bool annibale_audio_reach_is_active(void);
+void annibale_audio_reach_wake(void);
 void annibale_audio_reach_init(void);
 
 #define RATE                    48000u
@@ -169,6 +170,7 @@ static volatile uint32_t in_flight_mask;
 static volatile bool reach_write_failed;
 static volatile bool reach_stream_active;
 static volatile bool reach_streaming;
+static volatile uint32_t reach_vol_wake_gen;
 static volatile bool reach_recovering;
 #if defined(KERNEL)
 extern void annibale_adsp_poll_rx(void);
@@ -1048,6 +1050,15 @@ annibale_audio_reach_is_streaming(void)
 	return __atomic_load_n(&reach_streaming, __ATOMIC_ACQUIRE);
 }
 
+void
+annibale_audio_reach_wake(void)
+{
+	__atomic_add_fetch(&reach_vol_wake_gen, 1u, __ATOMIC_RELEASE);
+	if (reach_buffer != NULL) {
+		thread_wakeup((event_t)__DEVOLATILE(void *, &in_flight_mask));
+	}
+}
+
 extern bool annibale_mic_gpr_event(uint32_t src_port, uint32_t dst_port, uint32_t opcode,
     const void *payload, uint32_t len);
 
@@ -1373,6 +1384,7 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 			return;
 		}
 
+		uint32_t cur_wake = __atomic_load_n(&reach_vol_wake_gen, __ATOMIC_ACQUIRE);
 		uint32_t cur_below = 0, cur_gen = 0;
 		bool cur_muted = false;
 		if (annibale_audio_volume(&cur_below, &cur_muted, &cur_gen) && cur_gen != last_vol_gen) {
@@ -1741,7 +1753,8 @@ reach_feeder_thread(void *arg __unused, wait_result_t w __unused)
 			can_feed = false;
 		}
 #endif
-		if (can_feed || __atomic_load_n(&reach_write_failed, __ATOMIC_ACQUIRE)) {
+		if (can_feed || __atomic_load_n(&reach_vol_wake_gen, __ATOMIC_ACQUIRE) != cur_wake ||
+		    __atomic_load_n(&reach_write_failed, __ATOMIC_ACQUIRE)) {
 			clear_wait(current_thread(), THREAD_AWAKENED);
 		} else {
 			thread_block(THREAD_CONTINUE_NULL);

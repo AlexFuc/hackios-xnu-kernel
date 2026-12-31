@@ -131,6 +131,7 @@ bb_nas_port_state_reset(unsigned m)
 		memset(bb_bind_wait[m], 0, sizeof(bb_bind_wait[m]));
 		bb_nas_port_bound[m] = 0u;
 		memset(bb_nas_radio[m], 0, sizeof(bb_nas_radio[m]));
+		memset(&bb_waffle_nr_vops[m], 0, sizeof(bb_waffle_nr_vops[m]));
 		bb_nas_port_bind_dedup[m] = false;
 		bb_nas_port_rebind_want[m] = false;
 		bb_nas_port_rebind_tries[m] = 0u;

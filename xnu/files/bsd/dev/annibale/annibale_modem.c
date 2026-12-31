@@ -306,6 +306,16 @@ static int modem_radio_sysctl(__unused struct sysctl_oid *oidp, __unused void *a
 SYSCTL_PROC(_kern_annibale, OID_AUTO, bb_radio_truth, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     NULL, 0, modem_radio_sysctl, "A", "Passive per-NAS-mux radio and WMS control observations");
 
+extern int annibale_bb_waffle_ims_status(char *text, unsigned size);
+static int modem_waffle_ims_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
+{
+    char text[512];
+    int length = annibale_bb_waffle_ims_status(text, sizeof(text));
+    return length < 0 ? ENXIO : SYSCTL_OUT(req, text, (size_t)length + 1);
+}
+SYSCTL_PROC(_kern_annibale, OID_AUTO, bb_waffle_ims, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, modem_waffle_ims_sysctl, "A", "Waffle NR 3GPP VoPS observation/promotion and UIM CSIM strip counters");
+
 extern int annibale_qrtr_imsdcm_status(char *text, unsigned size);
 static int modem_imsdcm_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
 {

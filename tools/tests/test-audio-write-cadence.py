@@ -296,23 +296,35 @@ static void kernel_tests(void) {
 
 PLUGIN = r"""
 // Optional ordinary HAL DoIO fragment. Minimal non-platform type and stream mocks.
+#include <stdatomic.h>
+#include <pthread.h>
 typedef void *AudioServerPlugInDriverRef;
 typedef uint32_t AudioObjectID;
 typedef uint32_t UInt32;
 typedef uint64_t UInt64;
 typedef int OSStatus;
 typedef void AudioServerPlugInIOCycleInfo;
+#define ANNIBALE_AUDIO_ROUTE_SPEAKER 0u
+#define ANNIBALE_AUDIO_ROUTE_RECEIVER 1u
 enum { kAudioHardwareBadObjectError=-1, kAudioHardwareUnspecifiedError=-2,
  kAudioServerPlugInIOOperationReadInput=1, kAudioServerPlugInIOOperationWriteMix=2,
- OBJECT_SPEAKER_OUTPUT=3, OBJECT_SPEAKER_INPUT=4, OBJECT_CODEC_INPUT=9, OBJECT_ACTUATOR_OUTPUT=7 };
-struct device { AudioObjectID output; UInt32 input_channels; };
-static const struct device speaker={OBJECT_SPEAKER_OUTPUT,2}, codec={0,4}, actuator={OBJECT_ACTUATOR_OUTPUT,0};
+ OBJECT_SPEAKER=2, OBJECT_SPEAKER_OUTPUT=3, OBJECT_SPEAKER_INPUT=4, OBJECT_CODEC_INPUT=9, OBJECT_ACTUATOR_OUTPUT=7,
+ OBJECT_RECEIVER=12, OBJECT_RECEIVER_OUTPUT=13, OBJECT_LAST=16 };
+struct device { AudioObjectID object; AudioObjectID output; AudioObjectID input; UInt32 input_channels; };
+static const struct device speaker={OBJECT_SPEAKER,OBJECT_SPEAKER_OUTPUT,OBJECT_SPEAKER_INPUT,2},
+    receiver={OBJECT_RECEIVER,OBJECT_RECEIVER_OUTPUT,0,0},
+    codec={0,0,OBJECT_CODEC_INPUT,4}, actuator={0,OBJECT_ACTUATOR_OUTPUT,0,0};
 static const struct device *device_of(AudioObjectID s) {
     if(s==OBJECT_SPEAKER_OUTPUT || s==OBJECT_SPEAKER_INPUT) return &speaker;
+    if(s==OBJECT_RECEIVER_OUTPUT) return &receiver;
     if(s==OBJECT_CODEC_INPUT) return &codec;
     if(s==OBJECT_ACTUATOR_OUTPUT) return &actuator;
     return NULL;
 }
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic bool inactive[OBJECT_LAST + 1];
+static _Atomic uint32_t output_route = ANNIBALE_AUDIO_ROUTE_SPEAKER;
+static bool output_route_to_kernel(uint32_t r) { atomic_store_explicit(&output_route, r, memory_order_release); return true; }
 static void codec_read(void *p,UInt32 n){memset(p,0,n*8);}
 static void actuator_write(void *p,UInt32 n){(void)p;(void)n;}
 static int sink=7;

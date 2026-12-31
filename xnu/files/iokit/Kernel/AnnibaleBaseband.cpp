@@ -46,6 +46,7 @@ int annibale_bb_nas_delivery_status(char *text, unsigned size);
 int annibale_bb_imsa_probe_status(char *text, unsigned size);
 int annibale_bb_tel_status(char *text, unsigned size);
 int annibale_bb_radio_status(char *text, unsigned size);
+int annibale_bb_waffle_ims_status(char *text, unsigned size);
 int annibale_bb_wms_binding_status(char *text, unsigned size);
 bool annibale_bb_pdp_is_blocked(uint32_t pdp_idx);
 bool annibale_ipa_data_ready(void);
@@ -56,6 +57,7 @@ bool annibale_ipa_data_ready(void);
 #include "../../bsd/dev/annibale/annibale_bb_imsa_observe.h"
 #include "../../bsd/dev/annibale/annibale_bb_wms_observe.h"
 #include "../../bsd/dev/annibale/annibale_bb_nas_observe.h"
+#include "../../bsd/dev/annibale/annibale_bb_waffle_ims.h"
 #include "../../bsd/dev/annibale/annibale_bb_wms_binding.h"
 #include "../../bsd/dev/annibale/annibale_bb_activation.h"
 #include "../../bsd/dev/annibale/annibale_bb_sahara.h"
@@ -510,6 +512,42 @@ static struct bb_nas_radio_witness {
     uint64_t at;
     struct bb_nas_observation value;
 } bb_nas_radio[2][BB_NAS_KIND_COUNT];
+
+/* Waffle SM8650 passive 3GPP NR VoPS observation + truthful host-bound translation & CSIM strip stats. */
+static struct bb_waffle_nr_vops_obs bb_waffle_nr_vops[2];
+static uint32_t bb_waffle_nr_vops_promoted[2];
+static uint32_t bb_waffle_uim_csim_stripped[2]; /* [0]=0x2f resp, [1]=0x32 ind */
+static uint8_t bb_waffle_uim_sdu_tmp[4096];
+
+static void
+bb_waffle_uim_filter_csim(struct bbq_result *r, uint8_t *frame, uint32_t room)
+{
+    static uint32_t logged;
+    if (!annibale_platform_is_waffle() || r->service != BBQ_SERVICE_UIM ||
+        r->len <= BBQ_HDR || r->len > room) {
+        return;
+    }
+    const uint32_t sdu_len = r->len - BBQ_HDR;
+    if (sdu_len > sizeof(bb_waffle_uim_sdu_tmp)) {
+        return;
+    }
+    int stripped = 0;
+    const uint32_t new_len = bb_waffle_uim_strip_csim_when_usim_ready(r->service,
+        frame + BBQ_HDR, sdu_len, bb_waffle_uim_sdu_tmp, sizeof(bb_waffle_uim_sdu_tmp), &stripped);
+    if (new_len == 0u || stripped <= 0 || BBQ_HDR + new_len > room) {
+        return;
+    }
+    const bool is_ind = frame[BBQ_HDR] == BBQ_INDICATION;
+    const uint16_t msg = (uint16_t)bbq_rd16(frame + BBQ_HDR + 3u);
+    memcpy(frame + BBQ_HDR, bb_waffle_uim_sdu_tmp, new_len);
+    r->len = BBQ_HDR + new_len;
+    bbq_wr16(frame + 1u, r->len - 1u);
+    bb_waffle_uim_csim_stripped[is_ind ? 1u : 0u]++;
+    if (logged++ < 8u) {
+        IOLog("annibale-bb: waffle UIM 0x%x cid=%u stripped %d legacy CSIM/RUIM app(s) on READY USIM slot\n",
+            msg, r->cid, stripped);
+    }
+}
 
 static void
 bb_nas_radio_count(unsigned mux, const uint8_t *sdu, uint32_t len)
@@ -1329,6 +1367,7 @@ bb_qrtr_receive(void *context, uint32_t node, uint32_t port, const void *data, s
 		bb_imsa_record(r, sdu, (uint32_t)length);
 		bb_waffle_dms_filter_ids(&r, bb_out, sizeof(bb_out));
 		bb_waffle_dms_online_reply(r, sdu, (uint32_t)length);
+		bb_waffle_uim_filter_csim(&r, bb_out, sizeof(bb_out));
 		if (r.service == BBQ_SERVICE_WDS && sdu[0] == BBQ_RESPONSE &&
 		    bbq_rd16(sdu + 3) == BBQ_WDS_START_NETWORK) {
 			uint32_t result = 0, error = 0;
@@ -1554,8 +1593,12 @@ bb_qrtr_mux_receive(void *context, uint32_t node, uint32_t port, const void *dat
 			/* Shared NAS QRTR port is bound to Sub 0; do not mirror Sub 0 indications to Sub 1 CIDs. */
 			continue;
 		}
+		bool nr_vops_promoted = false;
 		if (r.service == 0x03u && r.len > BBQ_HDR) {
 			bb_waffle_nas_translate_0043_to_5556(&r, bb_out, sizeof(bb_out));
+			if (annibale_platform_is_waffle()) {
+				nr_vops_promoted = bb_waffle_nas_promote_nr_vops_3gpp(bb_out + BBQ_HDR, r.len - BBQ_HDR) != 0;
+			}
 		}
 		if (copies == 0) {
 			bb_trace("modem", r.channel + 1u, r.service, r.cid, bb_out + BBQ_HDR, r.len - BBQ_HDR);
@@ -1576,6 +1619,13 @@ bb_qrtr_mux_receive(void *context, uint32_t node, uint32_t port, const void *dat
             /* Once per genuine modem frame admitted to at least one host
              * queue. Never label fanout copies as independent observations. */
             bb_nas_radio_count(m, sdu, (uint32_t)length);
+            struct bb_waffle_nr_vops_obs vobs;
+            if (bb_waffle_nas_observe_nr_vops(sdu, (uint32_t)length, &vobs)) {
+                bb_waffle_nr_vops[m] = vobs;
+            }
+            if (nr_vops_promoted) {
+                bb_waffle_nr_vops_promoted[m]++;
+            }
             radio_observed = true;
         }
 	}
@@ -2505,6 +2555,25 @@ annibale_bb_radio_status(char *text, unsigned size)
         if (part < 0 || (unsigned)part >= size - (unsigned)n) { n = -1; break; }
         n += part;
     }
+    IOLockUnlock(bb_lock);
+    return n >= 0 && (unsigned)n < size ? n : -1;
+}
+
+int
+annibale_bb_waffle_ims_status(char *text, unsigned size)
+{
+    if (!bb_published || !annibale_platform_is_waffle() || !text || !size) return -1;
+    IOLockLock(bb_lock);
+    const struct bb_waffle_nr_vops_obs &v0 = bb_waffle_nr_vops[0];
+    const struct bb_waffle_nr_vops_obs &v1 = bb_waffle_nr_vops[1];
+    int n = snprintf(text, size,
+        "schema=1 nr0_vops=%d,%d,%d,0x%x nr1_vops=%d,%d,%d,0x%x nr_vops_promoted=%u/%u uim_csim_stripped=%u/%u",
+        v0.valid ? v0.nr_service : -1, v0.valid ? v0.nr_vops_ims_raw : -1, v0.valid ? v0.nr_vops_3gpp_raw : -1,
+        v0.valid ? v0.nr_tlv_mask : 0u,
+        v1.valid ? v1.nr_service : -1, v1.valid ? v1.nr_vops_ims_raw : -1, v1.valid ? v1.nr_vops_3gpp_raw : -1,
+        v1.valid ? v1.nr_tlv_mask : 0u,
+        bb_waffle_nr_vops_promoted[0], bb_waffle_nr_vops_promoted[1],
+        bb_waffle_uim_csim_stripped[0], bb_waffle_uim_csim_stripped[1]);
     IOLockUnlock(bb_lock);
     return n >= 0 && (unsigned)n < size ? n : -1;
 }
