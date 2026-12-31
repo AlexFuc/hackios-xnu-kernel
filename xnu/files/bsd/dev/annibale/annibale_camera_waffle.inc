@@ -125,9 +125,9 @@ extern boolean_t ml_set_interrupts_enabled(boolean_t enable);
 #define WCAM_CC_MCLK2_CBCR              0x15050u
 #define WCAM_CC_MCLK3_CMD               0x15054u
 #define WCAM_CC_MCLK3_CBCR              0x1506cu
-#define WCAM_CC_CSI0PHYTIMER_CMD        0x150e4u
-#define WCAM_CC_CSI0PHYTIMER_CBCR       0x150fcu
-#define WCAM_CC_CSIPHY0_CBCR            0x15100u
+#define WCAM_CC_CSI0PHYTIMER_CMD        0x150e0u /* camcc-pineapple.c: cam_cc_csi0phytimer_clk_src */
+#define WCAM_CC_CSI0PHYTIMER_CBCR       0x150f8u /* camcc-pineapple.c: cam_cc_csi0phytimer_clk */
+#define WCAM_CC_CSIPHY0_CBCR            0x150fcu /* camcc-pineapple.c: cam_cc_csiphy0_clk */
 #define WCAM_CC_CSI1PHYTIMER_CMD        0x15104u
 #define WCAM_CC_CSI1PHYTIMER_CBCR       0x1511cu
 #define WCAM_CC_CSIPHY1_CBCR            0x15120u
@@ -223,6 +223,9 @@ extern boolean_t ml_set_interrupts_enabled(boolean_t enable);
 #define WCAM_CSID_RDI1_PATH_PIX_DROP_PER 0x065cu
 #define WCAM_CSID_RDI1_PATH_LINE_DROP_PAT 0x0660u
 #define WCAM_CSID_RDI1_PATH_LINE_DROP_PER 0x0664u
+#define WCAM_CSID_RDI1_FMT_MEASURE_CFG0 0x0680u
+#define WCAM_CSID_RDI1_FMT_MEASURE_CFG1 0x0684u
+#define WCAM_CSID_RDI1_FMT_MEASURE0     0x0688u
 
 #define WCAM_VFE_HW_VERSION             0x1000u
 #define WCAM_VFE_BUS_HW_VERSION         0x1200u
@@ -275,7 +278,12 @@ extern boolean_t ml_set_interrupts_enabled(boolean_t enable);
 /* WCAM_WM1_SYS_CACHE (0x1568) MUST retain its reset value. */
 #define WCAM_WM1_ADDR_CFG               0x1570u
 #define WCAM_WM1_CONSUMED               0x1578u
+#define WCAM_WM1_LAST_ADDR              0x157cu
 #define WCAM_WM1_FIFO                   0x1580u
+#define WCAM_WM1_DBG_CFG                0x1588u
+#define WCAM_WM1_DBG0                   0x158cu
+#define WCAM_WM1_DBG1                   0x1590u
+#define WCAM_WM_CFG_FRAME_BASED         (1u << 16)
 
 #define WCAM_RDI0_DONE                  (1u << 1)
 #define WCAM_RDI1_DONE                  (1u << 2)
@@ -385,7 +393,8 @@ static uint64_t wcam_pd_pbase[2];
 static uint32_t wcam_pd_slots;
 static uint32_t wcam_pd_width, wcam_pd_height, wcam_pd_stride, wcam_pd_bytes, wcam_pd_dma_bytes;
 static uint32_t wcam_pd_frame_flags, wcam_pd_ready_flags;
-static bool wcam_pd_configured, wcam_pd_diag_logged;
+static bool wcam_pd_configured;
+static uint32_t wcam_pd_diag_count;
 static uint32_t wcam_boot_pdaf = 1u;
 static bool wcam_boot_pdaf_parsed;
 
@@ -437,14 +446,16 @@ struct wcam_rcg_cfg {
 	uint32_t cmd, cfg, saved_cfg, saved_cmd;
 };
 
-/* Non-CRM RCGs for SM8650 IFE-lite0 + CSIPHY1/4 (parent_map_0: 1=PLL0_MAIN 1200M, 2=PLL0_EVEN 600M, 3=PLL0_ODD 400M) */
+/* Non-CRM RCGs for SM8650 IFE-lite0 + CSIPHY0/1/2/4 (parent_map_0: 1=PLL0_MAIN 1200M, 2=PLL0_EVEN 600M, 3=PLL0_ODD 400M) */
 static struct wcam_rcg_cfg wcam_rcgs[] = {
 	{ WCAM_CC_FAST_AHB_CMD,      (1u << 20) | (2u << 8) | 3u,  0, 0 }, /* 300 MHz: PLL0_EVEN / 2 */
 	{ WCAM_CC_SLOW_AHB_CMD,      (1u << 20) | (2u << 8) | 14u, 0, 0 }, /*  80 MHz: PLL0_EVEN / 7.5 */
 	{ WCAM_CC_IFE_LITE_CMD,      (1u << 20) | (1u << 8) | 4u,  0, 0 }, /* 480 MHz: PLL0_MAIN / 2.5 */
 	{ WCAM_CC_IFE_LITE_CSID_CMD, (1u << 20) | (1u << 8) | 4u,  0, 0 }, /* 480 MHz: PLL0_MAIN / 2.5 */
-	{ WCAM_CC_CSI1PHYTIMER_CMD,  (1u << 20) | (1u << 8) | 5u,  0, 0 }, /* 400 MHz: PLL0_MAIN / 3 */
-	{ WCAM_CC_CSI4PHYTIMER_CMD,  (1u << 20) | (1u << 8) | 5u,  0, 0 }, /* 400 MHz: PLL0_MAIN / 3 */
+	{ WCAM_CC_CSI0PHYTIMER_CMD,  (1u << 20) | (1u << 8) | 5u,  0, 0 }, /* 400 MHz: PLL0_MAIN / 3 (Tele OV64B40) */
+	{ WCAM_CC_CSI1PHYTIMER_CMD,  (1u << 20) | (1u << 8) | 5u,  0, 0 }, /* 400 MHz: PLL0_MAIN / 3 (Main LYT-808) */
+	{ WCAM_CC_CSI2PHYTIMER_CMD,  (1u << 20) | (1u << 8) | 5u,  0, 0 }, /* 400 MHz: PLL0_MAIN / 3 (UW IMX581) */
+	{ WCAM_CC_CSI4PHYTIMER_CMD,  (1u << 20) | (1u << 8) | 5u,  0, 0 }, /* 400 MHz: PLL0_MAIN / 3 (Front IMX615) */
 };
 static uint32_t wcam_rcg_changes;
 
@@ -461,7 +472,9 @@ static const uint32_t wcam_branches[] = {
 	WCAM_CC_IFE_LITE_CBCR,
 	WCAM_CC_CPAS_IFE_LITE_CBCR,
 	WCAM_CC_IFE_LITE_CSID_CBCR,
+	WCAM_CC_CSI0PHYTIMER_CBCR,
 	WCAM_CC_CSI1PHYTIMER_CBCR,
+	WCAM_CC_CSI2PHYTIMER_CBCR,
 	WCAM_CC_CSI4PHYTIMER_CBCR,
 };
 static uint32_t wcam_branches_saved[sizeof(wcam_branches) / sizeof(wcam_branches[0])];
@@ -1316,7 +1329,9 @@ wcam_clocks_up_for(bool high_bw)
 	}
 	(void)wcam_cbcr_enable(camcc, WCAM_CC_CAMNOC_AXI_RT_CBCR, false);
 	(void)wcam_cbcr_enable(camcc, WCAM_CC_IFE_LITE_CPHY_RX_CBCR, false);
+	(void)wcam_cbcr_enable(camcc, WCAM_CC_CSIPHY0_CBCR, false);
 	(void)wcam_cbcr_enable(camcc, WCAM_CC_CSIPHY1_CBCR, false);
+	(void)wcam_cbcr_enable(camcc, WCAM_CC_CSIPHY2_CBCR, false);
 	(void)wcam_cbcr_enable(camcc, WCAM_CC_CSIPHY4_CBCR, false);
 	wcam_csid_clks_on = true;
 	return true;
@@ -1492,12 +1507,17 @@ static const struct wcam_phy_reg wcam_csiphy_2_2_0_2ph[] = {
 	{ 0x0c94, 0xd7, 64u, 0u },  { 0x0c5c, 0x04, 64u, 0u }, { 0x0c60, 0xbd, 64u, 0u }, { 0x0c64, 0x7f, 64u, 0u },
 };
 
-/* CSIPHY 2.2.0 enhance / enhance4wide, three trios. Supports:
- *   - 200..320 Msps  (LYT808 mode 7: 300.0 Msps, 0x14=0x20)
- *   - 700..1550 Msps (IMX581 1287.5/1400 Msps, OV64B40 1050/1499.2 Msps, 0x14=0x00)
- *   - 1551..2100 Msps (LYT808 modes 21/2/3/4/26: 2003.2 Msps, mode 8: 1753.6 Msps, 0x14=0x00)
- *   - 2101..2550 Msps (LYT808 mode 27 2x ISZ: 2412.8 Msps, high-loss eq, 0x14=0x00)
- * Boot-arg waffle_cam_cphy_hl=1 selects high-loss channel equalization (0x6c=0x07, 0x8c=0xf0). */
+/* CSIPHY 2.2.0 enhance (SM8650 cam_csiphy_2_2_0_hwreg_enhance.h), three trios.
+ * Rate buckets match OnePlus 12 official SM8650 CSIPHY v2.2.0 enhance tables:
+ *   -  <= 700 Msps   (LYT808 mode 7: 300 Msps)           0x78=0x58 0x6c=0x05 0x8c=0x37 0x70=0x00 +0x14=0x20
+ *   - 701..850 Msps  (800 Msps)                          0x78=0x58 0x6c=0x05 0x8c=0x37 0x70=0x03 +0x14=0x09
+ *   - 851..1000 Msps (900-1000 Msps)                     0x78=0x58 0x6c=0x07 0x8c=0x37 0x70=0x03 +0x14=0x09
+ *   - 1001..1500 Msps (OV64B40 1050, IMX581 1287.5 Msps) 0x78=0x45 0x6c=0x05 0x8c=0x37 0x70=0x03 +0x14=0x09
+ *   - 1501..1750 Msps (1.7 Gsps)                         0x78=0x2e 0x6c=0x05 0x8c=0x37 0x70=0x03 +0x14=0x09
+ *   - 1751..2000 Msps (2.0 Gsps)                         0x78=0x2e 0x6c=0x05 0x8c=0x37 0x70=0x03 +0x14=0x00
+ *   - 2001..2100 Msps (LYT808 modes 21/2/3/4/26: 2003.2) 0x78=0x20 0x6c=0x05 0x8c=0x37 0x70=0x03 +0x14=0x00
+ *   - > 2100 Msps    (2.35-2.5 Gsps high-loss eq)        0x78=0x20 0x6c=0x07 0x8c=0xf0 0x70=0x03 +0x14=0x00
+ * Boot-arg waffle_cam_cphy_hl=1 selects short/high-loss equalization (0x6c=0x07, 0x8c=0xf0) above 700 Msps. */
 static void
 wcam_cphy_program(vm_offset_t base, uint32_t settle, uint32_t symbol_rate_msps)
 {
@@ -1507,13 +1527,25 @@ wcam_cphy_program(vm_offset_t base, uint32_t settle, uint32_t symbol_rate_msps)
 		{0x20,65}, {0x24,127}, {0x28,0}, {0x2c,0}, {0x64,1}, {0x44,0xb2},
 		{0x110,0x35}, {0xbc,0xd0}, {0x54,0}, {0x40,0}, {0x60,0xa8}, {0x84,0}, {0x90,2}
 	};
-	static const struct wcam_cphy_reg afe_300[] = {
+	static const struct wcam_cphy_reg afe_700[] = {
 		{0x68,0xf1}, {0x94,1}, {0x78,0x58}, {0x88,0x20},
 		{0x6c,5}, {0x8c,0x37}, {0x70,0}, {0x74,3}
 	};
+	static const struct wcam_cphy_reg afe_800[] = {
+		{0x68,0xf1}, {0x94,1}, {0x78,0x58}, {0x88,0x20},
+		{0x6c,5}, {0x8c,0x37}, {0x70,3}, {0x74,3}
+	};
+	static const struct wcam_cphy_reg afe_1p0g[] = {
+		{0x68,0xf1}, {0x94,1}, {0x78,0x58}, {0x88,0x20},
+		{0x6c,7}, {0x8c,0x37}, {0x70,3}, {0x74,3}
+	};
 	static const struct wcam_cphy_reg afe_1p5g[] = {
-		{0x68,0xf1}, {0x94,1}, {0x78,0x38}, {0x88,0x20},
-		{0x6c,5}, {0x8c,0x37}, {0x70,1}, {0x74,3}
+		{0x68,0xf1}, {0x94,1}, {0x78,0x45}, {0x88,0x20},
+		{0x6c,5}, {0x8c,0x37}, {0x70,3}, {0x74,3}
+	};
+	static const struct wcam_cphy_reg afe_2p0g[] = {
+		{0x68,0xf1}, {0x94,1}, {0x78,0x2e}, {0x88,0x20},
+		{0x6c,5}, {0x8c,0x37}, {0x70,3}, {0x74,3}
 	};
 	static const struct wcam_cphy_reg afe_2p1g[] = {
 		{0x68,0xf1}, {0x94,1}, {0x78,0x20}, {0x88,0x20},
@@ -1523,23 +1555,42 @@ wcam_cphy_program(vm_offset_t base, uint32_t settle, uint32_t symbol_rate_msps)
 		{0x68,0xf1}, {0x94,1}, {0x78,0x20}, {0x88,0x20},
 		{0x6c,7}, {0x8c,0xf0}, {0x70,3}, {0x74,3}
 	};
-	bool high_rate = symbol_rate_msps >= 700u;
 	uint32_t cphy_hl = 0u;
 	(void)PE_parse_boot_argn("waffle_cam_cphy_hl", &cphy_hl, sizeof(cphy_hl));
-	const struct wcam_cphy_reg *afe = afe_300;
-	size_t afe_len = sizeof(afe_300) / sizeof(afe_300[0]);
+	const struct wcam_cphy_reg *afe = afe_700;
+	size_t afe_len = sizeof(afe_700) / sizeof(afe_700[0]);
+	uint32_t reg14 = 0x20u;
 	if (symbol_rate_msps > 2100u) {
 		afe = afe_2p5g;
 		afe_len = sizeof(afe_2p5g) / sizeof(afe_2p5g[0]);
-	} else if (symbol_rate_msps > 1550u) {
+		reg14 = 0x00u;
+	} else if (symbol_rate_msps > 2000u) {
 		afe = afe_2p1g;
 		afe_len = sizeof(afe_2p1g) / sizeof(afe_2p1g[0]);
-	} else if (symbol_rate_msps >= 700u) {
+		reg14 = 0x00u;
+	} else if (symbol_rate_msps > 1750u) {
+		afe = afe_2p0g;
+		afe_len = sizeof(afe_2p0g) / sizeof(afe_2p0g[0]);
+		reg14 = 0x00u;
+	} else if (symbol_rate_msps > 1500u) {
+		afe = afe_2p0g;
+		afe_len = sizeof(afe_2p0g) / sizeof(afe_2p0g[0]);
+		reg14 = 0x09u;
+	} else if (symbol_rate_msps > 1000u) {
 		afe = afe_1p5g;
 		afe_len = sizeof(afe_1p5g) / sizeof(afe_1p5g[0]);
+		reg14 = 0x09u;
+	} else if (symbol_rate_msps > 850u) {
+		afe = afe_1p0g;
+		afe_len = sizeof(afe_1p0g) / sizeof(afe_1p0g[0]);
+		reg14 = 0x09u;
+	} else if (symbol_rate_msps > 700u) {
+		afe = afe_800;
+		afe_len = sizeof(afe_800) / sizeof(afe_800[0]);
+		reg14 = 0x09u;
 	}
-	if (symbol_rate_msps > 1550u && cphy_hl != 0u) {
-		say("CSIPHY: 2.1Gsps high-loss equalization active (waffle_cam_cphy_hl=1)\n");
+	if (symbol_rate_msps > 700u && cphy_hl != 0u) {
+		say("CSIPHY: %u Msps high-loss equalization active (waffle_cam_cphy_hl=1)\n", symbol_rate_msps);
 	}
 	for (unsigned n = 0; n < 3; ++n) {
 		uint32_t off = 0x200u + n * 0x400u;
@@ -1557,7 +1608,7 @@ wcam_cphy_program(vm_offset_t base, uint32_t settle, uint32_t symbol_rate_msps)
 	for (unsigned n = 0; n < 3; ++n) {
 		for (unsigned j = 0; j < afe_len; ++j) {
 			uint32_t val = afe[j].value;
-			if (symbol_rate_msps > 1550u && cphy_hl != 0u) {
+			if (symbol_rate_msps > 700u && cphy_hl != 0u) {
 				if (afe[j].offset == 0x6cu) {
 					val = 0x07u;
 				} else if (afe[j].offset == 0x8cu) {
@@ -1573,7 +1624,7 @@ wcam_cphy_program(vm_offset_t base, uint32_t settle, uint32_t symbol_rate_msps)
 		wcam_wr(base, off + 12u, settle & 255u);
 		wcam_wr(base, off + 8u, settle >> 8);
 		wcam_wr(base, off + 16u, 0);
-		wcam_wr(base, off + 20u, high_rate ? 0x00u : 0x20u);
+		wcam_wr(base, off + 20u, reg14);
 	}
 }
 
@@ -1603,8 +1654,7 @@ wcam_phy_up(vm_offset_t phy_base, uint8_t phy_idx, uint32_t settle_cnt, bool cph
 		say("CSIPHY%u MMIO not mapped\n", phy_idx);
 		return false;
 	}
-	bool cphy_rate_ok = (symbol_rate_msps >= 200u && symbol_rate_msps <= 320u) ||
-	    (symbol_rate_msps >= 700u && symbol_rate_msps <= 2550u);
+	bool cphy_rate_ok = (symbol_rate_msps >= 200u && symbol_rate_msps <= 2550u);
 	if (cphy && !cphy_rate_ok) {
 		say("CSIPHY%u unsupported C-PHY symbol rate %u Msps\n", phy_idx, symbol_rate_msps);
 		return false;
@@ -1894,7 +1944,7 @@ static void
 wcam_pd_configure(const struct wcam_tab *t, uint32_t slots)
 {
 	wcam_pd_configured = false;
-	wcam_pd_diag_logged = false;
+	wcam_pd_diag_count = 0u;
 	wcam_pd_frame_flags = 0u;
 	wcam_pd_ready_flags = 0u;
 	wcam_pd_width = wcam_pd_height = wcam_pd_stride = wcam_pd_bytes = wcam_pd_dma_bytes = 0u;
@@ -1911,16 +1961,17 @@ wcam_pd_configure(const struct wcam_tab *t, uint32_t slots)
 
 	wcam_wr(wcam_csid, WCAM_CSID_RDI1_PATH_CLEAR, UINT32_MAX);
 	wcam_wr(wcam_csid, WCAM_CSID_IRQ_CMD, 1u);
-	/* Keep RDI0_DONE + RDI1_DONE unmasked; RDI0_DONE remains the sole frame completion fence. */
+	/* Keep RDI0_DONE + RDI1_DONE unmasked and enable RDI1 top IRQ (0x200); RDI0_DONE remains the frame fence. */
 	wcam_wr(wcam_csid, WCAM_CSID_BUF_MASK, WCAM_RDI0_DONE | WCAM_RDI1_DONE);
 	wcam_wr(wcam_csid, WCAM_CSID_RDI1_PATH_MASK, WCAM_PATH_FATAL | 0x18u);
+	wcam_wr(wcam_csid, WCAM_CSID_TOP_MASK, 1u | 0x2000u | 0x200u | 0x100u | 0x10u);
 
-	/* LYT-808 QPD secondary stream: VC=0, DT=0x30, decode=2 (MIPI RAW10), timestamp strobe=2, packing=1. */
-	uint32_t path1 = (0u << 22) | (0x30u << 16) | (2u << 12) | (2u << 8) | (1u << 6);
+	/* LYT-808 QPD secondary stream: CID/dt_id=1 (distinct from RDI0 CID=0), VC=0, DT=0x30, decode=2 (MIPI RAW10). */
+	uint32_t path1 = (1u << 27) | (0u << 22) | (0x30u << 16) | (2u << 12) | (2u << 8) | (1u << 6);
 	wcam_wr(wcam_csid, WCAM_CSID_RDI1_PATH_CFG0, path1);
 	wcam_wr(wcam_csid, WCAM_CSID_RDI1_PATH_CTRL, 0u);
 	wcam_wr(wcam_csid, WCAM_CSID_RDI1_PATH_MULTI_VCDT, 0u);
-	wcam_wr(wcam_csid, WCAM_CSID_RDI1_PATH_CFG1, 1u << 15);
+	wcam_wr(wcam_csid, WCAM_CSID_RDI1_PATH_CFG1, (1u << 15) | (1u << 3));
 	wcam_wr(wcam_csid, WCAM_CSID_RDI1_PATH_ERR_REC0, 9u);
 	wcam_wr(wcam_csid, WCAM_CSID_RDI1_PATH_IRQ_SUB_PAT, 1u);
 	wcam_wr(wcam_csid, WCAM_CSID_RDI1_PATH_IRQ_SUB_PER, 0u);
@@ -1930,25 +1981,29 @@ wcam_pd_configure(const struct wcam_tab *t, uint32_t slots)
 	wcam_wr(wcam_csid, WCAM_CSID_RDI1_PATH_LINE_DROP_PER, 0u);
 	wcam_wr(wcam_csid, WCAM_CSID_RDI1_PATH_CFG0, path1 | (1u << 31));
 
-	/* VFE-lite880 WM1 @ 0x1500; leave WM1_SYS_CACHE (0x1568) at its reset value. */
-	uint32_t wm1_img0 = (ph << 16) | (ps / 16u);
+	/* VFE-lite880 WM1 @ 0x1500 in FRAME_BASED_MODE (width/stride = 0xFFFF, CFG bit 16)
+	 * per Qualcomm cam_vfe_bus_ver3.c so LYT-808 QPD DT=0x30 never trips WM1 OOB image_size_violation;
+	 * leave WM1_SYS_CACHE (0x1568) at its reset value. */
+	uint32_t wm1_img0 = 0x0000ffffu;
+	uint32_t wm1_img2 = 0x0000ffffu;
 	wcam_wr(wcam_csid, WCAM_WM1_CFG, 0u);
 	wcam_wr(wcam_csid, WCAM_WM1_IMAGE_CFG0, wm1_img0);
 	wcam_wr(wcam_csid, WCAM_WM1_IMAGE_CFG1, 0u);
-	wcam_wr(wcam_csid, WCAM_WM1_IMAGE_CFG2, ps);
+	wcam_wr(wcam_csid, WCAM_WM1_IMAGE_CFG2, wm1_img2);
 	wcam_wr(wcam_csid, WCAM_WM1_PACKER, 0u);
 	wcam_wr(wcam_csid, WCAM_WM1_FRAME_INCR, pdma >> 8);
 	wcam_wr(wcam_csid, WCAM_WM1_HEADER, 0u);
 	wcam_wr(wcam_csid, WCAM_WM1_LINE_DONE, 0u);
 	wcam_wr(wcam_csid, WCAM_WM1_IRQ_PERIOD, 0u);
 	wcam_wr(wcam_csid, WCAM_WM1_IRQ_PATTERN, 1u);
-	wcam_wr(wcam_csid, WCAM_WM1_PREFETCH, 0u);
-	wcam_wr(wcam_csid, WCAM_WM1_PREFETCH_MAX, 0u);
+	wcam_wr(wcam_csid, WCAM_WM1_PREFETCH, 1u);
+	wcam_wr(wcam_csid, WCAM_WM1_PREFETCH_MAX, 0xffffffffu);
 	wcam_wr(wcam_csid, WCAM_WM1_ADDR_CFG, (uint32_t)(wcam_pd_pbase[0] & 0xffu));
+	wcam_wr(wcam_csid, WCAM_WM1_DBG_CFG, 0x101u);
 
 	if (wcam_rd(wcam_csid, WCAM_CSID_RDI1_PATH_CFG0) != (path1 | (1u << 31)) ||
 	    wcam_rd(wcam_csid, WCAM_WM1_IMAGE_CFG0) != wm1_img0 ||
-	    wcam_rd(wcam_csid, WCAM_WM1_IMAGE_CFG2) != ps) {
+	    wcam_rd(wcam_csid, WCAM_WM1_IMAGE_CFG2) != wm1_img2) {
 		wcam_wr(wcam_csid, WCAM_CSID_RDI1_PATH_CFG0, 0u);
 		wcam_wr(wcam_csid, WCAM_WM1_CFG, 0u);
 		wcam_wr(wcam_csid, WCAM_CSID_RDI1_PATH_MASK, 0u);
@@ -1971,7 +2026,16 @@ wcam_pd_arm_first(void)
 		return;
 	}
 	wcam_wr(wcam_csid, WCAM_WM1_ADDR, (uint32_t)(wcam_pd_pbase[0] >> 8));
-	wcam_wr(wcam_csid, WCAM_WM1_CFG, 1u);
+	wcam_wr(wcam_csid, WCAM_WM1_ADDR_CFG, (uint32_t)(wcam_pd_pbase[0] & 0xffu));
+	wcam_wr(wcam_csid, WCAM_WM1_CFG, WCAM_WM_CFG_FRAME_BASED | 1u);
+}
+
+static void
+wcam_pd_resume(void)
+{
+	if (!wcam_pd_configured) {
+		return;
+	}
 	wcam_wr(wcam_csid, WCAM_CSID_RDI1_PATH_CTRL, 1u);
 }
 
@@ -1995,21 +2059,31 @@ wcam_pd_check_done(uint32_t buf_status, uint32_t top_status, uint32_t slot)
 		return;
 	}
 	uint32_t wm1_cons = wcam_rd(wcam_csid, WCAM_WM1_CONSUMED);
+	uint32_t wm1_last = wcam_rd(wcam_csid, WCAM_WM1_LAST_ADDR);
 	uint32_t wm1_fifo = wcam_rd(wcam_csid, WCAM_WM1_FIFO);
 	uint32_t rdi1_path = wcam_rd(wcam_csid, WCAM_CSID_RDI1_PATH_STATUS);
 	uint32_t ovf = wcam_rd(wcam_csid, WCAM_VFE_BUS_OVERFLOW);
 	uint32_t expected = (uint32_t)(wcam_pd_pbase[slot] >> 8);
 	bool overflowed = ovf != UINT32_MAX && (ovf & ~wcam_overflow_stale) != 0u;
-	if (!overflowed && wm1_cons == expected) {
+	bool rdi1_done = (buf_status & WCAM_RDI1_DONE) != 0u;
+	if (rdi1_done && !overflowed && wm1_cons == expected) {
 		wcam_pd_frame_flags |= ANNIBALE_CAM_PD_VALID;
 	} else if (overflowed) {
 		wcam_pd_frame_flags |= ANNIBALE_CAM_PD_OVERFLOW;
 	}
-	if (!wcam_pd_diag_logged) {
-		wcam_pd_diag_logged = true;
-		say("pdaf: frame0 buf=%#x top=%#x rdi1_path=%#x wm1_cons=%#x exp=%#x wm1_fifo=%#x ovf=%#x valid=%u\n",
-		    buf_status, top_status, rdi1_path, wm1_cons, expected, wm1_fifo, ovf,
+	if (wcam_pd_diag_count < 4u) {
+		uint32_t oob = wcam_rd(wcam_csid, WCAM_VFE_BUS_OOB);
+		uint32_t viol = wcam_rd(wcam_csid, WCAM_VFE_BUS_VIOLATION);
+		uint32_t dbg0 = wcam_rd(wcam_csid, WCAM_WM1_DBG0);
+		uint32_t dbg1 = wcam_rd(wcam_csid, WCAM_WM1_DBG1);
+		uint32_t fmtm = wcam_rd(wcam_csid, WCAM_CSID_RDI1_FMT_MEASURE0);
+		say("pdaf: frame%u buf=%#x top=%#x rdi1_path=%#x wm1_cons=%#x last=%#x exp=%#x "
+		    "fifo=%#x ovf=%#x oob=%#x viol=%#x dbg=%#x/%#x fmt=%ux%u valid=%u\n",
+		    wcam_pd_diag_count, buf_status, top_status, rdi1_path, wm1_cons, wm1_last,
+		    expected, wm1_fifo, ovf, oob, viol, dbg0, dbg1,
+		    fmtm & 0xffffu, (fmtm >> 16) & 0xffffu,
 		    (wcam_pd_frame_flags & ANNIBALE_CAM_PD_VALID) != 0u ? 1u : 0u);
+		wcam_pd_diag_count++;
 	}
 }
 
@@ -2020,6 +2094,8 @@ wcam_pd_queue_next(uint32_t next_slot)
 		return;
 	}
 	wcam_wr(wcam_csid, WCAM_WM1_ADDR, (uint32_t)(wcam_pd_pbase[next_slot] >> 8));
+	wcam_wr(wcam_csid, WCAM_WM1_ADDR_CFG, (uint32_t)(wcam_pd_pbase[next_slot] & 0xffu));
+	wcam_wr(wcam_csid, WCAM_WM1_CFG, WCAM_WM_CFG_FRAME_BASED | 1u);
 }
 
 static void
@@ -2176,6 +2252,46 @@ wcam_lyt808_gain_reg(uint32_t gain_q8)
 	uint32_t div = (16384u * WCAM_IMX615_GAIN_UNITY) / gain_q8;
 	uint32_t reg = div >= 16384u ? 0u : (16384u - div);
 	return (uint16_t)(reg > 0x3f00u ? 0x3f00u : reg);
+}
+
+/*
+ * Sony IMX581 rear-uw (OnePlus 12 /odm/lib64/camera/com.qti.sensor.imx581.so, mode 1):
+ *   10-bit analog gain: reg = 1024 - floor(1024 * 256 / gain_q8), clamped [0 .. 0x3c0] (16x max).
+ *   0x0204 = (reg >> 8) & 0x03, 0x0205 = reg & 0xff.
+ */
+#define WCAM_IMX581_GAIN_MAX            4096u   /* 16.0x in Q8 */
+#define WCAM_IMX581_MARGIN              48u
+static uint16_t
+wcam_imx581_gain_reg(uint32_t gain_q8)
+{
+	if (gain_q8 <= WCAM_IMX615_GAIN_UNITY) {
+		return 0u;
+	}
+	if (gain_q8 >= WCAM_IMX581_GAIN_MAX) {
+		return 0x03c0u;
+	}
+	uint32_t div = (1024u * WCAM_IMX615_GAIN_UNITY) / gain_q8;
+	uint32_t reg = div >= 1024u ? 0u : (1024u - div);
+	return (uint16_t)(reg > 0x03c0u ? 0x03c0u : reg);
+}
+
+/*
+ * OmniVision OV64B40 rear-tele (OnePlus 12 /odm/lib64/camera/com.qti.sensor.ov64b40_tele.so, mode 21):
+ *   Linear Q8 analog gain: reg = gain_q8 clamped [0x0100 .. 0x0fff] (1x .. 15.996x).
+ *   0x3508 = (reg >> 8) & 0x0f, 0x3509 = reg & 0xff.
+ */
+#define WCAM_OV64B40_GAIN_MAX           4095u   /* 15.996x in Q8 */
+#define WCAM_OV64B40_MARGIN             34u
+static uint16_t
+wcam_ov64b40_gain_reg(uint32_t gain_q8)
+{
+	if (gain_q8 <= WCAM_IMX615_GAIN_UNITY) {
+		return 0x0100u;
+	}
+	if (gain_q8 >= WCAM_OV64B40_GAIN_MAX) {
+		return 0x0fffu;
+	}
+	return (uint16_t)gain_q8;
 }
 
 static bool
@@ -3363,9 +3479,13 @@ wcam_rear_tab_write(const struct wcam_rear_sensor *s, bool use_cci, uint8_t slav
 	vm_offset_t cci_base = (s->cci_idx == 0u) ? wcam_cci0 : wcam_cci1;
 	uint32_t i = 0;
 	while (i < count) {
-		if (use_cci && cci_base != 0 && r[i].delay_us == 0u) {
+		/* Never batch across sensor software reset (0x0103=0x01, e.g. OV64B40 init[0]):
+		 * OmniVision/Sony sensors need >= 5 ms after SW reset before accepting PLL writes. */
+		bool is_sw_reset = (r[i].addr == 0x0103u && r[i].value == 0x01u);
+		if (use_cci && cci_base != 0 && r[i].delay_us == 0u && !is_sw_reset) {
 			uint32_t bcnt = 0u, bwords = 2u; /* set_param + rep_cmd */
-			while (i + bcnt < count && r[i + bcnt].delay_us == 0u) {
+			while (i + bcnt < count && r[i + bcnt].delay_us == 0u &&
+			    !(r[i + bcnt].addr == 0x0103u && r[i + bcnt].value == 0x01u)) {
 				uint32_t need = (r[i + bcnt].bytes == 2u) ? 2u : 1u;
 				if (bwords + need > 56u || bcnt >= 24u) {
 					break;
@@ -3383,8 +3503,12 @@ wcam_rear_tab_write(const struct wcam_rear_sensor *s, bool use_cci, uint8_t slav
 			    r[i].addr, r[i].value);
 			return false;
 		}
-		if (r[i].delay_us != 0u) {
-			delay_for_interval(r[i].delay_us, NSEC_PER_USEC);
+		uint32_t wait_us = r[i].delay_us;
+		if (is_sw_reset && wait_us < 5000u) {
+			wait_us = 5000u;
+		}
+		if (wait_us != 0u) {
+			delay_for_interval(wait_us, NSEC_PER_USEC);
 		}
 		i++;
 	}
@@ -3394,9 +3518,67 @@ wcam_rear_tab_write(const struct wcam_rear_sensor *s, bool use_cci, uint8_t slav
 
 static uint32_t wcam_rear_sda, wcam_rear_scl;
 static uint8_t wcam_rear_rails;
+static uint8_t wcam_rear_active_slot;
 static bool wcam_rear_cci, wcam_rear_pins;
+static bool wcam_subcam_probed_once;
 
 #include "annibale_camera_waffle_rear.inc"
+
+static inline vm_offset_t
+wcam_rear_phy_base(uint8_t slot)
+{
+	switch (slot) {
+	case WCAM_REAR_SLOT_MAIN_LYT808:
+		return wcam_phy1;
+	case WCAM_REAR_SLOT_UW_IMX581:
+		return wcam_phy2;
+	case WCAM_REAR_SLOT_TELE_OV64B40:
+		return wcam_phy0;
+	default:
+		return 0;
+	}
+}
+
+static inline uint32_t
+wcam_rear_phy_sel(uint8_t slot)
+{
+	switch (slot) {
+	case WCAM_REAR_SLOT_MAIN_LYT808:
+		return 2u;      /* CSIPHY1 -> phy_sel 2 */
+	case WCAM_REAR_SLOT_UW_IMX581:
+		return 3u;      /* CSIPHY2 -> phy_sel 3 */
+	case WCAM_REAR_SLOT_TELE_OV64B40:
+		return 1u;      /* CSIPHY0 -> phy_sel 1 */
+	default:
+		return 2u;
+	}
+}
+
+static inline uint32_t
+wcam_rear_margin(uint8_t slot)
+{
+	switch (slot) {
+	case WCAM_REAR_SLOT_UW_IMX581:
+		return WCAM_IMX581_MARGIN;
+	case WCAM_REAR_SLOT_TELE_OV64B40:
+		return WCAM_OV64B40_MARGIN;
+	default:
+		return WCAM_IMX615_MARGIN;
+	}
+}
+
+static inline uint32_t
+wcam_rear_gain_max(uint8_t slot)
+{
+	switch (slot) {
+	case WCAM_REAR_SLOT_UW_IMX581:
+		return WCAM_IMX581_GAIN_MAX;
+	case WCAM_REAR_SLOT_TELE_OV64B40:
+		return WCAM_OV64B40_GAIN_MAX;
+	default:
+		return WCAM_IMX615_GAIN_MAX;
+	}
+}
 
 static uint32_t wcam_rear_settle_override;
 
@@ -3408,6 +3590,12 @@ wcam_rear_settle(const struct wcam_tab *t)
 	}
 	if (t == NULL) {
 		return 63u;
+	}
+	if (t->id == 0x0581u) {
+		return 46u;     /* IMX581 Mode 1: 4000x3000 @ 30fps (1287.5 Msps C-PHY, 1p5Gsps enhance 0x2e) */
+	}
+	if (t->id == 0x6442u) {
+		return 53u;     /* OV64B40 Mode 21: 4096x3072 @ 30fps (1050.0 Msps C-PHY, 1p2Gsps enhance 0x35) */
 	}
 	switch (t->mode) {
 	case 2u:
@@ -3439,9 +3627,24 @@ wcam_rear_line_ns(const struct wcam_tab *t)
 static bool
 wcam_rear_supported(const struct wcam_tab *t)
 {
-	if (t == NULL || t->slave != 0x1au || t->id_reg != 0x0016u || t->id != 0x9186u ||
-	    t->lanes != 3u || t->data_type != 0x2bu ||
+	if (t == NULL || t->lanes != 3u || t->data_type != 0x2bu ||
 	    !t->init_count || !t->mode_count || !t->on_count || !t->off_count) {
+		return false;
+	}
+	/* Slot 1: Qtech IMX581 rear ultra-wide Mode 1 (4000x3000 @ 30fps, 1287.5 Msps C-PHY, settle=24) */
+	if (t->slave == 0x1au && t->id_reg == 0x0016u && t->id == 0x0581u) {
+		return t->mode == 1u && t->width == 4000u && t->height == 3000u &&
+		    t->fps_milli == 30000u && t->line_length == 7872u &&
+		    t->frame_length == 3706u && t->output_pixel_clock == 882858000u;
+	}
+	/* Slot 2: Sunny OV64B40 rear 3x telephoto Mode 21 (4096x3072 @ 30fps, 1050.0 Msps C-PHY, settle=36) */
+	if (t->slave == 0x10u && t->id_reg == 0x300bu && t->id == 0x6442u) {
+		return t->mode == 21u && t->width == 4096u && t->height == 3072u &&
+		    t->fps_milli == 30000u && t->line_length == 1008u &&
+		    t->frame_length == 3808u && t->output_pixel_clock == 720000000u;
+	}
+	/* Slot 0: Sunny LYT-808 rear main */
+	if (t->slave != 0x1au || t->id_reg != 0x0016u || t->id != 0x9186u) {
 		return false;
 	}
 	/* Mode 7: 1984x1488 @ 24fps (4x4 binned, 300 Msps C-PHY, settle=63) */
@@ -3480,24 +3683,36 @@ wcam_rear_supported(const struct wcam_tab *t)
 static bool
 wcam_rear_begin(const struct wcam_tab *t, const struct wcam_reg *init)
 {
-	const struct wcam_rear_sensor *s = &wcam_rear_sensors[0];
+	int slot_i = wcam_rear_slot_for_tab(t);
+	if (slot_i < 0 || (size_t)slot_i >= sizeof(wcam_rear_sensors) / sizeof(wcam_rear_sensors[0])) {
+		return false;
+	}
+	uint8_t slot = (uint8_t)slot_i;
+	const struct wcam_rear_sensor *s = &wcam_rear_sensors[slot];
+	vm_offset_t phy = wcam_rear_phy_base(slot);
 	const struct wcam_reg *mode = init + t->init_count;
 	bool cphy = wcam_tab_is_cphy(t);
 	uint32_t sym_msps = cphy ? wcam_tab_cphy_msps(t) : 0u;
 	bool high_bw = t != NULL && t->output_pixel_clock > 500000000u;
-	if (!wcam_rear_supported(t) || !wcam_clocks_up_for(high_bw) || !wcam_cpas_setup() ||
-	    !wcam_phy_up(wcam_phy1, 1u, wcam_rear_settle(t), cphy, sym_msps)) {
+	if (!wcam_rear_supported(t) || phy == 0 || !wcam_clocks_up_for(high_bw) || !wcam_cpas_setup() ||
+	    !wcam_phy_up(phy, s->csiphy_idx, wcam_rear_settle(t), cphy, sym_msps)) {
 		return false;
 	}
+	wcam_rear_active_slot = slot;
 	wcam_rear_sda = rd(GPIO_CFG(s->sda_pin));
 	wcam_rear_scl = rd(GPIO_CFG(s->scl_pin));
 	wcam_rear_pins = true;
 	wcam_rear_cci = false;
-	bool cci0_clk = wcam_rcg_write(camcc, WCAM_CC_CCI0_CMD, 1u, 2u) &&
-	    wcam_cbcr_enable(camcc, WCAM_CC_CCI0_CBCR, true);
-	if (wcam_cci0 == 0) {
+	uint32_t cci_cmd = (s->cci_idx == 0u) ? WCAM_CC_CCI0_CMD : WCAM_CC_CCI1_CMD;
+	uint32_t cci_cbcr = (s->cci_idx == 0u) ? WCAM_CC_CCI0_CBCR : WCAM_CC_CCI1_CBCR;
+	bool cci_clk = wcam_rcg_write(camcc, cci_cmd, 1u, 2u) &&
+	    wcam_cbcr_enable(camcc, cci_cbcr, true);
+	if (s->cci_idx == 0u && wcam_cci0 == 0) {
 		wcam_cci0 = ml_io_map(WCAM_CCI0_PHYS, WCAM_CCI_SIZE);
+	} else if (s->cci_idx == 1u && wcam_cci1 == 0) {
+		wcam_cci1 = ml_io_map(WCAM_CCI1_PHYS, WCAM_CCI_SIZE);
 	}
+	vm_offset_t cci_base = (s->cci_idx == 0u) ? wcam_cci0 : wcam_cci1;
 
 	wcam_pin_reset(s->reset_pin, false);
 	for (uint8_t r = 0; r < s->rail_count; r++) {
@@ -3514,14 +3729,13 @@ wcam_rear_begin(const struct wcam_tab *t, const struct wcam_reg *init)
 	wcam_pin_reset(s->reset_pin, true);
 	ms(10);
 
-
 	uint16_t id = 0;
-	if (cci0_clk && wcam_cci0 != 0) {
+	if (cci_clk && cci_base != 0) {
 		wr(GPIO_CFG(s->sda_pin), (1u << 2) | 3u);
 		wr(GPIO_CFG(s->scl_pin), (1u << 2) | 3u);
 		delay_for_interval(50, NSEC_PER_USEC);
-		if (wcam_cci_init(wcam_cci0, s->cci_master) &&
-		    wcam_cci_read16(wcam_cci0, s->cci_master, (uint8_t)t->slave, (uint16_t)t->id_reg, &id) &&
+		if (wcam_cci_init(cci_base, s->cci_master) &&
+		    wcam_cci_read16(cci_base, s->cci_master, (uint8_t)t->slave, (uint16_t)t->id_reg, &id) &&
 		    id == t->id) {
 			wcam_rear_cci = true;
 		}
@@ -3532,28 +3746,42 @@ wcam_rear_begin(const struct wcam_tab *t, const struct wcam_reg *init)
 		delay_for_interval(50, NSEC_PER_USEC);
 		if (!wcam_od_read16(s->sda_pin, s->scl_pin, (uint8_t)t->slave, (uint16_t)t->id_reg, &id) ||
 		    id != t->id) {
-			say("rear: LYT-808 ID mismatch (got %#06x want %#06x)\n", id, t->id);
+			say("rear[%u] %s: ID mismatch (got %#06x want %#06x)\n", slot, s->name, id, t->id);
 			return false;
 		}
 	}
-	wcam_wide_chip_id = id;
-	say("rear: LYT-808 ID %#06x OK via %s\n", id, wcam_rear_cci ? "CCI0-M1" : "GPIO-OD");
+	if (slot == WCAM_REAR_SLOT_MAIN_LYT808) {
+		wcam_wide_chip_id = id;
+	} else if (slot == WCAM_REAR_SLOT_UW_IMX581) {
+		wcam_uw_chip_id = id;
+	} else if (slot == WCAM_REAR_SLOT_TELE_OV64B40) {
+		wcam_tele_chip_id = id;
+	}
+	say("rear[%u] %s: ID %#06x OK via %s (CCI%u-M%u CSIPHY%u)\n",
+	    slot, s->name, id, wcam_rear_cci ? "CCI" : "GPIO-OD", s->cci_idx, s->cci_master, s->csiphy_idx);
 
 	if (!wcam_rear_tab_write(s, wcam_rear_cci, (uint8_t)t->slave, init, t->init_count, "init") ||
 	    !wcam_rear_tab_write(s, wcam_rear_cci, (uint8_t)t->slave, mode, t->mode_count, "mode")) {
 		return false;
 	}
-	/* Power up closed-loop AK7316 VCM (ldom5=3.0V) + DW9828 OIS rail (ldom7=3.0V) from frame 1. */
-	(void)wcam_rear_vcm_power_up(s);
-	/* Read P24C256F calibration EEPROM once (non-fatal if absent/NACK). */
-	wcam_rear_eeprom_load(s);
+	/* Power up per-slot VCM (AK7316+DW9828 / AK7377 / SEM1217S); strictly fail-soft/non-fatal. */
+	(void)wcam_rear_vcm_power_up_slot(slot, s);
+	if (slot == WCAM_REAR_SLOT_MAIN_LYT808) {
+		/* Read P24C256F calibration EEPROM once (non-fatal if absent/NACK). */
+		wcam_rear_eeprom_load(s);
+	}
 	return true;
 }
 
 static bool
 wcam_rear_end(const struct wcam_tab *t, const struct wcam_reg *off)
 {
-	const struct wcam_rear_sensor *s = &wcam_rear_sensors[0];
+	uint8_t slot = wcam_rear_active_slot;
+	if ((size_t)slot >= sizeof(wcam_rear_sensors) / sizeof(wcam_rear_sensors[0])) {
+		slot = WCAM_REAR_SLOT_MAIN_LYT808;
+	}
+	const struct wcam_rear_sensor *s = &wcam_rear_sensors[slot];
+	vm_offset_t phy = wcam_rear_phy_base(slot);
 	bool ok = true;
 	if (wcam_sensor_streaming) {
 		bool stream_off_ok = (t != NULL && off != NULL) &&
@@ -3562,7 +3790,7 @@ wcam_rear_end(const struct wcam_tab *t, const struct wcam_reg *off)
 		if (!stream_off_ok) {
 			/* Stream-off CCI/I2C NACK: force sensor reset low + gate MCLK before CSID reset
 			 * so MIPI C-PHY lanes go idle and teardown completes cleanly without HELD latch. */
-			say("rear stream-off NACK: forcing reset low + MCLK off before CSID reset\n");
+			say("rear[%u] stream-off NACK: forcing reset low + MCLK off before CSID reset\n", slot);
 			wcam_pin_reset(s->reset_pin, false);
 			(void)wcam_mclk_set(s->mclk_rcg, s->mclk_cbcr, s->mclk_pin, false);
 			ms(10);
@@ -3598,7 +3826,7 @@ wcam_rear_end(const struct wcam_tab *t, const struct wcam_reg *off)
 		wr(GPIO_CFG(s->scl_pin), wcam_rear_scl);
 		wcam_rear_pins = false;
 	}
-	wcam_phy_down(wcam_phy1);
+	wcam_phy_down(phy);
 	wcam_cpas_teardown();
 	return wcam_clocks_down() && ok;
 }
@@ -3656,6 +3884,7 @@ wcam_rear_capture_selftest(void)
 	wcam_wr(wcam_csid, WCAM_WM0_CFG, 1u);
 	wcam_pd_arm_first();
 	wcam_wr(wcam_csid, WCAM_CSID_RUP_AUP, wcam_pd_rup_aup());
+	wcam_pd_resume();
 	wcam_wr(wcam_csid, WCAM_CSID_PATH_CTRL, 1u);
 #ifdef KERNEL
 	ml_set_interrupts_enabled(istate);
@@ -3767,6 +3996,121 @@ wcam_dev_held(void)
 	       wcam_dev_cap.state == ANNIBALE_CAM_CAPTURE_HELD;
 }
 
+static inline bool
+wcam_rear_is_tab(const struct wcam_tab *t)
+{
+	return t != NULL && (t == wcam_back_tab || t == wcam_uw_tab || t == wcam_tele_tab);
+}
+
+/* Safe one-shot read-only ID verification for UW (IMX581) and Tele (OV64B40) on live boot
+ * when fw/imx581.tab or fw/ov64b40.tab is staged without requiring boot-arg waffle_cam_rear=1. */
+static void
+wcam_probe_subcameras_once(void)
+{
+	if (wcam_subcam_probed_once || wcam_clocks_owned || wcam_rear_pins || wcam_sensor_powered) {
+		return;
+	}
+	bool want_uw = (wcam_uw_tab != NULL && wcam_uw_chip_id == 0u);
+	bool want_tele = (wcam_tele_tab != NULL && wcam_tele_chip_id == 0u);
+	if (!want_uw && !want_tele) {
+		wcam_subcam_probed_once = true;
+		return;
+	}
+	wcam_subcam_probed_once = true;
+	if (!annibale_rpmh_arc_vote("mmcx.lvl", ANNIBALE_RPMPD_LEVEL_NOM) ||
+	    !annibale_rpmh_arc_vote("mxc.lvl", ANNIBALE_RPMPD_LEVEL_NOM)) {
+		say("subcam probe: MMCX/MXC vote failed\n");
+		return;
+	}
+	(void)wcam_cbcr_enable(gcc, GCC_CAMERA_AHB_CBCR, false);
+	(void)wcam_cbcr_enable(gcc, GCC_CAMERA_XO_CBCR, true);
+	(void)wcam_cbcr_enable(camcc, WCAM_CC_GDSC_CBCR, false);
+	(void)wcam_rcg_write(camcc, WCAM_CC_XO_CMD, 1u, 2u);
+	(void)wcam_rcg_write(camcc, WCAM_CC_SLOW_AHB_CMD, 1u, 2u);
+	if (!gdsc_on()) {
+		say("subcam probe: titan_top GDSC failed\n");
+		return;
+	}
+	(void)wcam_cbcr_enable(camcc, WCAM_CC_CPAS_AHB_CBCR, true);
+	(void)wcam_cbcr_enable(camcc, WCAM_CC_CORE_AHB_CBCR, true);
+	bool cci0_clk = want_uw && wcam_rcg_write(camcc, WCAM_CC_CCI0_CMD, 1u, 2u) &&
+	    wcam_cbcr_enable(camcc, WCAM_CC_CCI0_CBCR, true);
+	bool cci1_clk = want_tele && wcam_rcg_write(camcc, WCAM_CC_CCI1_CMD, 1u, 2u) &&
+	    wcam_cbcr_enable(camcc, WCAM_CC_CCI1_CBCR, true);
+	if (want_uw && wcam_cci0 == 0) {
+		wcam_cci0 = ml_io_map(WCAM_CCI0_PHYS, WCAM_CCI_SIZE);
+	}
+	if (want_tele && wcam_cci1 == 0) {
+		wcam_cci1 = ml_io_map(WCAM_CCI1_PHYS, WCAM_CCI_SIZE);
+	}
+	const uint8_t slots[2] = { WCAM_REAR_SLOT_UW_IMX581, WCAM_REAR_SLOT_TELE_OV64B40 };
+	for (size_t k = 0; k < 2u; k++) {
+		uint8_t slot = slots[k];
+		if ((slot == WCAM_REAR_SLOT_UW_IMX581 && !want_uw) ||
+		    (slot == WCAM_REAR_SLOT_TELE_OV64B40 && !want_tele)) {
+			continue;
+		}
+		const struct wcam_rear_sensor *s = &wcam_rear_sensors[slot];
+		uint32_t saved_sda = rd(GPIO_CFG(s->sda_pin));
+		uint32_t saved_scl = rd(GPIO_CFG(s->scl_pin));
+		wcam_pin_reset(s->reset_pin, false);
+		for (uint8_t r = 0; r < s->rail_count; r++) {
+			(void)annibale_rpmh_regulator(s->rails[r].name, s->rails[r].mv,
+			    true, ANNIBALE_RPMH_MODE_HPM);
+			ms(1);
+		}
+		(void)wcam_mclk_set(s->mclk_rcg, s->mclk_cbcr, s->mclk_pin, true);
+		ms(2);
+		wcam_pin_reset(s->reset_pin, true);
+		ms(10);
+
+		uint16_t id = 0;
+		bool got = false;
+		const char *bus = "none";
+		vm_offset_t cci_base = (s->cci_idx == 0u) ? wcam_cci0 : wcam_cci1;
+		bool cci_ok = (s->cci_idx == 0u) ? cci0_clk : cci1_clk;
+		if (cci_ok && cci_base != 0) {
+			wr(GPIO_CFG(s->sda_pin), (1u << 2) | 3u);
+			wr(GPIO_CFG(s->scl_pin), (1u << 2) | 3u);
+			delay_for_interval(50, NSEC_PER_USEC);
+			if (wcam_cci_init(cci_base, s->cci_master) &&
+			    wcam_cci_read16(cci_base, s->cci_master, s->slave7, s->id_reg, &id)) {
+				got = true;
+				bus = "CCI";
+			}
+		}
+		if (!got) {
+			wcam_od_sda(s->sda_pin, true);
+			(void)wcam_od_scl_high(s->scl_pin);
+			delay_for_interval(50, NSEC_PER_USEC);
+			if (wcam_od_read16(s->sda_pin, s->scl_pin, s->slave7, s->id_reg, &id)) {
+				got = true;
+				bus = "GPIO-OD";
+			}
+		}
+		if (got && id == s->expected_id) {
+			if (slot == WCAM_REAR_SLOT_UW_IMX581) {
+				wcam_uw_chip_id = id;
+			} else {
+				wcam_tele_chip_id = id;
+			}
+		}
+		say("subcam[%u] %s: bus=%s id=%#06x want=%#06x (%s)\n",
+		    slot, s->name, bus, id, s->expected_id,
+		    (got && id == s->expected_id) ? "READY" : "SKIP");
+
+		wcam_pin_reset(s->reset_pin, false);
+		(void)wcam_mclk_set(s->mclk_rcg, s->mclk_cbcr, s->mclk_pin, false);
+		for (int r = (int)s->rail_count - 1; r >= 0; r--) {
+			(void)annibale_rpmh_regulator(s->rails[r].name, s->rails[r].mv,
+			    false, ANNIBALE_RPMH_MODE_NONE);
+		}
+		wr(GPIO_CFG(s->sda_pin), saved_sda);
+		wr(GPIO_CFG(s->scl_pin), saved_scl);
+		ms(5);
+	}
+}
+
 static int
 wcam_dev_open(dev_t dev __unused, int flags __unused, int devtype __unused, struct proc *p __unused)
 {
@@ -3794,13 +4138,14 @@ wcam_dev_open(dev_t dev __unused, int flags __unused, int devtype __unused, stru
 		wcam_back_tab = NULL;
 	}
 	wcam_uw_tab = wcam_tab_load_named_opt("imx581.tab", &wcam_uw_power, &wcam_uw_regs, true);
-	if (wcam_rear_slot_for_tab(wcam_uw_tab) != (int)WCAM_REAR_SLOT_UW_IMX581 || wcam_phy2 == 0) {
+	if (wcam_rear_slot_for_tab(wcam_uw_tab) != (int)WCAM_REAR_SLOT_UW_IMX581 || !wcam_rear_supported(wcam_uw_tab) || wcam_phy2 == 0) {
 		wcam_uw_tab = NULL;
 	}
 	wcam_tele_tab = wcam_tab_load_named_opt("ov64b40.tab", &wcam_tele_power, &wcam_tele_regs, true);
-	if (wcam_rear_slot_for_tab(wcam_tele_tab) != (int)WCAM_REAR_SLOT_TELE_OV64B40 || wcam_phy0 == 0) {
+	if (wcam_rear_slot_for_tab(wcam_tele_tab) != (int)WCAM_REAR_SLOT_TELE_OV64B40 || !wcam_rear_supported(wcam_tele_tab) || wcam_phy0 == 0) {
 		wcam_tele_tab = NULL;
 	}
+	wcam_probe_subcameras_once();
 	wcam_dev_open_flag = true;
 	__atomic_store_n(&wcam_dev_abort, false, __ATOMIC_RELEASE);
 	wcam_dev_dma_verified = false;
@@ -3825,8 +4170,8 @@ wcam_dev_open(dev_t dev __unused, int flags __unused, int devtype __unused, stru
 	wcam_dev_exp_lines = wcam_dev_fll - WCAM_IMX615_MARGIN;
 	wcam_dev_gain = WCAM_IMX615_GAIN_UNITY * 4u;
 	wcam_dev_applied_exp = wcam_dev_applied_gain = wcam_dev_applied_fll = 0;
-	say("dev open: IMX615 %ux%u stride=%u ready\n",
-	    wcam_dev_tab->width, wcam_dev_tab->height, wcam_stride);
+	say("dev open: IMX615 %ux%u stride=%u ready (uw=%#x tele=%#x)\n",
+	    wcam_dev_tab->width, wcam_dev_tab->height, wcam_stride, wcam_uw_chip_id, wcam_tele_chip_id);
 	lck_mtx_unlock(wcam_dev_lock);
 	return 0;
 }
@@ -3834,7 +4179,7 @@ wcam_dev_open(dev_t dev __unused, int flags __unused, int devtype __unused, stru
 static bool
 wcam_dev_stop(const struct wcam_tab *t, const struct wcam_reg *off, bool fifo)
 {
-	return t == wcam_back_tab && t ? wcam_rear_end(t, off) : wcam_pipeline_stop(t, off, fifo);
+	return wcam_rear_is_tab(t) ? wcam_rear_end(t, off) : wcam_pipeline_stop(t, off, fifo);
 }
 
 /* Software metadata is not proof of sensor state after an incomplete
@@ -4032,6 +4377,7 @@ wcam_rear_switch_mode_locked(uint32_t target_mode)
 	wcam_wr(wcam_csid, WCAM_WM0_CFG, 1u);
 	wcam_pd_arm_first();
 	wcam_wr(wcam_csid, WCAM_CSID_RUP_AUP, wcam_pd_rup_aup());
+	wcam_pd_resume();
 	wcam_wr(wcam_csid, WCAM_CSID_PATH_CTRL, 1u);
 #ifdef KERNEL
 	ml_set_interrupts_enabled(istate);
@@ -4065,30 +4411,70 @@ switch_fail:
 	return EIO;
 }
 
-/* The rear module supplies the initial line count and unity gain. Adjust
- * coarse integration on the rear bus only, never via front GPIO4/5. */
+/* Per-sensor exposure & analog gain over the active camera's own control bus. */
 static bool
 wcam_dev_expose(const struct wcam_tab *t)
 {
-	if (t != wcam_back_tab) {
+	if (!wcam_rear_is_tab(t)) {
 		return wcam_imx615_apply_exposure((uint8_t)t->slave, wcam_dev_fll, wcam_dev_exp_lines, wcam_dev_gain);
 	}
-	const struct wcam_rear_sensor *s = &wcam_rear_sensors[0];
+	int slot_i = wcam_rear_slot_for_tab(t);
+	if (slot_i < 0 || (size_t)slot_i >= sizeof(wcam_rear_sensors) / sizeof(wcam_rear_sensors[0])) {
+		return false;
+	}
+	const struct wcam_rear_sensor *s = &wcam_rear_sensors[slot_i];
 	uint8_t slave = (uint8_t)t->slave;
 	uint32_t fll = wcam_dev_fll;
 	uint32_t exp = wcam_dev_exp_lines;
-	uint16_t gain_reg = wcam_lyt808_gain_reg(wcam_dev_gain);
 	bool chg_fll = (wcam_dev_applied_fll != fll);
 	bool chg_exp = (wcam_dev_applied_exp != exp);
 	bool chg_gain = (wcam_dev_applied_gain != wcam_dev_gain);
 	if (!chg_fll && !chg_exp && !chg_gain) {
 		return true;
 	}
+
+	if (slot_i == (int)WCAM_REAR_SLOT_TELE_OV64B40) {
+		/* OmniVision OV64B40 (com.qti.sensor.ov64b40_tele.so): even FLL/CIT, 24-bit BE, linear Q8 gain. */
+		fll &= ~1u;
+		exp &= ~1u;
+		if (exp < 4u) {
+			exp = 4u;
+		}
+		uint16_t gain_reg = wcam_ov64b40_gain_reg(wcam_dev_gain);
+		if (!wcam_rear_reg_write(s, wcam_rear_cci, slave, 0x3208u, 0x00u, 1u)) {
+			return false;
+		}
+		bool ok = true;
+		if (chg_fll) {
+			ok = wcam_rear_reg_write(s, wcam_rear_cci, slave, 0x3840u, (uint8_t)((fll >> 16) & 0xffu), 1u) &&
+			    wcam_rear_reg_write(s, wcam_rear_cci, slave, 0x380eu, (uint8_t)((fll >> 8) & 0xffu), 1u) &&
+			    wcam_rear_reg_write(s, wcam_rear_cci, slave, 0x380fu, (uint8_t)(fll & 0xffu), 1u);
+		}
+		if (ok && chg_exp) {
+			ok = wcam_rear_reg_write(s, wcam_rear_cci, slave, 0x3500u, (uint8_t)((exp >> 16) & 0xffu), 1u) &&
+			    wcam_rear_reg_write(s, wcam_rear_cci, slave, 0x3501u, (uint8_t)((exp >> 8) & 0xffu), 1u) &&
+			    wcam_rear_reg_write(s, wcam_rear_cci, slave, 0x3502u, (uint8_t)(exp & 0xffu), 1u);
+		}
+		if (ok && chg_gain) {
+			ok = wcam_rear_reg_write(s, wcam_rear_cci, slave, 0x3508u, (uint8_t)((gain_reg >> 8) & 0x0fu), 1u) &&
+			    wcam_rear_reg_write(s, wcam_rear_cci, slave, 0x3509u, (uint8_t)(gain_reg & 0xffu), 1u);
+		}
+		bool end_ok = wcam_rear_reg_write(s, wcam_rear_cci, slave, 0x3208u, 0x10u, 1u);
+		bool launch_ok = end_ok && wcam_rear_reg_write(s, wcam_rear_cci, slave, 0x3208u, 0xa0u, 1u);
+		return launch_ok && ok;
+	}
+
+	/* Sony LYT-808 (slot 0, 14-bit gain) and Sony IMX581 (slot 1, 10-bit gain + 0x3100 shift=0). */
+	uint16_t gain_reg = (slot_i == (int)WCAM_REAR_SLOT_UW_IMX581) ?
+	    wcam_imx581_gain_reg(wcam_dev_gain) : wcam_lyt808_gain_reg(wcam_dev_gain);
 	if (!wcam_rear_reg_write(s, wcam_rear_cci, slave, 0x0104, 1, 1)) {
 		return false;
 	}
 	bool ok = true;
-	if (chg_fll) {
+	if (slot_i == (int)WCAM_REAR_SLOT_UW_IMX581 && (chg_fll || chg_exp)) {
+		ok = wcam_rear_reg_write(s, wcam_rear_cci, slave, 0x3100u, 0u, 1u);
+	}
+	if (ok && chg_fll) {
 		ok = wcam_rear_reg_write(s, wcam_rear_cci, slave, 0x0340, (uint8_t)(fll >> 8), 1) &&
 		     wcam_rear_reg_write(s, wcam_rear_cci, slave, 0x0341, (uint8_t)fll, 1);
 	}
@@ -4155,6 +4541,8 @@ wcam_dev_capture_locked(void)
 	const struct wcam_reg *mode = init + t->init_count;
 	const struct wcam_reg *on = mode + t->mode_count;
 	const struct wcam_reg *off = on + t->on_count;
+	bool rear = wcam_rear_is_tab(t);
+	bool has_pd = (t == wcam_back_tab);
 
 	if (wcam_dev_cap.state == ANNIBALE_CAM_CAPTURE_STREAMING) {
 		if (wcam_dev_applied_exp != wcam_dev_exp_lines ||
@@ -4176,7 +4564,7 @@ wcam_dev_capture_locked(void)
 		wcam_dev_shown[0][0] = wcam_dev_applied_fll;
 		wcam_dev_shown[0][1] = wcam_dev_applied_exp;
 		wcam_dev_shown[0][2] = wcam_dev_applied_gain;
-		wcam_dev_shown[0][3] = (t == wcam_back_tab && wcam_rear_vcm_active) ?
+		wcam_dev_shown[0][3] = (rear && wcam_rear_vcm_active) ?
 		    wcam_rear_vcm_pos : ANNIBALE_CAMERA_NO_FOCUS;
 		struct wcam_wait_result res;
 		wcam_wait_frame(wcam_buf_pbase[wcam_dev_writing], &res);
@@ -4187,21 +4575,23 @@ wcam_dev_capture_locked(void)
 		wcam_dev_cap.consumed_addr = res.consumed_addr;
 		if (res.error == 0) {
 			uint32_t finished = wcam_dev_writing;
-			if (t == wcam_back_tab) {
+			if (has_pd) {
 				wcam_pd_check_done(res.buf_irq, res.top_irq, finished);
 			}
 			wcam_dev_writing = finished ^ 1u;
 			wcam_wr(wcam_csid, WCAM_CSID_BUF_CLEAR, wcam_pd_buf_clear_mask());
 			wcam_wr(wcam_csid, WCAM_CSID_IRQ_CMD, 1u);
 			wcam_wr(wcam_csid, WCAM_WM0_ADDR, (uint32_t)(wcam_buf_pbase[wcam_dev_writing] >> 8));
-			if (t == wcam_back_tab) {
+			if (has_pd) {
 				wcam_pd_queue_next(wcam_dev_writing);
 			}
 			wcam_wr(wcam_csid, WCAM_CSID_RUP_AUP, wcam_pd_rup_aup());
 			/* Apply pending VCM target at frame boundary / VBI; wcam_dev_shown[0][3] records it on the
 			 * next capture so frame.focus tracks 2-frame lag (stationary post-settle exposure). */
-			if (t == wcam_back_tab) {
+			if (rear) {
 				(void)wcam_rear_vcm_apply_pending();
+			}
+			if (has_pd) {
 				wcam_pd_finish_slot(finished);
 			}
 			FlushPoC_DcacheRegion(wcam_buf_vbase + (vm_offset_t)finished * WCAM_SLOT_SIZE, wcam_dma_bytes);
@@ -4238,13 +4628,14 @@ wcam_dev_capture_locked(void)
 	wcam_dev_invalidate_exposure();
 
 	int err = 0;
-	bool rear = t == wcam_back_tab;
+	int rear_slot_i = rear ? wcam_rear_slot_for_tab(t) : -1;
+	uint8_t rear_slot = (rear_slot_i >= 0) ? (uint8_t)rear_slot_i : WCAM_REAR_SLOT_MAIN_LYT808;
 	struct wcam_tab eff;
 	wcam_dev_effective_tab(t, &eff);
 	if (rear) {
 		if (!wcam_rear_begin(t, init)) {
 			err = EIO;
-		} else if (eff.mode != t->mode) {
+		} else if (has_pd && eff.mode != t->mode) {
 			const struct wcam_lyt808_mode_spec *from_sp = wcam_rear_lyt808_mode_spec(t->mode);
 			const struct wcam_lyt808_mode_spec *to_sp = wcam_rear_lyt808_mode_spec(eff.mode);
 			if (from_sp == NULL || to_sp == NULL ||
@@ -4280,9 +4671,10 @@ wcam_dev_capture_locked(void)
 			bzero((void *)va, wcam_dma_bytes);
 			FlushPoC_DcacheRegion(va, wcam_dma_bytes);
 		}
-		if (!wcam_csid_configure_phy(&eff, wcam_buf_pbase[0], rear ? 2u : 5u) || !wcam_smmu_configure()) {
+		uint32_t phy_sel = rear ? wcam_rear_phy_sel(rear_slot) : 5u;
+		if (!wcam_csid_configure_phy(&eff, wcam_buf_pbase[0], phy_sel) || !wcam_smmu_configure()) {
 			err = EIO;
-		} else if (rear) {
+		} else if (has_pd) {
 			wcam_pd_configure(&eff, 2u);
 		}
 	}
@@ -4300,10 +4692,13 @@ wcam_dev_capture_locked(void)
 #endif
 	wcam_wr(wcam_csid, WCAM_WM0_ADDR, (uint32_t)(wcam_buf_pbase[0] >> 8));
 	wcam_wr(wcam_csid, WCAM_WM0_CFG, 1u);
-	if (rear) {
+	if (has_pd) {
 		wcam_pd_arm_first();
 	}
 	wcam_wr(wcam_csid, WCAM_CSID_RUP_AUP, wcam_pd_rup_aup());
+	if (has_pd) {
+		wcam_pd_resume();
+	}
 	wcam_wr(wcam_csid, WCAM_CSID_PATH_CTRL, 1u);
 #ifdef KERNEL
 	ml_set_interrupts_enabled(istate);
@@ -4327,13 +4722,13 @@ wcam_dev_capture_locked(void)
 	wcam_sensor_streaming = true;
 	struct wcam_wait_result res;
 	bzero(&res, sizeof(res));
-	bool started = rear ? wcam_rear_tab_write(&wcam_rear_sensors[0], wcam_rear_cci,
+	bool started = rear ? wcam_rear_tab_write(&wcam_rear_sensors[rear_slot], wcam_rear_cci,
 	    (uint8_t)t->slave, on, t->on_count, "stream on") : tab_write(t, on, t->on_count, "stream on");
 	if (!started) {
 		res.error = EIO;
 	} else {
 		wcam_wait_frame(wcam_buf_pbase[0], &res);
-		if (res.error == 0 && rear) {
+		if (res.error == 0 && has_pd) {
 			wcam_pd_check_done(res.buf_irq, res.top_irq, 0u);
 		}
 	}
@@ -4349,12 +4744,14 @@ wcam_dev_capture_locked(void)
 		wcam_wr(wcam_csid, WCAM_CSID_BUF_CLEAR, wcam_pd_buf_clear_mask());
 		wcam_wr(wcam_csid, WCAM_CSID_IRQ_CMD, 1u);
 		wcam_wr(wcam_csid, WCAM_WM0_ADDR, (uint32_t)(wcam_buf_pbase[1] >> 8));
-		if (rear) {
+		if (has_pd) {
 			wcam_pd_queue_next(1u);
 		}
 		wcam_wr(wcam_csid, WCAM_CSID_RUP_AUP, wcam_pd_rup_aup());
 		if (rear) {
 			(void)wcam_rear_vcm_apply_pending();
+		}
+		if (has_pd) {
 			wcam_pd_finish_slot(0u);
 		}
 		FlushPoC_DcacheRegion(wcam_buf_vbase, wcam_dma_bytes);
@@ -4367,10 +4764,10 @@ wcam_dev_capture_locked(void)
 		return;
 	}
 
-	uint32_t single_pd_flags = (res.error == 0 && rear) ? wcam_pd_frame_flags : 0u;
+	uint32_t single_pd_flags = (res.error == 0 && has_pd) ? wcam_pd_frame_flags : 0u;
 	bool stopped = wcam_dev_stop(t, off, true);
 	FlushPoC_DcacheRegion(wcam_buf_vbase, wcam_dma_bytes);
-	if (rear && wcam_pd_vbase != 0 && wcam_pd_dma_bytes != 0u) {
+	if (has_pd && wcam_pd_vbase != 0 && wcam_pd_dma_bytes != 0u) {
 		FlushPoC_DcacheRegion(wcam_pd_vbase, wcam_pd_dma_bytes);
 	}
 	if (res.error == 0 && stopped) {
@@ -4426,21 +4823,26 @@ wcam_dev_read(dev_t dev __unused, struct uio *uio, int ioflag __unused)
 	frame.frame_lines_max = WCAM_IMX615_FLL_MAX;
 	frame.margin = WCAM_IMX615_MARGIN;
 	frame.sensor = wcam_dev_out_sensor();
-	frame.focus = (frame.sensor == 1u && wcam_rear_vcm_active) ? wcam_dev_shown[1][3] : ANNIBALE_CAMERA_NO_FOCUS;
-	if (frame.sensor == 1u) {
+	bool is_rear = (frame.sensor == 1u || frame.sensor == 3u || frame.sensor == 4u);
+	frame.focus = (is_rear && wcam_rear_vcm_active) ? wcam_dev_shown[1][3] : ANNIBALE_CAMERA_NO_FOCUS;
+	if (is_rear) {
+		uint8_t rslot = (frame.sensor == 1u) ? WCAM_REAR_SLOT_MAIN_LYT808 :
+		    (frame.sensor == 3u) ? WCAM_REAR_SLOT_UW_IMX581 : WCAM_REAR_SLOT_TELE_OV64B40;
 		struct wcam_tab eff;
 		wcam_dev_effective_tab(wcam_dev_tab, &eff);
 		frame.black = 64u;
 		frame.line_ns = wcam_rear_line_ns(&eff);
 		frame.frame_lines_min = eff.frame_length;
 		frame.frame_lines_max = frame.frame_lines_min * WCAM_LYT808_FLL_FACTOR;
-		if ((wcam_pd_ready_flags & ANNIBALE_CAM_PD_VALID) != 0u && wcam_pd_bytes != 0u) {
+		frame.margin = wcam_rear_margin(rslot);
+		frame.gain_max = wcam_rear_gain_max(rslot);
+		if (frame.sensor == 1u && (wcam_pd_ready_flags & ANNIBALE_CAM_PD_VALID) != 0u && wcam_pd_bytes != 0u) {
 			frame.pd_width = wcam_pd_width;
 			frame.pd_height = wcam_pd_height;
 			frame.pd_stride = wcam_pd_stride;
 			frame.pd_bytes = wcam_pd_bytes;
 		}
-		frame.pd_flags = wcam_pd_ready_flags;
+		frame.pd_flags = (frame.sensor == 1u) ? wcam_pd_ready_flags : 0u;
 	}
 
 	int err = uiomove((caddr_t)&frame, (int)sizeof(frame), uio);
@@ -4490,11 +4892,28 @@ wcam_dev_write(dev_t dev __unused, struct uio *uio, int ioflag __unused)
 				return err;
 			}
 		}
-		bool rear = prof.sensor == 1u;
+		uint32_t expected_mode = 0u, expected_bytes = 0u, expected_bayer = 0u;
+		if (prof.sensor == 1u) {
+			expected_mode = 24u;
+			expected_bytes = ANNIBALE_CAMERA_BACK_PROFILE_BYTES;
+			expected_bayer = 0u;    /* LYT-808 RGGB */
+		} else if (prof.sensor == 2u) {
+			expected_mode = 4u;
+			expected_bytes = ANNIBALE_CAMERA_FRONT_PROFILE_BYTES;
+			expected_bayer = WCAM_IMX615_BAYER_RGGB;
+		} else if (prof.sensor == 3u) {
+			expected_mode = 1u;
+			expected_bytes = ANNIBALE_CAMERA_FRONT_PROFILE_BYTES;
+			expected_bayer = 3u;    /* IMX581 mode 1 (0x0101=0x03) BGGR */
+		} else if (prof.sensor == 4u) {
+			expected_mode = 21u;
+			expected_bytes = ANNIBALE_CAMERA_FRONT_PROFILE_BYTES;
+			expected_bayer = 2u;    /* OV64B40 mode 21 GBRG */
+		} else {
+			return EINVAL;
+		}
 		if (memcmp(prof.magic, ANNIBALE_CAMERA_PROFILE_MAGIC, sizeof(prof.magic)) ||
-		    prof.bytes != cmd.bytes || (!rear && prof.sensor != 2u) ||
-		    prof.mode != (rear ? 24u : 4u) ||
-		    prof.bytes != (rear ? ANNIBALE_CAMERA_BACK_PROFILE_BYTES : ANNIBALE_CAMERA_FRONT_PROFILE_BYTES)) {
+		    prof.bytes != cmd.bytes || prof.mode != expected_mode || prof.bytes != expected_bytes) {
 			return EINVAL;
 		}
 		lck_mtx_lock(wcam_dev_lock);
@@ -4502,11 +4921,22 @@ wcam_dev_write(dev_t dev __unused, struct uio *uio, int ioflag __unused)
 			lck_mtx_unlock(wcam_dev_lock);
 			return EBUSY;
 		}
-		const struct wcam_tab *t = rear ? wcam_back_tab : wcam_front_tab;
+		const struct wcam_tab *t = (prof.sensor == 1u) ? wcam_back_tab :
+		    (prof.sensor == 2u) ? wcam_front_tab :
+		    (prof.sensor == 3u) ? wcam_uw_tab : wcam_tele_tab;
+		const struct wcam_reg *t_regs = (prof.sensor == 1u) ? wcam_back_regs :
+		    (prof.sensor == 2u) ? wcam_front_regs :
+		    (prof.sensor == 3u) ? wcam_uw_regs : wcam_tele_regs;
+		const struct wcam_power *t_pwr = (prof.sensor == 1u) ? wcam_back_power :
+		    (prof.sensor == 2u) ? wcam_front_power :
+		    (prof.sensor == 3u) ? wcam_uw_power : wcam_tele_power;
+		bool rear = (prof.sensor == 1u || prof.sensor == 3u || prof.sensor == 4u);
+		uint8_t rslot = (prof.sensor == 1u) ? WCAM_REAR_SLOT_MAIN_LYT808 :
+		    (prof.sensor == 3u) ? WCAM_REAR_SLOT_UW_IMX581 : WCAM_REAR_SLOT_TELE_OV64B40;
 		uint32_t stride = 0;
 		uint32_t dma = t ? wcam_calc_dma_bytes(t->width, t->height, &stride) : 0u;
 		if (!dma || prof.width != t->width || prof.height != t->height ||
-		    prof.stride != stride || prof.bayer != (rear ? 0u : WCAM_IMX615_BAYER_RGGB) ||
+		    prof.stride != stride || prof.bayer != expected_bayer ||
 		    prof.data_type != 0x2bu || prof.lane_count != t->lanes ||
 		    prof.fps_milli != t->fps_milli || prof.frame_length != t->frame_length ||
 		    memcmp(prof.source_sha256, t->source_sha256, sizeof(prof.source_sha256))) {
@@ -4514,10 +4944,11 @@ wcam_dev_write(dev_t dev __unused, struct uio *uio, int ioflag __unused)
 			return EINVAL;
 		}
 		wcam_dev_tab = t;
-		wcam_dev_regs = rear ? wcam_back_regs : wcam_front_regs;
-		wcam_dev_pwr = rear ? wcam_back_power : wcam_front_power;
+		wcam_dev_regs = t_regs;
+		wcam_dev_pwr = t_pwr;
+		uint32_t margin = rear ? wcam_rear_margin(rslot) : WCAM_IMX615_MARGIN;
 		wcam_dev_fll = rear ? t->frame_length : (t->frame_length >= WCAM_IMX615_FLL_MIN ? t->frame_length : WCAM_IMX615_FLL_MIN);
-		wcam_dev_exp_lines = wcam_dev_fll > WCAM_IMX615_MARGIN ? wcam_dev_fll - WCAM_IMX615_MARGIN : 1000u;
+		wcam_dev_exp_lines = wcam_dev_fll > margin ? wcam_dev_fll - margin : 1000u;
 		wcam_dev_gain = WCAM_IMX615_GAIN_UNITY * 4u;
 		wcam_dma_bytes = dma;
 		wcam_stride = stride;
@@ -4547,7 +4978,11 @@ wcam_dev_write(dev_t dev __unused, struct uio *uio, int ioflag __unused)
 	} else if (cmd.command == ANNIBALE_CAMERA_EXPOSURE) {
 		if (cmd.a == 0u || cmd.b == 0u) {
 			err = EINVAL;
-		} else if (wcam_dev_prof_sensor == 1u) {
+		} else if (wcam_dev_prof_sensor == 1u || wcam_dev_prof_sensor == 3u || wcam_dev_prof_sensor == 4u) {
+			uint8_t rslot = (wcam_dev_prof_sensor == 1u) ? WCAM_REAR_SLOT_MAIN_LYT808 :
+			    (wcam_dev_prof_sensor == 3u) ? WCAM_REAR_SLOT_UW_IMX581 : WCAM_REAR_SLOT_TELE_OV64B40;
+			uint32_t margin = wcam_rear_margin(rslot);
+			uint32_t gain_max = wcam_rear_gain_max(rslot);
 			uint32_t fll_min = 2380u;
 			if (wcam_dev_tab != NULL && wcam_dev_tab->frame_length != 0u) {
 				struct wcam_tab eff;
@@ -4556,9 +4991,20 @@ wcam_dev_write(dev_t dev __unused, struct uio *uio, int ioflag __unused)
 			}
 			uint32_t fll_max = fll_min * WCAM_LYT808_FLL_FACTOR;
 			uint32_t fll = cmd.c >= fll_min ? MIN(cmd.c, fll_max) : fll_min;
+			uint32_t exp_max = fll > margin ? fll - margin : 4u;
+			uint32_t exp_min = (rslot == WCAM_REAR_SLOT_UW_IMX581) ? 5u : 4u;
+			if (rslot == WCAM_REAR_SLOT_TELE_OV64B40) {
+				fll &= ~1u;
+			}
 			wcam_dev_fll = fll;
-			wcam_dev_exp_lines = MIN(MAX(cmd.a, 4u), fll - WCAM_IMX615_MARGIN);
-			wcam_dev_gain = MIN(MAX(cmd.b, WCAM_IMX615_GAIN_UNITY), WCAM_IMX615_GAIN_MAX);
+			wcam_dev_exp_lines = MIN(MAX(cmd.a, exp_min), exp_max);
+			if (rslot == WCAM_REAR_SLOT_TELE_OV64B40) {
+				wcam_dev_exp_lines &= ~1u;
+				if (wcam_dev_exp_lines < 4u) {
+					wcam_dev_exp_lines = 4u;
+				}
+			}
+			wcam_dev_gain = MIN(MAX(cmd.b, WCAM_IMX615_GAIN_UNITY), gain_max);
 			err = 0;
 		} else {
 			uint32_t fll = cmd.c >= WCAM_IMX615_FLL_MIN ?
@@ -4569,7 +5015,7 @@ wcam_dev_write(dev_t dev __unused, struct uio *uio, int ioflag __unused)
 			err = 0;
 		}
 	} else if (cmd.command == ANNIBALE_CAMERA_FOCUS) {
-		if (wcam_dev_prof_sensor == 1u) {
+		if (wcam_dev_prof_sensor == 1u || wcam_dev_prof_sensor == 3u || wcam_dev_prof_sensor == 4u) {
 			uint32_t pos = cmd.a > WCAM_REAR_VCM_DAC_MAX ? WCAM_REAR_VCM_DAC_MAX : cmd.a;
 			wcam_rear_vcm_target = pos;
 			err = 0;
@@ -4711,15 +5157,18 @@ annibale_waffle_camera_return_quiesce(void)
 	}
 	/* Hold active sensors in reset and gate sensor MCLKs before resetting CSID/WM0 so in-flight
 	 * MIPI packets cannot stall the CSID reset or WM0 FIFO drain on a mid-stream return. */
+	uint8_t qslot = (wcam_rear_active_slot < sizeof(wcam_rear_sensors) / sizeof(wcam_rear_sensors[0])) ?
+	    wcam_rear_active_slot : WCAM_REAR_SLOT_MAIN_LYT808;
 	if (tlmm != 0) {
 		wr(GPIO_IO(PIN_RESET), 0u);
 		if (wcam_rear_pins) {
-			wr(GPIO_IO(wcam_rear_sensors[0].reset_pin), 0u);
+			wr(GPIO_IO(wcam_rear_sensors[qslot].reset_pin), 0u);
 		}
 	}
 	if (camcc != 0 && gcc != 0 && (wcam_rd(gcc, GCC_CAMERA_AHB_CBCR) & (1u << 31)) == 0u) {
 		if (wcam_rear_pins) {
-			wcam_wr(camcc, WCAM_CC_MCLK1_CBCR, wcam_rd(camcc, WCAM_CC_MCLK1_CBCR) & ~1u);
+			uint32_t mcbcr = wcam_rear_sensors[qslot].mclk_cbcr;
+			wcam_wr(camcc, mcbcr, wcam_rd(camcc, mcbcr) & ~1u);
 		}
 		wcam_wr(camcc, CAMCC_MCLK4_CBCR, wcam_rd(camcc, CAMCC_MCLK4_CBCR) & ~1u);
 	}

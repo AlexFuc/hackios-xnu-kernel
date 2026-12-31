@@ -8,7 +8,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from camera_profiles import descriptor, FRONT, BACK
+from camera_profiles import descriptor, FRONT, BACK, UW, TELE
 
 TOOLS_ROOT = Path(__file__).resolve()
 DEFAULT_APFS = TOOLS_ROOT.parents[4] / "ref/k90-userland-src/userland/tools/apfs"
@@ -135,7 +135,8 @@ def inspect_root(path, *, apfs_tools=None):
         if entry is None or entry[1] != 8 or v.inode(entry[0]).decmpfs:
             raise ValueError(f'missing or unreadable sensor manifest entry: {seed!r}')
     cameras = []
-    for name, profile, sensor in [('imx615.tab', FRONT, 2), ('lyt808.tab', BACK, 1)]:
+    for name, profile, sensor in [('imx615.tab', FRONT, 2), ('lyt808.tab', BACK, 1),
+                                  ('imx581.tab', UW, 3), ('ov64b40.tab', TELE, 4)]:
         table = read(name)
         if not table:
             print('WARNING: no ' + name + ' - rear camera unavailable', file=sys.stderr)
@@ -463,7 +464,8 @@ def rebuild(base, firmware, output, *, apfs_tools=None, input26_artifacts=None,
         if all(n in fw for n in ('bdwlan.b0c', 'gen70900_sqe.fw', 'gen70900_aqe.fw', 'gmu_gen70900.bin')):
             for old in ('bdwlan.e0c', 'gen80000_aqe.fw', 'gen80000_sqe.fw', 'gen80000_gmu.bin'):
                 fw.pop(old, None)
-        for tab, profile, sensor in [('imx615.tab', FRONT, 2), ('lyt808.tab', BACK, 1)]:
+        for tab, profile, sensor in [('imx615.tab', FRONT, 2), ('lyt808.tab', BACK, 1),
+                                     ('imx581.tab', UW, 3), ('ov64b40.tab', TELE, 4)]:
             if tab in fw:
                 if not stat.S_ISREG(fw[tab].mode):
                     raise ValueError(f"expected regular camera table: {tab}")
@@ -472,7 +474,7 @@ def rebuild(base, firmware, output, *, apfs_tools=None, input26_artifacts=None,
                 fw[profile] = mkapfs.Node(profile, stat.S_IFREG | 0o644, source=src)
         vol = mkapfs.Volume(0, v.volname, root, True, v.last_mod_time, spool, ['fw'])
         vol.role = v.role
-        container = mkapfs.Container([vol], 128, output.name)
+        container = mkapfs.Container([vol], 64, output.name)
         container.layout()
         staged = Path(tmp) / 'root.apfs'
         container.write(str(staged))

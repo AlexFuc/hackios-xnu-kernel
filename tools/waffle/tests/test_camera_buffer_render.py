@@ -88,6 +88,9 @@ static uint64_t mach_absolute_time(void){return 100;}
 static void mach_timebase_info(mach_timebase_info_data_t *t){t->numer=t->denom=1;}
 static int dispatch_get_global_queue(int q,int n){(void)q;(void)n;return 0;}
 static void dispatch_apply_f(size_t n,int q,void *ctx,void (*fn)(void*,size_t)){assert(n>0);(void)q;(void)ctx;(void)fn;dispatches++;}
+static void *camera_preview_active_pool __attribute__((unused))=NULL;
+static void camera_preview_pool_apply(void *p,size_t n,void *ctx,void (*fn)(void*,size_t)) __attribute__((unused));
+static void camera_preview_pool_apply(void *p,size_t n,void *ctx,void (*fn)(void*,size_t)){(void)p;dispatch_apply_f(n,0,ctx,fn);}
 static void render_piece(void *ctx,size_t i){(void)ctx;(void)i;}
 static void isp_still_ltm_y(const struct isp *a,const struct annibale_camera_frame *b,uint8_t *c,size_t d,uint32_t e,uint32_t f,bool g,bool h){(void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;(void)h;}
 static void isp_still_usm_y(const struct isp *a,const struct annibale_camera_frame *b,uint8_t *c,size_t d,uint32_t e,uint32_t f,bool g){(void)a;(void)b;(void)c;(void)d;(void)e;(void)f;(void)g;}

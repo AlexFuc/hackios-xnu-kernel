@@ -73,6 +73,9 @@ static void uiomove_sim(struct uio *u,const void *src,size_t bytes)
 #define WCAM_IMX615_FLL_MAX 2380u
 #define WCAM_IMX615_MARGIN 18u
 #define WCAM_LYT808_FLL_FACTOR 2u
+#define WCAM_REAR_SLOT_MAIN_LYT808 0u
+#define WCAM_REAR_SLOT_UW_IMX581   1u
+#define WCAM_REAR_SLOT_TELE_OV64B40 2u
 #define ANNIBALE_CAMERA_NO_FOCUS 0xffffffffu
 #define WCAM_SLOT_SIZE 8192u
 #define WCAM_PD_SLOT_SIZE 4096u
@@ -92,6 +95,8 @@ static uint32_t wcam_dev_out_bayer(void){return mode.bayer;}
 static uint32_t wcam_dev_out_sensor(void){return mode.sensor;}
 static void wcam_dev_effective_tab(struct wcam_tab *t,struct wcam_tab *out){*out=*t;}
 static uint32_t wcam_rear_line_ns(const struct wcam_tab *t){(void)t;return 4428;}
+static uint32_t wcam_rear_margin(uint8_t s){return s==WCAM_REAR_SLOT_MAIN_LYT808?24u:(s==WCAM_REAR_SLOT_UW_IMX581?48u:34u);}
+static uint32_t wcam_rear_gain_max(uint8_t s){return s==WCAM_REAR_SLOT_MAIN_LYT808?16384u:(s==WCAM_REAR_SLOT_UW_IMX581?4096u:4095u);}
 static user_ssize_t uio_resid(const struct uio *u){return (user_ssize_t)u->resid;}
 static int uiomove(char *src,int bytes,struct uio *u)
 {

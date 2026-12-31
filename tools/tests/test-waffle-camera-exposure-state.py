@@ -22,6 +22,7 @@ capture=function("wcam_dev_capture_locked")
 stream=capture[:capture.index("\t\tstruct wcam_wait_result res;")]+\
 '''
         (void)off;
+        (void)has_pd;
         ++reached;
     }
 }
@@ -49,6 +50,7 @@ fixture=r'''
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#undef bzero
 #define bzero(p,n) memset((p),0,(n))
 #define ANNIBALE_CAM_CAPTURE_RUNNING 1
 #define ANNIBALE_CAM_CAPTURE_HELD 2
@@ -62,6 +64,7 @@ struct wcam_reg {uint32_t dummy;};
 struct wcam_rear_sensor {uint32_t dummy;};
 struct wcam_lyt808_mode_spec {uint32_t width,height,mode,fps_milli;};
 static struct wcam_tab back={1,1,1,7},front={1,1,1,7},*wcam_dev_tab=&back,*wcam_back_tab=&back;
+static bool wcam_rear_is_tab(const struct wcam_tab *t){return t==wcam_back_tab;}
 static struct wcam_reg regs[4],*wcam_dev_regs=regs;
 #define WCAM_REAR_SLOT_MAIN_LYT808 0
 static struct wcam_rear_sensor wcam_rear_sensors[1];

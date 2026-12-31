@@ -1,0 +1,1164 @@
+diff --git a/userland/src/inject/inject_media.c b/userland/src/inject/inject_media.c
+index bd7a2e4..f2d4aed 100644
+--- a/userland/src/inject/inject_media.c
++++ b/userland/src/inject/inject_media.c
+@@ -765,11 +765,44 @@ ms_allocate_pools(id self, SEL selector, id node)
+ 	return err;
+ }
+ 
++static void
++log_graph_nodes_brief(id source_node)
++{
++	if (source_node == nil) return;
++	Class sc = object_getClass(source_node);
++	SEL s_graph = sel_registerName("graph");
++	if (sc == Nil || !class_respondsToSelector(sc, s_graph)) return;
++	id graph = ((id (*)(id, SEL))objc_msgSend)(source_node, s_graph);
++	if (graph == nil) return;
++	Class gc = object_getClass(graph);
++	SEL s_nodes = sel_registerName("nodes");
++	if (gc == Nil || !class_respondsToSelector(gc, s_nodes)) return;
++	id nodes = ((id (*)(id, SEL))objc_msgSend)(graph, s_nodes);
++	if (nodes == nil) return;
++	Class ac = object_getClass(nodes);
++	SEL s_cnt = sel_registerName("count");
++	SEL s_at = sel_registerName("objectAtIndex:");
++	if (ac == Nil || !class_respondsToSelector(ac, s_cnt) || !class_respondsToSelector(ac, s_at)) return;
++	unsigned long n = ((unsigned long (*)(id, SEL))objc_msgSend)(nodes, s_cnt);
++	char buf[220];
++	size_t used = 0;
++	for (unsigned long i = 0; i < n && used + 24 < sizeof(buf); i++) {
++		id nd = ((id (*)(id, SEL, unsigned long))objc_msgSend)(nodes, s_at, i);
++		const char *nm = nd != nil ? object_getClassName(nd) : "nil";
++		if (strncmp(nm, "BW", 2) == 0) nm += 2;
++		int w = snprintf(buf + used, sizeof(buf) - used, "%s%.22s", i ? "," : "", nm);
++		if (w <= 0) break;
++		used += (size_t)w < sizeof(buf) - used ? (size_t)w : sizeof(buf) - used - 1;
++	}
++	say("annibale: media: graph(%lu): %s\n", n, buf);
++}
++
+ static void
+ ms_prepare(id self, SEL selector)
+ {
+ 	say("annibale: media: -[BWMultiStreamCameraSourceNode prepareForCurrentConfigurationToBecomeLive] begin\n");
+ 	((void (*)(id, SEL))original_ms_prepare)(self, selector);
++	log_graph_nodes_brief(self);
+ 	say("annibale: media: -[BWMultiStreamCameraSourceNode prepareForCurrentConfigurationToBecomeLive] done\n");
+ }
+ 
+@@ -1041,6 +1074,20 @@ static struct replacement {
+ 	  (IMP)video_stabilization_method, NULL, true, false },
+ 	{ "FigVideoCaptureConnectionConfiguration", "videoStabilizationType", 0x1a20d8f48UL,
+ 	  (IMP)video_stabilization_type, NULL, true, false },
++	{ "FigVideoCaptureConnectionConfiguration", "preferredVideoStabilizationMode", 0UL,
++	  (IMP)video_stabilization_type, NULL, true, false },
++	{ "FigVideoCaptureConnectionConfiguration", "videoStabilizationEnabled", 0UL,
++	  (IMP)v57_feature_disabled, NULL, true, false },
++	{ "FigVideoCaptureConnectionConfiguration", "previewStabilizationEnabled", 0UL,
++	  (IMP)v57_feature_disabled, NULL, true, false },
++	{ "FigVideoCaptureConnectionConfiguration", "videoSTFEnabled", 0UL,
++	  (IMP)v57_feature_disabled, NULL, true, false },
++	{ "FigVideoCaptureConnectionConfiguration", "videoGreenGhostMitigationEnabled", 0UL,
++	  (IMP)v57_feature_disabled, NULL, true, false },
++	{ "FigVideoCaptureConnectionConfiguration", "zoomSmoothingEnabled", 0UL,
++	  (IMP)v57_feature_disabled, NULL, true, false },
++	{ "FigCaptureSourceConfiguration", "temporalNoiseReductionEnabled", 0UL,
++	  (IMP)v57_feature_disabled, NULL, true, false },
+ 	{ "FigCaptureStillImageSettings", "qualityPrioritization", 0x1a1f533dcUL,
+ 	  (IMP)quality_prioritization, &original_quality_prioritization, true, false },
+ 	{ "BWGNRNode", "renderSampleBuffer:forInput:", 0x1a1ec83b8UL, (IMP)gnr_render, NULL, true, false },
+diff --git a/userland/src/services/annibale_camera.h b/userland/src/services/annibale_camera.h
+index 5fd599c..28277c0 100644
+--- a/userland/src/services/annibale_camera.h
++++ b/userland/src/services/annibale_camera.h
+@@ -74,6 +74,8 @@ struct annibale_camera_command {
+ #define ANNIBALE_CAM_INFO_FLAG_NATIVE_PROFILE   (1u << 5)
+ #define ANNIBALE_CAM_INFO_FLAG_FRONT_MODE4      (1u << 6)
+ #define ANNIBALE_CAM_INFO_FLAG_BACK_MODE24      (1u << 7)
++#define ANNIBALE_CAM_INFO_FLAG_UW_READY         (1u << 8)
++#define ANNIBALE_CAM_INFO_FLAG_TELE_READY       (1u << 9)
+ 
+ struct annibale_camera_info {
+ 	uint32_t        flags;          /* ANNIBALE_CAM_INFO_FLAG_*; native completion is reported separately */
+diff --git a/userland/src/services/camera_device.c b/userland/src/services/camera_device.c
+index cfaab63..caea67a 100644
+--- a/userland/src/services/camera_device.c
++++ b/userland/src/services/camera_device.c
+@@ -424,6 +424,7 @@ static const char *const output_names[OUTPUTS] = {
+  *   primaries: P3_D65 for Display-P3 (1), ITU_R_709_2 for sRGB (0); transfer: ITU_R_709_2.
+  */
+ int g_annibale_front_imx615_active;
++int g_annibale_video_recording_active;
+ 
+ static pthread_mutex_t expected_ci_lock = PTHREAD_MUTEX_INITIALIZER;
+ static CFDictionaryRef expected_ci[5];
+@@ -502,8 +503,8 @@ static const struct camera {
+ 	const char      *name, *unique_id;
+ 	double          field_of_view, pixel_size;
+ } cameras[4] = {
+-	{ 1, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0", 69.4, 1.008 },
+-	{ 2, "Front Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:1", 77.3, 0.702 },
++	{ 1, "Back Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:0", 69.4, 1.120 },
++	{ 2, "Front Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:1", 77.3, 0.800 },
+ 	{ 3, "Back Ultra Wide Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:2", 114.0, 0.800 },
+ 	{ 4, "Back Telephoto Camera", "com.apple.avfoundation.avcapturedevice.built-in_video:3", 34.0, 0.700 },
+ };
+@@ -596,6 +597,7 @@ struct stream {
+ 	bool            ae_locked;      /* LockAENow / UnlockAENow */
+ 	bool            awb_locked;     /* LockAWBNow / UnlockAWBNow */
+ 	bool            video_recording; /* VideoRecordingInProgress */
++	bool            video_focus_preset; /* FocusNow["FocusTuningPreset"] == "Video" */
+ 	bool            face_detect_enabled; /* FaceDetectionEnabled */
+ 	bool            roi_valid;      /* RegionOfInterestForCameraControls active */
+ 	float           roi[4];         /* [x0, y0, x1, y1] fractions of sensor frame */
+@@ -1044,7 +1046,7 @@ parse_control_roi(struct stream *s, CFTypeRef value)
+ 	s->af_window[2] = s->roi[2];
+ 	s->af_window[3] = s->roi[3];
+ 	af_window_clamp_zoom(s->af_window, s->zoom);
+-	if (af_window_changed(prev_win, s->af_window)) {
++	if (af_window_changed_mode(prev_win, s->af_window, s->video_recording || s->video_focus_preset)) {
+ 		s->af_win_seq++;
+ 	}
+ }
+@@ -1125,6 +1127,9 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
+ 				}
+ 			}
+ 		}
++		if (changed) {
++			s->video_focus_preset = false;
++		}
+ 		s->format_index = (int)i;
+ 		pthread_mutex_unlock(&s->lock);
+ 		if (changed) say("stream: sensor %u format %lld", s->profile.sensor, (long long)i);
+@@ -1189,6 +1194,7 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
+ 		bool changed = s->video_recording != rec;
+ 		s->video_recording = rec;
+ 		pthread_mutex_unlock(&s->lock);
++		__atomic_store_n(&g_annibale_video_recording_active, rec ? 1 : 0, __ATOMIC_RELEASE);
+ 		if (changed) say("stream: sensor %u recording %d", s->profile.sensor, rec);
+ 		return 0;
+ 	}
+@@ -1412,8 +1418,12 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
+ 	if (key_is(key, "AutoFocusNow") || key_is(key, "ContinuousAutoFocusNow") || key_is(key, "FocusNow") ||
+ 	    key_is(key, "PeakTrackingFocusNow") || key_is(key, "LockAFNow") || key_is(key, "ManualFocusNow") ||
+ 	    key_is(key, "AFWindowParams") || key_is(key, "AutoFocusMode")) {
+-		if (!key_is(key, "AFWindowParams") || (value != NULL && CFGetTypeID(value) == CFArrayGetTypeID() &&
+-		    CFArrayGetCount(value) > 0)) {
++		if (key_is(key, "AFWindowParams") || key_is(key, "AutoFocusMode")) {
++			if (!key_is(key, "AFWindowParams") || (value != NULL && CFGetTypeID(value) == CFArrayGetTypeID() &&
++			    CFArrayGetCount(value) > 0)) {
++				say_once("stream: focus:", key, value);
++			}
++		} else {
+ 			say_value("stream: focus:", key, value);
+ 		}
+ 		pthread_mutex_lock(&s->lock);
+@@ -1423,24 +1433,24 @@ stream_set_property(CMBaseObjectRef o, CFStringRef key, CFTypeRef value)
+ 			s->af_locked = true;
+ 		} else if (key_is(key, "AutoFocusNow") || key_is(key, "ContinuousAutoFocusNow") || key_is(key, "FocusNow") ||
+ 		    key_is(key, "PeakTrackingFocusNow")) {
+-			s->af_locked = false;
+-			s->af_now = true;
+-			if (value != NULL && CFGetTypeID(value) == CFDictionaryGetTypeID()) {
+-				CFTypeRef id = CFDictionaryGetValue((CFDictionaryRef)value, CFSTR("CommandID"));
+-				int64_t n = 0;
+-				if (id != NULL && CFGetTypeID(id) == CFNumberGetTypeID() &&
+-				    CFNumberGetValue(id, kCFNumberSInt64Type, &n)) {
+-					s->focus_cmdid = n;
+-				}
++			CFDictionaryRef command = value != NULL && CFGetTypeID(value) == CFDictionaryGetTypeID() ?
++			    (CFDictionaryRef)value : NULL;
++			CFTypeRef id = command != NULL ? CFDictionaryGetValue(command, CFSTR("CommandID")) : NULL;
++			CFTypeRef preset = command != NULL ? CFDictionaryGetValue(command, CFSTR("FocusTuningPreset")) : NULL;
++			int64_t n = 0;
++
++			if (preset != NULL && CFGetTypeID(preset) == CFStringGetTypeID()) {
++				s->video_focus_preset = key_is((CFStringRef)preset, "Video");
+ 			}
++			s->af_locked = key_is(key, "FocusNow") && dict_bool(command, CFSTR("LockAfterFocus"));
++			s->af_now = true;
++			s->focus_cmdid = id != NULL && CFGetTypeID(id) == CFNumberGetTypeID() &&
++			    CFNumberGetValue(id, kCFNumberSInt64Type, &n) ? n : 0;
+ 		}
+ 		pthread_mutex_unlock(&s->lock);
+ 		return 0;
+ 	}
+-	if (!say_once("stream: set (not used)", key, value)) {
+-		/* (the name only: the order of what comes, a tap's for one) */
+-		say_value("stream: set (not used) again:", key, NULL);
+-	}
++	(void)say_once("stream: set (not used)", key, value);
+ 	return 0;
+ }
+ 
+diff --git a/userland/src/services/camera_device_focus.inc b/userland/src/services/camera_device_focus.inc
+index 975b544..2154345 100644
+--- a/userland/src/services/camera_device_focus.inc
++++ b/userland/src/services/camera_device_focus.inc
+@@ -18,7 +18,7 @@ dict_i32(CFDictionaryRef d, const char *name, int32_t otherwise)
+ static void
+ af_search_set(struct stream *s, CFStringRef key, CFTypeRef value)
+ {
+-	say_value("stream: focus:", key, value);
++	say_once("stream: focus:", key, value);
+ 	pthread_mutex_lock(&s->lock);
+ 	struct af_search *a = &s->af_search;
+ 
+@@ -114,6 +114,20 @@ af_window_changed(const float prev[4], const float cur[4])
+ 	    fabsf(cw - pw) >= 0.04f || fabsf(ch - ph) >= 0.04f;
+ }
+ 
++static bool
++af_window_changed_mode(const float prev[4], const float cur[4], bool video_mode)
++{
++	if (!video_mode) {
++		return af_window_changed(prev, cur);
++	}
++	float pcx = 0.5f * (prev[0] + prev[2]), pcy = 0.5f * (prev[1] + prev[3]);
++	float ccx = 0.5f * (cur[0] + cur[2]), ccy = 0.5f * (cur[1] + cur[3]);
++	float pw = prev[2] - prev[0], ph = prev[3] - prev[1];
++	float cw = cur[2] - cur[0], ch = cur[3] - cur[1];
++	return fabsf(ccx - pcx) >= 0.08f || fabsf(ccy - pcy) >= 0.08f ||
++	    fabsf(cw - pw) >= 0.10f || fabsf(ch - ph) >= 0.10f;
++}
++
+ /*
+  * AFWindowParams: the windows, in thousandths of the frame. With AutoFocusModeMatrix CMCapture sends
+  * a grid of them (15 cells of 105 x 147 over 237..762 x 280..721 on 23G90) and a tap sends one; the
+@@ -154,7 +168,7 @@ af_window(struct stream *s, CFTypeRef value)
+ 	}
+ 	af_window_clamp_zoom(win, s->zoom);
+ 	memcpy(s->af_window, win, sizeof(s->af_window));
+-	if (af_window_changed(prev, s->af_window)) {
++	if (af_window_changed_mode(prev, s->af_window, s->video_recording || s->video_focus_preset)) {
+ 		s->af_win_seq++;
+ 	}
+ }
+diff --git a/userland/src/services/camera_device_native.inc b/userland/src/services/camera_device_native.inc
+index 5d9d92a..f1e41f0 100644
+--- a/userland/src/services/camera_device_native.inc
++++ b/userland/src/services/camera_device_native.inc
+@@ -6,6 +6,8 @@
+ 
+ #define CAMERA_FRONT_PROFILE "/annibale/fw/camera-ov20b-front-mode4.tab"
+ #define CAMERA_BACK_PROFILE "/annibale/fw/camera-ovx8000-wide-mode24.tab"
++#define CAMERA_UW_PROFILE "/annibale/fw/camera-imx581-uw.tab"
++#define CAMERA_TELE_PROFILE "/annibale/fw/camera-ov64b40-tele.tab"
+ 
+ /* close() releases the installed profile, so every device session installs it once. */
+ static int
+@@ -20,15 +22,34 @@ camera_native_open(uint32_t sensor, struct annibale_camera_profile *profile)
+ 	int source = -1, device = -1, error;
+ 	size_t offset = 0;
+ 
+-	if (sensor != 1 && sensor != 2) {
++	uint32_t profile_bytes, mode, capability;
++	const char *path;
++	if (sensor == 1u) {
++		profile_bytes = ANNIBALE_CAMERA_BACK_PROFILE_BYTES;
++		mode = 24u;
++		capability = ANNIBALE_CAM_INFO_FLAG_BACK_MODE24;
++		path = CAMERA_BACK_PROFILE;
++	} else if (sensor == 2u) {
++		profile_bytes = ANNIBALE_CAMERA_FRONT_PROFILE_BYTES;
++		mode = 4u;
++		capability = ANNIBALE_CAM_INFO_FLAG_FRONT_MODE4;
++		path = CAMERA_FRONT_PROFILE;
++	} else if (sensor == 3u) {
++		profile_bytes = ANNIBALE_CAMERA_FRONT_PROFILE_BYTES;
++		mode = 1u;
++		capability = ANNIBALE_CAM_INFO_FLAG_UW_READY;
++		path = CAMERA_UW_PROFILE;
++	} else if (sensor == 4u) {
++		profile_bytes = ANNIBALE_CAMERA_FRONT_PROFILE_BYTES;
++		mode = 21u;
++		capability = ANNIBALE_CAM_INFO_FLAG_TELE_READY;
++		path = CAMERA_TELE_PROFILE;
++	} else {
+ 		errno = ENOTSUP;
+ 		return -1;
+ 	}
+-	uint32_t profile_bytes = sensor == 1 ? ANNIBALE_CAMERA_BACK_PROFILE_BYTES : ANNIBALE_CAMERA_FRONT_PROFILE_BYTES;
+-	uint32_t mode = sensor == 1 ? 24u : 4u;
+-	uint32_t capability = sensor == 1 ? ANNIBALE_CAM_INFO_FLAG_BACK_MODE24 : ANNIBALE_CAM_INFO_FLAG_FRONT_MODE4;
+ 	packet.command.bytes = profile_bytes;
+-	source = open(sensor == 1 ? CAMERA_BACK_PROFILE : CAMERA_FRONT_PROFILE, O_RDONLY);
++	source = open(path, O_RDONLY);
+ 	if (source < 0) {
+ 		return -1;
+ 	}
+diff --git a/userland/src/services/camera_device_stream.inc b/userland/src/services/camera_device_stream.inc
+index 7c4b1a4..0fbf804 100644
+--- a/userland/src/services/camera_device_stream.inc
++++ b/userland/src/services/camera_device_stream.inc
+@@ -3,6 +3,7 @@
+  * and /dev/annibale-camera worker thread (included by camera_device.c).
+  */
+ #include <sys/sysctl.h>
++#include "camera_preview_pool.h"
+ 
+ /*
+  * ModuleInfo follows V57/CameraSetup.plist's ModuleIDSchemeVersion 1 and BWFigVideoCaptureDevice.
+@@ -13,7 +14,7 @@ stream_module_info(const struct stream *s)
+ 	CFMutableDictionaryRef m = (CFMutableDictionaryRef)new_dict();
+ 	int32_t sensor_id = s->camera->sensor == 1 ? 0x0904 :
+ 	    s->camera->sensor == 2 ? 0x0914 :
+-	    s->camera->sensor == 3 ? 0x0905 : 0x0906;
++	    s->camera->sensor == 3 ? 0x0972 : 0x0973;
+ 
+ 	put(m, "sensorID", number_i32(sensor_id));
+ 	put(m, "SensorID", number_i32(sensor_id));
+@@ -629,8 +630,9 @@ build_detected_objects_info(struct stream *s, uint64_t frame_time)
+ 
+ /* the frame's metadata, as H10ISP's stream gives them (see md_names) */
+ static CFDictionaryRef
+-frame_metadata(struct stream *s, const struct isp *isp, const struct annibale_camera_frame *f, CFStringRef port, int af_status,
+-    bool af_locked, bool af_stable, unsigned focus_pos, int64_t focus_cmdid, bool include_objects)
++frame_metadata(struct stream *s, const struct isp *isp, const struct annibale_camera_frame *f, CFStringRef port,
++    float reported_zoom, int af_status, bool af_locked, bool af_stable, unsigned focus_pos, int64_t focus_cmdid,
++    bool include_objects)
+ {
+ 	CFMutableDictionaryRef m;
+ 	if (md_attachment == NULL) {
+@@ -650,11 +652,14 @@ frame_metadata(struct stream *s, const struct isp *isp, const struct annibale_ca
+ 		md_put(m, MD_FRAME_RATE, number_f(1e9 / ((double)f->frame_lines * f->line_ns)));
+ 	}
+ 	/*
+-	 * The zoom the picture was made with: the source node takes it for what the ISP applied
+-	 * (-[BWMultiStreamCameraSourceNode _ispAppliedZoomFactorFromSampleBufferMetadataDictionary:outputIndex:])
+-	 * and would make up the rest of what was asked for itself; without it, a zoomed preview stood still.
++	 * The total effective zoom the picture was made with: the source node takes it for what the ISP
++	 * applied (-[BWMultiStreamCameraSourceNode _ispAppliedZoomFactorFromSampleBufferMetadataDictionary:outputIndex:])
++	 * and applies a secondary GPU crop for any shortfall. When Back Camera hands off to the 3x optical
++	 * telephoto sensor (OV64B40), reported_zoom carries the full effective zoom (isp->zoom * 3.0x) so
++	 * CMCapture never double-zooms 3x -> 9x on top of the optical lens.
+ 	 */
+-	md_put(m, MD_ZOOM, number_f(isp->zoom));
++	float eff_zoom = (isfinite(reported_zoom) && reported_zoom >= 1.0f) ? reported_zoom : isp->zoom;
++	md_put(m, MD_ZOOM, number_f(eff_zoom));
+ 	/*
+ 	 * The focus state as CMCapture consumes it (afstatus-semantics.md): AFStatus 2 while the lens
+ 	 * searches or settles on the peak, 4 parked and watching -- control-mode transitions wait on
+@@ -827,8 +832,12 @@ render_picture(struct output *out, CVPixelBufferRef pb, uint32_t pf, uint32_t wi
+ 		return false;
+ 	}
+ 	began = mach_absolute_time();
+-	dispatch_apply_f(job.pieces, dispatch_get_global_queue(governed ? QOS_CLASS_UTILITY : QOS_CLASS_USER_INTERACTIVE, 0), &job,
+-	    render_piece);
++	if (!still) {
++		camera_preview_pool_apply(camera_preview_active_pool, job.pieces, &job, render_piece);
++	} else {
++		dispatch_apply_f(job.pieces, dispatch_get_global_queue(governed ? QOS_CLASS_UTILITY : QOS_CLASS_USER_INTERACTIVE, 0), &job,
++		    render_piece);
++	}
+ 	if (job.still) {
+ 		uint8_t *yp0 = CVPixelBufferGetBaseAddressOfPlane(pb, 0);
+ 		size_t ys0 = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+@@ -923,7 +932,7 @@ attach_metadata(struct stream *s, struct output *out, CVPixelBufferRef pb, CFDic
+ 	if (strncmp(out->name, "StillImage", 10) == 0) {
+ 		int32_t sid = s->camera->sensor == 1 ? 0x0904 :
+ 		    s->camera->sensor == 2 ? 0x0914 :
+-		    s->camera->sensor == 3 ? 0x0905 : 0x0906;
++		    s->camera->sensor == 3 ? 0x0972 : 0x0973;
+ 		put(m, "SensorID", number_i32(sid));
+ 		if (env->exif_orientation != 0) {
+ 			put(m, "ExifOrientation", number_i32(env->exif_orientation));
+@@ -1735,9 +1744,14 @@ stream_stop_locked(CMBaseObjectRef o)
+ 	s->still_flash_wanted = false;
+ 	s->still_redeye_wanted = false;
+ 	s->stills_wanted = 0;
++	s->af_locked = false;
++	s->af_now = false;
++	s->focus_cmdid = 0;
+ 	s->ae_locked = false;
+ 	s->awb_locked = false;
+ 	s->video_recording = false;
++	s->video_focus_preset = false;
++	__atomic_store_n(&g_annibale_video_recording_active, 0, __ATOMIC_RELEASE);
+ 	s->roi_valid = false;
+ 	for (int i = 0; i < ZSL_RING_SLOTS; i++) {
+ 		s->zsl_ring[i].valid = false;
+diff --git a/userland/src/services/camera_device_worker.inc b/userland/src/services/camera_device_worker.inc
+index beb78d5..e88d489 100644
+--- a/userland/src/services/camera_device_worker.inc
++++ b/userland/src/services/camera_device_worker.inc
+@@ -106,6 +106,7 @@ struct af {
+ 	bool            refocus_pending; /* debounced zoom/AF-window CAF trigger waiting to fire */
+ 	bool            fast_steady;    /* 2-frame AF_STEADY threshold after zoom/window trigger */
+ 	unsigned        steady_hold;    /* bounded total frames spent waiting in AF_STEADY */
++	bool            video_mode;     /* Video preset / recording: resist contrast blur-sweeps during motion */
+ };
+ 
+ static void
+@@ -289,6 +290,13 @@ af_frame(int device, struct af *af, const struct annibale_camera_frame *f, const
+ 	unsigned needed = f->gain >= 16 * f->gain_unity ? 2 : 1;      /* (in the dark, two frames to a measurement) */
+ 
+ 	if (!af_accept_frame(af, f)) return;
++	/* LockAfterFocus allows the requested search to finish. Once parked,
++	 * the lens needs neither contrast measurements nor a new phase match. */
++	if (locked && af->state == AF_WATCH) {
++		af->pdaf_defocus = 0;
++		af->unlike = 0;
++		return;
++	}
+ 	sharpness = isp_sharpness(f, raw, window[0], window[1], window[2], window[3], &level);
+ 	af->sum_sharpness += sharpness;
+ 	af->sum_level += level;
+@@ -340,8 +348,9 @@ af_frame(int device, struct af *af, const struct annibale_camera_frame *f, const
+ 			return;
+ 		}
+ 		float pdaf_trig = PDAF_DEFOCUS_TRIGGER_DAC / fminf(z, 2.0f);
++		unsigned pdaf_need = af->video_mode ? 8u : 5u;
+ 		if (!locked && pd_ok && !ae_extreme && fabsf(pd.delta_dac) >= pdaf_trig) {
+-			if (++af->pdaf_defocus >= 5u) {
++			if (++af->pdaf_defocus >= pdaf_need) {
+ 				af_start_pdaf(device, af, &pd, sharpness, "trigger", z);
+ 				return;
+ 			}
+@@ -353,7 +362,8 @@ af_frame(int device, struct af *af, const struct annibale_camera_frame *f, const
+ 			af->unlike = 0;
+ 			return;
+ 		}
+-		if (af->sharpness > 0 && ++af->unlike < 30) {
++		unsigned unlike_need = af->video_mode ? 60u : 30u;
++		if (af->sharpness > 0 && ++af->unlike < unlike_need) {
+ 			return;
+ 		}
+ 		af->state = AF_STEADY;
+@@ -424,6 +434,12 @@ af_frame(int device, struct af *af, const struct annibale_camera_frame *f, const
+ 		if (af->pdaf_mode) {
+ 			if (!pd_ok) {
+ 				af->pdaf_mode = false;
++				if (af->video_mode) {
++					/* In Video mode, af_start_pdaf() already jumped the lens to pd.target_dac;
++					 * settle cleanly instead of launching an 11-step CDAF blur sweep while panning. */
++					af->state = AF_SETTLE;
++					return;
++				}
+ 				af_search(device, af);
+ 				return;
+ 			}
+@@ -553,8 +569,8 @@ af_frame(int device, struct af *af, const struct annibale_camera_frame *f, const
+ static void
+ load_tuning(struct isp *isp, uint32_t sensor)
+ {
+-	/* by sensor number (cameras[] in camera_device.c), as build.sh names the file of each tuning */
+-	static const char *const names[] = { NULL, "ovx8000", "ov20b40" };
++	/* by sensor number (cameras[] in camera_device.c): 1=LYT-808, 2=IMX615, 3=IMX581 UW, 4=OV64B40 Tele */
++	static const char *const names[] = { NULL, "ovx8000", "ov20b40", "imx581", "ov64b40" };
+ 	char path[96];
+ 
+ 	if (sensor >= sizeof(names) / sizeof(names[0]) || names[sensor] == NULL) {
+@@ -601,6 +617,25 @@ is_16_9_dims(int32_t w, int32_t h)
+ 	return diff <= (int64_t)h;
+ }
+ 
++static bool
++stream_is_video_mode_locked(const struct stream *s)
++{
++	if (s->video_recording || s->video_focus_preset) {
++		return true;
++	}
++	if (s->formats != NULL && s->format_index >= 0 && s->format_index < CFArrayGetCount(s->formats)) {
++		CFDictionaryRef fmt = CFArrayGetValueAtIndex(s->formats, s->format_index);
++		if (fmt != NULL && CFGetTypeID(fmt) == CFDictionaryGetTypeID()) {
++			int32_t fw = dict_i32(fmt, "VideoMaxWidth", 0);
++			int32_t fh = dict_i32(fmt, "VideoMaxHeight", 0);
++			if (is_16_9_dims(fw, fh)) {
++				return true;
++			}
++		}
++	}
++	return false;
++}
++
+ /*
+  * Map active FormatIndex / MaximumFrameRate / output geometry to LYT-808 same-link 2003.2 Msps
+  * delta modes (21: 4:3 30fps, 2: 4:3 60fps, 3: 16:9 30fps, 4: 16:9 60fps).
+@@ -752,6 +787,12 @@ worker_set_realtime(const mach_timebase_info_data_t *tb, uint32_t fps_milli)
+ 	return kr;
+ }
+ 
++#define WAFFLE_TELE_OPTICAL_RATIO 3.0f
++#define WAFFLE_TELE_ENTER_ZOOM    2.98f
++#define WAFFLE_TELE_EXIT_ZOOM     2.80f
++
++extern void annibale_iris_prewarm_async(void);
++
+ static void *
+ worker(void *context)
+ {
+@@ -783,7 +824,9 @@ worker(void *context)
+ 	bytes = main_bytes;
+ 	buffer = malloc(bytes);
+ 	if (buffer == NULL) {
++		if (device >= 0) {
+ 		close(device);
++	}
+ 		s->state = CAM_STREAM_FAULTED;
+ 		return NULL;
+ 	}
+@@ -822,18 +865,34 @@ worker(void *context)
+ 	if (rt_kr != KERN_SUCCESS) {
+ 		say("worker: realtime policy failed (%d)", (int)rt_kr);
+ 	}
++	struct camera_preview_pool preview_pool;
++	camera_preview_pool_init(&preview_pool, &tb, profile.fps_milli,
++	    camera_preview_pool_online_cpus(), worker_set_realtime);
++	camera_preview_active_pool = &preview_pool;
+ 	isp_init(&isp);
+ 	/* Camera applies different orientation transforms to the preview and the saved photo. */
+ 	struct annibale_camera_info info;
+-	bool turn_still = profile.sensor == 2 && ioctl(device, CAMIOC_G_INFO, &info) == 0 &&
+-	    info.front_chip_id == 0x0615u;
++	bool info_ok = (ioctl(device, CAMIOC_G_INFO, &info) == 0);
++	bool turn_still = profile.sensor == 2u && info_ok && info.front_chip_id == 0x0615u;
++	bool tele_available = profile.sensor == 1u && info_ok &&
++	    (info.flags & ANNIBALE_CAM_INFO_FLAG_TELE_READY) != 0u &&
++	    access(CAMERA_TELE_PROFILE, R_OK) == 0;
++	uint32_t phys_sensor = profile.sensor;
++	struct pdaf_cal saved_wide_pdaf = { 0 };
++	uint32_t saved_af_near = 0u, saved_af_far = 0u;
++	bool saved_wide_pdaf_valid = false;
+ 	extern int g_annibale_front_imx615_active;
+ 	__atomic_store_n(&g_annibale_front_imx615_active, turn_still ? 1 : 0, __ATOMIC_RELEASE);
++	annibale_iris_prewarm_async();
+ 	isp.turned = profile.sensor == 2 &&
+ 	    rigging_switch_on("ANNIBALE_FRONT_TURNED", "/private/var/tmp/annibale_front_turned");
+ 	if (turn_still) {
+ 		say("stream: correcting IMX615 still-image orientation by 180 degrees");
+ 	}
++	if (tele_available) {
++		say("stream: optical 3x telephoto handoff armed on Back Camera Photo mode (enter >= %.2fx, exit < %.2fx, ratio %.2fx)",
++		    WAFFLE_TELE_ENTER_ZOOM, WAFFLE_TELE_EXIT_ZOOM, WAFFLE_TELE_OPTICAL_RATIO);
++	}
+ 	if (isp.turned) {
+ 		say("stream: the front camera's frames turned half round here (the rigging's): the pipeline's correction comes on top");
+ 	}
+@@ -851,7 +910,113 @@ worker(void *context)
+ 		ae_trace_torch = open("/dev/annibale-torch", O_RDONLY);
+ 	}
+ 	while (s->state == CAM_STREAM_ACTIVE) {
+-		if (mode_switch_ok) {
++		bool phys_swapped = false;
++		if (s->camera->sensor == 1u && tele_available) {
++			float peek_zoom;
++			bool vid_rec, is_video_now;
++			unsigned stills_pending;
++			pthread_mutex_lock(&s->lock);
++			peek_zoom = s->zoom;
++			vid_rec = s->video_recording;
++			stills_pending = s->stills_wanted;
++			is_video_now = stream_is_video_mode_locked(s) ||
++			    (active_hw_mode == 3u || active_hw_mode == 4u || active_hw_mode == 26u);
++			pthread_mutex_unlock(&s->lock);
++			/* Keep Video mode smoothly on LYT-808 16:9 (no 471ms sensor close/reopen or aspect stall). */
++			uint32_t want_phys;
++			if (is_video_now) {
++				want_phys = 1u;
++			} else if (phys_sensor == 4u) {
++				want_phys = (peek_zoom >= WAFFLE_TELE_EXIT_ZOOM) ? 4u : 1u;
++			} else {
++				want_phys = (peek_zoom >= WAFFLE_TELE_ENTER_ZOOM) ? 4u : 1u;
++			}
++			if (!vid_rec && stills_pending == 0u && want_phys != phys_sensor) {
++				if (s->still_queue != NULL) {
++					dispatch_sync(s->still_queue, ^{});
++				}
++				zsl_invalidate_all(s);
++				if (phys_sensor == 1u && af.pdaf.valid) {
++					saved_wide_pdaf = af.pdaf;
++					saved_af_near = af.af_near;
++					saved_af_far = af.af_far;
++					saved_wide_pdaf_valid = true;
++				}
++				if (device >= 0) {
++		close(device);
++	}
++				device = -1;
++				struct annibale_camera_profile next_prof;
++				int next_dev = camera_native_open(want_phys, &next_prof);
++				if (next_dev >= 0) {
++					size_t next_main = sizeof(struct annibale_camera_frame) +
++					    (size_t)next_prof.stride * next_prof.height;
++					if (next_main > bytes) {
++						uint8_t *grown = realloc(buffer, next_main);
++						if (grown != NULL) {
++							buffer = grown;
++							bytes = next_main;
++						} else {
++							close(next_dev);
++							next_dev = -1;
++						}
++					}
++					if (next_dev >= 0) {
++						uint32_t old_phys = phys_sensor;
++						device = next_dev;
++						profile = next_prof;
++						main_bytes = next_main;
++						phys_sensor = want_phys;
++						pd_alloc = (want_phys == 1u && next_prof.mode == 24u && pd_buffer != NULL) ?
++						    PDAF_MAX_BYTES : 0u;
++						active_hw_mode = (want_phys == 1u && base_profile.width == 4096u &&
++						    base_profile.height == 3072u &&
++						    base_profile.output_pixel_clock == 1373620000u) ? 21u : 0u;
++						mode_switch_ok = active_hw_mode != 0u;
++						struct af_search keep_search = af.search;
++						memset(&af, 0, sizeof(af));
++						af.search = keep_search;
++						if (want_phys == 1u && saved_wide_pdaf_valid) {
++							af.pdaf = saved_wide_pdaf;
++							af.af_near = saved_af_near;
++							af.af_far = saved_af_far;
++							eeprom_loaded = true;
++						} else {
++							eeprom_loaded = (want_phys != 1u);
++						}
++						lux = -1;
++						cct = -1;
++						tuned_for = ~0u;
++						isp.ae_wait = 0;
++						isp.asked_lines = 0;
++						isp.asked_gain = 0;
++						isp.asked_frame_lines = 0;
++						phys_swapped = true;
++						say("worker: optical rear lens handoff %u -> %u (zoom %.2fx)",
++						    old_phys, want_phys, peek_zoom);
++					}
++				}
++				if (device < 0) {
++					tele_available = false;
++					say("worker: optical handoff to sensor %u failed (%s); restoring wide",
++					    want_phys, strerror(errno));
++					device = camera_native_open(1u, &profile);
++					if (device < 0) {
++						break;
++					}
++					phys_sensor = 1u;
++					phys_swapped = true;
++					main_bytes = sizeof(struct annibale_camera_frame) +
++					    (size_t)profile.stride * profile.height;
++					pd_alloc = (profile.mode == 24u && pd_buffer != NULL) ? PDAF_MAX_BYTES : 0u;
++					active_hw_mode = (base_profile.width == 4096u && base_profile.height == 3072u &&
++					    base_profile.output_pixel_clock == 1373620000u) ? 21u : 0u;
++					mode_switch_ok = active_hw_mode != 0u;
++					tuned_for = ~0u;
++				}
++			}
++		}
++		if (mode_switch_ok && phys_sensor == 1u) {
+ 			uint32_t target_hw_mode = desired_lyt808_hw_mode(s, &base_profile);
+ 			if (target_hw_mode != 0u && target_hw_mode != active_hw_mode) {
+ 				struct annibale_camera_command mc = {
+@@ -889,6 +1054,47 @@ worker(void *context)
+ 				    consecutive_failures, capture.state, capture.flags, capture.error, strerror(errno));
+ 				continue;
+ 			}
++			if (s->camera->sensor == 1u && phys_sensor != s->camera->sensor) {
++				say("worker: sub-camera %u capture failed (state %u error %u); falling back to wide sensor 1",
++				    phys_sensor, capture.state, capture.error);
++				if (device >= 0) {
++					close(device);
++					device = -1;
++				}
++				tele_available = false;
++				consecutive_failures = 0;
++				device = camera_native_open(1u, &profile);
++				if (device >= 0) {
++					phys_sensor = 1u;
++					phys_swapped = true;
++					main_bytes = sizeof(struct annibale_camera_frame) +
++					    (size_t)profile.stride * profile.height;
++					pd_alloc = (profile.mode == 24u && pd_buffer != NULL) ? PDAF_MAX_BYTES : 0u;
++					active_hw_mode = (base_profile.width == 4096u && base_profile.height == 3072u &&
++					    base_profile.output_pixel_clock == 1373620000u) ? 21u : 0u;
++					mode_switch_ok = active_hw_mode != 0u;
++					struct af_search keep_search = af.search;
++					memset(&af, 0, sizeof(af));
++					af.search = keep_search;
++					if (saved_wide_pdaf_valid) {
++						af.pdaf = saved_wide_pdaf;
++						af.af_near = saved_af_near;
++						af.af_far = saved_af_far;
++						eeprom_loaded = true;
++					} else {
++						eeprom_loaded = false;
++					}
++					lux = -1;
++					cct = -1;
++					tuned_for = ~0u;
++					isp.ae_wait = 0;
++					isp.asked_lines = 0;
++					isp.asked_gain = 0;
++					isp.asked_frame_lines = 0;
++					zsl_invalidate_all(s);
++					continue;
++				}
++			}
+ 			say("capture failed: state %u flags %#x error %u (%s)", capture.state, capture.flags,
+ 			    capture.error, strerror(errno));
+ 			break;
+@@ -952,7 +1158,7 @@ worker(void *context)
+ 
+ 		uint64_t mark[5];
+ 
+-		bool ae_locked, awb_locked, snap_still;
++		bool ae_locked, awb_locked, snap_still, video_mode;
+ 		float target_zoom;
+ 		pthread_mutex_lock(&s->lock);
+ 		isp.color_space = s->color_space;
+@@ -963,7 +1169,11 @@ worker(void *context)
+ 		awb_locked = s->awb_locked;
+ 		target_zoom = s->zoom;
+ 		snap_still = s->stills_wanted > 0;
++		video_mode = stream_is_video_mode_locked(s) ||
++		    (active_hw_mode == 3u || active_hw_mode == 4u || active_hw_mode == 26u);
+ 		pthread_mutex_unlock(&s->lock);
++		/* Lock indoor video, front camera (IMX615), and sub-cameras to nominal 30/60 fps instead of 15 fps shutter blur. */
++		isp.max_frame_lines = (video_mode || phys_sensor >= 2u) ? f->frame_lines_min : 0u;
+ 
+ 		worker_stamp(timing, METER_BEGIN, 0);
+ 		isp_measure(&isp, f, raw, &st);
+@@ -990,11 +1200,15 @@ worker(void *context)
+ 		if (lux >= 0) {
+ 			isp_tune(&isp, lux, cct);
+ 		}
+-		if (snap_still || fabsf(target_zoom - isp.zoom) < 0.015f) {
+-			isp.zoom = target_zoom;
++		float eff_target_zoom = (s->camera->sensor == 1u && phys_sensor == 4u) ?
++		    (target_zoom >= WAFFLE_TELE_OPTICAL_RATIO ? target_zoom / WAFFLE_TELE_OPTICAL_RATIO : 1.0f) : target_zoom;
++		if (phys_swapped || snap_still || fabsf(eff_target_zoom - isp.zoom) < 0.015f) {
++			isp.zoom = eff_target_zoom;
+ 		} else {
+-			isp.zoom += (target_zoom - isp.zoom) * 0.45f;
++			isp.zoom += (eff_target_zoom - isp.zoom) * 0.45f;
+ 		}
++		float reported_zoom = (s->camera->sensor == 1u && phys_sensor == 4u) ?
++		    fmaxf(isp.zoom * WAFFLE_TELE_OPTICAL_RATIO, target_zoom) : isp.zoom;
+ 		mark[1] = mach_absolute_time();
+ 		worker_stamp(timing, TUNE_DONE, mark[1]);
+ 		bool cdaf_active = (af.state == AF_SEARCH && !af.pdaf_mode);
+@@ -1085,6 +1299,7 @@ worker(void *context)
+ 			af.last_win_seq = win_seq;
+ 		}
+ 		worker_stamp(timing, FOCUS_BEGIN, 0);
++		af.video_mode = video_mode;
+ 		af_frame(device, &af, f, raw, pd_raw, af_win, af_locked, isp.zoom);
+ 		mark[3] = mach_absolute_time();
+ 		worker_stamp(timing, FOCUS_DONE, mark[3]);
+@@ -1116,7 +1331,7 @@ worker(void *context)
+ 		bool want_objects = s->face_detect_enabled ||
+ 		    (s->out[DEPTH_OUTPUT_INDEX].enabled && s->out[DEPTH_OUTPUT_INDEX].handler != NULL);
+ 		pthread_mutex_unlock(&s->lock);
+-		CFDictionaryRef metadata = frame_metadata(s, &isp, f, s->port, af_status, af_locked, af_stable, f->focus, focus_cmdid, want_objects);
++		CFDictionaryRef metadata = frame_metadata(s, &isp, f, s->port, reported_zoom, af_status, af_locked && af_stable, af_stable, f->focus, focus_cmdid, want_objects);
+ 
+ 		/*
+ 		 * Only once the graph has started the stream. Its PixelBufferHandler blocks hand the buffer
+@@ -1294,13 +1509,17 @@ worker(void *context)
+ 	if (s->still_deliver_queue != NULL) {
+ 		dispatch_sync(s->still_deliver_queue, ^{});
+ 	}
++	camera_preview_active_pool = NULL;
++	camera_preview_pool_destroy(&preview_pool);
+ 	free(pd_buffer);
+ 	free(buffer);
+ 	isp_destroy(&isp);
+ 	if (ae_trace_torch >= 0) {
+ 		close(ae_trace_torch);
+ 	}
+-	close(device);
++	if (device >= 0) {
++		close(device);
++	}
+ 	pthread_mutex_lock(&s->lock);
+ 	if (s->flash_lit && s->torch >= 0) {
+ 		uint32_t dark = 0;
+diff --git a/userland/src/services/camera_formats_ios26.inc b/userland/src/services/camera_formats_ios26.inc
+index 9725294..779e5a3 100644
+--- a/userland/src/services/camera_formats_ios26.inc
++++ b/userland/src/services/camera_formats_ios26.inc
+@@ -85,6 +85,51 @@ static const struct ios26_stream_format_spec v57_front_specs[] = {
+ 	{ 1392, 2448, 1, 0, 0,    0,    0,  60, 1, 2, 0, 0 },
+ };
+ 
++/* V57/AVCaptureSession.plist AVCaptureDevices[1] ("Back Ultra Wide Camera", PortTypeBackSuperWide, 0x0972) */
++static const struct ios26_stream_format_spec v57_uw_specs[] = {
++	{ 2112, 1188, 1, 0, 1, 1536,  864, 240, 0, 0, 0, 0 },
++	{ 2112, 1188, 1, 0, 0,    0,    0, 240, 0, 0, 0, 0 },
++	{ 2112, 1188, 1, 0, 0,    0,    0,  60, 1, 1, 0, 0 },
++	{ 4224, 3024, 0, 0, 1, 1440, 1080,  60, 1, 2, 0, 0 },
++	{ 4224, 3024, 0, 0, 0,    0,    0,  60, 1, 1, 0, 0 },
++	{ 4224, 3024, 0, 0, 1, 1920, 1440,  60, 1, 1, 0, 0 },
++	{ 4224, 3024, 0, 0, 1, 2464, 1764,  60, 1, 2, 0, 0 },
++	{ 4224, 2640, 0, 0, 0,    0,    0,  30, 1, 2, 0, 0 },
++	{ 4224, 2640, 0, 0, 1, 2464, 1540,  60, 1, 2, 0, 0 },
++	{ 4224, 2640, 0, 0, 1, 1056,  660,  30, 0, 2, 0, 0 },
++	{ 4224, 3024, 0, 0, 0,    0,    0,  30, 1, 2, 0, 0 },
++	{ 2112, 1512, 1, 0, 0,    0,    0,  60, 1, 1, 0, 0 },
++	{ 4224, 2640, 0, 0, 0,    0,    0,  60, 1, 2, 0, 0 },
++	{ 4224, 3024, 0, 0, 0,    0,    0,  60, 1, 2, 0, 0 },
++	{ 2112, 1512, 1, 0, 1, 1440, 1080,  60, 1, 2, 0, 0 },
++	{ 4224, 3024, 0, 0, 1, 2464, 1764,  30, 1, 2, 0, 0 },
++	{ 4224, 3024, 0, 0, 1, 2464, 1764,  30, 1, 1, 0, 0 },
++	{ 4224, 2376, 0, 0, 1, 2304, 1296, 120, 0, 0, 0, 0 },
++	{ 4224, 2376, 0, 0, 0,    0,    0,  60, 0, 0, 0, 0 },
++	{ 4224, 3024, 0, 0, 0,    0,    0,  60, 0, 0, 0, 0 },
++};
++
++/* Back Telephoto (PortTypeBackTelephoto, 0x0973) V57-compatible specs */
++static const struct ios26_stream_format_spec v57_tele_specs[] = {
++	{ 2112, 1188, 1, 0, 0,    0,    0, 240, 0, 0, 0, 0 },
++	{ 4224, 3024, 0, 0, 1, 1440, 1080,  60, 1, 2, 0, 0 },
++	{ 4224, 3024, 0, 0, 0,    0,    0,  60, 1, 1, 0, 0 },
++	{ 4224, 3024, 0, 0, 1, 1920, 1440,  60, 1, 1, 0, 0 },
++	{ 4224, 3024, 0, 0, 1, 2464, 1764,  60, 1, 2, 0, 0 },
++	{ 4224, 2640, 0, 0, 0,    0,    0,  30, 1, 2, 0, 0 },
++	{ 4224, 2640, 0, 0, 1, 2464, 1540,  60, 1, 2, 0, 0 },
++	{ 4224, 3024, 0, 0, 0,    0,    0,  30, 1, 2, 0, 0 },
++	{ 2112, 1512, 1, 0, 0,    0,    0,  60, 1, 1, 0, 0 },
++	{ 4224, 2640, 0, 0, 0,    0,    0,  60, 1, 2, 0, 0 },
++	{ 4224, 3024, 0, 0, 0,    0,    0,  60, 1, 2, 0, 0 },
++	{ 2112, 1512, 1, 0, 1, 1440, 1080,  60, 1, 2, 0, 0 },
++	{ 4224, 3024, 0, 0, 1, 2464, 1764,  30, 1, 2, 0, 0 },
++	{ 4224, 3024, 0, 0, 1, 2464, 1764,  30, 1, 1, 0, 0 },
++	{ 4224, 2376, 0, 0, 1, 2304, 1296, 120, 0, 0, 0, 0 },
++	{ 4224, 2376, 0, 0, 0,    0,    0,  60, 0, 0, 0, 0 },
++	{ 4224, 3024, 0, 0, 0,    0,    0,  60, 0, 0, 0, 0 },
++};
++
+ static CFDictionaryRef
+ output_info(int width, int height, double max_fps)
+ {
+@@ -263,7 +308,7 @@ v57_stream_format(const struct ios26_stream_format_spec *sp, double field_of_vie
+ static CFArrayRef
+ build_stream_formats(const struct annibale_camera_profile *profile, double field_of_view)
+ {
+-	CFDictionaryRef list[40];
++	CFDictionaryRef list[48];
+ 	CFIndex nf = 0;
+ 
+ 	if (profile != NULL) {
+@@ -280,6 +325,12 @@ build_stream_formats(const struct annibale_camera_profile *profile, double field
+ 		} else if (profile->sensor == 2) {
+ 			specs = v57_front_specs;
+ 			nspecs = sizeof(v57_front_specs) / sizeof(v57_front_specs[0]);
++		} else if (profile->sensor == 3) {
++			specs = v57_uw_specs;
++			nspecs = sizeof(v57_uw_specs) / sizeof(v57_uw_specs[0]);
++		} else if (profile->sensor == 4) {
++			specs = v57_tele_specs;
++			nspecs = sizeof(v57_tele_specs) / sizeof(v57_tele_specs[0]);
+ 		}
+ 		for (size_t i = 0; i < nspecs; i++) {
+ 			list[nf++] = v57_stream_format(&specs[i], field_of_view);
+diff --git a/userland/src/services/camera_isp.c b/userland/src/services/camera_isp.c
+index faa8dda..878d0f1 100644
+--- a/userland/src/services/camera_isp.c
++++ b/userland/src/services/camera_isp.c
+@@ -10,6 +10,7 @@
+ #include <arm_neon.h>
+ #include <fcntl.h>
+ #include <math.h>
++#include <pthread.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <unistd.h>
+@@ -630,160 +631,35 @@ lsc_at(const struct isp *isp, float u, float v, float g[3])
+ 	}
+ }
+ 
+-/*
+- * A line of cells (cy) as R, G, B above black, lens-shaded: what the magnified picture is made of,
+- * each line made once for the two or three lines of the picture between it and the next.
+- */
+-struct x_sample {
+-	uint32_t left, right;          /* channel offsets in the source RGB row */
+-	float weight;
+-};
+-
+-struct cell_lines {
+-	struct x_sample *horizontal;
+-	uint32_t x0, y0, cw, ch;
+-	uint32_t first_cell, last_cell;
+-	int32_t         cy[2];          /* which line each holds (-1: none) */
+-	float           *rgb[2];        /* 3 floats a cell */
+-	float           *vert;          /* the two blended top to bottom, once a line */
+-};
++#include "camera_isp_video.inc"
+ 
+-static void
+-cell_line(const struct isp *isp, const struct annibale_camera_frame *f, const uint8_t *raw, uint32_t cy, int r, int b,
+-    const struct cell_lines *lines, float *out)
+-{
+-	uint32_t cells_w = f->width / 2, cells_h = f->height / 2;
+-	const uint8_t *top = raw + (size_t)cy * 2 * f->stride;
+-	float row[3][LSC_W];
+-
+-	if (isp->lsc.on) {
+-		/* (the grid's line here, once: across the line only x changes) */
+-		float gy = cells_h > 1 ? (float)cy / (cells_h - 1) * (LSC_H - 1) : 0;
+-		int y = (int)gy > LSC_H - 2 ? LSC_H - 2 : (int)gy;
+-		float fy = gy - y;
+-
+-		for (int c = 0; c < 3; c++) {
+-			for (int x = 0; x < LSC_W; x++) {
+-				row[c][x] = isp->lsc.gain[c][y][x] * (1 - fy) + isp->lsc.gain[c][y + 1][x] * fy;
+-			}
+-		}
+-	}
+-	for (uint32_t cx = lines->first_cell; cx <= lines->last_cell; cx++) {
+-		int v[4], g = 0;
+-		float gains[3] = { 1, 1, 1 };
+-
+-		cell(top, f->stride, cx, f->black, v);
+-		for (int j = 0; j < 4; j++) {
+-			g += j != r && j != b ? v[j] : 0;
+-		}
+-		if (isp->lsc.on) {
+-			float gx = cells_w > 1 ? (float)cx / (cells_w - 1) * (LSC_W - 1) : 0;
+-			int x = (int)gx > LSC_W - 2 ? LSC_W - 2 : (int)gx;
+-			float fx = gx - x;
+-
+-			for (int c = 0; c < 3; c++) {
+-				gains[c] = row[c][x] + (row[c][x + 1] - row[c][x]) * fx;
+-			}
+-		}
+-		out[3 * cx] = v[r] * gains[0];
+-		out[3 * cx + 1] = g * 0.5f * gains[1];
+-		out[3 * cx + 2] = v[b] * gains[2];
+-	}
+-}
+-
+-/* the cells of line cy, made into one of the two slots unless one has them (keeping `keep''s) */
+-static const float *
+-cells_of(const struct isp *isp, const struct annibale_camera_frame *f, const uint8_t *raw, uint32_t cy, int r, int b,
+-    struct cell_lines *lines, int32_t keep)
+-{
+-	for (int i = 0; i < 2; i++) {
+-		if (lines->cy[i] == (int32_t)cy) {
+-			return lines->rgb[i];
+-		}
+-	}
+-	int slot = lines->cy[0] == keep ? 1 : 0;
+-
+-	cell_line(isp, f, raw, cy, r, b, lines, lines->rgb[slot]);
+-	lines->cy[slot] = (int32_t)cy;
+-	return lines->rgb[slot];
+-}
+-
+-/* one line of the picture as 8-bit R, G, B (lines: the cells made for the line before, kept) */
++/* one line of the picture as 8-bit R, G, B (native RAW10 green-guided grid for video/zoom, NEON cells for reduced previews) */
+ static void
+ render_line(const struct isp *isp, const struct annibale_camera_frame *f, const uint8_t *raw, uint32_t width, uint32_t height,
+-    uint32_t row, uint8_t *rgb, struct cell_lines *lines)
++    uint32_t row, uint8_t *rgb, struct video_lines *lines)
+ {
+ 	uint32_t x0 = lines->x0, y0 = lines->y0, cw = lines->cw, ch = lines->ch;
+ 	uint32_t cells_w = f->width / 2, cells_h = f->height / 2;
+ 	int r, b;
+-	struct pipe p;
++	const struct pipe p = lines->pipe;
+ 
+-	cell_places(f->bayer, &r, &b);
+-	pipe_init(isp, &p, f->black);
+ 	if (isp->turned) {
+ 		row = height - 1 - row;         /* (and each line from its end, below) */
+ 	}
+-	if (lines->horizontal != NULL) {
+-		/*
+-		 * Magnified (the zoom): each pixel between the four cells around it. The nearest cell blown up
+-		 * to a square of pixels showed every cell's own colour, its noise and the colours a 2x2 cell
+-		 * gets wrong at an edge, as coloured dots.
+-		 */
+-		float fy = y0 + (row + 0.5f) * ch / height - 0.5f, ty;
+-		uint32_t cy0 = fy < 0 ? 0 : (uint32_t)fy, cy1;
+-
+-		cy0 = cy0 > cells_h - 1 ? cells_h - 1 : cy0;
+-		cy1 = cy0 + 1 > cells_h - 1 ? cells_h - 1 : cy0 + 1;
+-		ty = fy < (float)cy0 ? 0 : fy - cy0;
+-		const float *a = cells_of(isp, f, raw, cy0, r, b, lines, -1);
+-		const float *c1 = cells_of(isp, f, raw, cy1, r, b, lines, (int32_t)cy0);
+-		/*
+-		 * The two cell lines are blended top to bottom once for the whole line, so each pixel's
+-		 * colour is one lerp across cells instead of three. And since the colour matrix is a
+-		 * linear map, a run of pixels between the same two cells (a `sample->left' that does not
+-		 * change) shares one pair of line equations: out[c] = curve(m_c.A + m_c.D * tx), where
+-		 * every pixel used to lerp twice and apply the matrix in full.
+-		 */
+-		float *vert = lines->vert;
+-		uint32_t i0 = lines->first_cell * 3, n = (lines->last_cell - lines->first_cell + 1) * 3;
+-		uint8_t *dst = rgb + (isp->turned ? 3 * (width - 1) : 0);
+-		const int dstep = isp->turned ? -3 : 3;
+-		const float32x4_t red = { p.m[0][0], p.m[1][0], p.m[2][0], 0 };
+-		const float32x4_t green = { p.m[0][1], p.m[1][1], p.m[2][1], 0 };
+-		const float32x4_t blue = { p.m[0][2], p.m[1][2], p.m[2][2], 0 };
+-
+-		for (uint32_t i = 0; i < n; i++) {
+-			vert[i] = a[i0 + i] + (c1[i0 + i] - a[i0 + i]) * ty;
+-		}
+-		for (uint32_t x = 0; x < width;) {
+-			const struct x_sample *sample = &lines->horizontal[x];
+-			const float *v = vert + sample->left - i0;
+-			uint32_t d = sample->right - sample->left, xe = x + 1;
+-
+-			while (xe < width && lines->horizontal[xe].left == sample->left) {
+-				xe++;
+-			}
+-			float32x4_t ve = vfmaq_n_f32(vmulq_n_f32(green, v[1]), red, v[0]);
+-			ve = vfmaq_n_f32(ve, blue, v[2]);
+-			float32x4_t vg = vfmaq_n_f32(vmulq_n_f32(green, v[d + 1] - v[1]), red, v[d] - v[0]);
+-			vg = vfmaq_n_f32(vg, blue, v[d + 2] - v[2]);
+-
+-			for (; x < xe; x++, dst += dstep) {
+-				float32x4_t colour = vfmaq_n_f32(ve, vg, lines->horizontal[x].weight);
+-				int32x4_t at = vcvtq_s32_f32(vaddq_f32(colour, vdupq_n_f32(0.5f)));
+-
+-				at = vmaxq_s32(at, vdupq_n_s32(0));
+-				at = vminq_s32(at, vdupq_n_s32(LUT_WHITE + 3));
+-				dst[0] = isp->gamma[vgetq_lane_s32(at, 0)];
+-				dst[1] = isp->gamma[vgetq_lane_s32(at, 1)];
+-				dst[2] = isp->gamma[vgetq_lane_s32(at, 2)];
+-			}
+-		}
++	if (lines->map != NULL) {
++		video_render_line(isp, f, raw, width, height, row, rgb, lines);
+ 		return;
+ 	}
+-	uint32_t cy = y0 + (uint32_t)((uint64_t)row * ch / height);
++	cell_places(f->bayer, &r, &b);
++	/* Sample the centre of each footprint. Keep the horizontal step in Q32
++	 * so the last column stays in phase on non-integral reductions. */
++	uint32_t cy = y0 + (uint32_t)(((uint64_t)row * ch + ch / 2) / height);
++	if (cy >= cells_h) {
++		cy = cells_h - 1;
++	}
+ 	const uint8_t *top = raw + (size_t)cy * 2 * f->stride;
+-	uint64_t step = ((uint64_t)cw << 16) / width, at = (uint64_t)x0 << 16;
++	uint64_t step = (((uint64_t)cw << 32) + width - 1) / width;
++	uint64_t at = ((uint64_t)x0 << 32) + step / 2;
+ 	float lsc_row[3][LSC_W];
+ 	const bool lsc_on = isp->lsc.on;
+ 	const float gx_scale = cells_w > 1 ? (float)(LSC_W - 1) / (float)(cells_w - 1) : 0.0f;
+@@ -815,7 +691,10 @@ render_line(const struct isp *isp, const struct annibale_camera_frame *f, const
+ 	for (; x + 4 <= width; x += 4) {
+ 		float rr[4], gg[4], bb[4];
+ 		for (int k = 0; k < 4; k++, at += step) {
+-			uint32_t cx = (uint32_t)(at >> 16);
++			uint32_t cx = (uint32_t)(at >> 32);
++			if (cx >= cells_w) {
++				cx = cells_w - 1;
++			}
+ 			int v[4];
+ 
+ 			cell(top, f->stride, cx, f->black, v);
+@@ -863,7 +742,10 @@ render_line(const struct isp *isp, const struct annibale_camera_frame *f, const
+ 		}
+ 	}
+ 	for (; x < width; x++, at += step, dst += dstep) {
+-		uint32_t cx = (uint32_t)(at >> 16);
++		uint32_t cx = (uint32_t)(at >> 32);
++		if (cx >= cells_w) {
++			cx = cells_w - 1;
++		}
+ 		int v[4];
+ 
+ 		cell(top, f->stride, cx, f->black, v);
+@@ -887,44 +769,6 @@ render_line(const struct isp *isp, const struct annibale_camera_frame *f, const
+ 	}
+ }
+ 
+-/* A worker uses the same source columns for every row in its output slice. */
+-static struct cell_lines
+-thread_cell_lines(const struct isp *isp, const struct annibale_camera_frame *f, uint32_t width, uint32_t height)
+-{
+-	static __thread void *storage;
+-	static __thread size_t capacity;
+-	struct cell_lines lines = { .cy = { -1, -1 } };
+-	size_t cells = f->width / 2, row_bytes = cells * 3 * sizeof(float);
+-	size_t need = 3 * row_bytes + width * sizeof(struct x_sample);
+-
+-	crop(isp, f, width, height, &lines.x0, &lines.y0, &lines.cw, &lines.ch);
+-	if (lines.cw >= width || lines.ch >= height)
+-		return lines;
+-	if (need > capacity) {
+-		void *resized = realloc(storage, need);
+-		if (resized == NULL)
+-			return lines;
+-		storage = resized;
+-		capacity = need;
+-	}
+-	lines.horizontal = storage;
+-	lines.rgb[0] = (float *)(lines.horizontal + width);
+-	lines.rgb[1] = lines.rgb[0] + 3 * cells;
+-	lines.vert = lines.rgb[1] + 3 * cells;
+-	for (uint32_t x = 0; x < width; x++) {
+-		float fx = lines.x0 + (x + 0.5f) * lines.cw / width - 0.5f;
+-		uint32_t left = fx < 0 ? 0 : (uint32_t)fx;
+-		left = left >= cells ? (uint32_t)cells - 1 : left;
+-		uint32_t right = left + 1 < cells ? left + 1 : left;
+-
+-		lines.horizontal[x] = (struct x_sample){ 3 * left, 3 * right, fx < (float)left ? 0 : fx - left };
+-	}
+-	/* The interpolation endpoints include the neighbouring cells at both crop edges. */
+-	lines.first_cell = lines.horizontal[0].left / 3;
+-	lines.last_cell = lines.horizontal[width - 1].right / 3;
+-	return lines;
+-}
+-
+ /*
+  * Two lines of 8-bit R, G, B as NV12 (BT.601's matrix, which CoreVideo's 420f and 420v and
+  * tools/camraw.py take): each pixel's Y (y1 NULL: the second line has none, the picture's last of an
+@@ -1077,7 +921,10 @@ isp_render_nv12(const struct isp *isp, const struct annibale_camera_frame *f, co
+ 	if (width == 0 || width > 8192 || height == 0) {
+ 		return;
+ 	}
+-	struct cell_lines lines = thread_cell_lines(isp, f, width, height);
++	struct video_lines lines = { 0 };
++	if (!video_init(&lines, isp, f, width, height)) {
++		return;
++	}
+ 	for (uint32_t row = first_row & ~1u; row < end_row && row < height; row += 2) {
+ 		bool second = row + 1 < height;
+ 		uint8_t *uv_row = uv + (size_t)(row / 2) * uv_stride;
+@@ -1099,7 +946,10 @@ isp_render_bgra(const struct isp *isp, const struct annibale_camera_frame *f, co
+ 	if (width == 0 || width > 8192 || height == 0) {
+ 		return;
+ 	}
+-	struct cell_lines lines = thread_cell_lines(isp, f, width, height);
++	struct video_lines lines = { 0 };
++	if (!video_init(&lines, isp, f, width, height)) {
++		return;
++	}
+ 	for (uint32_t row = first_row; row < end_row && row < height; row++) {
+ 		uint8_t *o = out + (size_t)row * stride;
+ 
+diff --git a/userland/src/services/camera_pdaf.inc b/userland/src/services/camera_pdaf.inc
+index ab93405..292bb33 100644
+--- a/userland/src/services/camera_pdaf.inc
++++ b/userland/src/services/camera_pdaf.inc
+@@ -415,11 +415,20 @@ pdaf_measure(const struct pdaf_cal *cal, const struct annibale_camera_frame *f,
+ 			best_idx = k;
+ 		}
+ 	}
+-	double mean_sad = sum_sad / (double)n_shifts;
+-	if (mean_sad <= 1e-6) {
++	/* Repeating edges can produce several equally good matches far below
++	 * the mean. Bound confidence by the next local minimum. The immediate
++	 * neighbours belong to the subpixel fit of the winning minimum. */
++	double reference = sum_sad / (double)n_shifts;
++	for (int k = 0; k < n_shifts; k++) {
++		if (abs(k - best_idx) <= 1 || sad[k] >= reference) continue;
++		if (k > 0 && sad[k - 1] < sad[k]) continue;
++		if (k + 1 < n_shifts && sad[k + 1] < sad[k]) continue;
++		reference = sad[k];
++	}
++	if (reference <= 1e-6) {
+ 		return false;
+ 	}
+-	double ratio = (mean_sad - min_sad) / mean_sad;
++	double ratio = (reference - min_sad) / reference;
+ 	if (ratio < 0.0) ratio = 0.0;
+ 	uint32_t conf = (uint32_t)(ratio * 1000.0 + 0.5);
+ 	if (conf > 1000u) conf = 1000u;

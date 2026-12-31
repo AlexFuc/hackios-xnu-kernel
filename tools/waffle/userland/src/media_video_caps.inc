@@ -47,16 +47,111 @@ waffle_flip_video_rotation_degrees_180(int degrees)
 	return (int)((norm + 180) % 360);
 }
 
+/*
+ * Only allow BWImageQueueSinkNode late-frame skipping when video recording is
+ * actively running AND presentation lag exceeds 1.20 s (extreme encoder stall).
+ * Normal CMCapture VideoCapture viewfinder and recording A/V sync buffering must
+ * never trigger the 60 ms skip cadence (which otherwise halves 30 fps to 12-15 fps).
+ */
+static inline bool
+annibale_preview_sink_gate(bool recording_active, double now_s, double pts_s)
+{
+	return recording_active && (now_s - pts_s) > 1.200;
+}
+
 #ifndef ANNIBALE_MEDIA_VIDEO_CAPS_PURE_C_TEST
 #include <CoreFoundation/CoreFoundation.h>
 
 #ifndef ANNIBALE_MEDIA_VIDEO_CAPS_HOST_TEST
 #include <CoreMedia/CoreMedia.h>
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <mach/mach_time.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <pthread.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
 #include "../services/camera_pool_policy.h"
+
+/*
+ * Asynchronous one-shot Iris VPU3.3 PAS 9 pre-warm (userland-only; touches zero
+ * Iris kernel code). Triggered when Camera.app opens a live stream so the ~8 s
+ * first-boot PAS 9 firmware authentication completes quietly in the background
+ * before the user taps Record, eliminating the first-recording stall/lag spike.
+ */
+struct annibale_iris_prewarm_info {
+	uint32_t version, flags, codecs_mask, max_width, max_height, fw_size;
+};
+struct annibale_iris_prewarm_session {
+	uint32_t codec_type, width, height, session_id;
+};
+struct annibale_iris_prewarm_enc {
+	struct annibale_iris_prewarm_session session;
+	uint32_t bitrate, fps, key_interval;
+};
+#define ANNIBALE_IRIS_PREWARM_GET_INFO      _IOR('V', 4, struct annibale_iris_prewarm_info)
+#define ANNIBALE_IRIS_PREWARM_OPEN_ENCODER  _IOWR('V', 6, struct annibale_iris_prewarm_enc)
+#define ANNIBALE_IRIS_PREWARM_CLOSE_SESSION _IOW('V', 3, uint32_t)
+
+static void *
+annibale_iris_prewarm_thread(void *arg)
+{
+	(void)arg;
+	/* Yield 1.5 s so initial Camera.app launch and first preview frames stay instantaneous. */
+	usleep(1500000u);
+	int fd = open("/dev/annibale-iris", O_RDWR | O_CLOEXEC);
+	if (fd < 0) {
+		return NULL;
+	}
+	struct annibale_iris_prewarm_info info;
+	memset(&info, 0, sizeof(info));
+	if (ioctl(fd, ANNIBALE_IRIS_PREWARM_GET_INFO, &info) != 0 ||
+	    (info.flags & 0x04u) != 0u || (info.flags & 0x02u) == 0u) {
+		close(fd);
+		return NULL;
+	}
+	mach_timebase_info_data_t tb = { 0, 0 };
+	mach_timebase_info(&tb);
+	uint64_t t0 = mach_absolute_time();
+	say("annibale: media: pre-warming Iris VPU3.3 asynchronously\n");
+	struct annibale_iris_prewarm_enc enc = {
+		.session = { 1u, 1280u, 720u, 0u },
+		.bitrate = 8000000u,
+		.fps = 30u,
+		.key_interval = 30u,
+	};
+	int rc = ioctl(fd, ANNIBALE_IRIS_PREWARM_OPEN_ENCODER, &enc);
+	if (rc == 0 && enc.session.session_id != 0u) {
+		uint32_t sid = enc.session.session_id;
+		(void)ioctl(fd, ANNIBALE_IRIS_PREWARM_CLOSE_SESSION, &sid);
+	}
+	close(fd);
+	double ms = tb.denom != 0 ? (double)(mach_absolute_time() - t0) * tb.numer / tb.denom / 1e6 : 0.0;
+	say("annibale: media: Iris VPU3.3 pre-warm done in %.0f ms (rc=%d sid=%u)\n",
+	    ms, rc, enc.session.session_id);
+	return NULL;
+}
+
+void
+annibale_iris_prewarm_async(void)
+{
+	static int started;
+	if (__atomic_exchange_n(&started, 1, __ATOMIC_ACQ_REL) != 0) {
+		return;
+	}
+	if (access("/dev/annibale-iris", R_OK | W_OK) != 0) {
+		return;
+	}
+	pthread_attr_t attr;
+	if (pthread_attr_init(&attr) != 0) {
+		return;
+	}
+	pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+	pthread_t tid;
+	(void)pthread_create(&tid, &attr, annibale_iris_prewarm_thread, NULL);
+	pthread_attr_destroy(&attr);
+}
 
 static bool
 annibale_vt_has_hw_hevc_encoder(void)
@@ -193,11 +288,17 @@ source_backing_init(id self, SEL cmd, uint32_t media_type, id attributes, id cac
 struct annibale_preview_sink_slot {
 	uintptr_t sink_key;
 	struct annibale_preview_skip_state state;
+	double win_start_s;
+	uint32_t win_frames;
+	uint32_t win_skipped;
+	int last_rec;
+	uint32_t rec_edge_logs;
 };
 static struct annibale_preview_sink_slot g_preview_sinks[ANNIBALE_PREVIEW_SINKS_MAX];
 static unsigned g_preview_sink_next;
 static pthread_mutex_t g_preview_sink_lock = PTHREAD_MUTEX_INITIALIZER;
 static IMP original_preview_sink_render;
+extern int g_annibale_video_recording_active;
 
 static bool
 annibale_preview_sink_should_skip(uintptr_t sink_key, CMSampleBufferRef sample)
@@ -212,6 +313,13 @@ annibale_preview_sink_should_skip(uintptr_t sink_key, CMSampleBufferRef sample)
 	}
 	double now_s = CMTimeGetSeconds(now_t);
 	double pts_s = CMTimeGetSeconds(pts_t);
+	int rec = __atomic_load_n(&g_annibale_video_recording_active, __ATOMIC_ACQUIRE) != 0 ? 1 : 0;
+	bool gated = annibale_preview_sink_gate(rec != 0, now_s, pts_s);
+	bool skip = false;
+	bool log_now = false;
+	double log_fps = 0.0;
+	uint32_t log_skipped = 0u;
+
 	pthread_mutex_lock(&g_preview_sink_lock);
 	struct annibale_preview_sink_slot *slot = NULL;
 	for (unsigned i = 0; i < ANNIBALE_PREVIEW_SINKS_MAX; i++) {
@@ -222,11 +330,56 @@ annibale_preview_sink_should_skip(uintptr_t sink_key, CMSampleBufferRef sample)
 	}
 	if (slot == NULL) {
 		slot = &g_preview_sinks[g_preview_sink_next++ % ANNIBALE_PREVIEW_SINKS_MAX];
+		memset(slot, 0, sizeof(*slot));
 		slot->sink_key = sink_key;
+		slot->win_start_s = now_s;
+		slot->last_rec = rec;
+		slot->rec_edge_logs = 2u;
 		annibale_preview_skip_reset(&slot->state);
 	}
-	bool skip = annibale_preview_should_skip(&slot->state, now_s, pts_s);
+	if (slot->last_rec != rec) {
+		slot->last_rec = rec;
+		slot->rec_edge_logs = 3u;
+		slot->win_start_s = now_s;
+		slot->win_frames = 0u;
+		slot->win_skipped = 0u;
+		annibale_preview_skip_reset(&slot->state);
+	}
+	if (gated) {
+		skip = annibale_preview_should_skip(&slot->state, now_s, pts_s);
+	}
+	slot->win_frames++;
+	if (skip) {
+		slot->win_skipped++;
+	}
+	double elapsed = now_s - slot->win_start_s;
+	if (slot->rec_edge_logs > 0u) {
+		slot->rec_edge_logs--;
+		log_now = true;
+		log_fps = elapsed > 0.05 ? (double)slot->win_frames / elapsed : 0.0;
+		log_skipped = slot->win_skipped;
+	} else if (slot->win_frames >= 90u && elapsed > 0.25) {
+		log_now = true;
+		log_fps = (double)(slot->win_frames - slot->win_skipped) / elapsed;
+		log_skipped = slot->win_skipped;
+		slot->win_start_s = now_s;
+		slot->win_frames = 0u;
+		slot->win_skipped = 0u;
+	}
 	pthread_mutex_unlock(&g_preview_sink_lock);
+
+	if (log_now) {
+		say("annibale: media: preview-sink rec=%d lag=%.0fms fps=%.1f skipped=%u\n",
+		    rec, (now_s - pts_s) * 1000.0, log_fps, log_skipped);
+	}
+	if (skip) {
+		static int logged;
+		if (logged < 8) {
+			logged++;
+			say("annibale: media: preview sink skipped late frame during recording (lag %.0f ms)\n",
+			    (now_s - pts_s) * 1000.0);
+		}
+	}
 	return skip;
 }
 

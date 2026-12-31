@@ -173,7 +173,7 @@ jobs:
         run: |
           set -x
           cp ../../tools/waffle/userland/src/{waffle_videotoolbox_avc.mm,annibale_avc_vui.h,media_video_caps.inc} src/inject/
-          cp ../../tools/waffle/userland/src/camera_pool_policy.h src/services/
+          cp ../../tools/waffle/userland/src/{camera_pool_policy.h,camera_preview_pool.h,camera_isp_video.inc} src/services/
           python3 ../../tools/waffle/tests/test_camera_exposure.py src/services/camera_isp.c
           python3 ../../tools/waffle/tests/test_camera_capture.py src/services
           python3 ../../tools/waffle/tests/test_camera_postprocess.py src/services
@@ -181,6 +181,7 @@ jobs:
           python3 ../../tools/waffle/tests/test_camera_focus_frames.py src/services
           python3 ../../tools/waffle/tests/test_camera_pd_read.py src/services
           python3 ../../tools/waffle/tests/test_phase1_media_video_caps.py
+          python3 ../../tools/waffle/tests/test_phase3_camera_subcam.py
           xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 \
             -Isrc/boot -Isrc/inject -Isrc/gfx -Isrc/services -Isrc/apps -Isrc/tests \
             -iquote../../xnu/files/bsd/sys -DANNIBALE_AVC -Wno-four-char-constants \

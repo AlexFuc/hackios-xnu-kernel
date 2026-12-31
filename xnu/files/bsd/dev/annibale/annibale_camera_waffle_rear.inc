@@ -13,6 +13,13 @@
 
 /* AKM AK7316 closed-loop Hall-effect VCM on OnePlus 12 rear-main (CCI0 M1, 7-bit slave 0x0c) */
 #define WCAM_REAR_VCM_SLAVE7            0x0cu
+/* AKM AK7377 closed-loop Hall-effect VCM on OnePlus 12 rear-uw IMX581 (CCI0 M0, 7-bit slave 0x74, ldon7=2.8V) */
+#define WCAM_UW_VCM_SLAVE7              0x74u
+/* SEMCO/ROHM SEM1217S AF+OIS controller on OnePlus 12 rear-tele OV64B40 (CCI1 M0, 7-bit slave 0x61, ldon7=2.8V) */
+#define WCAM_TELE_VCM_SLAVE7            0x61u
+#define WCAM_TELE_VCM_REG_AF_CTRL       0x0200u /* 16-bit reg, 1B data: 0x01=active, 0x00=off */
+#define WCAM_TELE_VCM_REG_AF_POS        0x0204u /* 16-bit reg, 2B LE: (dac & 0x3ff) << 4 */
+
 #define WCAM_REAR_VCM_REG_POS_MSB       0x00u   /* 2-byte BE target: (dac & 0x3ff) << 6 */
 #define WCAM_REAR_VCM_REG_POS_LSB       0x01u
 #define WCAM_REAR_VCM_REG_MODE          0x02u   /* 0x00 = Active servo, 0x40 = Standby */
@@ -20,7 +27,7 @@
 #define WCAM_REAR_VCM_MODE_STANDBY      0x40u
 #define WCAM_REAR_VCM_DAC_MAX           1023u
 #define WCAM_REAR_VCM_DAC_PARK          240u    /* normal 1-3m hyperfocal focus (240 << 6 = 0x3c00) */
-#define WCAM_REAR_VCM_STEP_MAX          256u    /* AK7316 closed-loop Hall servo max step */
+#define WCAM_REAR_VCM_STEP_MAX          256u    /* AK73xx closed-loop Hall servo max step */
 
 /* Dongwoon DW9828C 2-axis OIS driver on OnePlus 12 rear-main (7-bit slave 0x0e, ldom7 = 3000 mV) */
 #define WCAM_REAR_OIS_SLAVE7            0x0eu
@@ -117,10 +124,12 @@ wcam_rear_lyt808_write_delta(const struct wcam_rear_sensor *s, uint8_t slave,
 	return ok;
 }
 
-static bool wcam_rear_vcm_powered;
-static bool wcam_rear_ois_powered;
+static bool wcam_rear_vcm_powered;      /* ldom5 (3.0 V) for slot 0 AK7316 */
+static bool wcam_rear_ois_powered;      /* ldom7 (3.0 V) for slot 0 DW9828 */
 static bool wcam_rear_ois_attached;
+static bool wcam_rear_subvaf_powered;   /* ldon7 (2.8 V) for slot 1 AK7377 / slot 2 SEM1217S */
 static bool wcam_rear_vcm_active;
+static uint8_t wcam_rear_vcm_slot = WCAM_REAR_SLOT_MAIN_LYT808;
 static uint32_t wcam_rear_vcm_pos = WCAM_REAR_VCM_DAC_PARK;
 static uint32_t wcam_rear_vcm_target = WCAM_REAR_VCM_DAC_PARK;
 
@@ -129,25 +138,35 @@ static bool wcam_rear_eeprom_valid;
 static bool wcam_rear_eeprom_logged;
 
 static bool
-wcam_rear_vcm_write8(const struct wcam_rear_sensor *s, uint8_t reg, uint8_t val)
+wcam_rear_vcm_write8_slave(const struct wcam_rear_sensor *s, uint8_t slave7, uint8_t reg, uint8_t val)
 {
-	return wcam_rear_reg_write8(s, wcam_rear_cci, WCAM_REAR_VCM_SLAVE7, reg, val, 1u);
+	return wcam_rear_reg_write8(s, wcam_rear_cci, slave7, reg, val, 1u);
 }
 
 static bool
-wcam_rear_vcm_write_dac(const struct wcam_rear_sensor *s, uint32_t dac)
+wcam_rear_vcm_write_dac_slot(uint8_t slot, const struct wcam_rear_sensor *s, uint32_t dac)
 {
 	if (dac > WCAM_REAR_VCM_DAC_MAX) {
 		dac = WCAM_REAR_VCM_DAC_MAX;
 	}
-	/* AK7316 position register 0x00/0x01: 10-bit DAC left-shifted by 6 bits, big-endian. */
-	uint16_t raw = (uint16_t)((dac & 0x3ffu) << 6);
-	return wcam_rear_reg_write8(s, wcam_rear_cci, WCAM_REAR_VCM_SLAVE7,
-	    WCAM_REAR_VCM_REG_POS_MSB, raw, 2u);
+	if (slot == WCAM_REAR_SLOT_MAIN_LYT808 || slot == WCAM_REAR_SLOT_UW_IMX581) {
+		/* AK7316 (0x0c) & AK7377 (0x74): 10-bit DAC left-shifted by 6 bits, big-endian at 0x00/0x01. */
+		uint8_t slave7 = (slot == WCAM_REAR_SLOT_MAIN_LYT808) ? WCAM_REAR_VCM_SLAVE7 : WCAM_UW_VCM_SLAVE7;
+		uint16_t raw = (uint16_t)((dac & 0x3ffu) << 6);
+		return wcam_rear_reg_write8(s, wcam_rear_cci, slave7, WCAM_REAR_VCM_REG_POS_MSB, raw, 2u);
+	}
+	if (slot == WCAM_REAR_SLOT_TELE_OV64B40) {
+		/* SEM1217S (0x61): 16-bit reg 0x0204, 2B little-endian ((dac & 0x3ff) << 4), byte-swapped for BE wire. */
+		uint16_t shifted = (uint16_t)((dac & 0x3ffu) << 4);
+		uint16_t le_wire = (uint16_t)(((shifted & 0xffu) << 8) | ((shifted >> 8) & 0xffu));
+		return wcam_rear_reg_write(s, wcam_rear_cci, WCAM_TELE_VCM_SLAVE7,
+		    WCAM_TELE_VCM_REG_AF_POS, le_wire, 2u);
+	}
+	return false;
 }
 
 static bool
-wcam_rear_vcm_walk(const struct wcam_rear_sensor *s, uint32_t target)
+wcam_rear_vcm_walk_slot(uint8_t slot, const struct wcam_rear_sensor *s, uint32_t target)
 {
 	if (target > WCAM_REAR_VCM_DAC_MAX) {
 		target = WCAM_REAR_VCM_DAC_MAX;
@@ -161,7 +180,7 @@ wcam_rear_vcm_walk(const struct wcam_rear_sensor *s, uint32_t target)
 			uint32_t diff = cur - target;
 			cur -= diff > WCAM_REAR_VCM_STEP_MAX ? WCAM_REAR_VCM_STEP_MAX : diff;
 		}
-		if (!wcam_rear_vcm_write_dac(s, cur)) {
+		if (!wcam_rear_vcm_write_dac_slot(slot, s, cur)) {
 			return false;
 		}
 		wcam_rear_vcm_pos = cur;
@@ -227,6 +246,10 @@ wcam_rear_ois_rails_down(void)
 		(void)annibale_rpmh_regulator("ldom5", 3000u, false, ANNIBALE_RPMH_MODE_NONE);
 		wcam_rear_vcm_powered = false;
 	}
+	if (wcam_rear_subvaf_powered) {
+		(void)annibale_rpmh_regulator("ldon7", 2800u, false, ANNIBALE_RPMH_MODE_NONE);
+		wcam_rear_subvaf_powered = false;
+	}
 }
 
 static void
@@ -239,65 +262,128 @@ wcam_rear_ois_quiesce(void)
 }
 
 static bool
-wcam_rear_vcm_power_up(const struct wcam_rear_sensor *s)
+wcam_rear_vcm_power_up_slot(uint8_t slot, const struct wcam_rear_sensor *s)
 {
-	static const struct {
-		uint8_t  reg;
-		uint8_t  val;
-		uint32_t delay_us;
-	} ak7316_init[] = {
-		{ WCAM_REAR_VCM_REG_MODE,    WCAM_REAR_VCM_MODE_STANDBY, 2800u },
-		{ WCAM_REAR_VCM_REG_MODE,    WCAM_REAR_VCM_MODE_STANDBY, 2800u },
-		{ 0xaeu,                     0x3bu,                       100u }, /* unlock setting regs */
-		{ 0x16u,                     0x20u,                       100u },
-		{ 0x09u,                     0x00u,                       100u },
-		{ 0xaeu,                     0x00u,                        50u }, /* lock setting regs */
-		{ WCAM_REAR_VCM_REG_POS_MSB, 0x3cu,                        50u }, /* park 240 MSB (0x3c00) */
-		{ WCAM_REAR_VCM_REG_POS_LSB, 0x00u,                        50u }, /* park 240 LSB */
-		{ WCAM_REAR_VCM_REG_MODE,    WCAM_REAR_VCM_MODE_ACTIVE,  2800u }, /* closed-loop Active */
-	};
-
-	if (wcam_rear_vcm_powered && wcam_rear_vcm_active) {
-		return true;
-	}
-	wcam_rear_ois_rails_up();
-	if (!wcam_rear_vcm_powered) {
-		say("rear VCM: ldom5 3.0V vote failed\n");
-		wcam_rear_ois_rails_down();
+	if (s == NULL) {
 		return false;
 	}
-	ms(5);
-
-	/* Fail-soft ADSP "oispd" static PD attach for DW9828C SOIS (strictly non-blocking/non-fatal). */
-	if (wcam_rear_ois_powered && !wcam_rear_ois_attached) {
-		wcam_rear_ois_attached = annibale_adsp_oispd_attach();
-		if (wcam_rear_ois_attached) {
-			say("rear OIS: DW9828C SOIS oispd attach requested (ldon3/ldom5/ldom7 active)\n");
-		}
+	if (wcam_rear_vcm_active && wcam_rear_vcm_slot == slot) {
+		return true;
 	}
+	wcam_rear_vcm_slot = slot;
+	wcam_rear_vcm_active = false;
 
-	/* Read-only DW9828C OIS probe on CCI0 M1 (0x0e); strictly decoupled from AK7316 VCM init. */
-	if (wcam_rear_ois_powered) {
-		wcam_rear_ois_probe(s);
-	}
-
-	for (size_t i = 0; i < sizeof(ak7316_init) / sizeof(ak7316_init[0]); i++) {
-		if (!wcam_rear_vcm_write8(s, ak7316_init[i].reg, ak7316_init[i].val)) {
-			say("rear VCM: AK7316 init step %zu (reg %#x=%#x) failed (non-fatal)\n",
-			    i, ak7316_init[i].reg, ak7316_init[i].val);
-			wcam_rear_vcm_active = false;
+	if (slot == WCAM_REAR_SLOT_MAIN_LYT808) {
+		static const struct {
+			uint8_t  reg;
+			uint8_t  val;
+			uint32_t delay_us;
+		} ak7316_init[] = {
+			{ WCAM_REAR_VCM_REG_MODE,    WCAM_REAR_VCM_MODE_STANDBY, 2800u },
+			{ WCAM_REAR_VCM_REG_MODE,    WCAM_REAR_VCM_MODE_STANDBY, 2800u },
+			{ 0xaeu,                     0x3bu,                       100u }, /* unlock setting regs */
+			{ 0x16u,                     0x20u,                       100u },
+			{ 0x09u,                     0x00u,                       100u },
+			{ 0xaeu,                     0x00u,                        50u }, /* lock setting regs */
+			{ WCAM_REAR_VCM_REG_POS_MSB, 0x3cu,                        50u }, /* park 240 MSB (0x3c00) */
+			{ WCAM_REAR_VCM_REG_POS_LSB, 0x00u,                        50u }, /* park 240 LSB */
+			{ WCAM_REAR_VCM_REG_MODE,    WCAM_REAR_VCM_MODE_ACTIVE,  2800u }, /* closed-loop Active */
+		};
+		wcam_rear_ois_rails_up();
+		if (!wcam_rear_vcm_powered) {
+			say("rear VCM: ldom5 3.0V vote failed\n");
+			wcam_rear_ois_rails_down();
 			return false;
 		}
-		if (ak7316_init[i].delay_us != 0u) {
-			delay_for_interval(ak7316_init[i].delay_us, NSEC_PER_USEC);
+		ms(5);
+
+		/* Fail-soft ADSP "oispd" static PD attach for DW9828C SOIS (strictly non-blocking/non-fatal). */
+		if (wcam_rear_ois_powered && !wcam_rear_ois_attached) {
+			wcam_rear_ois_attached = annibale_adsp_oispd_attach();
+			if (wcam_rear_ois_attached) {
+				say("rear OIS: DW9828C SOIS oispd attach requested (ldon3/ldom5/ldom7 active)\n");
+			}
 		}
+
+		/* Read-only DW9828C OIS probe on CCI0 M1 (0x0e); strictly decoupled from AK7316 VCM init. */
+		if (wcam_rear_ois_powered) {
+			wcam_rear_ois_probe(s);
+		}
+
+		for (size_t i = 0; i < sizeof(ak7316_init) / sizeof(ak7316_init[0]); i++) {
+			if (!wcam_rear_vcm_write8_slave(s, WCAM_REAR_VCM_SLAVE7, ak7316_init[i].reg, ak7316_init[i].val)) {
+				say("rear VCM: AK7316 init step %zu (reg %#x=%#x) failed (non-fatal)\n",
+				    i, ak7316_init[i].reg, ak7316_init[i].val);
+				wcam_rear_vcm_active = false;
+				return false;
+			}
+			if (ak7316_init[i].delay_us != 0u) {
+				delay_for_interval(ak7316_init[i].delay_us, NSEC_PER_USEC);
+			}
+		}
+		wcam_rear_vcm_pos = WCAM_REAR_VCM_DAC_PARK;
+		wcam_rear_vcm_target = WCAM_REAR_VCM_DAC_PARK;
+		wcam_rear_vcm_active = true;
+		say("rear VCM: AK7316 active (ldom5=3.0V ois_ldom7=%u oispd=%u pos=%u)\n",
+		    wcam_rear_ois_powered ? 1u : 0u, wcam_rear_ois_attached ? 1u : 0u, wcam_rear_vcm_pos);
+		return true;
 	}
-	wcam_rear_vcm_pos = WCAM_REAR_VCM_DAC_PARK;
-	wcam_rear_vcm_target = WCAM_REAR_VCM_DAC_PARK;
-	wcam_rear_vcm_active = true;
-	say("rear VCM: AK7316 active (ldom5=3.0V ois_ldom7=%u oispd=%u pos=%u)\n",
-	    wcam_rear_ois_powered ? 1u : 0u, wcam_rear_ois_attached ? 1u : 0u, wcam_rear_vcm_pos);
-	return true;
+
+	if (slot == WCAM_REAR_SLOT_UW_IMX581) {
+		/* OnePlus 12 UW AK7377 on CCI0 M0 (slave 0x74, cam_vaf=ldon7 2.8V per waffle_camera_overlay_common.dtsi). */
+		if (!wcam_rear_subvaf_powered) {
+			if (!annibale_rpmh_regulator("ldon7", 2800u, true, ANNIBALE_RPMH_MODE_HPM)) {
+				say("uw VCM: ldon7 2.8V vote failed (non-fatal)\n");
+				return false;
+			}
+			wcam_rear_subvaf_powered = true;
+		}
+		ms(20);
+		if (!wcam_rear_vcm_write8_slave(s, WCAM_UW_VCM_SLAVE7, WCAM_REAR_VCM_REG_MODE, WCAM_REAR_VCM_MODE_STANDBY)) {
+			say("uw VCM: AK7377 standby write failed (non-fatal)\n");
+			return false;
+		}
+		delay_for_interval(1000, NSEC_PER_USEC);
+		(void)wcam_rear_vcm_write_dac_slot(slot, s, WCAM_REAR_VCM_DAC_PARK);
+		delay_for_interval(50, NSEC_PER_USEC);
+		if (!wcam_rear_vcm_write8_slave(s, WCAM_UW_VCM_SLAVE7, WCAM_REAR_VCM_REG_MODE, WCAM_REAR_VCM_MODE_ACTIVE)) {
+			say("uw VCM: AK7377 active write failed (non-fatal)\n");
+			return false;
+		}
+		delay_for_interval(1000, NSEC_PER_USEC);
+		wcam_rear_vcm_pos = WCAM_REAR_VCM_DAC_PARK;
+		wcam_rear_vcm_target = WCAM_REAR_VCM_DAC_PARK;
+		wcam_rear_vcm_active = true;
+		say("uw VCM: AK7377 active (ldon7=2.8V slave=0x74 pos=%u)\n", wcam_rear_vcm_pos);
+		return true;
+	}
+
+	if (slot == WCAM_REAR_SLOT_TELE_OV64B40) {
+		/* OnePlus 12 Tele SEM1217S on CCI1 M0 (slave 0x61, cam_vaf=ldon7 2.8V; ldon5=2.8V already active). */
+		if (!wcam_rear_subvaf_powered) {
+			if (!annibale_rpmh_regulator("ldon7", 2800u, true, ANNIBALE_RPMH_MODE_HPM)) {
+				say("tele VCM: ldon7 2.8V vote failed (non-fatal)\n");
+				return false;
+			}
+			wcam_rear_subvaf_powered = true;
+		}
+		ms(10);
+		if (!wcam_rear_reg_write(s, wcam_rear_cci, WCAM_TELE_VCM_SLAVE7, WCAM_TELE_VCM_REG_AF_CTRL, 0x01u, 1u)) {
+			say("tele VCM: SEM1217S AF_CTRL=1 NACK (non-fatal)\n");
+			return false;
+		}
+		delay_for_interval(1000, NSEC_PER_USEC);
+		if (!wcam_rear_vcm_write_dac_slot(slot, s, WCAM_REAR_VCM_DAC_PARK)) {
+			say("tele VCM: SEM1217S park write failed (non-fatal)\n");
+			return false;
+		}
+		wcam_rear_vcm_pos = WCAM_REAR_VCM_DAC_PARK;
+		wcam_rear_vcm_target = WCAM_REAR_VCM_DAC_PARK;
+		wcam_rear_vcm_active = true;
+		say("tele VCM: SEM1217S active (ldon7=2.8V slave=0x61 pos=%u)\n", wcam_rear_vcm_pos);
+		return true;
+	}
+	return false;
 }
 
 static bool
@@ -313,18 +399,38 @@ wcam_rear_vcm_apply_pending(void)
 	if (wcam_rear_vcm_pos == target) {
 		return true;
 	}
-	const struct wcam_rear_sensor *s = &wcam_rear_sensors[WCAM_REAR_SLOT_MAIN_LYT808];
-	return wcam_rear_vcm_walk(s, target);
+	if (wcam_rear_vcm_slot >= sizeof(wcam_rear_sensors) / sizeof(wcam_rear_sensors[0])) {
+		return false;
+	}
+	const struct wcam_rear_sensor *s = &wcam_rear_sensors[wcam_rear_vcm_slot];
+	if (!wcam_rear_vcm_walk_slot(wcam_rear_vcm_slot, s, target)) {
+		if (wcam_rear_vcm_slot != WCAM_REAR_SLOT_MAIN_LYT808) {
+			/* Sub-camera VCM write fault is non-fatal: keep streaming cleanly. */
+			wcam_rear_vcm_active = false;
+		}
+		return false;
+	}
+	return true;
 }
 
 static void
 wcam_rear_vcm_power_down(void)
 {
-	if (wcam_rear_vcm_active && wcam_rear_pins) {
-		const struct wcam_rear_sensor *s = &wcam_rear_sensors[WCAM_REAR_SLOT_MAIN_LYT808];
-		(void)wcam_rear_vcm_walk(s, WCAM_REAR_VCM_DAC_PARK);
-		(void)wcam_rear_vcm_write8(s, WCAM_REAR_VCM_REG_MODE, WCAM_REAR_VCM_MODE_STANDBY);
-		delay_for_interval(600, NSEC_PER_USEC);
+	if (wcam_rear_vcm_active && wcam_rear_pins &&
+	    wcam_rear_vcm_slot < sizeof(wcam_rear_sensors) / sizeof(wcam_rear_sensors[0])) {
+		const struct wcam_rear_sensor *s = &wcam_rear_sensors[wcam_rear_vcm_slot];
+		if (wcam_rear_vcm_slot == WCAM_REAR_SLOT_MAIN_LYT808 ||
+		    wcam_rear_vcm_slot == WCAM_REAR_SLOT_UW_IMX581) {
+			uint8_t slave7 = (wcam_rear_vcm_slot == WCAM_REAR_SLOT_MAIN_LYT808) ?
+			    WCAM_REAR_VCM_SLAVE7 : WCAM_UW_VCM_SLAVE7;
+			(void)wcam_rear_vcm_walk_slot(wcam_rear_vcm_slot, s, WCAM_REAR_VCM_DAC_PARK);
+			(void)wcam_rear_vcm_write8_slave(s, slave7, WCAM_REAR_VCM_REG_MODE, WCAM_REAR_VCM_MODE_STANDBY);
+			delay_for_interval(600, NSEC_PER_USEC);
+		} else if (wcam_rear_vcm_slot == WCAM_REAR_SLOT_TELE_OV64B40) {
+			(void)wcam_rear_reg_write(s, wcam_rear_cci, WCAM_TELE_VCM_SLAVE7,
+			    WCAM_TELE_VCM_REG_AF_CTRL, 0x00u, 1u);
+			delay_for_interval(600, NSEC_PER_USEC);
+		}
 	}
 	wcam_rear_vcm_active = false;
 	wcam_rear_vcm_pos = WCAM_REAR_VCM_DAC_PARK;
