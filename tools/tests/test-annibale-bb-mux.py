@@ -3182,8 +3182,9 @@ int main(int argc, char **argv) {
         bb_act.extended = true;
         client bsp_c = open_client(0, BBA_SVC_BSP);
         uint8_t reg_f[32];
+        const size_t expected_reg = (bb_act.iccid_known || bb_act.iccid2_known) ? 3u : 2u;
         host(0, reg_f, qmi_request(reg_f, BBA_SVC_BSP, bsp_c.cid, 540, BBA_ACTIVATION_REGISTER));
-        assert(drain(got) == 2 && bb_act.registered);
+        assert(drain(got) == expected_reg && bb_act.registered);
         /* BSP 0xa000 with TLV 0x10 = 2 echoes subscription = 2 in 0xa001 indication */
         uint8_t sf_tlv[13] = { 0x01, 6, 0, 0x05, 0, 0, 0, 1, 0,  0x10, 1, 0, 2 };
         uint8_t sf_f[BBQ_HDR + BBQ_SDU_HDR + sizeof(sf_tlv)];

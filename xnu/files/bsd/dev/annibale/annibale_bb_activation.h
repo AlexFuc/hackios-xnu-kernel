@@ -89,12 +89,14 @@ bba_activation(uint8_t *tlvs, uint32_t room, int extended, const uint8_t *iccid,
 }
 
 /*
- * Waffle DSDS + 5G NR activation indication (23G90): includes DsdsAllowed (0x53=1 ->
- * /cc/prefs-nb/activation_gemini_support), NrAllowed (0x54=1), Slot 1/2 CardProvisionedState
- * (0x50=3, 0x51=3 -> Apple 23G90 Mav13 QMI table 0x402010300 maps wire 3 -> internal 2 ->
- * CommCenter kCardProvisionedStateProvisioned, whereas wire 2 maps to internal 1 ->
- * kCardProvisionedStateProvisioningFailed), IsEmbedded/IsBootstrap (0x58/0x59/0x63/0x64=0),
- * and per-slot ICCID/IMSI (Slot 1: 0x42/0x43, Slot 2: 0x46/0x47).
+ * Waffle DSDS + 5G NR activation indication (23G90): two-stage provisioning (following
+ * UniXNU/QcomSdx70Baseband coachz_bb_data.h). Always emits base activation + DSDS/NR
+ * capabilities (0x01=0, 0x52=0, 0x53=1, 0x54=1, 0x56/0x57=1, 0x58/0x59/0x63/0x64=0).
+ * Emits ServiceProvisionedState (0x4f=2) only once at least one slot ICCID is known,
+ * Slot 1 CardProvisionedState (0x50=3) only once iccid1 is known, and Slot 2 (0x51=3)
+ * only once iccid2 is known, so CommCenter transitions isBasebandActivated() to true
+ * first before receiving 0 -> kProvisioned per-slot transitions and never drops
+ * subsequent ICCID/IMSI updates.
  */
 static inline uint32_t
 bba_activation_dsds(uint8_t *tlvs, uint32_t room, const uint8_t *iccid1, const uint8_t *imsi1,
@@ -102,9 +104,6 @@ bba_activation_dsds(uint8_t *tlvs, uint32_t room, const uint8_t *iccid1, const u
 {
 	static const uint8_t base[][2] = {
 		{ 0x01, 0 }, /* ActivationState = kActivated */
-		{ 0x4f, 2 }, /* ServiceProvisionedState = kProvisioned (legacy OTASP) */
-		{ 0x50, 3 }, /* Slot1 CardProvisionedState: wire 3 -> internal 2 -> Provisioned */
-		{ 0x51, 3 }, /* Slot2 CardProvisionedState: wire 3 -> internal 2 -> Provisioned */
 		{ 0x52, 0 }, /* ActivationResult = 0 */
 		{ 0x53, 1 }, /* DsdsAllowed = true */
 		{ 0x54, 1 }, /* NrAllowed = true */
@@ -115,6 +114,8 @@ bba_activation_dsds(uint8_t *tlvs, uint32_t room, const uint8_t *iccid1, const u
 		{ 0x63, 0 }, /* Slot1 IsBootstrap = false */
 		{ 0x64, 0 }, /* Slot2 IsBootstrap = false */
 	};
+	const uint8_t svc_prov = 2u;  /* ServiceProvisionedState = kProvisioned */
+	const uint8_t card_prov = 3u; /* CardProvisionedState: wire 3 -> internal 2 -> Provisioned */
 	uint32_t w = 0;
 
 	if (room < BBA_ACTIVATION_DSDS_MAX) {
@@ -123,13 +124,18 @@ bba_activation_dsds(uint8_t *tlvs, uint32_t room, const uint8_t *iccid1, const u
 	for (uint32_t i = 0; i < sizeof(base) / sizeof(base[0]); i++) {
 		w += bba_tlv(tlvs + w, room - w, base[i][0], &base[i][1], 1);
 	}
+	if (iccid1 != BBQ_NULL || iccid2 != BBQ_NULL) {
+		w += bba_tlv(tlvs + w, room - w, 0x4f, &svc_prov, 1);
+	}
 	if (iccid1 != BBQ_NULL) {
+		w += bba_tlv(tlvs + w, room - w, 0x50, &card_prov, 1);
 		w += bba_tlv(tlvs + w, room - w, 0x42, iccid1, BBA_ICCID_BYTES);
 		if (imsi1 != BBQ_NULL) {
 			w += bba_tlv(tlvs + w, room - w, 0x43, imsi1, BBA_IMSI_BYTES);
 		}
 	}
 	if (iccid2 != BBQ_NULL) {
+		w += bba_tlv(tlvs + w, room - w, 0x51, &card_prov, 1);
 		w += bba_tlv(tlvs + w, room - w, 0x46, iccid2, BBA_ICCID_BYTES);
 		if (imsi2 != BBQ_NULL) {
 			w += bba_tlv(tlvs + w, room - w, 0x47, imsi2, BBA_IMSI_BYTES);
@@ -199,17 +205,18 @@ bba_uim_read_file_slot(const uint8_t *sdu, uint32_t n, uint8_t *slot_out)
 		return 0;
 	}
 	sess = bbq_tlv(sdu + BBQ_SDU_HDR, bbq_rd16(sdu + 5), 0x01, &slen);
-	if (sess != BBQ_NULL && slen >= 1u) {
-		switch (sess[0]) {
-		case 0u: case 1u: case 4u: case 6u: case 8u:
-			slot = 0u;
-			break;
-		case 2u: case 3u: case 5u: case 7u: case 9u:
-			slot = 1u;
-			break;
-		default:
-			return 0u;
-		}
+	if (sess == BBQ_NULL || slen < 1u) {
+		return 0u;
+	}
+	switch (sess[0]) {
+	case 0u: case 1u: case 4u: case 6u: case 8u:
+		slot = 0u;
+		break;
+	case 2u: case 3u: case 5u: case 7u: case 9u:
+		slot = 1u;
+		break;
+	default:
+		return 0u;
 	}
 	file = bbq_tlv(sdu + BBQ_SDU_HDR, bbq_rd16(sdu + 5), 0x02, &len);
 	if (file == BBQ_NULL || len < 3u) {
@@ -219,6 +226,37 @@ bba_uim_read_file_slot(const uint8_t *sdu, uint32_t n, uint8_t *slot_out)
 		*slot_out = slot;
 	}
 	return bbq_rd16(file);
+}
+
+/* Return QMI UIM Read Transparent TLV 0x01 session_type (0..255), or -1 if absent/invalid. */
+static inline int
+bba_uim_read_session_type(const uint8_t *sdu, uint32_t n)
+{
+	uint32_t slen = 0;
+	const uint8_t *sess;
+
+	if (n < BBQ_SDU_HDR || BBQ_SDU_HDR + bbq_rd16(sdu + 5) > n || sdu[0] != BBQ_REQUEST ||
+	    bbq_rd16(sdu + 3) != BBA_UIM_READ_TRANSPARENT) {
+		return -1;
+	}
+	sess = bbq_tlv(sdu + BBQ_SDU_HDR, bbq_rd16(sdu + 5), 0x01, &slen);
+	return (sess != BBQ_NULL && slen >= 1u) ? (int)sess[0] : -1;
+}
+
+/* Extract only the 5-digit public MCC+MNC operator code from packed BCD IMSI (zero subscriber digits). */
+static inline uint32_t
+bba_imsi_plmn5(const uint8_t imsi[BBA_IMSI_BYTES])
+{
+	const uint32_t d0 = (uint32_t)(imsi[0] >> 4);
+	const uint32_t d1 = (uint32_t)(imsi[0] & 0xfu);
+	const uint32_t d2 = (uint32_t)(imsi[1] >> 4);
+	const uint32_t d3 = (uint32_t)(imsi[1] & 0xfu);
+	const uint32_t d4 = (uint32_t)(imsi[2] >> 4);
+
+	if (d0 > 9u || d1 > 9u || d2 > 9u || d3 > 9u || d4 > 9u) {
+		return 0u;
+	}
+	return d0 * 10000u + d1 * 1000u + d2 * 100u + d3 * 10u + d4;
 }
 
 /*

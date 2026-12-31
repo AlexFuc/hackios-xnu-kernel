@@ -716,7 +716,9 @@ static struct {
 	bool extended;                          /* bb_sim_activation=1: the 23G90 additions (annibale_bb_activation.h) */
 	bool registered, iccid_known, imsi_known;
 	bool iccid2_known, imsi2_known;
+	bool last_sess_valid[2];
 	uint8_t channel, cid;
+	uint8_t last_sess[2];
 	uint8_t iccid[BBA_ICCID_BYTES], imsi[BBA_IMSI_BYTES];
 	uint8_t iccid2[BBA_ICCID_BYTES], imsi2[BBA_IMSI_BYTES];
 	uint32_t sent;
@@ -726,13 +728,15 @@ static struct {
 static struct {
 	uint8_t used, qmux, cid, sim_slot;
 	uint16_t txn, file;
+	int16_t client_slot;
+	uint32_t client_gen;
 } bb_sim_reads[16];
 static uint32_t bb_sim_next;
 static bool bb_usage_arm_sub1(const char *reason);
 static void bb_usage_clear_sub1_ok(void);
 
 static void
-bb_activation_indicate(void)
+bb_activation_indicate(bool include_sim_identity = true)
 {
 	uint8_t status[128];
 	uint32_t st, n;
@@ -741,11 +745,13 @@ bb_activation_indicate(void)
 		return;
 	}
 	if (annibale_platform_is_waffle() && bb_act.extended) {
+		const bool s1 = include_sim_identity && bb_act.iccid_known;
+		const bool s2 = include_sim_identity && bb_act.iccid2_known;
 		st = bba_activation_dsds(status, sizeof(status),
-		    bb_act.iccid_known ? bb_act.iccid : BBQ_NULL,
-		    bb_act.imsi_known ? bb_act.imsi : BBQ_NULL,
-		    bb_act.iccid2_known ? bb_act.iccid2 : BBQ_NULL,
-		    bb_act.imsi2_known ? bb_act.imsi2 : BBQ_NULL);
+		    s1 ? bb_act.iccid : BBQ_NULL,
+		    (s1 && bb_act.imsi_known) ? bb_act.imsi : BBQ_NULL,
+		    s2 ? bb_act.iccid2 : BBQ_NULL,
+		    (s2 && bb_act.imsi2_known) ? bb_act.imsi2 : BBQ_NULL);
 	} else {
 		st = bba_activation(status, sizeof(status), bb_act.extended, bb_act.iccid_known ? bb_act.iccid : BBQ_NULL,
 		    bb_act.imsi_known ? bb_act.imsi : BBQ_NULL);
@@ -756,8 +762,9 @@ bb_activation_indicate(void)
 		bb_push(bb_act.channel, bb_out, n);
 		if (bb_act.sent++ < 12u) {
 			if (annibale_platform_is_waffle() && bb_act.extended) {
-				IOLog("annibale-bb: activation indication sent: DSDS+NR, slot1 iccid=%d imsi=%d, slot2 iccid=%d imsi=%d\n",
-				    bb_act.iccid_known, bb_act.imsi_known, bb_act.iccid2_known, bb_act.imsi2_known);
+				IOLog("annibale-bb: activation indication sent: DSDS+NR, sim=%d slot1 iccid=%d imsi=%d, slot2 iccid=%d imsi=%d\n",
+				    include_sim_identity ? 1 : 0, bb_act.iccid_known, bb_act.imsi_known,
+				    bb_act.iccid2_known, bb_act.imsi2_known);
 			} else {
 				IOLog("annibale-bb: activation indication sent: activated%s, slot one ICCID %s, IMSI %s\n",
 				    bb_act.extended ? " with the 23G90 additions" : "", bb_act.iccid_known ? "included" : "not read yet",
@@ -782,8 +789,22 @@ bb_sim_request(uint32_t qmux, const struct bbq_result &r, const uint8_t *sdu)
 		}
 	}
 	if (file == BBA_EF_ICCID || file == BBA_EF_IMSI) {
+		const uint16_t txn = (uint16_t)bbq_rd16(sdu + 1);
+		for (auto &q : bb_sim_reads) {
+			if (q.used && q.qmux == (uint8_t)qmux && q.cid == (uint8_t)r.cid && q.txn == txn) {
+				q.used = 0;
+			}
+		}
+		if (annibale_platform_is_waffle() && sim_slot < 2u) {
+			const int stype = bba_uim_read_session_type(sdu, r.len);
+			if (stype >= 0 && stype <= 255) {
+				bb_act.last_sess[sim_slot] = (uint8_t)stype;
+				bb_act.last_sess_valid[sim_slot] = true;
+			}
+		}
+		const uint32_t gen = (r.slot >= 0 && r.slot < (int)BBQ_MAX_CLIENTS) ? bb_qmux.client[r.slot].generation : 0u;
 		bb_sim_reads[bb_sim_next++ % 16u] = { 1, (uint8_t)qmux, (uint8_t)r.cid, sim_slot,
-		    (uint16_t)bbq_rd16(sdu + 1), (uint16_t)file };
+		    txn, (uint16_t)file, (int16_t)r.slot, gen };
 	}
 }
 
@@ -837,6 +858,11 @@ bb_sim_answer(const struct bbq_result &r, const uint8_t *sdu, uint32_t n)
 			continue;
 		}
 		q.used = 0;
+		if (q.client_slot >= 0 &&
+		    (r.slot != q.client_slot || r.slot < 0 || r.slot >= (int)BBQ_MAX_CLIENTS ||
+		     bb_qmux.client[r.slot].generation != q.client_gen)) {
+			return;
+		}
 		uint32_t len = bba_uim_read_content(sdu, n, ef, sizeof(ef));
 		if (iccid ? !bba_iccid_from_ef(ef, len, value) : !bba_imsi_from_ef(ef, len, value)) {
 			return;
@@ -948,7 +974,14 @@ bb_bsp(uint32_t channel, const struct bbq_result &r, const uint8_t *sdu)
 		bb_act.registered = true;
 		bb_act.channel = (uint8_t)channel;
 		bb_act.cid = (uint8_t)r.cid;
-		bb_activation_indicate();
+		if (annibale_platform_is_waffle() && bb_act.extended) {
+			bb_activation_indicate(false);
+			if (bb_act.iccid_known || bb_act.iccid2_known) {
+				bb_activation_indicate(true);
+			}
+		} else {
+			bb_activation_indicate(true);
+		}
 	}
 	bb_bsp_answers++;
 	bb_bsp_last = r.message;
@@ -2566,14 +2599,22 @@ annibale_bb_waffle_ims_status(char *text, unsigned size)
     IOLockLock(bb_lock);
     const struct bb_waffle_nr_vops_obs &v0 = bb_waffle_nr_vops[0];
     const struct bb_waffle_nr_vops_obs &v1 = bb_waffle_nr_vops[1];
+    const uint32_t plmn1 = bb_act.imsi_known ? bba_imsi_plmn5(bb_act.imsi) : 0u;
+    const uint32_t plmn2 = bb_act.imsi2_known ? bba_imsi_plmn5(bb_act.imsi2) : 0u;
     int n = snprintf(text, size,
-        "schema=1 nr0_vops=%d,%d,%d,0x%x nr1_vops=%d,%d,%d,0x%x nr_vops_promoted=%u/%u uim_csim_stripped=%u/%u",
+        "schema=1 nr0_vops=%d,%d,%d,0x%x nr1_vops=%d,%d,%d,0x%x nr_vops_promoted=%u/%u uim_csim_stripped=%u/%u act=%u,%u%u,%u%u,%u,%u,%d,%d",
         v0.valid ? v0.nr_service : -1, v0.valid ? v0.nr_vops_ims_raw : -1, v0.valid ? v0.nr_vops_3gpp_raw : -1,
         v0.valid ? v0.nr_tlv_mask : 0u,
         v1.valid ? v1.nr_service : -1, v1.valid ? v1.nr_vops_ims_raw : -1, v1.valid ? v1.nr_vops_3gpp_raw : -1,
         v1.valid ? v1.nr_tlv_mask : 0u,
         bb_waffle_nr_vops_promoted[0], bb_waffle_nr_vops_promoted[1],
-        bb_waffle_uim_csim_stripped[0], bb_waffle_uim_csim_stripped[1]);
+        bb_waffle_uim_csim_stripped[0], bb_waffle_uim_csim_stripped[1],
+        bb_act.sent,
+        bb_act.iccid_known ? 1u : 0u, bb_act.imsi_known ? 1u : 0u,
+        bb_act.iccid2_known ? 1u : 0u, bb_act.imsi2_known ? 1u : 0u,
+        plmn1, plmn2,
+        bb_act.last_sess_valid[0] ? (int)bb_act.last_sess[0] : -1,
+        bb_act.last_sess_valid[1] ? (int)bb_act.last_sess[1] : -1);
     IOLockUnlock(bb_lock);
     return n >= 0 && (unsigned)n < size ? n : -1;
 }

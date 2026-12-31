@@ -71,9 +71,29 @@ int main(void) {
     n = bba_activation(t, sizeof(t), 1, NULL, imsi);
     assert(n == 24 && bbq_tlv(t, n, 0x43, &(uint32_t){0}) == NULL);
 
-    /* Waffle DSDS+NR 0xb00c indication: both slots wire 3 (Provisioned), DsdsAllowed/NrAllowed = 1 */
+    /* Waffle DSDS+NR 0xb00c indication: two-stage provisioning (0x4f/0x50/0x51 gated on known ICCID) */
     {
         uint8_t d[BBA_ACTIVATION_DSDS_MAX];
+        /* Stage 1 (no SIM identity yet): base + DSDS/NR only, NO 0x4f/0x50/0x51 */
+        n = bba_activation_dsds(d, sizeof(d), NULL, NULL, NULL, NULL);
+        assert(n == 40);
+        assert(value(d, n, 0x01, 1)[0] == 0 && value(d, n, 0x52, 1)[0] == 0);
+        assert(value(d, n, 0x53, 1)[0] == 1 && value(d, n, 0x54, 1)[0] == 1);
+        assert(value(d, n, 0x56, 1)[0] == 1 && value(d, n, 0x57, 1)[0] == 1);
+        assert(bbq_tlv(d, n, 0x4f, &(uint32_t){0}) == NULL);
+        assert(bbq_tlv(d, n, 0x50, &(uint32_t){0}) == NULL);
+        assert(bbq_tlv(d, n, 0x51, &(uint32_t){0}) == NULL);
+        /* Slot 1 only: 0x4f + 0x50 + 0x42 + 0x43, NO 0x51/0x46/0x47 */
+        n = bba_activation_dsds(d, sizeof(d), iccid, imsi, NULL, NULL);
+        assert(value(d, n, 0x4f, 1)[0] == 2 && value(d, n, 0x50, 1)[0] == 3);
+        assert(bbq_tlv(d, n, 0x51, &(uint32_t){0}) == NULL && bbq_tlv(d, n, 0x46, &(uint32_t){0}) == NULL);
+        assert(memcmp(value(d, n, 0x42, 10), iccid, 10) == 0 && memcmp(value(d, n, 0x43, 8), imsi, 8) == 0);
+        /* Slot 2 only: 0x4f + 0x51 + 0x46 + 0x47, NO 0x50/0x42/0x43 */
+        n = bba_activation_dsds(d, sizeof(d), NULL, NULL, iccid, imsi);
+        assert(value(d, n, 0x4f, 1)[0] == 2 && value(d, n, 0x51, 1)[0] == 3);
+        assert(bbq_tlv(d, n, 0x50, &(uint32_t){0}) == NULL && bbq_tlv(d, n, 0x42, &(uint32_t){0}) == NULL);
+        assert(memcmp(value(d, n, 0x46, 10), iccid, 10) == 0 && memcmp(value(d, n, 0x47, 8), imsi, 8) == 0);
+        /* Both slots: full DSDS+NR */
         n = bba_activation_dsds(d, sizeof(d), iccid, imsi, iccid, imsi);
         assert(n == BBA_ACTIVATION_DSDS_MAX);
         assert(value(d, n, 0x01, 1)[0] == 0 && value(d, n, 0x4f, 1)[0] == 2);
@@ -82,6 +102,13 @@ int main(void) {
         assert(value(d, n, 0x56, 1)[0] == 1 && value(d, n, 0x57, 1)[0] == 1);
         assert(memcmp(value(d, n, 0x42, 10), iccid, 10) == 0 && memcmp(value(d, n, 0x43, 8), imsi, 8) == 0);
         assert(memcmp(value(d, n, 0x46, 10), iccid, 10) == 0 && memcmp(value(d, n, 0x47, 8), imsi, 8) == 0);
+        /* Non-PII 5-digit PLMN prefix extraction from packed BCD IMSI */
+        const uint8_t imsi_cmcc[8] = { 0x46, 0x00, 0x01, 0x23, 0x45, 0x67, 0x89, 0x0f };
+        const uint8_t imsi_ct[8]   = { 0x46, 0x01, 0x19, 0x87, 0x65, 0x43, 0x21, 0x0f };
+        const uint8_t imsi_bad[8]  = { 0x46, 0x0f, 0x19, 0x87, 0x65, 0x43, 0x21, 0x0f };
+        assert(bba_imsi_plmn5(imsi_cmcc) == 46000u);
+        assert(bba_imsi_plmn5(imsi_ct) == 46011u);
+        assert(bba_imsi_plmn5(imsi_bad) == 0u);
     }
 
     /* ChipInfo: {chip id, serial} and the serial again as 64 bits */
@@ -141,6 +168,12 @@ int main(void) {
         req[3] = 10u;
         n = sdu(m, BBQ_REQUEST, 10, BBA_UIM_READ_TRANSPARENT, req, sizeof(req));
         assert(bba_uim_read_file_slot(m, n, &slot) == 0u);
+        assert(bba_uim_read_session_type(m, n) == 10);
+        /* Missing TLV 0x01 must fail closed (never default to slot 0) */
+        const uint8_t no_sess[] = { 0x02, 0x05, 0x00, 0xe2, 0x2f, 0x02, 0x00, 0x3f };
+        n = sdu(m, BBQ_REQUEST, 11, BBA_UIM_READ_TRANSPARENT, no_sess, sizeof(no_sess));
+        assert(bba_uim_read_file_slot(m, n, &slot) == 0u);
+        assert(bba_uim_read_session_type(m, n) == -1);
     }
 
     /* UIM STATUS_CHANGE_IND (0x0032: TLV 0x10 or 0x12, never 0x11) and GET_CARD_STATUS (0x002f: TLV 0x02==0 + 0x10/0x13) */
