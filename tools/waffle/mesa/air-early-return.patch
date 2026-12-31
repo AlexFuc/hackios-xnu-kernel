@@ -1,0 +1,90 @@
+--- a/src/compiler/air/air_cfg.inc
++++ b/src/compiler/air/air_cfg.inc
+@@ -18,6 +18,16 @@
+ static bool emit_callee_agg_return(struct air_ctx *c, const struct air_type *t,
+                                    const struct air_val *v, unsigned *fidx);
+ 
++/* The inter-stage slot carries a byte as a 32-bit integer. Keep its low
++ * eight bits unchanged for both signed and unsigned fragment inputs. */
++static void
++store_stage_output(struct air_ctx *c, nir_variable *var, nir_def *value)
++{
++   if (value->bit_size == 8)
++      value = nir_u2u32(&c->b, value);
++   nir_store_var(&c->b, var, value, BITFIELD_MASK(value->num_components));
++}
++
+ static bool
+ emit_return(struct air_ctx *c, const struct air_inst *in)
+ {
+@@ -67,16 +77,15 @@
+          }
+          if (!v->elems[i] || v->elems[i]->kind != AIR_VAL_SSA)
+             continue; /* a field left undef is a target nothing writes */
+-         nir_store_var(&c->b, c->outputs[i].var, v->elems[i]->def,
+-                       BITFIELD_MASK(v->elems[i]->def->num_components));
++         store_stage_output(c, c->outputs[i].var, v->elems[i]->def);
+       }
+       return true;
+    }
+    if (v->kind != AIR_VAL_SSA)
+       return air_error(c, "instruction: a returned value that is not a number");
+    if (!c->num_outputs || !c->outputs[0].var)
+       return air_error(c, "interface: a returned value with no output");
+-   nir_store_var(&c->b, c->outputs[0].var, v->def, BITFIELD_MASK(v->def->num_components));
++   store_stage_output(c, c->outputs[0].var, v->def);
+    return true;
+ }
+ 
+--- a/src/compiler/air/air_entry.inc
++++ b/src/compiler/air/air_entry.inc
+@@ -608,8 +608,23 @@
+       NIR_PASS(_, c.nir, nir_opt_dce);
+    }
+ 
+-   if (kernel)
++   if (kernel) {
+       NIR_PASS(_, c.nir, nir_lower_returns);
++   } else if (stage == MESA_SHADER_VERTEX || stage == MESA_SHADER_FRAGMENT) {
++      /* Structuring an AIR switch with an unreachable default can introduce
++       * an early return. IR3 collects outputs at the common exit, so each
++       * value must dominate that exit even when only one branch stores it. */
++      bool lowered = false;
++      NIR_PASS(lowered, c.nir, nir_lower_returns);
++      if (lowered) {
++         NIR_PASS(_, c.nir, nir_lower_io_vars_to_temporaries,
++                  nir_shader_get_entrypoint(c.nir), nir_var_shader_out);
++         NIR_PASS(_, c.nir, nir_split_var_copies);
++         NIR_PASS(_, c.nir, nir_lower_var_copies);
++         NIR_PASS(_, c.nir, nir_lower_global_vars_to_local);
++         NIR_PASS(_, c.nir, nir_lower_vars_to_ssa);
++      }
++   }
+    /* After inlining, fragment-local arrays and stitching temporaries belong
+     * to a single function. Expose their accesses to Mesa's SSA optimizations. */
+    if (kernel || stage == MESA_SHADER_FRAGMENT)
+--- a/src/compiler/air/air_interface.inc
++++ b/src/compiler/air/air_interface.inc
+@@ -201,7 +201,9 @@
+    const struct glsl_type *gt;
+    unsigned comps = air_nir_components(t);
+    unsigned bits = air_nir_bit_size(c, t);
+-   if (air_type_is_float(air_type_scalar(t)))
++   if (bits == 1)
++      gt = glsl_vector_type(GLSL_TYPE_BOOL, comps);
++   else if (air_type_is_float(air_type_scalar(t)))
+       gt = bits == 16 ? glsl_f16vec_type(comps) : glsl_vec_type(comps);
+    else
+       gt = glsl_vector_type(bits == 16 ? GLSL_TYPE_INT16 : GLSL_TYPE_INT, comps);
+@@ -784,7 +786,10 @@
+       var->data.sample = md_key(node, "air.sample") >= 0;
+       if (c->nir->info.stage == MESA_SHADER_FRAGMENT)
+          add_varying(c, name, slot, air_nir_components(t), node);
+-      c->params[param] = air_val_ssa(c, nir_load_var(&c->b, var));
++      nir_def *value = nir_load_var(&c->b, var);
++      if (air_nir_bit_size(c, t) == 8)
++         value = nir_u2u8(&c->b, value);
++      c->params[param] = air_val_ssa(c, value);
+       return true;
+    }
+ 

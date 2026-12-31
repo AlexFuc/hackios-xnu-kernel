@@ -1,37 +1,70 @@
 #!/bin/bash
 set -euo pipefail
 export LC_ALL=C PYTHONHASHSEED=0 HOMEBREW_NO_AUTO_UPDATE=1
-brew install bison gpatch ninja
-python3 -m venv venv
-source venv/bin/activate
-pip install mako pyyaml packaging meson==1.12.1
-export PATH="$(brew --prefix bison)/bin:$PATH"
-git init -q upstream
-git -C upstream fetch --depth 1 https://github.com/iola1999/hackios-xnu-userland.git 244fa89a4d30276fde0fdf285762d20eb5b4b221
-git -C upstream checkout -q FETCH_HEAD
+REPO_ROOT="${REPO_ROOT:-$PWD}"
+if command -v brew >/dev/null 2>&1; then
+    brew install bison gpatch ninja
+    export PATH="$(brew --prefix bison)/bin:$PATH"
+fi
+if command -v gpatch >/dev/null 2>&1; then
+    apply_patch() { gpatch -N --fuzz=0 --batch -d "$1" -p1 < "$2"; }
+    apply_patch_s() { gpatch -N -s --fuzz=0 --batch -d "$1" -p1 < "$2"; }
+else
+    apply_patch() { patch -N -F 0 -f -d "$1" -p1 < "$2"; }
+    apply_patch_s() { patch -N -s -F 0 -f -d "$1" -p1 < "$2"; }
+fi
+if [ -n "${PHASE4_VENV:-}" ] && [ -x "${PHASE4_VENV}/bin/meson" ]; then
+    export PATH="${PHASE4_VENV}/bin:$PATH"
+else
+    python3 -m venv venv
+    source venv/bin/activate
+    pip install mako pyyaml packaging meson==1.12.1
+fi
+if [ -n "${AIR_UPSTREAM_DIR:-}" ] && [ -d "${AIR_UPSTREAM_DIR}/tools/mesa" ]; then
+    rm -rf upstream
+    cp -R "${AIR_UPSTREAM_DIR}" upstream
+else
+    rm -rf upstream
+    git init -q upstream
+    git -C upstream fetch --depth 1 https://github.com/iola1999/hackios-xnu-userland.git 244fa89a4d30276fde0fdf285762d20eb5b4b221
+    git -C upstream checkout -q FETCH_HEAD
+fi
 src=mesa-26.2.5
-curl -fSL --retry 3 "https://archive.mesa3d.org/$src.tar.xz" -o "$src.tar.xz"
+if [ -n "${MESA_TARBALL:-}" ] && [ -f "${MESA_TARBALL}" ]; then
+    cp "${MESA_TARBALL}" "$src.tar.xz"
+else
+    curl -fSL --retry 3 "https://archive.mesa3d.org/$src.tar.xz" -o "$src.tar.xz"
+fi
 echo "794b3d1729075dae7ebd47c7283b7ca0cdb5dec668f7f11cc0a5d82f6138a0a5  $src.tar.xz" | shasum -a 256 -c -
+rm -rf "$src" build out
 tar xf "$src.tar.xz"
 for p in upstream/tools/mesa/*.patch upstream/tools/mesa/rebase-26/*.patch; do
     case "$p" in */0038-a830-*) continue ;; esac
-    gpatch -N -s --fuzz=0 --batch -d "$src" -p1 < "$p"
+    apply_patch_s "$src" "$p"
 done
 cp -R upstream/tools/mesa/annibale-drm "$src/src/"
 cp -R upstream/tools/mesa/air "$src/src/compiler/"
-gpatch -N --fuzz=0 --batch -d "$src" -p1 < tools/waffle/mesa/a750-quirks.patch
-gpatch -N --fuzz=0 --batch -d "$src" -p1 < tools/waffle/mesa/fast-pow.patch
-gpatch -N --fuzz=0 --batch -d "$src" -p1 < tools/waffle/mesa/barriers.patch
+apply_patch "$src" "$REPO_ROOT/tools/waffle/mesa/a750-quirks.patch"
+apply_patch "$src" "$REPO_ROOT/tools/waffle/mesa/fast-pow.patch"
+apply_patch "$src" "$REPO_ROOT/tools/waffle/mesa/barriers.patch"
 # Localized upstream Bilibili compatibility fixes; no Mesa or draw-ABI bump.
-gpatch -N --fuzz=0 --batch -d "$src" -p1 < tools/waffle/mesa/video-compat.patch
-gpatch -N --fuzz=0 --batch -d "$src" -p1 < tools/waffle/mesa/copy-layer.patch
-gpatch -N --fuzz=0 --batch -d "$src" -p1 < tools/waffle/mesa/yuv-422.patch
-ANNIBALE_AIR_DIR="$PWD/$src/src/compiler/air" python3 tools/waffle/mesa/tests/test-air-copy-layer.py
-ANNIBALE_AIR_DIR="$PWD/$src/src/compiler/air" python3 tools/waffle/mesa/tests/test-air-metal-primitive.py
-ANNIBALE_AIR_DIR="$PWD/$src/src/compiler/air" python3 tools/waffle/mesa/tests/test-air-sampler-phi.py
+apply_patch "$src" "$REPO_ROOT/tools/waffle/mesa/video-compat.patch"
+apply_patch "$src" "$REPO_ROOT/tools/waffle/mesa/copy-layer.patch"
+apply_patch "$src" "$REPO_ROOT/tools/waffle/mesa/yuv-422.patch"
+# Phase 4 Adreno 750 graphics decoupling fixes (shennong A7XX fb_read barrier + K90 early-return & heap rollback).
+apply_patch "$src" "$REPO_ROOT/tools/waffle/mesa/a750-fb-read-barrier.patch"
+apply_patch "$src" "$REPO_ROOT/tools/waffle/mesa/air-early-return.patch"
+apply_patch "$src" "$REPO_ROOT/tools/waffle/mesa/fd-heap-rollback.patch"
+ANNIBALE_AIR_DIR="$PWD/$src/src/compiler/air" python3 "$REPO_ROOT/tools/waffle/mesa/tests/test-air-copy-layer.py"
+ANNIBALE_AIR_DIR="$PWD/$src/src/compiler/air" python3 "$REPO_ROOT/tools/waffle/mesa/tests/test-air-metal-primitive.py"
+ANNIBALE_AIR_DIR="$PWD/$src/src/compiler/air" python3 "$REPO_ROOT/tools/waffle/mesa/tests/test-air-sampler-phi.py"
+ANNIBALE_MESA_DIR="$PWD/$src" python3 "$REPO_ROOT/tools/waffle/mesa/tests/test-a750-graphics-patches.py"
 grep -F 'sizeof(struct rwa_draw) == 344' "$src/src/compiler/air/air_metal_render_create.inc"
 test -f "$src/src/compiler/air/air_metal_texture_shape.inc"
 grep -Fq 'case nir_op_uclz:' "$src/src/freedreno/ir3/ir3_compiler_nir.c"
+grep -Fq 'CHIP >= A7XX || !ctx->batch->prev_draw_read_fb' "$src/src/gallium/drivers/freedreno/a6xx/fd6_draw.cc"
+grep -Fq 'store_stage_output(' "$src/src/compiler/air/air_cfg.inc"
+grep -Fq 'util_vma_heap_free(&heap->heap, offset, size);' "$src/src/freedreno/drm/freedreno_bo_heap.c"
 python3 - "$src/src/freedreno/common/freedreno_devices.py" <<'PY'
 import sys
 lines = open(sys.argv[1]).read().splitlines()
@@ -81,10 +114,10 @@ otool -L "$lib"
 nm -gU "$lib" | grep ' _rwa_' > exports.txt
 shasum -a 256 "$lib" > "$lib.sha256"
 
-python3 - <<'CHECK'
-import re
+REPO_ROOT="$REPO_ROOT" python3 - <<'CHECK'
+import os, re
 from pathlib import Path
-driver = Path('../tools/userland-driver/annibalemetal_mesa.inc').read_text()
+driver = (Path(os.environ['REPO_ROOT']) / 'tools/userland-driver/annibalemetal_mesa.inc').read_text()
 required = set(re.findall('"([r]wa_[a-z0-9_]+)"', driver))
 exports = {line.split()[-1][1:] for line in Path('exports.txt').read_text().splitlines()}
 if not required or required - exports:

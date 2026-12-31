@@ -1,0 +1,76 @@
+--- a/src/freedreno/drm/freedreno_bo_heap.c
++++ b/src/freedreno/drm/freedreno_bo_heap.c
+@@ -272,6 +272,10 @@
+    if (size > FD_BO_HEAP_BLOCK_SIZE)
+       return NULL;
+ 
++   struct sa_bo *s = calloc(1, sizeof(*s));
++   if (!s)
++      return NULL;
++
+    simple_mtx_lock(&heap->lock);
+    /* Allocate larger buffers from the bottom, and smaller buffers from top
+     * to help limit fragmentation:
+@@ -282,12 +286,7 @@
+    uint64_t offset = util_vma_heap_alloc(&heap->heap, size, align_bytes);
+    if (!offset) {
+       simple_mtx_unlock(&heap->lock);
+-      return NULL;
+-   }
+-
+-   struct sa_bo *s = calloc(1, sizeof(*s));
+-   if (!s) {
+-      simple_mtx_unlock(&heap->lock);
++      free(s);
+       return NULL;
+    }
+ 
+@@ -302,11 +301,8 @@
+       heap->blocks[idx] = fd_bo_new(
+             heap->dev, FD_BO_HEAP_BLOCK_SIZE, heap->flags | _FD_BO_HINT_HEAP,
+             "heap-%x-block-%u", heap->flags, idx);
+-      if (!heap->blocks[idx]) {
+-         simple_mtx_unlock(&heap->lock);
+-         free(s);
+-         return NULL;
+-      }
++      if (!heap->blocks[idx])
++         goto fail;
+       if (heap->flags == RING_FLAGS)
+          fd_bo_mark_for_dump(heap->blocks[idx]);
+    }
+@@ -316,9 +312,9 @@
+ 
+    uint8_t *block_map = fd_bo_map(heap->blocks[idx]);
+    if (!block_map) {
++      simple_mtx_lock(&heap->lock);
+       fd_bo_del(heap->blocks[idx]);
+-      free(s);
+-      return NULL;
++      goto fail;
+    }
+ 
+    struct fd_bo *bo = &s->base;
+@@ -339,4 +335,10 @@
+    fd_alloc_log(bo, FD_ALLOC_HEAP, FD_ALLOC_ACTIVE);
+ 
+    return bo;
+-}
++
++fail:
++   util_vma_heap_free(&heap->heap, offset, size);
++   simple_mtx_unlock(&heap->lock);
++   free(s);
++   return NULL;
++}
+--- a/src/freedreno/drm/freedreno_drmif.h
++++ b/src/freedreno/drm/freedreno_drmif.h
+@@ -276,7 +276,7 @@
+ {
+    struct fd_bo *bo = _fd_bo_new(dev, size, flags);
+ #ifndef NDEBUG
+-   if (fmt) {
++   if (bo && fmt) {
+       va_list ap;
+       va_start(ap, fmt);
+       _fd_bo_set_name(bo, fmt, ap);
