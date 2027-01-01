@@ -117,6 +117,7 @@ static uint32_t scmi_token, mode;
 static vm_offset_t tsens_base[TSENS_GROUPS];
 static uint64_t touch_at;                       /* mach_absolute_time() of the last touch; 0: none yet */
 static uint64_t wi_boost_until, wi_overrun_until, wi_last_wake;
+static uint64_t fp_work_until;                 /* fingerprint sensor work: boosted up to this tick */
 static uint32_t ui_quantum_expiries;
 static uint64_t wi_min_boost_abs, wi_max_boost_abs, wi_overrun_abs, wi_wake_gap_abs, wi_run_gap_abs;
 /*
@@ -845,10 +846,11 @@ governor_thread(void *arg __unused, wait_result_t wr __unused)
 		}
 		uint32_t ui_q = os_atomic_xchg(&ui_quantum_expiries, 0, relaxed);
 		bool wi_boost = now < os_atomic_load(&wi_boost_until, relaxed);
-		bool overrun_boost = now < os_atomic_load(&wi_overrun_until, relaxed) || ui_q >= 2;
+		bool fp_active = now < os_atomic_load(&fp_work_until, relaxed);
+		bool overrun_boost = now < os_atomic_load(&wi_overrun_until, relaxed) || ui_q >= 2 || fp_active;
 		bool touch_active = perf_touch_active(now, boost_abs);
 		uint32_t boosts = (touch_active ? 1 : 0) |
-		    (wi_boost ? 2 : 0) | (overrun_boost ? 4 : 0);
+		    (wi_boost ? 2 : 0) | (overrun_boost ? 4 : 0) | (fp_active ? 8 : 0);
 		for (uint32_t d = 0; d < PERF_DOMAINS; d++) {
 			__typeof__(perf_domain[0]) *pd = &perf_domain[d];
 			int32_t t = 0, per[TSENS_SENSORS];
@@ -1097,6 +1099,35 @@ static struct sched_perfcontrol_callbacks annibale_perfctl_cbs = {
 extern void annibale_epss_touch_wakeup(void);
 
 /* A touch (annibale_input.c's touch_post()): the governor raises the level now rather than at its next tick. */
+/*
+ * OnePlus 12 adaptation of the upstream fingerprint boost interface: the
+ * QFS4008 driver is K90-only, but this binary is shared, so keep the contract
+ * available and bound the boost to 2 s. Thermal and battery caps still apply.
+ */
+void
+annibale_cpufreq_fingerprint(bool active)
+{
+	uint64_t until = 0;
+
+	if (governing && active) {
+		uint64_t duration;
+		nanoseconds_to_absolutetime(2ULL * NSEC_PER_SEC, &duration);
+		until = mach_absolute_time() + duration;
+	}
+	os_atomic_store(&fp_work_until, until, relaxed);
+	thread_wakeup((event_t)&touch_at);
+}
+
+void
+annibale_cpufreq_stats(uint32_t mhz[2], int32_t tenths[2])
+{
+	for (uint32_t d = 0; d < 2u; d++) {
+		const __typeof__(perf_domain[0]) *pd = &perf_domain[d < PERF_DOMAINS ? d : 0];
+		mhz[d] = (pd->ours && pd->known) ? pd->khz[pd->now] / 1000u : 0u;
+		tenths[d] = pd->hottest == NO_READING ? -10000 : pd->hottest;
+	}
+}
+
 void
 annibale_cpufreq_touch(void)
 {

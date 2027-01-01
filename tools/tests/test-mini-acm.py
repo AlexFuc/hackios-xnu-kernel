@@ -21,6 +21,7 @@ struct TestEnv {
 	const char * passcode;
 	uint32_t rng_seq;
 	int unknown_count;
+	bool bio_allowed;
 };
 
 static bool cb_has_passcode(void * ctx) {
@@ -49,8 +50,12 @@ static void cb_log_unknown(void * ctx, uint8_t cmd_id, uint32_t sub, size_t len)
 	((TestEnv *)ctx)->unknown_count++;
 }
 
+static bool cb_can_use_biometry(void * ctx) {
+	return ((TestEnv *)ctx)->bio_allowed;
+}
+
 static const MiniACMCallbacks kCB = {
-	cb_has_passcode, cb_verify_passcode, cb_fill_random, cb_log_unknown
+	cb_has_passcode, cb_verify_passcode, cb_fill_random, cb_log_unknown, cb_can_use_biometry
 };
 
 static size_t build_cmd(uint8_t * dst, uint8_t cmd_id, const void * payload, size_t plen) {
@@ -99,7 +104,7 @@ static size_t build_verify_policy(uint8_t * dst, const uint8_t handle[16],
 int main(void) {
 	MiniACMState st;
 	mini_acm_init(&st);
-	TestEnv env = { false, "", 0x10, 0 };
+	TestEnv env = { false, "", 0x10, 0, true };
 
 	uint8_t req[4096], resp[4096];
 	size_t rlen, olen;
@@ -217,6 +222,22 @@ int main(void) {
 	rc = mini_acm_dispatch(&st, &kCB, &env, req, rlen, resp, &olen);
 	assert(rc == 0 && olen == 4 && mini_acm_rd32(resp) == 0x01020304u);
 
+	/* One of these two live contexts also has an external reference. */
+	auto check_pool = [&](uint16_t used) {
+		uint8_t key[4], input[12];
+		mini_acm_wr32(key, 0x45);
+		size_t n = build_cmd(input, kACMCmdGetEnvVar, key, sizeof(key));
+		uint16_t info[13] = {};
+		size_t size = sizeof(info);
+		assert(mini_acm_dispatch(&st, &kCB, &env, input, n, (uint8_t *)info, &size) == 0);
+		assert(size == 26 && info[0] == kACMMaxContexts && info[3] == used);
+		assert(info[1] == 0 && info[4] == 0);
+	};
+	check_pool(2);
+	mini_acm_wr32(ev_set, 0x45);
+	rlen = build_cmd(req, kACMCmdSetEnvVar, ev_set, sizeof(ev_set));
+	assert(mini_acm_dispatch(&st, &kCB, &env, req, rlen, NULL, &olen) == kACMStatusAccessDenied);
+
 	/* 6. SEPControl ratchetStatusWithConfig {1, 2, 0} -> 4 + 0x14B bytes */
 	uint8_t sep_in[16 + 4 + 4 + 12];
 	memset(sep_in, 0, sizeof(sep_in));
@@ -253,7 +274,7 @@ int main(void) {
 	assert(mini_acm_rd32(resp + 8) == kACMReqStateSatisfied);
 	assert(mini_acm_rd32(resp + 16) == 4);
 
-	/* Biometry-only must remain unsatisfied on K90 */
+	/* Biometry is unavailable without a device passcode. */
 	ver_len = build_verify_policy(ver_buf, h1, "DeviceOwnerAuthenticationWithBiometrics", 1, 0);
 	rlen = build_cmd(req, kACMCmdVerifyPolicy, ver_buf, ver_len);
 	olen = sizeof(resp);
@@ -281,7 +302,8 @@ int main(void) {
 	rlen = build_cmd(req, kACMCmdVerifyPolicy, ver_buf, ver_len);
 	olen = sizeof(resp);
 	rc = mini_acm_dispatch(&st, &kCB, &env, req, rlen, resp, &olen);
-	assert(rc == 0 && mini_acm_rd32(resp + 0) == 1);
+	assert(rc == 0 && olen == 24 && mini_acm_rd32(resp + 0) == 1);
+	assert(mini_acm_rd32(resp + 4) == kACMReqPasscodeValidated);
 
 	uint8_t looked[32];
 	size_t lsz = sizeof(looked);
@@ -408,6 +430,7 @@ int main(void) {
 		assert(mini_acm_dispatch(&st, &kCB, &env, req, rlen, resp, &olen) == 0);
 	}
 	assert(mini_acm_dispatch(&st, &kCB, &env, req, rlen, resp, &olen) == kACMStatusNoMem);
+	check_pool(kACMMaxContexts);
 	memcpy(seedRequest, h1, sizeof(h1));
 	rlen = build_cmd(req, kACMCmdGetData, seedRequest, sizeof(seedRequest));
 	olen = sizeof(resp);
@@ -420,15 +443,178 @@ int main(void) {
 	rc = mini_acm_dispatch(&st, &kCB, &env, req, rlen, NULL, &olen);
 	assert(rc == 0);
 	assert(mini_acm_find_ctx(&st, h1) != NULL);
+	check_pool(kACMMaxContexts);
 
 	rc = mini_acm_dispatch(&st, &kCB, &env, req, rlen, NULL, &olen);
 	assert(rc == 0);
 	assert(mini_acm_find_ctx(&st, h1) == NULL);
+	check_pool(kACMMaxContexts - 1);
 
 	memcpy(seedRequest, h1, sizeof(h1));
 	rlen = build_cmd(req, kACMCmdGetData, seedRequest, sizeof(seedRequest));
 	olen = sizeof(resp);
 	assert(mini_acm_dispatch(&st, &kCB, &env, req, rlen, resp, &olen) == kACMStatusNotFound);
+
+	/* 11. Biometric grant, policy evaluation, ACL verification, BFU rejection, and revocation */
+	{
+		MiniACMState bst;
+		mini_acm_init(&bst);
+		TestEnv benv = { false, "123456", 0x40, 0, true };
+		uint8_t bh[16];
+		rlen = build_cmd(req, kACMCmdContextCreateV2, NULL, 0);
+		olen = sizeof(resp);
+		assert(mini_acm_dispatch(&bst, &kCB, &benv, req, rlen, resp, &olen) == 0 && olen == 21);
+		memcpy(bh, resp, 16);
+
+		/* Grant rejected when no passcode or bio_allowed == false (BFU / backoff) */
+		assert(!mini_acm_grant_biometry(&bst, &kCB, &benv, bh, 16));
+		ver_len = build_verify_policy(ver_buf, bh, "DeviceOwnerAuthentication", 1, 0);
+		rlen = build_cmd(req, kACMCmdVerifyPolicy, ver_buf, ver_len);
+		olen = sizeof(resp);
+		assert(mini_acm_dispatch(&bst, &kCB, &benv, req, rlen, resp, &olen) == 0);
+		assert(olen == 24 && mini_acm_rd32(resp) == 0 && mini_acm_rd32(resp + 4) == kACMReqPasscodeValidated);
+		benv.has_passcode = true;
+		benv.bio_allowed = false;
+		assert(!mini_acm_grant_biometry(&bst, &kCB, &benv, bh, 16));
+
+		/* Grant succeeds when unlocked_since_boot & passcode set (including wrapped external form) */
+		benv.bio_allowed = true;
+		uint8_t wrapped_ext[32] = { 0xAA, 0xBB, 0xCC, 0xDD };
+		memcpy(wrapped_ext + 4, bh, 16);
+		assert(mini_acm_grant_biometry(&bst, &kCB, &benv, wrapped_ext, sizeof(wrapped_ext)));
+
+		/* Satisfies DeviceOwnerAuthenticationWithBiometrics (221B requirement, state = Satisfied) */
+		ver_len = build_verify_policy(ver_buf, bh, "DeviceOwnerAuthenticationWithBiometrics", 0, 0);
+		rlen = build_cmd(req, kACMCmdVerifyPolicy, ver_buf, ver_len);
+		olen = sizeof(resp);
+		assert(mini_acm_dispatch(&bst, &kCB, &benv, req, rlen, resp, &olen) == 0);
+		assert(olen == 4 + 16 + 221 && mini_acm_rd32(resp + 0) == 1);
+		assert(mini_acm_rd32(resp + 4) == kACMReqBiometryMatched);
+		assert(mini_acm_rd32(resp + 8) == kACMReqStateSatisfied);
+
+		/* Satisfies DeviceOwnerAuthentication without stashed passphrase */
+		ver_len = build_verify_policy(ver_buf, bh, "DeviceOwnerAuthentication", 0, 0);
+		rlen = build_cmd(req, kACMCmdVerifyPolicy, ver_buf, ver_len);
+		olen = sizeof(resp);
+		assert(mini_acm_dispatch(&bst, &kCB, &benv, req, rlen, resp, &olen) == 0);
+		assert(olen == 4 + 16 + 221 && mini_acm_rd32(resp + 0) == 1);
+
+		/* Satisfies VerifyAclConstraintForOp (cmd 32) */
+		uint8_t acl32[16 + 4 + 1 + 4 + 4 + 1 + 4 + 4] = {};
+		memcpy(acl32, bh, 16);
+		mini_acm_wr32(acl32 + 16, 1);
+		acl32[20] = 0x02;
+		mini_acm_wr32(acl32 + 21, 4);
+		memcpy(acl32 + 25, "dacl", 4);
+		rlen = build_cmd(req, kACMCmdVerifyAclConstraintForOp, acl32, sizeof(acl32));
+		olen = sizeof(resp);
+		assert(mini_acm_dispatch(&bst, &kCB, &benv, req, rlen, resp, &olen) == 0);
+		assert(olen == 24 && mini_acm_rd32(resp) == 1);
+
+		/* If device enters backoff / BFU after grant, verification rejects immediately */
+		benv.bio_allowed = false;
+		rlen = build_cmd(req, kACMCmdVerifyPolicy, ver_buf, ver_len);
+		olen = sizeof(resp);
+		assert(mini_acm_dispatch(&bst, &kCB, &benv, req, rlen, resp, &olen) == 0 && mini_acm_rd32(resp) == 0);
+		benv.bio_allowed = true;
+
+		/* 11b. A biometric match cannot satisfy a passcode-only policy. */
+		ver_len = build_verify_policy(ver_buf, bh, "DeviceOwnerAuthenticationWithPassword", 0, 0);
+		rlen = build_cmd(req, kACMCmdVerifyPolicy, ver_buf, ver_len);
+		olen = sizeof(resp);
+		assert(mini_acm_dispatch(&bst, &kCB, &benv, req, rlen, resp, &olen) == 0);
+		assert(olen == 4 + 16 + 4 && mini_acm_rd32(resp + 0) == 0);
+		assert(mini_acm_rd32(resp + 4) == kACMReqPasscodeValidated);
+		assert(mini_acm_rd32(resp + 8) == kACMReqStateUnsatisfied);
+
+		/* Revocation clears all context grants */
+		mini_acm_clear_all_biometry(&bst);
+		ver_len = build_verify_policy(ver_buf, bh, "DeviceOwnerAuthenticationWithBiometrics", 0, 0);
+		rlen = build_cmd(req, kACMCmdVerifyPolicy, ver_buf, ver_len);
+		olen = sizeof(resp);
+		assert(mini_acm_dispatch(&bst, &kCB, &benv, req, rlen, resp, &olen) == 0);
+		assert(mini_acm_rd32(resp + 0) == 0 && mini_acm_rd32(resp + 8) == kACMReqStateUnsatisfied);
+
+		/* 12. Wired DRCS cmd 17 (ParseAcl), cmd 12/30 (ProcessAcl*), cmd 31 (GetAclAuthMethod) & OrCompanion */
+		static const uint8_t kBioHash[32] = { 0x42, 0x99, 0x11, 0x77 };
+		auto cb_hash = [](void *, uint8_t out_h[32]) -> bool {
+			memcpy(out_h, kBioHash, 32);
+			return true;
+		};
+		MiniACMCallbacks bioCB = kCB;
+		bioCB.get_bio_hash = cb_hash;
+
+		/* 23G90 ModuleACM builds the policy 2 prompt from a one-of-two KofN. */
+		for (uint8_t preflight = 0; preflight <= 1; preflight++) {
+			ver_len = build_verify_policy(ver_buf, bh, "DeviceOwnerAuthentication", preflight, 0);
+			rlen = build_cmd(req, kACMCmdVerifyPolicy, ver_buf, ver_len);
+			olen = 285;
+			assert(mini_acm_dispatch(&bst, &bioCB, &benv, req, rlen, resp, &olen) == 0);
+			assert(olen == 285 && mini_acm_rd32(resp) == 0);
+			assert(mini_acm_rd32(resp + 4) == 7 && mini_acm_rd32(resp + 8) == kACMReqStateUnsatisfied);
+			assert(mini_acm_rd32(resp + 12) == 1 && mini_acm_rd32(resp + 16) == 0x58);
+			assert(mini_acm_rd32(resp + 20) == 1 && mini_acm_rd32(resp + 24) == 2);
+			assert(mini_acm_rd32(resp + 28) == kACMReqPasscodeValidated);
+			assert(mini_acm_rd32(resp + 32) == kACMReqStateUnsatisfied && mini_acm_rd32(resp + 40) == 4);
+			assert(mini_acm_rd32(resp + 48) == kACMReqBiometryMatched);
+			assert(mini_acm_rd32(resp + 52) == kACMReqStateUnsatisfied && mini_acm_rd32(resp + 60) == 221);
+			assert(memcmp(resp + 48 + 0x34, kBioHash, 32) == 0);
+		}
+		olen = 284;
+		assert(mini_acm_dispatch(&bst, &bioCB, &benv, req, rlen, resp, &olen) == kACMStatusBufferTooSmall);
+
+		/* Unsatisfied DeviceOwnerAuthentication when bio_allowed=false falls back to single PasscodeValidated */
+		benv.bio_allowed = false;
+		olen = sizeof(resp);
+		assert(mini_acm_dispatch(&bst, &bioCB, &benv, req, rlen, resp, &olen) == 0);
+		assert(olen == 4 + 16 + 4 && mini_acm_rd32(resp + 0) == 0 && mini_acm_rd32(resp + 4) == kACMReqPasscodeValidated);
+		benv.bio_allowed = true;
+
+		assert(mini_acm_grant_biometry(&bst, &bioCB, &benv, bh, 16));
+		ver_len = build_verify_policy(ver_buf, bh, "DeviceOwnerAuthenticationWithBiometricsOrCompanion", 0, 0);
+		rlen = build_cmd(req, kACMCmdVerifyPolicy, ver_buf, ver_len);
+		olen = sizeof(resp);
+		assert(mini_acm_dispatch(&bst, &bioCB, &benv, req, rlen, resp, &olen) == 0);
+		assert(olen == 4 + 16 + 221 && mini_acm_rd32(resp) == 1);
+		/* 23G90 ModuleACM ACMRequirementGetPropertyData(req, 301) reads pbioh at req + 0x34 (resp + 4 + 0x34); prop 303 (+0x54) stays zero. */
+		assert(memcmp(resp + 4 + 0x34, kBioHash, 32) == 0);
+		uint8_t zero80[80] = {};
+		assert(memcmp(resp + 4 + 0x54, zero80, sizeof(zero80)) == 0);
+
+		/* cmd 31 GetAclAuthMethod returns -7 (NotFound) before any ACL processed on bh */
+		rlen = build_cmd(req, kACMCmdGetAclAuthMethod, bh, 16);
+		olen = sizeof(resp);
+		assert(mini_acm_dispatch(&bst, &bioCB, &benv, req, rlen, resp, &olen) == kACMStatusNotFound);
+
+		/* DER constraint: { "cbio": true } -> SET(SEQ(UTF8 "cbio", BOOL true)) */
+		const uint8_t cbio_der[] = { 0x31, 0x0b, 0x30, 0x09, 0x0c, 0x04, 'c', 'b', 'i', 'o', 0x01, 0x01, 0x01 };
+		uint8_t p17[4 + sizeof(cbio_der)];
+		mini_acm_wr32(p17, (uint32_t)sizeof(cbio_der));
+		memcpy(p17 + 4, cbio_der, sizeof(cbio_der));
+		rlen = build_cmd(req, kACMCmdParseAcl, p17, sizeof(p17));
+		olen = sizeof(resp);
+		assert(mini_acm_dispatch(&bst, &bioCB, &benv, req, rlen, resp, &olen) == 0 && olen == 4);
+		assert((mini_acm_rd32(resp) & kACMAclCharBiometry) != 0);
+
+		/* cmd 30 ProcessAclAndCopyAuthMethod stores per-context auth method, readable via cmd 31 */
+		uint8_t p30[16 + 4 + sizeof(cbio_der) + 4 + 2 + 4 + 4] = {};
+		size_t poff = 0;
+		memcpy(p30 + poff, bh, 16); poff += 16;
+		mini_acm_wr32(p30 + poff, (uint32_t)sizeof(cbio_der)); poff += 4;
+		memcpy(p30 + poff, cbio_der, sizeof(cbio_der)); poff += sizeof(cbio_der);
+		mini_acm_wr32(p30 + poff, 2); poff += 4;
+		memcpy(p30 + poff, "od", 2); poff += 2;
+		poff += 8; /* purpose=0, params=0 */
+		rlen = build_cmd(req, kACMCmdProcessAclAndCopyAuthMethod, p30, poff);
+		olen = sizeof(resp);
+		assert(mini_acm_dispatch(&bst, &bioCB, &benv, req, rlen, resp, &olen) == 0);
+		assert(olen == 12 + sizeof(cbio_der) && mini_acm_rd32(resp) == 0 && mini_acm_rd32(resp + 4) == 1);
+
+		rlen = build_cmd(req, kACMCmdGetAclAuthMethod, bh, 16);
+		olen = sizeof(resp);
+		assert(mini_acm_dispatch(&bst, &bioCB, &benv, req, rlen, resp, &olen) == 0);
+		assert(olen == sizeof(cbio_der) && memcmp(resp, cbio_der, sizeof(cbio_der)) == 0);
+	}
 
 	printf("test-mini-acm: all assertions passed\n");
 	return 0;
@@ -443,7 +629,11 @@ def main():
         with open(src, "w", encoding="utf-8") as f:
             f.write(HARNESS)
         subprocess.check_call(
-            ["clang++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-I", INC_DIR, src, "-o", exe]
+            [
+                "clang++", "-std=c++17", "-Wall", "-Wextra", "-Werror",
+                "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+                "-I", INC_DIR, src, "-o", exe,
+            ]
         )
         subprocess.check_call([exe])
 

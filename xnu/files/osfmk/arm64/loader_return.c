@@ -60,6 +60,8 @@ extern void annibale_wifi_stop(void);
 extern void annibale_wifi_quiesce(void);
 extern void annibale_haptic_quiesce(void);
 extern void annibale_torch_quiesce(void);
+extern void annibale_fp_stop(void);
+extern void annibale_fp_quiesce(void);
 extern bool annibale_iris_return_quiesce(void);
 extern bool annibale_camera_return_quiesce(void);
 extern void annibale_modem_stop(void);
@@ -852,6 +854,7 @@ loader_return(void)
 	annibale_wifi_quiesce();         /* the Wi-Fi DSP, if it still runs (a panic), is not left to itself */
 	annibale_haptic_quiesce();      /* or the PMIC's haptics block of the other phone, if it was configured */
 	annibale_torch_quiesce();       /* or the other phone's, lit on its PMIC's flash module */
+	annibale_fp_quiesce();          /* release the fingerprint 1.8 V rail if it was powered */
 	bool display_quiesced = cpus_stopped;
 	if (cpus_stopped) {
 		if (annibale_halting_poweroff) {
