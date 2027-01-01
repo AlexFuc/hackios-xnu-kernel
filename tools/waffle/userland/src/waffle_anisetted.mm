@@ -1897,6 +1897,13 @@ struct AnisetteState {
 					@"X-Apple-Locale": wf_current_locale_id(),
 					@"X-Waffle-GSA-Client-Info": @WF_ANI_PROV_CLIENT_INFO,
 					@"X-Waffle-GSA-Device-Id": wf_safe_nsstr(device_id.c_str(), @""),
+					/* OnePlus 12: aliases consumed by waffle_authcompat (adapted from
+					 * tiann/iauth) which reads the same keys its anisetted returns. */
+					@"X-Idroid-GSA-Client-Info": @WF_ANI_PROV_CLIENT_INFO,
+					@"X-Idroid-GSA-Device-Id": wf_safe_nsstr(device_id.c_str(), @""),
+					@"mid": wf_safe_nsstr(mid.c_str(), @""),
+					@"otp": wf_safe_nsstr(otp.c_str(), @""),
+					@"routing": wf_safe_nsstr(routing_info.c_str(), @WF_ANI_DEFAULT_RINFO),
 				};
 				NSData *json = [NSJSONSerialization dataWithJSONObject:d options:0 error:nil];
 				if (json.length) {
@@ -2369,16 +2376,19 @@ struct AnisetteState {
 		bool sprov = (store_profile != nullptr);
 		size_t md_cnt = md_profiles.size();
 		std::string ri = wf_json_escape(routing_info);
+		std::string sg = wf_json_escape(store_guid);
 		pthread_mutex_unlock(&mu);
 		std::string ver = wf_json_escape(apple_auth::version() ? apple_auth::version() : "unknown");
 		std::string out;
-		out.reserve(256u + ri.size() + ver.size());
+		out.reserve(256u + ri.size() + ver.size() + sg.size());
 		char head[224];
 		snprintf(head, sizeof(head),
 		    "{\"status\":\"ok\",\"provisioned\":%s,\"store_provisioned\":%s,\"md_v1\":true,\"gsa_proxy\":true,\"kbsync\":%s,\"md_count\":%zu,\"rinfo\":\"",
 		    prov ? "true" : "false", sprov ? "true" : "false", WF_ANI_HAS_KBSYNC ? "true" : "false", md_cnt);
 		out += head;
 		out += ri;
+		out += "\",\"store_guid\":\"";
+		out += sg;
 		out += "\",\"version\":\"";
 		out += ver;
 		out += "\"}";
@@ -3109,7 +3119,8 @@ handle_client(int cfd)
 			close(cfd);
 			return;
 		}
-		if (path_is_endpoint(path, "/") || path_is_endpoint(path, "/v1/headers") || reprov) {
+		if (path_is_endpoint(path, "/") || path_is_endpoint(path, "/v1/headers") ||
+		    path_is_endpoint(path, "/v1/anisette") || reprov) {
 			std::string body = g_state.build_headers_json(reprov, force_override, path);
 			if (!body.empty()) {
 				send_http_json(cfd, 200, "OK", body);

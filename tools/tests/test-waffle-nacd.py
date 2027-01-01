@@ -195,7 +195,7 @@ def test_root_and_workflow():
     assert '"--port", "19836"' in r
     assert "if 'waffle_nacd' in installed_bins:" in r
     w = WORKFLOW.read_text()
-    assert "name: waffle_nacd" in w
+    assert "name: waffle auth daemons (nacd + fairplayd)" in w
     assert "tools/waffle/build_waffle_nacd.sh out" in w
     b = BUILD_SH.read_text()
     assert "d568885d64c89db5b9a722f0c1bef05aa92f84ca" in b

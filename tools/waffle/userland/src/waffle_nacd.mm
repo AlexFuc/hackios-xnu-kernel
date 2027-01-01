@@ -516,11 +516,15 @@ static void
 waffle_nac_sync_identity(const std::string& state_dir)
 {
   const std::string target = state_dir + "/identity.json";
-  struct stat st{};
-  if (stat(target.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0) {
+  const std::string shared = std::string(WAFFLE_NACD_DIR) + "/identity.json";
+  auto file_ok = [](const std::string& p) {
+    struct stat st{};
+    return stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0;
+  };
+  if (file_ok(target) && file_ok(shared)) {
     return;
   }
-  std::string dev_id, hw_hex;
+  std::string dev_id, hw_hex, store_guid;
   for (int attempt = 0; attempt < 10 && dev_id.empty(); ++attempt) {
     Bytes raw;
     if (read_file_bytes(std::string(WAFFLE_NACD_DIR) + "/adi/state.json", 16384, raw) &&
@@ -532,6 +536,7 @@ waffle_nac_sync_identity(const std::string& state_dir)
           NSDictionary* j = (NSDictionary*)obj;
           NSString* dev = [j[@"device_id"] isKindOfClass:[NSString class]] ? j[@"device_id"] : nil;
           NSString* hw = [j[@"hw_hex"] isKindOfClass:[NSString class]] ? j[@"hw_hex"] : nil;
+          NSString* sg = [j[@"store_guid"] isKindOfClass:[NSString class]] ? j[@"store_guid"] : nil;
           if (dev.length == 36 && hw.length == 40) {
             dev_id = dev.UTF8String ?: "";
             std::string lower = hw.UTF8String ?: "";
@@ -543,6 +548,13 @@ waffle_nac_sync_identity(const std::string& state_dir)
               if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) hex = false;
             }
             if (hex) hw_hex = lower;
+            if (sg.length == 12) {
+              std::string g = sg.UTF8String ?: "";
+              for (char& c : g) {
+                if (c >= 'a' && c <= 'f') c = static_cast<char>(c - 'a' + 'A');
+              }
+              store_guid = g;
+            }
           }
         }
       }
@@ -554,13 +566,21 @@ waffle_nac_sync_identity(const std::string& state_dir)
     return;
   }
   @autoreleasepool {
-    NSDictionary* idObj = @{
+    NSMutableDictionary* idObj = [@{
       @"device_id": [NSString stringWithUTF8String:dev_id.c_str()],
       @"hardware_hex": [NSString stringWithUTF8String:hw_hex.c_str()],
-    };
+    } mutableCopy];
+    if (store_guid.size() == 12) {
+      idObj[@"store_guid"] = [NSString stringWithUTF8String:store_guid.c_str()];
+    }
     NSData* out = [NSJSONSerialization dataWithJSONObject:idObj options:0 error:nil];
-    if (out && write_file_atomic(target, out.bytes, out.length)) {
-      logf("IDENT  derived %s from waffle_anisetted state.json", target.c_str());
+    if (out) {
+      if (write_file_atomic(target, out.bytes, out.length)) {
+        logf("IDENT  derived %s from waffle_anisetted state.json", target.c_str());
+      }
+      if (shared != target && write_file_atomic(shared, out.bytes, out.length)) {
+        logf("IDENT  shared %s for waffle_authcompat", shared.c_str());
+      }
     }
   }
 }

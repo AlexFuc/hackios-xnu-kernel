@@ -35,6 +35,7 @@ INPUT26_OPTIONAL_DYLIBS = (
     ("lib/libannibale-audiomxd26.dylib", "/annibale/lib/libannibale-audiomxd26.dylib audiomxd VoiceMemos"),
     ("lib/libannibale-compass26.dylib", "/annibale/lib/libannibale-compass26.dylib locationd geod Compass Maps Weather Measure"),
     ("lib/libannibale-store26.dylib", "/annibale/lib/libannibale-store26.dylib appstored AppStore Games Music Podcasts Books AppleTV Stocks StocksWidget itunesstored amsengagementd amsaccountsd accountsd akd Preferences BatterySettingsExtension BatteryUIExtension appleaccountd jetpackassetd storekitd itunescloudd absd cdpd ind familycircled cloudd apsd com.apple.sbd ProtectedCloudKeySyncing dataaccessd calaccessd cloudphotod photolibraryd bookdatastored findmydeviced AccountAuthenticationDialog AuthKitUIService AuthenticationServicesAgent WebSheet com.apple.WebKit.Networking"),
+    ("lib/libannibale-authcompat.dylib", "/annibale/lib/libannibale-authcompat.dylib akd accountsd appleaccountd cdpd mobileactivationd Preferences Setup PurpleBuddy cloudd apsd ind identityservicesd familycircled AuthKitUIService AuthenticationServicesUI AuthorizationPromptService AppStore appstored amsaccountsd itunesstored amsengagementd storekitd jetpackassetd MobileStore Weather weatherd WeatherWidget Stocks Music installd"),
     ("lib/libannibale-waffle-bb26.dylib", "/annibale/lib/libannibale-waffle-bb26.dylib CommCenter"),
     ("lib/libannibale-oslog.dylib", "/annibale/lib/libannibale-oslog.dylib CommCenter"),
 )
