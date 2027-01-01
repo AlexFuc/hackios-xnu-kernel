@@ -439,6 +439,11 @@ jobs:
           ! otool -L out/waffle_anisetted | grep -q PrivateFrameworks
           shasum -a 256 out/waffle_anisetted | tee out/waffle_anisetted.sha256
 
+      - name: waffle Face ID daemon + SpringBoard bridge
+        run: |
+          set -euo pipefail
+          bash tools/waffle/build_waffle_faced.sh out
+
       - name: waffle auth daemons (nacd + fairplayd)
         run: |
           set -euo pipefail

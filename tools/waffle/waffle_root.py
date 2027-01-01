@@ -36,6 +36,7 @@ INPUT26_OPTIONAL_DYLIBS = (
     ("lib/libannibale-compass26.dylib", "/annibale/lib/libannibale-compass26.dylib locationd geod Compass Maps Weather Measure"),
     ("lib/libannibale-store26.dylib", "/annibale/lib/libannibale-store26.dylib appstored AppStore Games Music Podcasts Books AppleTV Stocks StocksWidget itunesstored amsengagementd amsaccountsd accountsd akd Preferences BatterySettingsExtension BatteryUIExtension appleaccountd jetpackassetd storekitd itunescloudd absd cdpd ind familycircled cloudd apsd com.apple.sbd ProtectedCloudKeySyncing dataaccessd calaccessd cloudphotod photolibraryd bookdatastored findmydeviced AccountAuthenticationDialog AuthKitUIService AuthenticationServicesAgent WebSheet com.apple.WebKit.Networking"),
     ("lib/libannibale-authcompat.dylib", "/annibale/lib/libannibale-authcompat.dylib akd accountsd appleaccountd cdpd mobileactivationd Preferences Setup PurpleBuddy cloudd apsd ind identityservicesd familycircled AuthKitUIService AuthenticationServicesUI AuthorizationPromptService AppStore appstored amsaccountsd itunesstored amsengagementd storekitd jetpackassetd MobileStore Weather weatherd WeatherWidget Stocks Music installd"),
+    ("lib/libannibale-face-sb.dylib", "/annibale/lib/libannibale-face-sb.dylib SpringBoard"),
     ("lib/libannibale-waffle-bb26.dylib", "/annibale/lib/libannibale-waffle-bb26.dylib CommCenter"),
     ("lib/libannibale-oslog.dylib", "/annibale/lib/libannibale-oslog.dylib CommCenter"),
 )
@@ -46,6 +47,7 @@ INPUT26_OPTIONAL_BINS = (
     "waffle_anisetted",
     "waffle_nacd",
     "waffle_fairplayd",
+    "waffle_faced",
 )
 PRUNE_LAUNCH_DAEMONS = (
     "/System/Library/LaunchDaemons/com.apple.mobile.lockdown.plist",
@@ -127,6 +129,29 @@ FAIRPLAYD_LAUNCH_DAEMON = {
     },
     "StandardOutPath": "/private/var/tmp/waffle_fairplayd.log",
     "StandardErrorPath": "/private/var/tmp/waffle_fairplayd.log",
+}
+
+
+FACED_LAUNCH_DAEMON_KEY = "/System/Library/LaunchDaemons/com.annibale.waffle-faced.plist"
+FACED_LAUNCH_DAEMON = {
+    "Label": "com.annibale.waffle-faced",
+    "ProgramArguments": ["/annibale/bin/waffle_faced", "daemon", "-u", "501"],
+    "RunAtLoad": True,
+    "KeepAlive": True,
+    "EnablePressuredExit": False,
+    "ExitTimeOut": 3,
+    "ThrottleInterval": 2,
+    "ProcessType": "Interactive",
+    "UserName": "root",
+    "Umask": 0o077,
+    "JetsamProperties": {
+        "ActiveSoftMemoryLimit": 64,
+        "InactiveHardMemoryLimit": 48,
+        "JetsamMemoryLimit": 64,
+        "JetsamPriority": 100,
+    },
+    "StandardOutPath": "/private/var/tmp/waffle_faced.log",
+    "StandardErrorPath": "/private/var/tmp/waffle_faced.log",
 }
 
 
@@ -427,6 +452,10 @@ def install_input26(root, artifacts, scratch, *, graphics_profile=None):
             if 'waffle_fairplayd' in installed_bins:
                 if ld.get(FAIRPLAYD_LAUNCH_DAEMON_KEY) != FAIRPLAYD_LAUNCH_DAEMON:
                     ld[FAIRPLAYD_LAUNCH_DAEMON_KEY] = dict(FAIRPLAYD_LAUNCH_DAEMON)
+                    lp_changed = True
+            if 'waffle_faced' in installed_bins:
+                if ld.get(FACED_LAUNCH_DAEMON_KEY) != FACED_LAUNCH_DAEMON:
+                    ld[FACED_LAUNCH_DAEMON_KEY] = dict(FACED_LAUNCH_DAEMON)
                     lp_changed = True
             if lp_changed:
                 staged_lp = scratch / 'launchd.plist'
