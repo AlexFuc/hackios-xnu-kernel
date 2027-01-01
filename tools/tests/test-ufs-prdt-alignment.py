@@ -25,7 +25,7 @@ typedef uintptr_t vm_offset_t;
 #define PAGE_SHIFT 12
 #define PAGE_SIZE (1u << PAGE_SHIFT)
 #define PAGE_MASK (PAGE_SIZE - 1)
-#define PRD_MAX (256 * 1024)
+#define UFSHC_PRD_MAX (256 * 1024)
 #define B_READ 1
 #define B_FUA 0x00000400
 

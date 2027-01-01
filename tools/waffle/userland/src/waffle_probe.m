@@ -33,6 +33,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "waffle_telephony_status.h"
+#include "waffle_perf_bench.inc"
 
 struct waffle_motion_snapshot_v1 {
 	uint64_t received_at;
@@ -693,7 +694,7 @@ main(int argc, char **argv)
 	@autoreleasepool {
 		setvbuf(stdout, NULL, _IONBF, 0);
 		if (argc < 2) {
-			printf("usage: waffle_probe sensors | audio | video [front] | photo [front] | carriers | telephony | carrier-links | carrier-links-reset | open BUNDLEID\n");
+			printf("usage: waffle_probe sensors | audio | video [front] | photo [front] | carriers | telephony | carrier-links | carrier-links-reset | open BUNDLEID | perf-storage | perf-cpu | perf-gpu\n");
 			return 2;
 		}
 		if (strcmp(argv[1], "sensors") == 0) return cmd_sensors();
@@ -705,6 +706,9 @@ main(int argc, char **argv)
 		if (strcmp(argv[1], "video") == 0 || strcmp(argv[1], "photo") == 0)
 			return cmd_video(argc > 2 && strcmp(argv[2], "front") == 0, strcmp(argv[1], "photo") == 0);
 		if (strcmp(argv[1], "open") == 0 && argc > 2) return cmd_open(argv[2]);
+		if (strcmp(argv[1], "perf-storage") == 0) return cmd_perf_storage();
+		if (strcmp(argv[1], "perf-cpu") == 0) return cmd_perf_cpu();
+		if (strcmp(argv[1], "perf-gpu") == 0) return cmd_perf_gpu();
 		printf("unknown subcommand: %s\n", argv[1]);
 		return 2;
 	}

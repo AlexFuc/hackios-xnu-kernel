@@ -15,15 +15,18 @@ STUBS = r"""
 #include <sys/types.h>
 
 struct apfs_mount { int commits; };
-struct apfs_node { struct apfs_mount *an_mount; int an_wseq; };
-typedef struct vnode { bool regular; off_t size; struct apfs_node node; } *vnode_t;
+struct apfs_node { struct apfs_mount *an_mount; int an_wseq; bool an_gone; };
+typedef struct vnode { bool regular; off_t size; bool recycled; bool inuse; struct apfs_node node; } *vnode_t;
 struct vnop_fsync_args { vnode_t a_vp; int a_waitfor; };
 enum { MNT_WAIT = 1, UBC_SYNC = 2, UBC_PUSHDIRTY = 4, APFS_WHY_FSYNC = 8, F_FULLFSYNC = 10, F_BARRIERFSYNC = 11 };
 #define APFS_VP(vp) (&(vp)->node)
+#define os_atomic_load(p, order) (*(p))
 
 static bool writable = true, data_dirty = false;
 static int page_error, commit_error, pushes, flushes, flags;
 static int vnode_isreg(vnode_t vp) { return vp->regular; }
+static int vnode_isrecycled(vnode_t vp) { return vp->recycled; }
+static int vnode_isinuse(vnode_t vp, int refcnt) { (void)refcnt; return vp->inuse; }
 static off_t ubc_getsize(vnode_t vp) { return vp->size; }
 static int ubc_msync(vnode_t vp, off_t start, off_t end, void *resid, int requested) {
     assert(start == 0 && end == vp->size && resid == NULL);
@@ -43,7 +46,7 @@ static int apfs_wcommit(struct apfs_mount *am, bool push, int seq, int why) {
 TESTS = r"""
 int main(void) {
     struct apfs_mount mount = {0};
-    struct vnode vnode = {true, 65536, {&mount, 2}};
+    struct vnode vnode = {true, 65536, false, true, {&mount, 2, false}};
     struct vnop_fsync_args args = {&vnode, MNT_WAIT};
     const int errors[] = {EIO, ENOSPC, 0};
     for (size_t i = 0; i < sizeof(errors)/sizeof(errors[0]); i++) {
@@ -92,6 +95,15 @@ int main(void) {
     args.a_waitfor = MNT_WAIT;
     assert(apfs_vnop_fsync(&args) == 0 && pushes == 1 && flushes == 1 && !data_dirty);
     assert(apfs_vnop_fsync(&args) == 0 && pushes == 2 && flushes == 1);
+
+    /* Recycled unlinked zero-size vnode skips full volume flush during vclean. */
+    vnode.size = 0;
+    vnode.recycled = true;
+    vnode.inuse = false;
+    vnode.node.an_gone = true;
+    data_dirty = true;
+    flushes = 0;
+    assert(apfs_vnop_fsync(&args) == 0 && flushes == 0 && data_dirty);
 }
 """
 

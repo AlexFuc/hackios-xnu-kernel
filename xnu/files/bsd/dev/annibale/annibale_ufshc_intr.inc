@@ -153,8 +153,8 @@ ufshc_process_completions(void)
 			 */
 			if (ok && !is_write && !hc_dma_coherent) {
 				uint32_t nsegs = s->utrd[7] & 0xffff;
-				if (nsegs > UCD_PRDT_ENTRIES) {
-					nsegs = UCD_PRDT_ENTRIES;
+				if (nsegs > UFSHC_PRDT_ENTRIES) {
+					nsegs = UFSHC_PRDT_ENTRIES;
 				}
 				for (uint32_t k = 0; k < nsegs; k++) {
 					volatile uint32_t *prd = s->ucd + (UCD_PRDT + 16 * k) / 4;

@@ -20,8 +20,12 @@ struct ufshc_loader {
 	volatile uint32_t *cnr_at_switch;       /* this kernel's: UTRLCNR when its list went in */
 };
 
+#define UFSHC_PRD_MAX           (256u << 10)    /* maximum bytes per PRDT segment */
+#define UFSHC_PRDT_ENTRIES      64u             /* PRDT entries per transfer descriptor */
+
 bool ufshc_probe(const struct ufshc_loader *loader, bool only);
 bool ufshc_available(void);
+uint32_t ufshc_queue_depth(void);
 void ufshc_set_luns(uint32_t mask);
 int ufshc_switch_in(bool prove);
 int ufshc_switch_out(const char *why);

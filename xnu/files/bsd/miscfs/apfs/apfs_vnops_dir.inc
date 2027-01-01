@@ -195,10 +195,15 @@ apfs_vnop_link(struct vnop_link_args *ap)
 
 /* An object that lost its last name and is not open: its pages and its vnode go too. */
 static void
-apfs_wgone(vnode_t vp)
+apfs_wgone(vnode_t vp, uint64_t id)
 {
 	if (vnode_isreg(vp)) {
+		struct apfs_node *an = APFS_VP(vp);
+
 		ubc_setsize(vp, 0);
+		if (id == an->an_id) {
+			os_atomic_store(&an->an_gone, true, release);
+		}
 	}
 	vnode_recycle(vp);
 }
@@ -234,7 +239,7 @@ apfs_wremove(vnode_t dvp, vnode_t vp, struct componentname *cnp, bool dir)
 	if (error == 0) {
 		cache_purge(vp);
 		if (gone) {
-			apfs_wgone(vp);
+			apfs_wgone(vp, id);
 		}
 	}
 	return error;
@@ -305,7 +310,7 @@ apfs_wrename(vnode_t fdvp, vnode_t fvp, struct componentname *fcnp, vnode_t tdvp
 		if (tvp != NULLVP) {
 			cache_purge(tvp);
 			if (gone) {
-				apfs_wgone(tvp);
+				apfs_wgone(tvp, replaced);
 			}
 		}
 		cache_purge_negatives(tdvp);

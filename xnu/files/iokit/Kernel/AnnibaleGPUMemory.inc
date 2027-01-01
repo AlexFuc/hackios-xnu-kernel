@@ -858,13 +858,15 @@ AnnibaleGPUUserClient::gemNew(struct msm_gem_new * request, uint64_t * iova, str
 	uint64_t old;
 
 	nanoseconds_to_absolutetime(GPU_KEPT_SECONDS * NSEC_PER_SEC, &old);
+	/* A close can return a buffer after began, while gemNew is waiting for the lock. */
+	const uint64_t expire_before = began > old ? began - old : 0;
 	bool size_seen = false;         /* the pool has an entry of the size asked, whatever its flags: a miss is for the flags */
 	uint32_t expired = 0;
 
 	for (uint32_t i = 0; i < GPU_KEPT; i++) {
 		struct gpu_kept * k = &fKept[i];
 
-		if (k->memory != NULL && began - k->since > old && expired < GPU_EXPIRE_BUDGET) {
+		if (k->memory != NULL && k->since < expire_before && expired < GPU_EXPIRE_BUDGET) {
 			if (!dropKept(k, &garbage)) {
 				ioUnlock(io, acq);
 				gpuGarbageFlush(&garbage);

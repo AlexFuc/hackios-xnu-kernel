@@ -42,7 +42,9 @@ harness = r"""
 typedef uintptr_t vm_offset_t;
 typedef int wait_result_t;
 typedef void *event_t, *thread_t;
+#ifndef __unused
 #define __unused __attribute__((unused))
+#endif
 #define THREAD_UNINT 0
 #define THREAD_AWAKENED 0
 #define THREAD_CONTINUE_NULL NULL

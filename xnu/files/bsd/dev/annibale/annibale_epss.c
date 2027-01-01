@@ -45,11 +45,21 @@ extern bool adreno8_gpu_gaming_hint(void);
 #define EPSS_DOM_GOLD           3u      /* cores 2-4: Cortex-A720 */
 
 #define TICK_MS                 15
+#define DAILY_IDLE_TICK_MS      24      /* adaptive screen-on stillness coalescing (woken <1ms on touch/work hint) */
+#define DAILY_IDLE_ENTER_TICKS  34      /* ~510 ms sustained stillness before coalescing periodic wakes */
+#define DAILY_IDLE_BUSY_MAX     100     /* max busy permille across all domains to stay in coalesced idle */
+#define DAILY_BURST_BUSY        800     /* >=80% core saturation at low OPP jumps straight to daily_boost */
 #define DARK_TICK_MS            150     /* waffle screen-off polling coalesce */
-#define DAILY_DOWN_MS           200
-#define GAMING_DOWN_MS          400
-#define BOOST_MS                600
-#define BOOST_MHZ               2800
+#define DAILY_DOWN_MS           140     /* responsive drop to efficient clocks after daily bursts */
+#define GAMING_DOWN_MS          400     /* steady frequency floor during sustained gaming */
+#define BOOST_MS                600     /* gaming touch hold */
+#define DAILY_BOOST_MS          300     /* crisp daily touch hold without long high-voltage tail */
+#define BOOST_MHZ               2800    /* gaming/peak boost target */
+#define DAILY_BOOST_LITTLE_MHZ  1689    /* SM8650 A520 perf/W sweet spot */
+#define DAILY_BOOST_GOLD_MHZ    2150    /* SM8650 A720 smooth 120 Hz UI boost */
+#define DAILY_BOOST_GOLD_PLUS_MHZ 2380  /* SM8650 A720+ interactive boost */
+#define DAILY_BOOST_PRIME_MHZ   2265    /* SM8650 Cortex-X4 efficient boost (ramps to 3302 on load) */
+#define DAILY_ECO_BUSY_TARGET   720     /* eco profile (cpufreq_profile=3): bias toward lower OPPs */
 #define WI_HINT_GAP_MS          8u
 #define WI_HINT_MAX_AGE_MS      40u
 #define WI_HINT_MAX_HOLD_MS     18u
@@ -57,7 +67,7 @@ extern bool adreno8_gpu_gaming_hint(void);
 #define DAILY_BUSY_LITTLE       600     /* A520 responsive to UI/background bursts */
 #define DAILY_BUSY_BIG          600     /* A720/X4 ramp smoothly on foreground/app-switch */
 #define GAMING_BUSY_TARGET      550     /* faster ramp-up for frame-pacing stability */
-#define GAMING_ENTER_TICKS      60      /* 0.9 s sustained GPU or CPU load -> Gaming */
+#define GAMING_ENTER_TICKS      45      /* 0.68 s sustained GPU or CPU load -> Gaming */
 #define GAMING_EXIT_TICKS       200     /* 3.0 s low load -> back to Daily */
 #define GAMING_FLOOR_LITTLE_MHZ 900
 #define GAMING_FLOOR_GOLD_MHZ   1500
@@ -103,7 +113,7 @@ static const struct {
 #define GPU_TSENS_FIRST         1
 #define GPU_TSENS_LAST          8
 
-static uint32_t mode, profile_override;         /* cpufreq_profile: 0=auto, 1=daily, 2=gaming */
+static uint32_t mode, profile_override;         /* cpufreq_profile: 0=auto, 1=daily, 2=gaming, 3=eco */
 static bool gaming_mode, epss_governing;
 static uint32_t epss_touch_event;
 static bool epss_events_enabled;       /* boot-arg only; defaults to legacy cadence */
@@ -111,7 +121,19 @@ static struct epss_hint_state epss_hints;
 static uint64_t epss_hint_gap_abs, epss_hint_age_abs, epss_hint_hold_abs, epss_hint_run_gap_abs;
 static uint64_t epss_hints_accepted, epss_early_wakes, epss_early_lifts, epss_hint_thermal_skips;
 
+static int
+epss_perf_gaming_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1,
+    __unused int arg2, struct sysctl_req *req)
+{
+	uint32_t v = __atomic_load_n(&gaming_mode, __ATOMIC_RELAXED) ? 1u : 0u;
+	return SYSCTL_OUT(req, &v, sizeof(v));
+}
+
 SYSCTL_DECL(_kern_annibale);
+SYSCTL_UINT(_kern_annibale, OID_AUTO, perf_profile, CTLFLAG_RW | CTLFLAG_LOCKED,
+    &profile_override, 0, "OnePlus 12 EPSS profile: 0=auto, 1=daily, 2=gaming, 3=eco");
+SYSCTL_PROC(_kern_annibale, OID_AUTO, perf_gaming, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, epss_perf_gaming_sysctl, "IU", "OnePlus 12 adaptive Gaming mode active");
 SYSCTL_QUAD(_kern_annibale, OID_AUTO, epss_hints_accepted, CTLFLAG_RD | CTLFLAG_LOCKED,
     &epss_hints_accepted, "accepted Waffle deadline hints");
 SYSCTL_QUAD(_kern_annibale, OID_AUTO, epss_early_wakes, CTLFLAG_RD | CTLFLAG_LOCKED,
@@ -154,7 +176,7 @@ static vm_offset_t tsens[SENSOR_GROUPS], gpu_tsens;
 static struct {
 	vm_offset_t base;
 	bool usable, ours, per_core;
-	uint32_t count, cores, now, limit, ceiling, boost, gaming_floor, batt_warm_cap, cool_ticks, warm_ticks, changes;
+	uint32_t count, cores, now, limit, ceiling, boost, daily_boost, gaming_floor, batt_warm_cap, cool_ticks, warm_ticks, changes;
 	uint64_t low_since;
 	struct epss_level level[EPSS_LUT_ROWS];
 } dom[EPSS_DOMAINS];
@@ -316,10 +338,18 @@ epss_urgent_allowed(bool dark, bool valid, int32_t tenths, int32_t battery_c,
 static void
 epss_urgent_lift(void)
 {
+	uint32_t prof = __atomic_load_n(&profile_override, __ATOMIC_RELAXED);
+	bool eco = (prof == 3u);
+	bool use_daily = !__atomic_load_n(&gaming_mode, __ATOMIC_RELAXED);
 	for (uint32_t d = 0; d < EPSS_DOMAINS; d++) {
 		if (!dom[d].usable || !dom[d].ours) continue;
+		uint32_t b_lvl = (use_daily && dom[d].daily_boost != 0) ? dom[d].daily_boost : dom[d].boost;
+		uint32_t cap = dom[d].ceiling;
+		if (eco && dom[d].batt_warm_cap < cap) {
+			cap = dom[d].batt_warm_cap;
+		}
 		uint32_t target = epss_hint_lift(dom[d].count, dom[d].now,
-		    dom[d].boost, dom[d].limit, dom[d].ceiling, true);
+		    b_lvl, dom[d].limit, cap, true);
 		if (target != dom[d].now) {
 			dom[d].low_since = 0;
 			go(d, target);
@@ -333,16 +363,18 @@ governor_thread(__unused void *arg, __unused wait_result_t wr)
 {
 	const ml_topology_info_t *topology = ml_get_topology_info();
 	uint64_t idle_before[EPSS_CORES] = { 0 }, then = mach_absolute_time();
-	uint64_t boost_abs, daily_down_abs, gaming_down_abs, report_at = 0;
-	uint32_t gaming_hi_ticks = 0, gaming_lo_ticks = 0;
+	uint64_t boost_abs, daily_boost_abs, daily_down_abs, gaming_down_abs, report_at = 0;
+	uint32_t gaming_hi_ticks = 0, gaming_lo_ticks = 0, idle_streak = 0;
 	bool batt_crit = false, batt_hot = false, batt_warm = false;
 	bool prior_dark = annibale_display_is_off();
-	uint64_t tick_abs, dark_tick_abs;
+	uint64_t tick_abs, idle_tick_abs, dark_tick_abs;
 	nanoseconds_to_absolutetime(TICK_MS * NSEC_PER_MSEC, &tick_abs);
+	nanoseconds_to_absolutetime(DAILY_IDLE_TICK_MS * NSEC_PER_MSEC, &idle_tick_abs);
 	nanoseconds_to_absolutetime(DARK_TICK_MS * NSEC_PER_MSEC, &dark_tick_abs);
 	uint64_t next_period = epss_next_period(then, prior_dark ? dark_tick_abs : tick_abs);
 
 	nanoseconds_to_absolutetime(BOOST_MS * NSEC_PER_MSEC, &boost_abs);
+	nanoseconds_to_absolutetime(DAILY_BOOST_MS * NSEC_PER_MSEC, &daily_boost_abs);
 	nanoseconds_to_absolutetime(DAILY_DOWN_MS * NSEC_PER_MSEC, &daily_down_abs);
 	nanoseconds_to_absolutetime(GAMING_DOWN_MS * NSEC_PER_MSEC, &gaming_down_abs);
 	for (unsigned int i = 0; i < topology->num_cpus && i < EPSS_CORES; i++) {
@@ -379,8 +411,10 @@ governor_thread(__unused void *arg, __unused wait_result_t wr)
 		if (epss_events_enabled) {
 			if (!epss_period_due(now, next_period, dark, prior_dark)) {
 				__atomic_add_fetch(&epss_early_wakes, 1, __ATOMIC_RELAXED);
+				idle_streak = 0;
 				touched = dark ? 0 : annibale_cpufreq_touched();
-				bool touch_active = touched && now >= touched && now - touched < boost_abs;
+				uint64_t cur_boost_abs = gaming_mode ? boost_abs : daily_boost_abs;
+				bool touch_active = touched && now >= touched && now - touched < cur_boost_abs;
 				if (!dark && (touch_active || epss_hint_active(&epss_hints, now))) {
 					valid = hottest(&tenths, &all_fresh);
 					if (epss_urgent_allowed(dark, valid && all_fresh, tenths, battery_c,
@@ -395,7 +429,9 @@ governor_thread(__unused void *arg, __unused wait_result_t wr)
 				continue;
 			}
 			prior_dark = dark;
-			next_period = epss_next_period(now, dark ? dark_tick_abs : tick_abs);
+			uint64_t step_period = dark ? dark_tick_abs :
+			    (!gaming_mode && idle_streak >= DAILY_IDLE_ENTER_TICKS ? idle_tick_abs : tick_abs);
+			next_period = epss_next_period(now, step_period);
 		}
 		span = now - then;
 		then = now;
@@ -452,20 +488,24 @@ governor_thread(__unused void *arg, __unused wait_result_t wr)
 				batt_warm = false;
 			}
 		}
-		/* Adaptive Daily vs Gaming mode detector with hysteresis & thermal exit */
+		/* Adaptive Daily vs Gaming vs Eco mode detector with hysteresis & thermal exit */
+		uint32_t prof = __atomic_load_n(&profile_override, __ATOMIC_RELAXED);
+		bool eco_mode = (prof == 3u);
 		bool thermal_exit = !valid || tenths >= HOT_TENTHS || batt_hot || batt_crit;
 		if (dark) {
 			if (gaming_mode) {
-				gaming_mode = false;
+				__atomic_store_n(&gaming_mode, false, __ATOMIC_RELAXED);
 				printf("cpufreq: screen off -> Daily\n");
 			}
 			gaming_hi_ticks = 0;
 			gaming_lo_ticks = 0;
-		} else if (profile_override == 1) {
-			gaming_mode = false;
+		} else if (prof == 1u || eco_mode) {
+			__atomic_store_n(&gaming_mode, false, __ATOMIC_RELAXED);
+			gaming_hi_ticks = 0;
+			gaming_lo_ticks = 0;
 		} else if (thermal_exit) {
 			if (gaming_mode) {
-				gaming_mode = false;
+				__atomic_store_n(&gaming_mode, false, __ATOMIC_RELAXED);
 				if (batt_temp_valid(battery_c)) {
 					printf("cpufreq: thermal (%d.%d C, batt %d C) Gaming -> Daily\n",
 					    tenths / 10, (tenths < 0 ? -tenths : tenths) % 10, battery_c);
@@ -476,8 +516,8 @@ governor_thread(__unused void *arg, __unused wait_result_t wr)
 			}
 			gaming_hi_ticks = 0;
 			gaming_lo_ticks = 0;
-		} else if (profile_override == 2) {
-			gaming_mode = true;
+		} else if (prof == 2u) {
+			__atomic_store_n(&gaming_mode, true, __ATOMIC_RELAXED);
 		} else {
 			high_demand = adreno8_gpu_gaming_hint() ||
 			    busy[EPSS_DOM_PRIME] >= 750 || busy[EPSS_DOM_GOLD_PLUS] >= 750 ||
@@ -485,18 +525,32 @@ governor_thread(__unused void *arg, __unused wait_result_t wr)
 			if (high_demand) {
 				gaming_lo_ticks = 0;
 				if (!gaming_mode && ++gaming_hi_ticks >= GAMING_ENTER_TICKS) {
-					gaming_mode = true;
+					__atomic_store_n(&gaming_mode, true, __ATOMIC_RELAXED);
 					gaming_hi_ticks = 0;
 					printf("cpufreq: adaptive profile Daily -> Gaming\n");
 				}
 			} else {
 				gaming_hi_ticks = 0;
 				if (gaming_mode && ++gaming_lo_ticks >= GAMING_EXIT_TICKS) {
-					gaming_mode = false;
+					__atomic_store_n(&gaming_mode, false, __ATOMIC_RELAXED);
 					gaming_lo_ticks = 0;
 					printf("cpufreq: adaptive profile Gaming -> Daily\n");
 				}
 			}
+		}
+		uint32_t max_busy = 0;
+		for (uint32_t d = 0; d < EPSS_DOMAINS; d++) {
+			if (busy[d] > max_busy) max_busy = busy[d];
+		}
+		uint64_t cur_boost_abs = gaming_mode ? boost_abs : daily_boost_abs;
+		bool touch_window = touched != 0 && now >= touched && now - touched < cur_boost_abs;
+		bool hint_window = epss_events_enabled && epss_hint_active(&epss_hints, now);
+		if (!dark && !gaming_mode && gaming_hi_ticks == 0 && !touch_window && !hint_window && max_busy < DAILY_IDLE_BUSY_MAX) {
+			if (idle_streak < DAILY_IDLE_ENTER_TICKS) {
+				idle_streak++;
+			}
+		} else {
+			idle_streak = 0;
 		}
 		down_abs = gaming_mode ? gaming_down_abs : daily_down_abs;
 		for (uint32_t d = 0; d < EPSS_DOMAINS; d++) {
@@ -533,7 +587,7 @@ governor_thread(__unused void *arg, __unused wait_result_t wr)
 				cap = 0;
 			} else if (batt_hot && cap > dom[d].gaming_floor) {
 				cap = dom[d].gaming_floor;
-			} else if (batt_warm && cap > dom[d].batt_warm_cap) {
+			} else if ((batt_warm || eco_mode) && cap > dom[d].batt_warm_cap) {
 				cap = dom[d].batt_warm_cap;
 			}
 			if (mode == 2) {
@@ -542,16 +596,26 @@ governor_thread(__unused void *arg, __unused wait_result_t wr)
 			if (gaming_mode) {
 				floor = dom[d].gaming_floor;
 				target = GAMING_BUSY_TARGET;
+			} else if (eco_mode) {
+				target = DAILY_ECO_BUSY_TARGET;
 			} else {
 				target = (d == EPSS_DOM_LITTLE) ? DAILY_BUSY_LITTLE : DAILY_BUSY_BIG;
 			}
-			if (touched != 0 && now - touched < boost_abs && dom[d].boost > floor) {
-				floor = dom[d].boost;
+			uint32_t eff_boost = (!gaming_mode && dom[d].daily_boost != 0) ? dom[d].daily_boost : dom[d].boost;
+			if (touch_window && eff_boost > floor) {
+				floor = eff_boost;
 			}
-			if (epss_events_enabled && epss_hint_active(&epss_hints, now) &&
+			/* Avoid multi-tick multiplicative crawl from 480 MHz on sudden non-touch bursts
+			 * (app launch, scroll momentum, single-core spikes): jump straight to daily_boost
+			 * when a core saturates >=80% while thermally cool and not in Eco mode. */
+			if (!dark && !eco_mode && valid && tenths < HOT_TENTHS && !batt_hot && !batt_crit &&
+			    busy[d] >= DAILY_BURST_BUSY && eff_boost > floor) {
+				floor = eff_boost;
+			}
+			if (hint_window &&
 			    epss_urgent_allowed(dark, valid && all_fresh, tenths, battery_c,
-			    batt_crit || batt_hot || batt_warm) && dom[d].boost > floor) {
-				floor = dom[d].boost;
+			    batt_crit || batt_hot || batt_warm) && eff_boost > floor) {
+				floor = eff_boost;
 			}
 			want = mode == 3 ? cap : epss_want(dom[d].level, dom[d].count, dom[d].now, busy[d], target, floor, cap);
 			if (want > cap) {
@@ -647,6 +711,15 @@ annibale_epss_init(void)
 		dom[d].boost = epss_level_at_least(dom[d].level, dom[d].count, BOOST_MHZ * 1000);
 		if (dom[d].boost > dom[d].ceiling) {
 			dom[d].boost = dom[d].ceiling;
+		}
+		{
+			uint32_t dboost_mhz = (d == EPSS_DOM_LITTLE) ? DAILY_BOOST_LITTLE_MHZ :
+			    (d == EPSS_DOM_GOLD_PLUS) ? DAILY_BOOST_GOLD_PLUS_MHZ :
+			    (d == EPSS_DOM_PRIME) ? DAILY_BOOST_PRIME_MHZ : DAILY_BOOST_GOLD_MHZ;
+			dom[d].daily_boost = epss_level_at_least(dom[d].level, dom[d].count, dboost_mhz * 1000);
+			if (dom[d].daily_boost > dom[d].boost) {
+				dom[d].daily_boost = dom[d].boost;
+			}
 		}
 		{
 			uint32_t gfloor_mhz = (d == EPSS_DOM_LITTLE) ? GAMING_FLOOR_LITTLE_MHZ :

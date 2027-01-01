@@ -428,9 +428,11 @@ adreno8_init(void)
 		adreno8_gmu.phys = 0x03d68000;
 		adreno8_gmu.size = 0x37000;
 		adreno8_cx_gen7();
-		/* A750 OPP calibration: idx 5 = 500 MHz (0x50 corner), idx 8 = 680 MHz (0xc0). */
+		/* A750 OPP calibration: idx 5 = 500 MHz (0x50 corner), idx 8 = 680 MHz (0xc0),
+		 * crisp 320 ms touch hold (reduces idle GPU+DDR tail while keeping 120 Hz instant lift). */
 		adreno8_touch_speed = 5;
 		adreno8_hurry_speed = 8;
+		adreno8_touch_ms = 320;
 		if (asked > ADRENO8_GEN7_STEPS) {
 			printf("adreno8: the A750 port reaches step %u so far: adreno8=%u taken as %u\n", ADRENO8_GEN7_STEPS, asked,
 			    ADRENO8_GEN7_STEPS);

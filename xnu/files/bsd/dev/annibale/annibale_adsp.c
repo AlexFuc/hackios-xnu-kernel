@@ -736,10 +736,7 @@ static int adsp_pmic_glink_tx(const void *data, uint32_t len)
 		glink_complete_their_intent(&glink_pmic_intents, iid, true);
 		return -1;
 	}
-	for (unsigned i = 0; i < 10; i++) {
-		sleep_us(200);
-		glink_poll_rx();
-	}
+	/* The IPCC-driven GLINK receiver drains replies without a 2 ms busy-poll stall. */
 	return 0;
 }
 
@@ -1097,6 +1094,8 @@ static void glink_poll_rx(void)
 	if (rx_any) {
 		glink_last_rx_us = now_us();
 	}
+	/* kfree_data clears ipcrtr_pkt; decide whether to drain more before releasing it. */
+	if (!ipcrtr_attach && ipcrtr_pkt == NULL) break;
 	if (ipcrtr_attach) {
 		say("SMEM GLINK IPCRTR up with ADSP (node %u, rcid=%u)\n", QRTR_NODE_ADSP, adsp_ipcrtr_their_cid);
 		annibale_qrtr_attach_node(QRTR_NODE_ADSP, adsp_qrtr_send);
@@ -1106,7 +1105,6 @@ static void glink_poll_rx(void)
 		annibale_qrtr_input(ipcrtr_pkt, ipcrtr_len);
 		kfree_data(ipcrtr_pkt, ipcrtr_len);
 	}
-	if (!ipcrtr_attach && ipcrtr_pkt == NULL) break; /* FastRPC replies wait for the annibale-fastrpc thread */
 	}
 }
 

@@ -226,6 +226,7 @@ struct apfs_node {
 	 */
 	struct apfs_inode  an_ino;
 	bool               an_orphan;   /* unlinked while open: reaped at vnop_inactive */
+	bool               an_gone;     /* unlinked/replaced while closed: skip full volume flush in vclean fsync */
 	uint64_t           an_wseq;     /* the commit its last change goes out with (apfs_wcommits) */
 	/*
 	 * A symbolic link's target, read once: every path through the link asks for it again

@@ -289,7 +289,8 @@ jobs:
 
           xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=26.0 \
             -Os -fobjc-arc -Wall -Wextra -Werror \
-            -framework Foundation -framework AVFoundation -framework CoreMedia -framework CoreVideo -lobjc \
+            -framework Foundation -framework AVFoundation -framework CoreMedia -framework CoreVideo \
+            -framework Metal -framework CoreImage -framework CoreGraphics -framework OpenGLES -lobjc \
             "$SRC/waffle_probe.m" -o out/waffle_probe
           codesign --force --sign - --entitlements "$SRC/waffle_probe.entitlements" out/waffle_probe
           codesign --verify --strict out/waffle_probe

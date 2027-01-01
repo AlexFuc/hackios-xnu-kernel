@@ -388,14 +388,15 @@ apfs_vnop_fsync(struct vnop_fsync_args *ap)
 		return 0;
 	}
 	int error = apfs_sync_pages(vp, wait);
-	if (error != 0) {
+	if (error != 0 || !wait) {
 		return error;
-	}
-	if (!wait) {
-		return 0;
 	}
 	if (an->an_wseq > apfs_wcommits(am)) {
 		return apfs_wcommit(am, false, an->an_wseq, APFS_WHY_FSYNC);
+	}
+	/* vclean also calls fsync on the discarded vnode. Leave the volume's pending writes to their own sync. */
+	if (os_atomic_load(&an->an_gone, acquire) && vnode_isrecycled(vp) && !vnode_isinuse(vp, 0) && ubc_getsize(vp) == 0) {
+		return 0;
 	}
 	return apfs_wdata_dirty(am) ? apfs_wflush(am) : 0;
 }

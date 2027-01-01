@@ -29,7 +29,7 @@ HARNESS = r"""
 #define SLOTS               32
 #define UCD_RESPONSE        512
 #define UCD_PRDT            1024
-#define UCD_PRDT_ENTRIES    64u
+#define UFSHC_PRDT_ENTRIES    64u
 #define BLOCK               4096u
 #define OCS_SUCCESS         0x0
 #define OCS_INVALID         0xf

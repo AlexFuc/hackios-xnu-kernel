@@ -158,7 +158,6 @@ extern bool annibale_platform_is_waffle(void);
 #define SLOT_PROOF          0
 #define UCD_RESPONSE        512
 #define UCD_PRDT            1024
-#define PRD_MAX             (256u << 10)        /* the most one table entry describes */
 #define SLOT_BUFFER_DEFAULT (256u << 10)
 #define BLOCK               4096u               /* the logical block size of every unit here */
 
@@ -897,6 +896,12 @@ ufshc_available(void)
 	return hc_usable && !hc_dead && !hc_closed;
 }
 
+uint32_t
+ufshc_queue_depth(void)
+{
+	return hc_nslots;
+}
+
 void
 ufshc_set_luns(uint32_t mask)
 {
@@ -972,7 +977,7 @@ ufshc_probe(const struct ufshc_loader *loader, bool only)
 		hc_link_probe = 5; /* Reuse the boot read and link recovery checks before enabling AHIT. */
 	}
 	if (loader->hc_pa != UFSHC_PHYS || loader->area_pa == 0 || loader->slots != SLOTS || (loader->area_pa & 0x3ff) ||
-	    loader->ucd_size < 2048 || loader->ucd_size < UCD_PRDT + 16 * (hc_slot_buffer / PRD_MAX + 1) || (loader->ucd_offset & 0x7f) ||
+	    loader->ucd_size < 2048 || loader->ucd_size < UCD_PRDT + 16 * (hc_slot_buffer / UFSHC_PRD_MAX + 1) || (loader->ucd_offset & 0x7f) ||
 	    (loader->ucd_size & 0x7f) || loader->ucd_offset < SLOTS * 32 ||
 	    loader->area_size < loader->ucd_offset + SLOTS * loader->ucd_size) {
 		hc_say("ufs: native: not used: the loader offers no area for a list (or not one as expected: controller %llx, "

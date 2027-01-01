@@ -785,7 +785,7 @@ adreno8_step_gx_power(void)
  * the firmware's vote would keep memory active while idle, and it is the firmware's own over its RSC, so
  * nobody else can take it back. The next submission asks for it again first.
  */
-#define SPEED_REST_NS           1000000000ull
+#define SPEED_REST_NS           (adreno8_gen7 ? 500000000ull : 1000000000ull)
 #define SPEED_TICK_NS           33000000ull
 #define SPEED_UP_PERMILLE       150
 #define SPEED_TARGET_PERMILLE   600
@@ -928,7 +928,7 @@ adreno8_speed_tick(void)
 		busy_ns = (adreno8_retired_total - adreno8_speed_busy_seen) * 10000 / 192;
 		permille = adreno8_speed_ticked != 0 && since != 0 ?
 		    busy_ns * 1000 / since * adreno8_gx_hz[adreno8_speed_now] / adreno8_gx_hz[1] : 0;
-		adreno8_speed_ticked = now;
+		__atomic_store_n(&adreno8_speed_ticked, now, __ATOMIC_RELEASE);
 		adreno8_speed_busy_seen = adreno8_retired_total;
 	}
 	if (adreno8_speed_limit == 0) {
@@ -1018,7 +1018,7 @@ adreno8_speed_tick(void)
 	uint32_t unclamped_want = MAX(want, floor);
 	bool thermal_cut = therm_limit < adreno8_speed_now;
 	want = MIN(unclamped_want, therm_limit);
-	speed_last_permille = (uint32_t)MIN(permille, 100000ULL);
+	__atomic_store_n(&speed_last_permille, (uint32_t)MIN(permille, 100000ULL), __ATOMIC_RELEASE);
 	speed_last_want = want;
 	speed_last_limit = therm_limit;
 	if (want == adreno8_speed_now) {
@@ -1040,7 +1040,7 @@ adreno8_speed_tick(void)
 	if (!adreno8_speed_vote(want, false, "GPU speed")) {
 		return;
 	}
-	adreno8_speed_now = want;
+	__atomic_store_n(&adreno8_speed_now, want, __ATOMIC_RELEASE);
 	adreno8_speed_light_since = 0;
 	adreno8_speed_changes++;
 }
@@ -1054,7 +1054,8 @@ adreno8_speed_tick(void)
 bool
 adreno8_gpu_gaming_hint(void)
 {
-	uint64_t now = mach_absolute_time(), ticked = adreno8_speed_ticked, age;
+	uint64_t now = mach_absolute_time();
+	uint64_t ticked = __atomic_load_n(&adreno8_speed_ticked, __ATOMIC_ACQUIRE), age;
 
 	if (ticked == 0 || ticked > now) {
 		return false;
@@ -1063,7 +1064,8 @@ adreno8_gpu_gaming_hint(void)
 	if (age >= SPEED_DOWN_NS) {
 		return false;
 	}
-	return speed_last_permille >= 450 && adreno8_speed_now >= 4;
+	return __atomic_load_n(&speed_last_permille, __ATOMIC_ACQUIRE) >= 450 &&
+	    __atomic_load_n(&adreno8_speed_now, __ATOMIC_ACQUIRE) >= 4;
 }
 
 /* Only submissions call adreno8_speed_tick(); the processor governor's tick lowers an idle GPU's vote, and ends it. */
@@ -1091,7 +1093,8 @@ adreno8_speed_idle_tick(void)
 			if (!adreno8_speed_vote(1u, false, "GPU screen-off")) {
 				return;
 			}
-			adreno8_speed_now = 1u;
+			__atomic_store_n(&adreno8_speed_now, 1u, __ATOMIC_RELEASE);
+			__atomic_store_n(&speed_last_permille, 0u, __ATOMIC_RELEASE);
 			adreno8_speed_light_since = 0;
 			adreno8_speed_changes++;
 			printf("adreno8: screen-off GPU speed %u -> %u MHz\n",

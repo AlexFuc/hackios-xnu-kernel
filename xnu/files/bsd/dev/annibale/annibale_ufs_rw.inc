@@ -290,6 +290,19 @@ ufs_ioctl(dev_t dev, u_long cmd, caddr_t data, __unused int fflag, __unused proc
 	}
 	native = ufs_page->part[part].block_size;
 	switch (cmd) {
+	case DKIOCISSOLIDSTATE:
+		*(uint32_t *)data = 1;
+		return 0;
+	case DKIOCGETTHROTTLEMASK:
+		/* All partitions and APFS aliases share the physical disk0 queue. */
+		*(uint64_t *)data = 1ULL;
+		return 0;
+	case DKIOCISVIRTUAL:
+		*(uint32_t *)data = 0;
+		return 0;
+	case DKIOCGETLOCATION:
+		*(uint64_t *)data = DK_LOCATION_INTERNAL;
+		return 0;
 	case DKIOCGETBLOCKSIZE:
 		*(uint32_t *)data = ufs_bsize[part];
 		return 0;
@@ -319,7 +332,26 @@ ufs_ioctl(dev_t dev, u_long cmd, caddr_t data, __unused int fflag, __unused proc
 		*(uint32_t *)data = 0;  /* read only for other partitions */
 		return 0;
 	case DKIOCGETMAXBLOCKCOUNTREAD:
+	case DKIOCGETMAXBLOCKCOUNTWRITE:
 		*(uint64_t *)data = ufs_buffer_size / ufs_bsize[part];
+		return 0;
+	case DKIOCGETMAXBYTECOUNTREAD:
+	case DKIOCGETMAXBYTECOUNTWRITE:
+		*(uint64_t *)data = ufs_buffer_size;
+		return 0;
+	case DKIOCGETMAXSEGMENTCOUNTREAD:
+	case DKIOCGETMAXSEGMENTCOUNTWRITE:
+		*(uint64_t *)data = UFSHC_PRDT_ENTRIES;
+		return 0;
+	case DKIOCGETMAXSEGMENTBYTECOUNTREAD:
+	case DKIOCGETMAXSEGMENTBYTECOUNTWRITE:
+		*(uint64_t *)data = UFSHC_PRD_MAX;
+		return 0;
+	case DKIOCGETMINSEGMENTALIGNMENTBYTECOUNT:
+		*(uint64_t *)data = sizeof(uint32_t);
+		return 0;
+	case DKIOCGETCOMMANDPOOLSIZE:
+		*(uint32_t *)data = ufs_native_on && ufs_lun[part] != 0xff ? ufshc_queue_depth() : 1u;
 		return 0;
 	case DKIOCSYNCHRONIZECACHE:
 		if (ufs_darwin_var_part < 0 || part != (uint32_t)ufs_darwin_var_part) {
