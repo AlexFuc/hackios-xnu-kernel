@@ -203,7 +203,8 @@ int main(void) {
         media_caps = (REPO / "tools/waffle/userland/src/media_video_caps.inc").read_text("utf-8")
         self.assertIn("g_annibale_video_recording_active", media_caps)
         self.assertIn("annibale_preview_sink_gate", media_caps)
-        self.assertIn("(now_s - pts_s) > 1.200", media_caps)
+        self.assertIn("ANNIBALE_PREVIEW_SINK_LAG_GATE_S", media_caps)
+        self.assertIn("(now_s - pts_s) > ANNIBALE_PREVIEW_SINK_LAG_GATE_S", media_caps)
         self.assertIn("annibale_iris_prewarm_async", media_caps)
         self.assertIn("preview-sink rec=", media_caps)
 

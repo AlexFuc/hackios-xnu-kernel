@@ -72,6 +72,16 @@ test_camera_pool_policy(void)
 	assert(!annibale_preview_should_skip(&st, 10.00, 10.00));
 	assert(annibale_preview_should_skip(&st, 10.03, 9.90));
 	assert(!annibale_preview_should_skip(&st, 10.10, 9.95));
+
+	/* Phase 3 R3: preview sink gate arms on lag alone, regardless of recording. */
+	assert(!annibale_preview_sink_gate(false, 10.00, 9.95));
+	assert(!annibale_preview_sink_gate(true, 10.00, 9.95));
+	assert(annibale_preview_sink_gate(false, 10.00, 9.45));
+	assert(annibale_preview_sink_gate(true, 10.00, 9.45));
+	/* R3 observed lag growth (111 ms -> 1242 ms -> 2029 ms) must arm the gate. */
+	assert(!annibale_preview_sink_gate(false, 10.00, 9.889));
+	assert(annibale_preview_sink_gate(false, 10.00, 8.758));
+	assert(annibale_preview_sink_gate(false, 10.00, 7.971));
 }
 
 static void

@@ -48,15 +48,26 @@ waffle_flip_video_rotation_degrees_180(int degrees)
 }
 
 /*
- * Only allow BWImageQueueSinkNode late-frame skipping when video recording is
- * actively running AND presentation lag exceeds 1.20 s (extreme encoder stall).
- * Normal CMCapture VideoCapture viewfinder and recording A/V sync buffering must
- * never trigger the 60 ms skip cadence (which otherwise halves 30 fps to 12-15 fps).
+ * Phase 3 R3 fix: allow BWImageQueueSinkNode late-frame skipping whenever the
+ * preview presentation lag exceeds 500 ms, independent of recording state.
+ *
+ * R3 evidence: in video-mode viewfinder (rec=0) the preview sink ran at ~25.4
+ * fps against a 29.4 fps sensor input, so lag grew 111 ms -> 1242 ms -> 2029 ms
+ * and the stream needed ~2 s to drain after stop. The old gate only armed skip
+ * while recording AND lag > 1.20 s, so rec=0 viewfinder lag grew without bound.
+ *
+ * With the gate armed for lag > 0.500 s, annibale_preview_should_skip() drops
+ * stale frames to the 60 ms (30 fps) / 30 ms (60 fps) catch-up cadence, cutting
+ * per-frame render cost until the queue drains below the threshold. Normal
+ * viewfinder jitter stays well under 100 ms and is never affected.
  */
+#define ANNIBALE_PREVIEW_SINK_LAG_GATE_S 0.500
+
 static inline bool
 annibale_preview_sink_gate(bool recording_active, double now_s, double pts_s)
 {
-	return recording_active && (now_s - pts_s) > 1.200;
+	(void)recording_active;
+	return (now_s - pts_s) > ANNIBALE_PREVIEW_SINK_LAG_GATE_S;
 }
 
 #ifndef ANNIBALE_MEDIA_VIDEO_CAPS_PURE_C_TEST
