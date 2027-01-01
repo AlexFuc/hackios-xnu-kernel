@@ -231,6 +231,15 @@ def test_daemon_static():
         "WFFACE_FACE_DIR",
         "WFFACE_TEMPLATE_MAGIC",
         "wf_crc32",
+        "wf_face_print_from_image",
+        "wf_face_print_from_handlers",
+        "wf_enroll_from_images",
+        "wf_match_once_image",
+        "wf_cmd_selftest",
+        "wf_post_unlock_notify",
+        "WAFFLE_FACED_HOST_TEST",
+        "--input-image",
+        "selftest",
     ):
         assert tok in s, tok
     # Privacy: no image / frame persistence APIs.
@@ -273,6 +282,7 @@ def test_build_script():
         "-framework IOKit",
         "-framework CoreMedia",
         "-framework CoreGraphics",
+        "-framework ImageIO",
         "-dynamiclib -install_name /annibale/lib/libannibale-face-sb.dylib",
         "arm64e",
         "codesign --force --sign -",

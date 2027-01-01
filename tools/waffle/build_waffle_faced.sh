@@ -34,7 +34,7 @@ xcrun --sdk iphoneos clang++ \
   -I"$SRC" \
   -framework Foundation -framework AVFoundation -framework Vision \
   -framework CoreMedia -framework CoreVideo -framework CoreFoundation \
-  -framework CoreGraphics \
+  -framework CoreGraphics -framework ImageIO \
   "$SRC/waffle_faced.mm" \
   -o "$OUT/waffle_faced"
 codesign --force --sign - "$OUT/waffle_faced"

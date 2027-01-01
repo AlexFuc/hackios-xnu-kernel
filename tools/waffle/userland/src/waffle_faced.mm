@@ -37,6 +37,7 @@
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
+#import <ImageIO/ImageIO.h>
 #import <Vision/Vision.h>
 
 #include <errno.h>
@@ -56,8 +57,10 @@
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <string>
 #include <time.h>
 #include <unistd.h>
+#include <vector>
 
 #include "waffle_faced_compat.h"
 
@@ -154,9 +157,11 @@ wf_get_le32(const uint8_t *p)
 static int
 wf_open_face_dir(void)
 {
+#ifndef WAFFLE_FACED_HOST_TEST
 	if (mkdir(WFFACE_STATE_DIR, 0700) != 0 && errno != EEXIST) {
 		wf_log("mkdir %s failed: %s", WFFACE_STATE_DIR, strerror(errno));
 	}
+#endif
 	if (mkdir(WFFACE_FACE_DIR, 0700) != 0 && errno != EEXIST) {
 		wf_log("mkdir %s failed: %s", WFFACE_FACE_DIR, strerror(errno));
 		return -1;
@@ -172,11 +177,13 @@ wf_open_face_dir(void)
 		close(fd);
 		return -1;
 	}
+#ifndef WAFFLE_FACED_HOST_TEST
 	if (st.st_uid != 0) {
 		wf_log("%s is not owned by root (uid %u); refusing", WFFACE_FACE_DIR, st.st_uid);
 		close(fd);
 		return -1;
 	}
+#endif
 	if ((st.st_mode & 0777) != 0700 && fchmod(fd, 0700) != 0) {
 		wf_log("fchmod %s 0700 failed: %s", WFFACE_FACE_DIR, strerror(errno));
 		close(fd);
@@ -202,7 +209,13 @@ wf_write_atomic_secure(int dirfd, const char *name, const uint8_t *data, size_t 
 		wf_log("create %s failed: %s", tmp, strerror(errno));
 		return -1;
 	}
-	if (fchmod(fd, 0600) != 0 || fchown(fd, 0, 0) != 0) {
+	int metaRc = fchmod(fd, 0600);
+#ifndef WAFFLE_FACED_HOST_TEST
+	if (metaRc == 0 && fchown(fd, 0, 0) != 0) {
+		metaRc = -1;
+	}
+#endif
+	if (metaRc != 0) {
 		wf_log("fchmod/fchown %s failed: %s", tmp, strerror(errno));
 		close(fd);
 		unlinkat(dirfd, tmp, 0);
@@ -251,9 +264,15 @@ wf_read_secure(int dirfd, const char *name, size_t *out_len, size_t max_len)
 		close(fd);
 		return NULL;
 	}
-	if (st.st_uid != 0 || (st.st_mode & 0077) != 0) {
-		wf_log("%s must be root-owned with mode 0600 (uid=%u mode=%04o)", name,
-		    st.st_uid, st.st_mode & 0777);
+#ifndef WAFFLE_FACED_HOST_TEST
+	if (st.st_uid != 0) {
+		wf_log("%s must be root-owned (uid=%u); refusing", name, st.st_uid);
+		close(fd);
+		return NULL;
+	}
+#endif
+	if ((st.st_mode & 0077) != 0) {
+		wf_log("%s must have mode 0600 (mode=%04o)", name, st.st_mode & 0777);
 		close(fd);
 		return NULL;
 	}
@@ -322,6 +341,67 @@ wf_expand_roi(CGRect roi)
 	return out;
 }
 
+/* Runs face detection and the feature print request on already-built
+ * handlers.  The feature print is retained for the caller across the pool. */
+static VNFeaturePrintObservation *
+wf_face_print_from_handlers(VNImageRequestHandler *detHandler, VNImageRequestHandler *fpHandler,
+    wf_face_info *info)
+{
+	VNFeaturePrintObservation *result = nil;
+	memset(info, 0, sizeof(*info));
+	@autoreleasepool {
+		VNDetectFaceRectanglesRequest *det = [[VNDetectFaceRectanglesRequest alloc] init];
+		NSError *err = nil;
+		if (![detHandler performRequests:@[det] error:&err]) {
+			wf_log("face detection failed: %s", err ? err.localizedDescription.UTF8String : "unknown");
+		} else {
+			VNFaceObservation *best = nil;
+			CGFloat bestArea = 0.0;
+			int usableCount = 0;
+			for (VNFaceObservation *f in det.results) {
+				CGRect bb = f.boundingBox;
+				CGFloat area = bb.size.width * bb.size.height;
+				if (area >= (CGFloat)WFFACE_MIN_FACE_AREA_FRAC) {
+					usableCount++;
+					if (area > bestArea) {
+						bestArea = area;
+						best = f;
+					}
+				}
+			}
+			if (best != nil) {
+				info->ok = true;
+				info->multiple_faces = usableCount > 1;
+				info->area_frac = (float)bestArea;
+				info->bbox = best.boundingBox;
+				CGFloat cx = best.boundingBox.origin.x + best.boundingBox.size.width / 2.0;
+				CGFloat cy = best.boundingBox.origin.y + best.boundingBox.size.height / 2.0;
+				info->usable = !info->multiple_faces &&
+				    bestArea >= (CGFloat)WFFACE_MIN_FACE_AREA_FRAC && cx > 0.08 && cx < 0.92 &&
+				    cy > 0.04 && cy < 0.99;
+
+				VNGenerateImageFeaturePrintRequest *fpReq =
+				    [[VNGenerateImageFeaturePrintRequest alloc] init];
+				fpReq.imageCropAndScaleOption = VNImageCropAndScaleOptionScaleFill;
+				fpReq.regionOfInterest = wf_expand_roi(best.boundingBox);
+				err = nil;
+				if (![fpHandler performRequests:@[fpReq] error:&err]) {
+					wf_log("feature print failed: %s",
+					    err ? err.localizedDescription.UTF8String : "unknown");
+				} else {
+					VNFeaturePrintObservation *fp = fpReq.results.firstObject;
+					if (fp == nil || fp.data.length == 0 || fp.elementCount == 0) {
+						wf_log("feature print returned no data");
+					} else {
+						result = fp;
+					}
+				}
+			}
+		}
+	}
+	return result;
+}
+
 /* Detects the largest face in a pixel buffer and computes its feature print.
  * The pixel buffer is expected to be upright (the capture connection rotates
  * the front sensor to portrait and mirrors it) so no extra orientation is
@@ -329,61 +409,34 @@ wf_expand_roi(CGRect roi)
 static VNFeaturePrintObservation *
 wf_face_print_from_pixel_buffer(CVPixelBufferRef pb, wf_face_info *info)
 {
-	VNFeaturePrintObservation *result = nil;
-	memset(info, 0, sizeof(*info));
-	@autoreleasepool {
-		VNImageRequestHandler *detHandler = [[VNImageRequestHandler alloc]
-		    initWithCVPixelBuffer:pb options:@{}];
-		VNDetectFaceRectanglesRequest *det = [[VNDetectFaceRectanglesRequest alloc] init];
-		NSError *err = nil;
-		if (![detHandler performRequests:@[det] error:&err]) {
-			wf_log("face detection failed: %s", err ? err.localizedDescription.UTF8String : "unknown");
-			return nil;
-		}
-		VNFaceObservation *best = nil;
-		CGFloat bestArea = 0.0;
-		int usableCount = 0;
-		for (VNFaceObservation *f in det.results) {
-			CGRect bb = f.boundingBox;
-			CGFloat area = bb.size.width * bb.size.height;
-			if (area >= (CGFloat)WFFACE_MIN_FACE_AREA_FRAC) {
-				usableCount++;
-				if (area > bestArea) {
-					bestArea = area;
-					best = f;
-				}
-			}
-		}
-		if (best == nil) {
-			return nil;
-		}
-		info->ok = true;
-		info->multiple_faces = usableCount > 1;
-		info->area_frac = (float)bestArea;
-		info->bbox = best.boundingBox;
-		CGFloat cx = best.boundingBox.origin.x + best.boundingBox.size.width / 2.0;
-		CGFloat cy = best.boundingBox.origin.y + best.boundingBox.size.height / 2.0;
-		info->usable = !info->multiple_faces && bestArea >= (CGFloat)WFFACE_MIN_FACE_AREA_FRAC &&
-		    cx > 0.08 && cx < 0.92 && cy > 0.04 && cy < 0.99;
+	VNImageRequestHandler *detHandler = [[VNImageRequestHandler alloc]
+	    initWithCVPixelBuffer:pb options:@{}];
+	VNImageRequestHandler *fpHandler = [[VNImageRequestHandler alloc]
+	    initWithCVPixelBuffer:pb options:@{}];
+	return wf_face_print_from_handlers(detHandler, fpHandler, info);
+}
 
-		VNGenerateImageFeaturePrintRequest *fpReq =
-		    [[VNGenerateImageFeaturePrintRequest alloc] init];
-		fpReq.imageCropAndScaleOption = VNImageCropAndScaleOptionScaleFill;
-		fpReq.regionOfInterest = wf_expand_roi(best.boundingBox);
-		VNImageRequestHandler *fpHandler = [[VNImageRequestHandler alloc]
-		    initWithCVPixelBuffer:pb options:@{}];
-		err = nil;
-		if (![fpHandler performRequests:@[fpReq] error:&err]) {
-			wf_log("feature print failed: %s", err ? err.localizedDescription.UTF8String : "unknown");
-			return nil;
-		}
-		VNFeaturePrintObservation *fp = fpReq.results.firstObject;
-		if (fp == nil || fp.data.length == 0 || fp.elementCount == 0) {
-			wf_log("feature print returned no data");
-		} else {
-			result = fp;
-		}
+/* Same pipeline on a still image file (offline enrollment and the automated
+ * selftest); uses ImageIO + CGImage, no camera. */
+static VNFeaturePrintObservation *
+wf_face_print_from_image(NSString *path, wf_face_info *info)
+{
+	memset(info, 0, sizeof(*info));
+	CGImageSourceRef src = CGImageSourceCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:path], NULL);
+	if (src == NULL) {
+		wf_log("cannot open image %s", path.UTF8String);
+		return nil;
 	}
+	CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0, NULL);
+	CFRelease(src);
+	if (img == NULL) {
+		wf_log("cannot decode image %s", path.UTF8String);
+		return nil;
+	}
+	VNImageRequestHandler *detHandler = [[VNImageRequestHandler alloc] initWithCGImage:img options:@{}];
+	VNImageRequestHandler *fpHandler = [[VNImageRequestHandler alloc] initWithCGImage:img options:@{}];
+	VNFeaturePrintObservation *result = wf_face_print_from_handlers(detHandler, fpHandler, info);
+	CGImageRelease(img);
 	return result;
 }
 
@@ -617,8 +670,7 @@ bad:
 	    mediaType:AVMediaTypeVideo position:AVCaptureDevicePositionFront];
 	if (dev == nil) {
 		AVCaptureDeviceDiscoverySession *ds = [AVCaptureDeviceDiscoverySession
-		    discoverySessionWithDeviceTypes:@[AVCaptureDeviceTypeBuiltInWideAngleCamera,
-		        AVCaptureDeviceTypeBuiltInTrueDepthCamera]
+		    discoverySessionWithDeviceTypes:@[AVCaptureDeviceTypeBuiltInWideAngleCamera]
 		    mediaType:AVMediaTypeVideo position:AVCaptureDevicePositionFront];
 		dev = ds.devices.firstObject;
 	}
@@ -777,9 +829,29 @@ bad:
 
 #pragma mark - kernel gate glue
 
+#ifdef WAFFLE_FACED_HOST_TEST
+extern "C" int wf_hosttest_face_status(struct wfface_status *st);
+extern "C" int wf_hosttest_face_match(uint32_t uid, bool for_unlock, struct wfface_match_req *out);
+extern "C" int wf_hosttest_face_drop(void);
+extern "C" int wf_hosttest_notify(const char *name);
+#endif
+
+static void
+wf_post_unlock_notify(void)
+{
+#ifdef WAFFLE_FACED_HOST_TEST
+	(void)wf_hosttest_notify(WFFACE_NOTIFY_UNLOCK);
+#else
+	notify_post(WFFACE_NOTIFY_UNLOCK);
+#endif
+}
+
 static int
 wf_face_status(struct wfface_status *st)
 {
+#ifdef WAFFLE_FACED_HOST_TEST
+	return wf_hosttest_face_status(st);
+#else
 	int fd = open(WFFACE_KDEV_PATH, O_RDONLY | O_CLOEXEC);
 	if (fd < 0) {
 		return -1;
@@ -790,11 +862,15 @@ wf_face_status(struct wfface_status *st)
 	close(fd);
 	errno = saved;
 	return rc;
+#endif
 }
 
 static int
 wf_face_match(uint32_t uid, bool for_unlock, struct wfface_match_req *out)
 {
+#ifdef WAFFLE_FACED_HOST_TEST
+	return wf_hosttest_face_match(uid, for_unlock, out);
+#else
 	struct wfface_match_req req;
 	memset(&req, 0, sizeof(req));
 	req.uid = uid;
@@ -813,11 +889,15 @@ wf_face_match(uint32_t uid, bool for_unlock, struct wfface_match_req *out)
 	}
 	errno = saved;
 	return rc;
+#endif
 }
 
 static int
 wf_face_drop(void)
 {
+#ifdef WAFFLE_FACED_HOST_TEST
+	return wf_hosttest_face_drop();
+#else
 	int fd = open(WFFACE_KDEV_PATH, O_RDONLY | O_CLOEXEC);
 	if (fd < 0) {
 		return -1;
@@ -827,24 +907,114 @@ wf_face_drop(void)
 	close(fd);
 	errno = saved;
 	return rc;
+#endif
 }
 
 #pragma mark - enrollment
 
+/* Removes uid-<uid>.bin if present (selftest cleanup / forget). */
 static int
-wf_cmd_enroll(uint32_t uid, uint32_t want, float threshold, int timeout_s)
+wf_remove_templates(uint32_t uid)
+{
+	int dirfd = wf_open_face_dir();
+	if (dirfd < 0) {
+		return -1;
+	}
+	char name[32];
+	wf_template_name(uid, name);
+	int rc = unlinkat(dirfd, name, 0);
+	int saved = errno;
+	if (rc == 0) {
+		(void)fsync(dirfd);
+	}
+	close(dirfd);
+	errno = saved;
+	return rc;
+}
+
+/* Pairwise consistency gate + save. */
+static int
+wf_finish_enrollment(uint32_t uid, NSArray<VNFeaturePrintObservation *> *prints, float threshold)
+{
+	if (prints.count < 2u || prints.count > WFFACE_TEMPLATE_MAX) {
+		wf_log("enroll: need 2..%u consistent samples (got %u)", WFFACE_TEMPLATE_MAX,
+		    (unsigned)prints.count);
+		return 1;
+	}
+	float worst = 0.0f;
+	for (NSUInteger i = 0; i < prints.count; i++) {
+		for (NSUInteger j = i + 1; j < prints.count; j++) {
+			float d = 0.0f;
+			NSError *e = nil;
+			if ([prints[i] computeDistance:&d toFeaturePrintObservation:prints[j] error:&e] &&
+			    d > worst) {
+				worst = d;
+			}
+		}
+	}
+	wf_log("enroll: intra-template worst distance %.3f (threshold %.3f)", worst, threshold);
+	if (worst > threshold) {
+		wf_log("enroll: samples inconsistent with threshold; retry in steadier lighting");
+		return 1;
+	}
+	NSError *err = nil;
+	if (!wf_save_templates(uid, prints, threshold, &err)) {
+		wf_log("enroll: save failed: %s", err ? err.localizedDescription.UTF8String : "unknown");
+		return 1;
+	}
+	wf_log("enroll: saved %u templates for uid %u under %s (threshold %.3f)",
+	    (unsigned)prints.count, uid, WFFACE_FACE_DIR, threshold);
+	return 0;
+}
+
+/* Enrolls from still images (offline enrollment and the automated selftest). */
+static int
+wf_enroll_from_images(uint32_t uid, NSArray<NSString *> *images, float threshold)
+{
+	NSMutableArray<VNFeaturePrintObservation *> *prints = [NSMutableArray array];
+	for (NSString *path in images) {
+		@autoreleasepool {
+			wf_face_info info;
+			VNFeaturePrintObservation *fp = wf_face_print_from_image(path, &info);
+			if (fp == nil || !info.ok) {
+				wf_log("enroll: %s: no face detected", path.UTF8String);
+				return 1;
+			}
+			if (!info.usable) {
+				wf_log("enroll: %s: unusable face (area=%.3f multiple=%d)", path.UTF8String,
+				    info.area_frac, info.multiple_faces ? 1 : 0);
+				return 1;
+			}
+			[prints addObject:fp];
+			wf_log("enroll: %s -> sample %u area=%.3f width=%.2f", path.UTF8String,
+			    (unsigned)prints.count, info.area_frac, (double)info.bbox.size.width);
+		}
+	}
+	return wf_finish_enrollment(uid, prints, threshold);
+}
+
+static int
+wf_cmd_enroll(uint32_t uid, uint32_t want, float threshold, int timeout_s,
+    NSArray<NSString *> *inputImages)
 {
 	if (!wfface_uid_valid(uid) || uid == WFFACE_ANY_UID) {
 		wf_log("invalid uid %u", uid);
 		return 1;
 	}
-	if (want < 2u || want > WFFACE_TEMPLATE_MAX) {
-		wf_log("sample count must be 2..%u", WFFACE_TEMPLATE_MAX);
-		return 1;
-	}
 	if (!wfface_threshold_valid(threshold)) {
 		wf_log("threshold %.3f out of range (%.2f..%.2f)", threshold,
 		    (double)WFFACE_MIN_THRESHOLD, (double)WFFACE_MAX_THRESHOLD);
+		return 1;
+	}
+	if (inputImages.count > 0) {
+		if (inputImages.count > WFFACE_TEMPLATE_MAX) {
+			wf_log("enroll: at most %u input images", WFFACE_TEMPLATE_MAX);
+			return 1;
+		}
+		return wf_enroll_from_images(uid, inputImages, threshold);
+	}
+	if (want < 2u || want > WFFACE_TEMPLATE_MAX) {
+		wf_log("sample count must be 2..%u", WFFACE_TEMPLATE_MAX);
 		return 1;
 	}
 	WFFaceCamera *cam = [[WFFaceCamera alloc] init];
@@ -901,30 +1071,7 @@ wf_cmd_enroll(uint32_t uid, uint32_t want, float threshold, int timeout_s)
 		wf_log("enroll: timed out with %u/%u samples", (unsigned)prints.count, want);
 		return 1;
 	}
-	float worst = 0.0f;
-	for (NSUInteger i = 0; i < prints.count; i++) {
-		for (NSUInteger j = i + 1; j < prints.count; j++) {
-			float d = 0.0f;
-			NSError *e = nil;
-			if ([prints[i] computeDistance:&d toFeaturePrintObservation:prints[j] error:&e] &&
-			    d > worst) {
-				worst = d;
-			}
-		}
-	}
-	wf_log("enroll: intra-template worst distance %.3f (threshold %.3f)", worst, threshold);
-	if (worst > threshold) {
-		wf_log("enroll: samples inconsistent with threshold; retry in steadier lighting");
-		return 1;
-	}
-	err = nil;
-	if (!wf_save_templates(uid, prints, threshold, &err)) {
-		wf_log("enroll: save failed: %s", err ? err.localizedDescription.UTF8String : "unknown");
-		return 1;
-	}
-	wf_log("enroll: saved %u templates for uid %u under %s (threshold %.3f)",
-	    (unsigned)prints.count, uid, WFFACE_FACE_DIR, threshold);
-	return 0;
+	return wf_finish_enrollment(uid, prints, threshold);
 }
 
 #pragma mark - recognition helpers
@@ -965,9 +1112,82 @@ wf_inspect_frame(CVPixelBufferRef pb, NSArray<VNFeaturePrintObservation *> *temp
 
 #pragma mark - match-once
 
+/* Submits the unlock grant to /dev/annibale-face and reports the outcome:
+ * 0 armed, 2 ioctl rejected, 3 accepted but not armed (boot/policy gate). */
 static int
-wf_cmd_match_once(uint32_t uid, bool notify_unlock, float threshold_override, int timeout_s)
+wf_submit_match(uint32_t uid, bool notify_unlock, float best, float area)
 {
+	struct wfface_match_req mreq;
+	int rc = wf_face_match(uid, true, &mreq);
+	if (rc != 0) {
+		wf_log("MATCH ioctl rejected: %s (result=%d)", strerror(errno), mreq.result);
+		return 2;
+	}
+	if (mreq.bio_unlock_armed == 0) {
+		wf_log("MATCH accepted but bio unlock not armed (first passcode unlock not done or biometry disallowed)");
+		return 3;
+	}
+	wf_log("face matched (best=%.3f area=%.3f) -> armed bio unlock (uid=%u ttl=%us)", best, area, uid,
+	    WFFACE_BIO_UNLOCK_TTL_S);
+	if (notify_unlock) {
+		wf_post_unlock_notify();
+		wf_log("posted %s", WFFACE_NOTIFY_UNLOCK);
+		wf_sleep_ms(400);
+		struct wfface_status st;
+		if (wf_face_status(&st) == 0) {
+			wf_log("kernel gate ok=%u armed=%u reject=%u last_errno=%d", st.match_ok_count,
+			    st.bio_unlock_armed_count, st.match_reject_count, st.last_errno);
+		}
+	}
+	return 0;
+}
+
+/* Single-shot recognition against one still image.
+ * 0 armed, 2 ioctl rejected, 3 accepted not armed, 4 rejected/no face,
+ * 5 no valid templates or distance error. */
+static int
+wf_match_once_image(uint32_t uid, NSString *path, bool notify_unlock, float threshold)
+{
+	float thr = 0.0f;
+	NSArray<VNFeaturePrintObservation *> *templates = wf_templates_for(uid, threshold, &thr);
+	if (templates == nil) {
+		wf_log("match-once: no valid templates for uid %u", uid);
+		return 5;
+	}
+	wfface_policy policy;
+	wfface_policy_default(&policy);
+	policy.threshold = thr;
+	policy.required_hits = 1u;
+	wfface_sm sm;
+	wfface_sm_init(&sm);
+	wf_face_info info;
+	VNFeaturePrintObservation *fp = wf_face_print_from_image(path, &info);
+	if (fp == nil || !info.ok) {
+		wf_log("match-once: %s: no face detected", path.UTF8String);
+		return 4;
+	}
+	float best = INFINITY;
+	if (!wf_best_distance(fp, templates, &best)) {
+		wf_log("match-once: distance computation failed");
+		return 5;
+	}
+	wf_log("match-once: %s face area=%.3f usable=%d multiple=%d best=%.3f (threshold %.3f)",
+	    path.UTF8String, info.area_frac, info.usable ? 1 : 0, info.multiple_faces ? 1 : 0, best, thr);
+	wfface_feed_result feed = wfface_sm_feed(&sm, &policy, info.ok, info.usable, best, wf_now_ms());
+	if (feed != WFFACE_FEED_MATCH) {
+		wf_log("match-once: rejected (distance over threshold or ambiguous face)");
+		return 4;
+	}
+	return wf_submit_match(uid, notify_unlock, best, info.area_frac);
+}
+
+static int
+wf_cmd_match_once(uint32_t uid, bool notify_unlock, float threshold_override, int timeout_s,
+    NSString *inputImage)
+{
+	if (inputImage != nil) {
+		return wf_match_once_image(uid, inputImage, notify_unlock, threshold_override);
+	}
 	float threshold = 0.0f;
 	NSArray<VNFeaturePrintObservation *> *templates = wf_templates_for(uid, threshold_override, &threshold);
 	if (templates == nil) {
@@ -1013,34 +1233,7 @@ wf_cmd_match_once(uint32_t uid, bool notify_unlock, float threshold_override, in
 		}
 		wfface_feed_result feed = wfface_sm_feed(&sm, &policy, info.ok, info.usable, best, now);
 		if (feed == WFFACE_FEED_MATCH) {
-			struct wfface_match_req mreq;
-			int rc = wf_face_match(uid, true, &mreq);
-			if (rc != 0) {
-				wf_log("match-once: MATCH ioctl failed: %s (req.result=%d)", strerror(errno),
-				    mreq.result);
-				result = 2;
-			} else if (mreq.bio_unlock_armed == 0) {
-				wf_log("match-once: MATCH accepted but bio unlock not armed (first unlock not done?)");
-				result = 3;
-			} else {
-				wf_log("match-once: MATCH armed bio unlock (uid=%u ttl=%us)", uid,
-				    WFFACE_BIO_UNLOCK_TTL_S);
-				if (notify_unlock) {
-					notify_post(WFFACE_NOTIFY_UNLOCK);
-					wf_log("match-once: posted %s", WFFACE_NOTIFY_UNLOCK);
-				}
-				result = 0;
-				if (notify_unlock) {
-					/* Give SpringBoard a moment to consume the grant. */
-					wf_sleep_ms(400);
-					struct wfface_status st;
-					if (wf_face_status(&st) == 0) {
-						wf_log("match-once: kernel gate ok=%u armed=%u reject=%u last_errno=%d",
-						    st.match_ok_count, st.bio_unlock_armed_count,
-						    st.match_reject_count, st.last_errno);
-					}
-				}
-			}
+			result = wf_submit_match(uid, notify_unlock, best, info.area_frac);
 			break;
 		}
 		}
@@ -1050,6 +1243,101 @@ wf_cmd_match_once(uint32_t uid, bool notify_unlock, float threshold_override, in
 		wf_log("match-once: timed out without a match (rejects=%u)", sm.rejects_total);
 	}
 	return result;
+}
+
+#pragma mark - selftest
+
+/* Fully automated on-device self-test:
+ *   kernel gate -> optional camera probe -> enroll from fixtures A1+A2 ->
+ *   B1 must be rejected without touching the gate -> A3 must match and arm
+ *   the unlock grant -> cleanup (templates for the test uid removed, grant dropped).
+ * Exit: 0 PASS (positive armed), 10 PARTIAL (kernel accepted, arm gated by
+ * boot/passcode policy), 1 FAIL.  Uses its own uid (5099 by default) so the
+ * user's enrolled templates are never overwritten. */
+static int
+wf_cmd_selftest(uint32_t uid, NSString *fixtureDir, bool notifyUnlock, float threshold_override)
+{
+	float threshold = wfface_threshold_valid(threshold_override) ? threshold_override :
+	    WFFACE_DEFAULT_THRESHOLD;
+	wf_log("selftest: start uid=%u fixtures=%s threshold=%.3f notify=%d", uid,
+	    fixtureDir.UTF8String, threshold, notifyUnlock ? 1 : 0);
+
+	bool gate_ok = false;
+	struct wfface_status st;
+	if (wf_face_status(&st) == 0) {
+		gate_ok = true;
+		wf_log("selftest: kernel gate abi=%u registered=%u ok=%u armed=%u reject=%u", st.version,
+		    st.registered, st.match_ok_count, st.bio_unlock_armed_count, st.match_reject_count);
+	} else {
+		wf_log("selftest: kernel gate %s unavailable: %s", WFFACE_KDEV_PATH, strerror(errno));
+	}
+
+	/* Informational camera probe (skipped in host-test builds: no TCC prompt). */
+	int cam_rc = -2;
+#ifndef WAFFLE_FACED_HOST_TEST
+	cam_rc = -1;
+	@autoreleasepool {
+		WFFaceCamera *cam = [[WFFaceCamera alloc] init];
+		NSError *err = nil;
+		if (![cam start:&err]) {
+			wf_log("selftest: camera probe failed: %s",
+			    err ? err.localizedDescription.UTF8String : "unknown");
+		} else {
+			CVPixelBufferRef pb = NULL;
+			if ([cam grabPixelBuffer:&pb timeoutMs:2000] && pb != NULL) {
+				wf_face_info ci;
+				VNFeaturePrintObservation *cfp = wf_face_print_from_pixel_buffer(pb, &ci);
+				CVPixelBufferRelease(pb);
+				wf_log("selftest: camera probe frame ok face=%d usable=%d area=%.3f",
+				    ci.ok ? 1 : 0, ci.usable ? 1 : 0, ci.area_frac);
+				cam_rc = ci.ok ? 2 : 1;
+				(void)cfp;
+			} else {
+				wf_log("selftest: camera started but delivered no frame in 2s");
+				cam_rc = 0;
+			}
+			[cam stop];
+		}
+	}
+#endif
+
+	NSString *dir = fixtureDir ?: @"/annibale/share/faceid";
+	NSString *a1 = [dir stringByAppendingPathComponent:@"faceA1.jpg"];
+	NSString *a2 = [dir stringByAppendingPathComponent:@"faceA2.jpg"];
+	NSString *a3 = [dir stringByAppendingPathComponent:@"faceA3.jpg"];
+	NSString *b1 = [dir stringByAppendingPathComponent:@"faceB1.jpg"];
+	NSFileManager *fm = [NSFileManager defaultManager];
+	for (NSString *p in @[a1, a2, a3, b1]) {
+		if (![fm fileExistsAtPath:p]) {
+			wf_log("selftest: missing fixture %s", p.UTF8String);
+			printf("{\"selftest\":\"FAIL\",\"reason\":\"missing_fixture\"}\n");
+			return 1;
+		}
+	}
+
+	(void)wf_remove_templates(uid); /* start clean for the test uid */
+	int erc = wf_enroll_from_images(uid, @[a1, a2], threshold);
+	int brc = -1;
+	int prc = -1;
+	if (erc == 0) {
+		brc = wf_match_once_image(uid, b1, false, threshold);
+		wf_log("selftest: negative probe rc=%d (expect 4 = rejected)", brc);
+		prc = wf_match_once_image(uid, a3, notifyUnlock, threshold);
+		wf_log("selftest: positive probe rc=%d (expect 0 = armed, 3 = accepted not armed)", prc);
+	}
+	(void)wf_remove_templates(uid);
+	(void)wf_face_drop();
+
+	bool neg_ok = (brc == 4);
+	bool pass = gate_ok && erc == 0 && neg_ok && prc == 0;
+	bool partial = gate_ok && erc == 0 && neg_ok && prc == 3;
+	const char *verdict = pass ? "PASS" : (partial ? "PARTIAL" : "FAIL");
+	printf("{\"selftest\":\"%s\",\"kernel_gate\":%d,\"camera_probe\":%d,\"enroll_rc\":%d,"
+	    "\"negative_rc\":%d,\"positive_rc\":%d,\"notify\":%d,\"uid\":%u}\n",
+	    verdict, gate_ok ? 1 : 0, cam_rc, erc, brc, prc, notifyUnlock ? 1 : 0, uid);
+	wf_log("selftest: %s (gate=%d camera=%d enroll=%d negative=%d positive=%d)", verdict,
+	    gate_ok ? 1 : 0, cam_rc, erc, brc, prc);
+	return pass ? 0 : (partial ? 10 : 1);
 }
 
 #pragma mark - daemon
@@ -1381,7 +1669,8 @@ wf_cmd_list(uint32_t uid)
 	char name[32];
 	wf_template_name(uid, name);
 	size_t len = 0;
-	uint8_t *buf = wf_read_secure(dirfd, name, &len, 4096);
+	uint8_t *buf = wf_read_secure(dirfd, name, &len,
+	    WFFACE_TEMPLATE_HEADER_SIZE + WFFACE_TEMPLATE_MAX * (4u + WFFACE_TEMPLATE_BLOB_MAX));
 	close(dirfd);
 	if (buf == NULL) {
 		printf("uid %u: no templates (%s/%s)\n", uid, WFFACE_FACE_DIR, name);
@@ -1406,19 +1695,10 @@ wf_cmd_forget(uint32_t uid)
 		wf_log("invalid uid %u", uid);
 		return 1;
 	}
-	int dirfd = wf_open_face_dir();
-	if (dirfd < 0) {
+	if (wf_remove_templates(uid) != 0) {
+		wf_log("forget: unlink uid-%u.bin failed: %s", uid, strerror(errno));
 		return 1;
 	}
-	char name[32];
-	wf_template_name(uid, name);
-	if (unlinkat(dirfd, name, 0) != 0) {
-		wf_log("unlink %s failed: %s", name, strerror(errno));
-		close(dirfd);
-		return 1;
-	}
-	(void)fsync(dirfd);
-	close(dirfd);
 	if (wf_face_drop() == 0) {
 		wf_log("dropped bio unlock grant after forgetting templates");
 	}
@@ -1432,10 +1712,11 @@ wf_usage(void)
 	fprintf(stderr,
 	    "usage: waffle_faced [command] [options]\n"
 	    "  daemon [-u UID] [--threshold F] [--hits N] [--max-frames N] [--force-window]\n"
-	    "  enroll [-u UID] [-n N] [--threshold F] [--timeout SEC]\n"
-	    "  match-once [-u UID] [--threshold F] [--timeout SEC] [--notify]\n"
+	    "  enroll [-u UID] [-n N] [--threshold F] [--timeout SEC] [--input-image FILE]...\n"
+	    "  match-once [-u UID] [--threshold F] [--timeout SEC] [--notify] [--input-image FILE]\n"
+	    "  selftest [-u UID] [--fixtures DIR] [--notify] [--threshold F]\n"
 	    "  status | drop | list [-u UID] | forget [-u UID] | version\n"
-	    "default command: daemon (uid %u)\n", WFFACE_DEFAULT_UID);
+	    "default command: daemon (uid %u); selftest defaults to uid 5099\n", WFFACE_DEFAULT_UID);
 }
 
 int
@@ -1453,6 +1734,7 @@ main(int argc, char **argv)
 
 		const char *cmd = "daemon";
 		bool cmdSet = false;
+		bool uidSet = false;
 		uint32_t uid = WFFACE_DEFAULT_UID;
 		uint32_t samples = WFFACE_DEFAULT_ENROLL_N;
 		uint32_t hits = WFFACE_DEFAULT_HITS;
@@ -1461,6 +1743,8 @@ main(int argc, char **argv)
 		int timeoutS = 15;
 		bool notifyUnlock = false;
 		bool forceWindow = false;
+		std::vector<std::string> inputImages;
+		std::string fixtureDir = "/annibale/share/faceid";
 
 		for (int i = 1; i < argc; i++) {
 			const char *a = argv[i];
@@ -1474,8 +1758,10 @@ main(int argc, char **argv)
 					return 2;
 				}
 				uid = (uint32_t)strtoul(argv[i], NULL, 10);
+				uidSet = true;
 			} else if (strncmp(a, "--uid=", 6) == 0) {
 				uid = (uint32_t)strtoul(a + 6, NULL, 10);
+				uidSet = true;
 			} else if (strcmp(a, "--threshold") == 0) {
 				if (++i >= argc) {
 					wf_usage();
@@ -1508,6 +1794,20 @@ main(int argc, char **argv)
 					return 2;
 				}
 				maxFrames = (uint32_t)strtoul(argv[i], NULL, 10);
+			} else if (strcmp(a, "--input-image") == 0) {
+				if (++i >= argc) {
+					wf_usage();
+					return 2;
+				}
+				inputImages.push_back(argv[i]);
+			} else if (strncmp(a, "--input-image=", 14) == 0) {
+				inputImages.push_back(a + 14);
+			} else if (strcmp(a, "--fixtures") == 0) {
+				if (++i >= argc) {
+					wf_usage();
+					return 2;
+				}
+				fixtureDir = argv[i];
 			} else if (strcmp(a, "--notify") == 0) {
 				notifyUnlock = true;
 			} else if (strcmp(a, "--force-window") == 0) {
@@ -1538,9 +1838,19 @@ main(int argc, char **argv)
 			    (double)WFFACE_MAX_THRESHOLD);
 			return 2;
 		}
+		if (strcmp(cmd, "selftest") == 0 && !uidSet) {
+			uid = 5099u; /* dedicated self-test uid, never the user's 501 */
+		}
 		if (!wfface_uid_valid(uid) || uid == WFFACE_ANY_UID) {
 			wf_log("uid must be in 501..9999");
 			return 2;
+		}
+		NSMutableArray<NSString *> *imageArr = [NSMutableArray array];
+		for (const std::string &img : inputImages) {
+			NSString *sImg = [NSString stringWithUTF8String:img.c_str()];
+			if (sImg != nil) {
+				[imageArr addObject:sImg];
+			}
 		}
 
 		if (strcmp(cmd, "version") == 0) {
@@ -1561,10 +1871,18 @@ main(int argc, char **argv)
 		}
 		if (strcmp(cmd, "enroll") == 0) {
 			float thr = isfinite(threshold) ? threshold : WFFACE_DEFAULT_THRESHOLD;
-			return wf_cmd_enroll(uid, samples, thr, timeoutS);
+			return wf_cmd_enroll(uid, samples, thr, timeoutS, imageArr);
 		}
 		if (strcmp(cmd, "match-once") == 0) {
-			return wf_cmd_match_once(uid, notifyUnlock, threshold, timeoutS);
+			if (imageArr.count > 1) {
+				wf_log("match-once takes at most one --input-image");
+				return 2;
+			}
+			return wf_cmd_match_once(uid, notifyUnlock, threshold, timeoutS, imageArr.firstObject);
+		}
+		if (strcmp(cmd, "selftest") == 0) {
+			NSString *dir = [NSString stringWithUTF8String:fixtureDir.c_str()];
+			return wf_cmd_selftest(uid, dir, notifyUnlock, threshold);
 		}
 		if (strcmp(cmd, "daemon") == 0) {
 			wfface_policy policy;

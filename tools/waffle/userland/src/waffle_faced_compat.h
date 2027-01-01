@@ -53,7 +53,9 @@ struct wfface_match_req {
 
 /* ---- daemon fixed paths and notifications ------------------------------- */
 #define WFFACE_STATE_DIR            "/private/var/waffle_anisetted"
+#ifndef WFFACE_FACE_DIR
 #define WFFACE_FACE_DIR             "/private/var/waffle_anisetted/face"
+#endif
 #define WFFACE_LOCK_FILE            "/private/var/tmp/waffle_faced.lock"
 #define WFFACE_DEFAULT_UID          501u
 #define WFFACE_NOTIFY_UNLOCK        "com.annibale.face.unlock"
