@@ -74,6 +74,13 @@ int main(void)
     struct sysctl_req r = {0};
     now = 3000000;
     assert(capture(-1) == EINVAL && battery_power_capture == 0);
+    assert(capture(2) == EINVAL && battery_power_capture == 0);
+    assert(capture(249) == EINVAL && battery_power_capture == 0);
+    assert(capture(60001) == EINVAL && battery_power_capture == 0);
+    assert(capture(1000) == 0 && battery_power_capture == 1000);
+    battery_power_record_direct(&s, 5050000, 480000);
+    assert(battery_power.count == 1 && battery_power.rows[0].usb_uv == 5050000 && battery_power.rows[0].usb_ua == 480000);
+    assert(capture(0) == 0 && battery_power_capture == 0);
     assert(capture(1) == 0);
     battery_power_sample(now - 1, 100, &s);
     assert(battery_power.count == 0);

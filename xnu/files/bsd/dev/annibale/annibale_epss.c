@@ -414,7 +414,7 @@ governor_thread(__unused void *arg, __unused wait_result_t wr)
 				idle_streak = 0;
 				touched = dark ? 0 : annibale_cpufreq_touched();
 				uint64_t cur_boost_abs = gaming_mode ? boost_abs : daily_boost_abs;
-				bool touch_active = touched && now >= touched && now - touched < cur_boost_abs;
+				bool touch_active = epss_touch_active(now, touched, cur_boost_abs);
 				if (!dark && (touch_active || epss_hint_active(&epss_hints, now))) {
 					valid = hottest(&tenths, &all_fresh);
 					if (epss_urgent_allowed(dark, valid && all_fresh, tenths, battery_c,
@@ -543,7 +543,7 @@ governor_thread(__unused void *arg, __unused wait_result_t wr)
 			if (busy[d] > max_busy) max_busy = busy[d];
 		}
 		uint64_t cur_boost_abs = gaming_mode ? boost_abs : daily_boost_abs;
-		bool touch_window = touched != 0 && now >= touched && now - touched < cur_boost_abs;
+		bool touch_window = epss_touch_active(now, touched, cur_boost_abs);
 		bool hint_window = epss_events_enabled && epss_hint_active(&epss_hints, now);
 		if (!dark && !gaming_mode && gaming_hi_ticks == 0 && !touch_window && !hint_window && max_busy < DAILY_IDLE_BUSY_MAX) {
 			if (idle_streak < DAILY_IDLE_ENTER_TICKS) {

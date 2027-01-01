@@ -31,6 +31,7 @@
 #include <sys/vnode.h>
 
 #include <os/atomic_private.h>
+#include <sys/annibale_input.h>
 #include "annibale_bt_private.h"
 
 extern void AnnibaleBTStart(const char *bsdname, const uint8_t *address);
@@ -1004,7 +1005,8 @@ bt_pump_thread(void *arg __unused, wait_result_t w __unused)
 			selwakeup(&bt_sel);
 		}
 
-		assert_wait_timeout((event_t)&bt_irq_event, THREAD_INTERRUPTIBLE, 20, NSEC_PER_MSEC);
+		uint32_t wait_ms = (annibale_bt_uart_irq_attached() && annibale_display_is_off()) ? 250u : 20u;
+		assert_wait_timeout((event_t)&bt_irq_event, THREAD_INTERRUPTIBLE, wait_ms, NSEC_PER_MSEC);
 		annibale_bt_uart_unmask_irq();
 		if (__atomic_load_n(&bt_irq_event, __ATOMIC_ACQUIRE) != seen) {
 			clear_wait(current_thread(), THREAD_AWAKENED);

@@ -564,6 +564,15 @@ batt_thermal_cap(uint32_t d)
 	return batt_thermal_state == 2 ? 0 : batt_thermal_state == 1 ? pd->boost : pd->ceiling;
 }
 
+/* Input may publish a newer sample while this tick reads the temperature sensors. */
+static bool
+perf_touch_active(uint64_t now, uint64_t window)
+{
+	uint64_t touched = os_atomic_load(&touch_at, relaxed);
+
+	return touched != 0 && (touched > now || now - touched < window);
+}
+
 /* The level the governor wants for domain d, given its busiest core's thousandths busy. */
 static uint32_t
 perf_want(uint32_t d, uint32_t busy, uint64_t now, uint64_t boost_abs, bool valid, int32_t t,
@@ -572,7 +581,7 @@ perf_want(uint32_t d, uint32_t busy, uint64_t now, uint64_t boost_abs, bool vali
 	__typeof__(perf_domain[0]) *pd = &perf_domain[d];
 	uint32_t want = 0, khz = (uint32_t)((uint64_t)pd->khz[pd->now] * busy / BUSY_TARGET);
 	uint32_t effective_limit;
-	uint64_t touched = os_atomic_load(&touch_at, relaxed);
+	bool touch_active = perf_touch_active(now, boost_abs);
 	bool was_hot = pd->hot;
 
 	pd->hot = !valid || t >= HOT_TENTHS;
@@ -602,7 +611,7 @@ perf_want(uint32_t d, uint32_t busy, uint64_t now, uint64_t boost_abs, bool vali
 	while (want < pd->ceiling && pd->khz[want] < khz) {
 		want++;
 	}
-	if (((touched != 0 && now - touched < boost_abs) || wi_boost) && want < pd->boost) {
+	if ((touch_active || wi_boost) && want < pd->boost) {
 		want = pd->boost;
 	}
 	if (overrun_boost && want < pd->ceiling) {
@@ -837,8 +846,8 @@ governor_thread(void *arg __unused, wait_result_t wr __unused)
 		uint32_t ui_q = os_atomic_xchg(&ui_quantum_expiries, 0, relaxed);
 		bool wi_boost = now < os_atomic_load(&wi_boost_until, relaxed);
 		bool overrun_boost = now < os_atomic_load(&wi_overrun_until, relaxed) || ui_q >= 2;
-		uint64_t touched = os_atomic_load(&touch_at, relaxed);
-		uint32_t boosts = (touched != 0 && now - touched < boost_abs ? 1 : 0) |
+		bool touch_active = perf_touch_active(now, boost_abs);
+		uint32_t boosts = (touch_active ? 1 : 0) |
 		    (wi_boost ? 2 : 0) | (overrun_boost ? 4 : 0);
 		for (uint32_t d = 0; d < PERF_DOMAINS; d++) {
 			__typeof__(perf_domain[0]) *pd = &perf_domain[d];

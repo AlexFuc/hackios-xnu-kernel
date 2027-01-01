@@ -694,7 +694,7 @@ main(int argc, char **argv)
 	@autoreleasepool {
 		setvbuf(stdout, NULL, _IONBF, 0);
 		if (argc < 2) {
-			printf("usage: waffle_probe sensors | audio | video [front] | photo [front] | carriers | telephony | carrier-links | carrier-links-reset | open BUNDLEID | perf-storage | perf-cpu | perf-gpu | perf-wireless\n");
+			printf("usage: waffle_probe sensors | audio | video [front] | photo [front] | carriers | telephony | carrier-links | carrier-links-reset | open BUNDLEID | perf-storage | perf-cpu | perf-gpu | perf-wireless | perf-soak\n");
 			return 2;
 		}
 		if (strcmp(argv[1], "sensors") == 0) return cmd_sensors();
@@ -710,6 +710,7 @@ main(int argc, char **argv)
 		if (strcmp(argv[1], "perf-cpu") == 0) return cmd_perf_cpu();
 		if (strcmp(argv[1], "perf-gpu") == 0) return cmd_perf_gpu();
 		if (strcmp(argv[1], "perf-wireless") == 0) return cmd_perf_wireless();
+		if (strcmp(argv[1], "perf-soak") == 0) return cmd_perf_soak();
 		printf("unknown subcommand: %s\n", argv[1]);
 		return 2;
 	}

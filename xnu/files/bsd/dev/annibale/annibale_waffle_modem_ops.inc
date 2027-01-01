@@ -329,11 +329,14 @@ waffle_pas_shutdown_active(bool send_aoss_off, bool allow_sleep)
 		return false;
 	}
 	if (!mpss_pas_fw_authed && !mpss_pas_dtb_authed) {
-		waffle_modem_unassign_dsm_to_hlos();
-		waffle_modem_unassign_shared_to_hlos();
+		if (allow_sleep) {
+			waffle_modem_unassign_dsm_to_hlos();
+			waffle_modem_unassign_shared_to_hlos();
+		}
+		bool clean = (g_waffle_modem.dsm_assigned_mask == 0u);
 		modem_pas_finish(true);
 		waffle_modem_sync_sysctl();
-		return true;
+		return clean;
 	}
 	smp2p_mpss_set_stop();
 	if (allow_sleep) {
@@ -376,10 +379,15 @@ waffle_pas_shutdown_active(bool send_aoss_off, bool allow_sleep)
 		if (tcsr_lock_base != 0 && *(volatile uint32_t *)tcsr_lock_base == MPSS_SMEM_HWLOCK_OWNER) {
 			mmio_wr(tcsr_lock_base, 0u);
 		}
-		waffle_modem_unassign_dsm_to_hlos();
-		waffle_modem_unassign_shared_to_hlos();
-		g_waffle_modem.shutdown_done = true;
+		/* DSM/shared TZ unassign uses sleeping SMC retries; only run in graceful thread context.
+		 * Late non-sleeping quiesce (after CPUs stop) retains any unreleased DSM until reset. */
+		if (allow_sleep) {
+			waffle_modem_unassign_dsm_to_hlos();
+			waffle_modem_unassign_shared_to_hlos();
+			g_waffle_modem.shutdown_done = (g_waffle_modem.dsm_assigned_mask == 0u);
+		}
 	}
+	ok = ok && (g_waffle_modem.dsm_assigned_mask == 0u);
 	modem_pas_finish(terminal);
 	waffle_modem_sync_sysctl();
 	return ok;

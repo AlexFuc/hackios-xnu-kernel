@@ -1250,4 +1250,307 @@ cmd_perf_wireless(void)
 	return fails == 0 ? 0 : 1;
 }
 
+/* ==================== Stage 5: Phase 5C Power / Dark-Standby / Soak ==================== */
+
+static bool
+perf_parse_kv_u64(const char *buf, const char *key, uint64_t *out)
+{
+	if (!buf || !key || !out) return false;
+	const char *p = strstr(buf, key);
+	if (!p) return false;
+	p += strlen(key);
+	char *end = NULL;
+	unsigned long long v = strtoull(p, &end, 0);
+	if (end == p) return false;
+	*out = (uint64_t)v;
+	return true;
+}
+
+static bool
+perf_sysctl_set_i32(const char *name, int32_t v, int *err_out)
+{
+	if (sysctlbyname(name, NULL, NULL, &v, sizeof(v)) == 0) {
+		if (err_out) *err_out = 0;
+		return true;
+	}
+	if (err_out) *err_out = errno;
+	return false;
+}
+
+static bool
+perf_sysctl_i32(const char *name, int32_t *out)
+{
+	size_t sz = sizeof(*out);
+	return sysctlbyname(name, out, &sz, NULL, 0) == 0 && sz == sizeof(*out);
+}
+
+static bool
+perf_send_lock_button(uint32_t hold_ms)
+{
+	struct {
+		uint64_t time;
+		uint32_t type;
+		uint32_t finger;
+		uint32_t x, y;
+	} ev;
+	int fd = open("/dev/annibale-touch", O_WRONLY);
+	if (fd < 0) return false;
+	memset(&ev, 0, sizeof(ev));
+	ev.type = 4u;   /* ANNIBALE_BUTTON_DOWN */
+	ev.finger = 1u; /* ANNIBALE_BUTTON_LOCK */
+	ssize_t w1 = write(fd, &ev, sizeof(ev));
+	usleep(hold_ms * 1000u);
+	ev.type = 5u;   /* ANNIBALE_BUTTON_UP */
+	ssize_t w2 = write(fd, &ev, sizeof(ev));
+	close(fd);
+	return w1 == (ssize_t)sizeof(ev) && w2 == (ssize_t)sizeof(ev);
+}
+
+static bool
+perf_send_unlock_swipe(void)
+{
+	struct {
+		uint64_t time;
+		uint32_t type;
+		uint32_t finger;
+		uint32_t x, y;
+	} ev;
+	int fd = open("/dev/annibale-touch", O_WRONLY);
+	if (fd < 0) return false;
+	memset(&ev, 0, sizeof(ev));
+	ev.finger = 0u;
+	ev.x = 32768u;
+	ev.y = 62000u;
+	ev.type = 1u; /* ANNIBALE_TOUCH_DOWN */
+	if (write(fd, &ev, sizeof(ev)) != (ssize_t)sizeof(ev)) { close(fd); return false; }
+	for (int step = 1; step <= 12; step++) {
+		usleep(20000);
+		ev.type = 2u; /* ANNIBALE_TOUCH_MOVE */
+		ev.y = (uint32_t)(62000 - (50000 * step) / 12);
+		(void)write(fd, &ev, sizeof(ev));
+	}
+	usleep(20000);
+	ev.type = 3u; /* ANNIBALE_TOUCH_UP */
+	ev.y = 12000u;
+	ssize_t wlast = write(fd, &ev, sizeof(ev));
+	close(fd);
+	return wlast == (ssize_t)sizeof(ev);
+}
+
+static void
+perf_summarize_power_report(const char *label)
+{
+	char *rep = (char *)calloc(1, 16384);
+	if (!rep) return;
+	size_t sz = 16383;
+	if (sysctlbyname("kern.annibale.battery_power_report", rep, &sz, NULL, 0) != 0) {
+		printf("waffle_probe: perf_soak power_%s read_err=%d\n", label, errno);
+		free(rep);
+		return;
+	}
+	rep[sz] = '\0';
+	int rows = 0;
+	double sum_v = 0.0, sum_i = 0.0, sum_usb_mw = 0.0, sum_t = 0.0;
+	int usb_rows = 0;
+	char *save = NULL;
+	for (char *line = strtok_r(rep, "\n", &save); line != NULL; line = strtok_r(NULL, "\n", &save)) {
+		unsigned long long up_ms = 0, utc_ms = 0;
+		long usb_uv = 0, usb_ua = 0, bat_uv = 0, bat_ua = 0, tc = 0;
+		unsigned soc = 0, shown = 0, ext = 0, st = 0;
+		if (sscanf(line, "%llu %llu %ld %ld %ld %ld %ld %u %u %u %u",
+		    &up_ms, &utc_ms, &usb_uv, &usb_ua, &bat_uv, &bat_ua, &tc, &soc, &shown, &ext, &st) == 11) {
+			rows++;
+			sum_v += (double)bat_uv / 1000.0;
+			sum_i += (double)bat_ua / 1000.0;
+			sum_t += (double)tc / 100.0;
+			if (usb_uv > 0 && usb_ua > 0) {
+				sum_usb_mw += ((double)usb_uv / 1e6) * ((double)usb_ua / 1e3);
+				usb_rows++;
+			}
+		}
+	}
+	double avg_v = rows > 0 ? sum_v / rows : 0.0;
+	double avg_i = rows > 0 ? sum_i / rows : 0.0;
+	double avg_t = rows > 0 ? sum_t / rows : 0.0;
+	double avg_bat_mw = (avg_v / 1000.0) * avg_i;
+	double avg_usb_mw = usb_rows > 0 ? sum_usb_mw / usb_rows : 0.0;
+	printf("waffle_probe: perf_soak power_%s rows=%d avg_vbat_mV=%.1f avg_ibat_mA=%.1f avg_bat_mW=%.1f avg_usb_mW=%.1f(n=%d) avg_temp_C=%.2f\n",
+	    label, rows, avg_v, avg_i, avg_bat_mw, avg_usb_mw, usb_rows, avg_t);
+	free(rep);
+}
+
+static int
+cmd_perf_soak(void)
+{
+	int fails = 0;
+	printf("waffle_probe: perf_soak begin\n");
+
+	/* 1. Verify default wifi_lpi=3 + MHI L1.2/M2 card sleep active out-of-the-box */
+	char wifi_rings[384] = "", wifi_card[256] = "";
+	perf_sysctl_str("kern.annibale.wifi_rings", wifi_rings, sizeof(wifi_rings));
+	perf_sysctl_str("kern.annibale.wifi_card", wifi_card, sizeof(wifi_card));
+	bool has_rings = wifi_rings[0] != '\0';
+	bool has_card  = wifi_card[0] != '\0';
+	bool lpi_ok = has_rings && strstr(wifi_rings, "lpi=2") != NULL &&
+	    strstr(wifi_rings, "lpi_trusted=1") != NULL &&
+	    strstr(wifi_rings, "lpi_failed=0") != NULL &&
+	    strstr(wifi_rings, "lpi_missed=0") != NULL;
+	uint64_t wifi_faults0 = 0;
+	perf_parse_kv_u64(wifi_card, "faults=", &wifi_faults0);
+	bool card_ok = has_card && strstr(wifi_card, "failed=0") != NULL &&
+	    strstr(wifi_card, "link=1") != NULL;
+	printf("waffle_probe: perf_soak default_wifi lpi_ok=%d card_ok=%d faults0=%llu rings=[%s] card=[%s]\n",
+	    lpi_ok ? 1 : 0, card_ok ? 1 : 0, (unsigned long long)wifi_faults0, wifi_rings, wifi_card);
+	if (!lpi_ok || !card_ok) fails++;
+
+	/* 2. Verify waffle_charge_limit sysctl contract (validation + live ADSP apply + clean restore) */
+	int32_t orig_lim = -1, cur_lim = -1;
+	int err_neg = 0, err_low = 0, err_hi = 0, err_80 = 0, err_rst = 0;
+	char chg_before[256] = "", chg_80[256] = "", chg_after[256] = "";
+	bool has_lim = perf_sysctl_i32("kern.annibale.waffle_charge_limit", &orig_lim);
+	perf_sysctl_str("kern.annibale.waffle_charge_status", chg_before, sizeof(chg_before));
+	(void)perf_sysctl_set_i32("kern.annibale.waffle_charge_limit", -1, &err_neg);
+	(void)perf_sysctl_set_i32("kern.annibale.waffle_charge_limit", 49, &err_low);
+	(void)perf_sysctl_set_i32("kern.annibale.waffle_charge_limit", 101, &err_hi);
+	bool set80_ok = perf_sysctl_set_i32("kern.annibale.waffle_charge_limit", 80, &err_80);
+	usleep(1200000);
+	perf_sysctl_str("kern.annibale.waffle_charge_status", chg_80, sizeof(chg_80));
+	bool rst_ok = perf_sysctl_set_i32("kern.annibale.waffle_charge_limit", has_lim ? orig_lim : 0, &err_rst);
+	usleep(1200000);
+	perf_sysctl_i32("kern.annibale.waffle_charge_limit", &cur_lim);
+	perf_sysctl_str("kern.annibale.waffle_charge_status", chg_after, sizeof(chg_after));
+	bool chg_ok = has_lim && err_neg == EINVAL && err_low == EINVAL && err_hi == EINVAL &&
+	    set80_ok && rst_ok && cur_lim == orig_lim &&
+	    strstr(chg_80, "limit=80") != NULL && strstr(chg_after, "err=0") != NULL;
+	printf("waffle_probe: perf_soak charge_limit ok=%d orig=%d cur=%d bad_errs=%d/%d/%d before=[%s] at80=[%s] after=[%s]\n",
+	    chg_ok ? 1 : 0, orig_lim, cur_lim, err_neg, err_low, err_hi, chg_before, chg_80, chg_after);
+	if (!chg_ok) fails++;
+
+	/* 3. Awake in-memory power window capture (5s @ 1000ms) */
+	int cap_err = 0;
+	bool cap_start_ok = perf_sysctl_set_i32("kern.annibale.battery_power_capture", 1000, &cap_err);
+	usleep(5200000);
+	(void)perf_sysctl_set_i32("kern.annibale.battery_power_capture", 0, NULL);
+	perf_summarize_power_report("awake");
+	if (!cap_start_ok) fails++;
+
+	/* 4. Hands-free real dark-screen standby & wake test via /dev/annibale-touch LOCK button */
+	char ssc_pre[256] = "", acc_pre[1536] = "", bt_pre[1024] = "";
+	perf_sysctl_str("kern.annibale.sensors_ssc_sleep", ssc_pre, sizeof(ssc_pre));
+	perf_sysctl_str("kern.annibale.motion_clock_accel", acc_pre, sizeof(acc_pre));
+	perf_sysctl_str("kern.annibale.btstat", bt_pre, sizeof(bt_pre));
+
+	bool lock_sent = perf_send_lock_button(80u);
+	int dark_enter_ms = -1;
+	char ssc_dark0[256] = "";
+	for (int i = 0; i < 40; i++) {
+		usleep(200000);
+		perf_sysctl_str("kern.annibale.sensors_ssc_sleep", ssc_dark0, sizeof(ssc_dark0));
+		if (strstr(ssc_dark0, "dark=1") != NULL) {
+			dark_enter_ms = (i + 1) * 200;
+			break;
+		}
+	}
+	/* Allow 2.0s for in-flight SSC disable QMI messages and PCIe/BT idle transitions to settle */
+	usleep(2000000);
+	char acc_dark0[1536] = "", bt_dark0[1024] = "", ssc_dark_mid[256] = "";
+	perf_sysctl_str("kern.annibale.motion_clock_accel", acc_dark0, sizeof(acc_dark0));
+	perf_sysctl_str("kern.annibale.btstat", bt_dark0, sizeof(bt_dark0));
+	perf_sysctl_str("kern.annibale.sensors_ssc_sleep", ssc_dark_mid, sizeof(ssc_dark_mid));
+
+	/* Record 10s of pure dark-screen standby power & wakeup deltas */
+	(void)perf_sysctl_set_i32("kern.annibale.battery_power_capture", 1000, NULL);
+	usleep(10000000);
+	(void)perf_sysctl_set_i32("kern.annibale.battery_power_capture", 0, NULL);
+	perf_summarize_power_report("dark");
+
+	char acc_dark1[1536] = "", bt_dark1[1024] = "", card_dark[384] = "", rings_dark[512] = "";
+	perf_sysctl_str("kern.annibale.motion_clock_accel", acc_dark1, sizeof(acc_dark1));
+	perf_sysctl_str("kern.annibale.btstat", bt_dark1, sizeof(bt_dark1));
+	perf_sysctl_str("kern.annibale.wifi_card", card_dark, sizeof(card_dark));
+	perf_sysctl_str("kern.annibale.wifi_rings", rings_dark, sizeof(rings_dark));
+
+	uint64_t acc_r0 = 0, acc_r1 = 0, bt_p0 = 0, bt_p1 = 0, bt_irq0 = 0, bt_irq1 = 0, wifi_faults_dark = 0;
+	perf_parse_kv_u64(acc_dark0, "reports=", &acc_r0);
+	perf_parse_kv_u64(acc_dark1, "reports=", &acc_r1);
+	perf_parse_kv_u64(bt_dark0, "pumps=", &bt_p0);
+	perf_parse_kv_u64(bt_dark1, "pumps=", &bt_p1);
+	perf_parse_kv_u64(bt_dark0, "irq_events=", &bt_irq0);
+	perf_parse_kv_u64(bt_dark1, "irq_events=", &bt_irq1);
+	perf_parse_kv_u64(card_dark, "faults=", &wifi_faults_dark);
+	uint64_t dark_acc_delta = acc_r1 >= acc_r0 ? (acc_r1 - acc_r0) : 0;
+	uint64_t dark_bt_pumps = bt_p1 >= bt_p0 ? (bt_p1 - bt_p0) : 0;
+	uint64_t dark_bt_irqs  = bt_irq1 >= bt_irq0 ? (bt_irq1 - bt_irq0) : 0;
+
+	/* Wake display back up cleanly via LOCK button (retry once if needed), then swipe up to unlock */
+	bool wake_sent = perf_send_lock_button(80u);
+	int wake_ms = -1;
+	char ssc_wake[256] = "";
+	for (int i = 0; i < 30; i++) {
+		usleep(200000);
+		perf_sysctl_str("kern.annibale.sensors_ssc_sleep", ssc_wake, sizeof(ssc_wake));
+		if (strstr(ssc_wake, "dark=0") != NULL) {
+			wake_ms = (i + 1) * 200;
+			break;
+		}
+		if (i == 14) {
+			(void)perf_send_lock_button(80u);
+		}
+	}
+	usleep(400000);
+	bool unlock_swiped = perf_send_unlock_swipe();
+	/* Verify SSC accel resumes streaming after wake */
+	usleep(1800000);
+	char acc_wake[1536] = "", ssc_post[256] = "";
+	perf_sysctl_str("kern.annibale.motion_clock_accel", acc_wake, sizeof(acc_wake));
+	perf_sysctl_str("kern.annibale.sensors_ssc_sleep", ssc_post, sizeof(ssc_post));
+	uint64_t acc_r2 = 0, stops_post = 0, resumes_post = 0;
+	perf_parse_kv_u64(acc_wake, "reports=", &acc_r2);
+	perf_parse_kv_u64(ssc_post, "stops=", &stops_post);
+	perf_parse_kv_u64(ssc_post, "resumes=", &resumes_post);
+	uint64_t wake_acc_delta = acc_r2 >= acc_r1 ? (acc_r2 - acc_r1) : 0;
+
+	bool dark_ok = lock_sent && dark_enter_ms >= 0 && wake_sent && wake_ms >= 0 && unlock_swiped &&
+	    stops_post > 0 && resumes_post > 0 && acc_r0 > 0 && dark_acc_delta <= 25 && wake_acc_delta >= 20 &&
+	    strstr(card_dark, "failed=0") != NULL && wifi_faults_dark == wifi_faults0 &&
+	    strstr(rings_dark, "lpi_failed=0") != NULL;
+	/* When BT IRQ is active and idle, 10s of dark standby should take <= 140 pumps (vs ~500 at 50 Hz) */
+	bool bt_backoff_ok = (dark_bt_irqs > 80) || (dark_bt_pumps <= 140);
+	printf("waffle_probe: perf_soak dark_standby ok=%d bt_backoff_ok=%d enter_ms=%d wake_ms=%d unlock_swipe=%d acc_r=%llu->%llu->%llu dark_acc_delta=%llu wake_acc_delta=%llu dark_bt_pumps=%llu(irqs=%llu) stops=%llu resumes=%llu\n",
+	    dark_ok ? 1 : 0, bt_backoff_ok ? 1 : 0, dark_enter_ms, wake_ms, unlock_swiped ? 1 : 0,
+	    (unsigned long long)acc_r0, (unsigned long long)acc_r1, (unsigned long long)acc_r2,
+	    (unsigned long long)dark_acc_delta, (unsigned long long)wake_acc_delta,
+	    (unsigned long long)dark_bt_pumps, (unsigned long long)dark_bt_irqs,
+	    (unsigned long long)stops_post, (unsigned long long)resumes_post);
+	printf("waffle_probe: perf_soak ssc_pre=[%s] ssc_dark=[%s] ssc_post=[%s]\n", ssc_pre, ssc_dark_mid, ssc_post);
+	printf("waffle_probe: perf_soak dark_wifi card=[%s] rings=[%s]\n", card_dark, rings_dark);
+	if (!dark_ok || !bt_backoff_ok) fails++;
+
+	/* 5. Post-wake sustained stability mini-soak (15s mixed CPU/UFS/health) */
+	uint64_t ufs_err0 = 0, ufs_err1 = 0, wifi_faults_end = 0;
+	perf_sysctl_u64("kern.annibale.ufs_native_errors", &ufs_err0);
+	volatile uint64_t sink = 0;
+	uint64_t t_end = perf_now_ns() + 15000000000ULL;
+	uint32_t soak_iters = 0;
+	while (perf_now_ns() < t_end) {
+		sink ^= perf_cpu_kernel_work(450000u, soak_iters++);
+		usleep(40000);
+	}
+	perf_sysctl_u64("kern.annibale.ufs_native_errors", &ufs_err1);
+	char ufs_hib[384] = "", wifi_card_end[384] = "";
+	perf_sysctl_str("kern.annibale.ufs_native_hibern8", ufs_hib, sizeof(ufs_hib));
+	perf_sysctl_str("kern.annibale.wifi_card", wifi_card_end, sizeof(wifi_card_end));
+	perf_parse_kv_u64(wifi_card_end, "faults=", &wifi_faults_end);
+	bool soak_ok = (ufs_err1 == ufs_err0) && strstr(wifi_card_end, "failed=0") != NULL &&
+	    wifi_faults_end == wifi_faults0 && strstr(ufs_hib, "hw_enter=") != NULL;
+	printf("waffle_probe: perf_soak stability ok=%d iters=%u ufs_errs=%llu->%llu wifi_faults=%llu->%llu hib=[%s] wifi_end=[%s] sink=%#llx\n",
+	    soak_ok ? 1 : 0, soak_iters, (unsigned long long)ufs_err0, (unsigned long long)ufs_err1,
+	    (unsigned long long)wifi_faults0, (unsigned long long)wifi_faults_end,
+	    ufs_hib, wifi_card_end, (unsigned long long)(sink & 0xffffULL));
+	if (!soak_ok) fails++;
+
+	printf("waffle_probe: perf_soak summary fails=%d\n", fails);
+	return fails == 0 ? 0 : 1;
+}
+
 #endif /* WAFFLE_PERF_BENCH_INC */

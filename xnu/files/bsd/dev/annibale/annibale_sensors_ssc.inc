@@ -40,6 +40,7 @@
 #define SNS_SUID_LOOKUP_HIGH            0xababababababababULL
 #define SNS_SUID_MSGID_REQ              512u
 #define SNS_SUID_MSGID_EVENT            768u
+#define SNS_CLIENT_MSGID_DISABLE        10u     /* ends the stream of the SUID it is sent to; no payload */
 #define SNS_STD_SENSOR_MSGID_CONFIG     513u
 #define SNS_STD_SENSOR_MSGID_ON_CHANGE  514u
 #define SNS_STD_SENSOR_MSGID_PHYS_CFG   768u    /* from a physical sensor's SUID */
@@ -61,7 +62,9 @@ struct ssc_suid {
 static struct annibale_qrtr_port *ssc_port;
 static uint32_t ssc_srv_node, ssc_srv_port;
 static bool ssc_srv_up;
-static uint32_t ssc_pending_lookups, ssc_pending_configs;
+static uint32_t ssc_pending_lookups, ssc_pending_configs, ssc_pending_stops, ssc_streaming;
+static uint32_t ssc_sleep_stops, ssc_sleep_resumes, ssc_stop_logs;
+static bool ssc_sleep_paused;
 static uint32_t ssc_als_stream_fallback;
 static uint64_t ssc_service_generation;
 static uint16_t ssc_txn_id;
@@ -168,6 +171,14 @@ enum ssc_sensor_id {
 	SSC_CCT, SSC_REAR_CCT, SSC_O_CCT, SSC_ALS_CCT, SSC_RGB, SSC_COLOR,
 	SSC_SENSOR_COUNT
 };
+
+/* Display-dependent SSC streams paused while the panel is off; proximity stays active for calls. */
+#define SSC_RESTS \
+	((1u << SSC_ALS) | (1u << SSC_ACCEL) | (1u << SSC_GYRO) | \
+	 (1u << SSC_ALS_REAR) | (1u << SSC_WISE_LIGHT) | (1u << SSC_MAG) | \
+	 (1u << SSC_PRESSURE) | (1u << SSC_MAG_CAL) | \
+	 (1u << SSC_CCT) | (1u << SSC_REAR_CCT) | (1u << SSC_O_CCT) | \
+	 (1u << SSC_ALS_CCT) | (1u << SSC_RGB) | (1u << SSC_COLOR))
 
 static uint16_t ssc_cfg_txn[SSC_SENSOR_COUNT];
 
@@ -1721,6 +1732,9 @@ ssc_qrtr_server(void *context __unused, bool arrived, uint32_t service, uint32_t
 	ssc_als_stream_fallback = 0;
 	bzero(ssc_cfg_txn, sizeof(ssc_cfg_txn));
 	ssc_pending_configs = 0;
+	ssc_pending_stops = 0;
+	ssc_streaming = 0;
+	ssc_sleep_paused = false;
 	ssc_pending_lookups = 0;
 	ssc_service_generation++;
 	if (!arrived) {
@@ -1771,10 +1785,55 @@ ssc_send_config(uint32_t node, uint32_t port, unsigned sensor, const struct ssc_
 	    SNS_STD_SENSOR_MSGID_ON_CHANGE, NULL, 0, txn_out);
 }
 
+enum ssc_request { SSC_LOOKUP, SSC_CONFIG, SSC_STOP };
+
+/*
+ * Motion and ambient-light sensors wake the application processor continuously
+ * (200 Hz accel/gyro + 50 Hz mag on OnePlus 12). Pause display-dependent SSC
+ * streams while the panel is off and resume them on wake; keep proximity running
+ * so calls can still blank/unblank the screen cleanly.
+ */
 static void
-ssc_run_request(unsigned sensor, bool lookup, uint64_t generation)
+ssc_follow_demand(void)
 {
-	uint32_t *pending = lookup ? &ssc_pending_lookups : &ssc_pending_configs;
+	bool dark = annibale_display_is_off();
+
+	lck_mtx_lock(&sensors_lck);
+	if (!ssc_srv_up) {
+		lck_mtx_unlock(&sensors_lck);
+		return;
+	}
+	if (dark) {
+		ssc_pending_stops |= (ssc_streaming & SSC_RESTS);
+		ssc_pending_configs &= ~SSC_RESTS;
+		ssc_sleep_paused = true;
+	} else {
+		ssc_pending_stops &= ~SSC_RESTS;
+		if (ssc_sleep_paused) {
+			ssc_sleep_paused = false;
+			ssc_sleep_resumes++;
+			ssc_accel.pending_gap = ssc_gyro.pending_gap = ssc_mag.pending_gap = true;
+			ssc_clock_lag_streak = 0;
+			ssc_als_smooth_init = false;
+		}
+		for (unsigned i = 0; i < SSC_SENSOR_COUNT; i++) {
+			uint32_t bit = 1u << i;
+			if ((SSC_RESTS & bit) != 0u && ssc_sensors[i].suid != NULL &&
+			    ssc_sensors[i].suid->valid && ssc_sensor_enabled(i) &&
+			    (ssc_streaming & bit) == 0u) {
+				ssc_pending_configs |= bit;
+			}
+		}
+	}
+	lck_mtx_unlock(&sensors_lck);
+}
+
+static void
+ssc_run_request(unsigned sensor, enum ssc_request request, uint64_t generation)
+{
+	bool lookup = (request == SSC_LOOKUP);
+	uint32_t *pending = lookup ? &ssc_pending_lookups :
+	    (request == SSC_STOP ? &ssc_pending_stops : &ssc_pending_configs);
 	uint32_t bit = 1u << sensor;
 	struct ssc_suid suid = { 0 };
 	bool stream_fb = false;
@@ -1795,8 +1854,9 @@ ssc_run_request(unsigned sensor, bool lookup, uint64_t generation)
 	const char *name = ssc_sensors[sensor].name;
 	uint16_t txn = 0;
 	bool all_matches = waffle && (ssc_is_als_sensor(sensor) || sensor == SSC_OIS || sensor == SSC_OIS_SYSTEM);
-	int err = lookup ? ssc_send_suid_lookup(node, port, name, all_matches)
-	                 : ssc_send_config(node, port, sensor, &suid, stream_fb, &txn);
+	int err = lookup ? ssc_send_suid_lookup(node, port, name, all_matches) :
+	    (request == SSC_CONFIG ? ssc_send_config(node, port, sensor, &suid, stream_fb, &txn) :
+	     ssc_send_pb(node, port, suid.low, suid.high, SNS_CLIENT_MSGID_DISABLE, NULL, 0));
 	/* The ADSP transport returned before publishing the datagram. Try on the next worker tick. */
 	if (err == EAGAIN || err == ENOMEM || err == ENOTCONN || err == EIO) {
 		return;
@@ -1805,11 +1865,22 @@ ssc_run_request(unsigned sensor, bool lookup, uint64_t generation)
 	if (ssc_service_generation == generation) {
 		*pending &= ~bit;
 		if (!lookup && err == 0) {
-			ssc_cfg_txn[sensor] = txn;
+			if (request == SSC_CONFIG) {
+				ssc_cfg_txn[sensor] = txn;
+				ssc_streaming |= bit;
+			} else {
+				ssc_streaming &= ~bit;
+				ssc_sleep_stops++;
+			}
 		}
 	}
 	lck_mtx_unlock(&sensors_lck);
-	if (err != 0) {
+	if (request == SSC_STOP) {
+		if (err != 0 || ssc_stop_logs < 24u) {
+			ssc_stop_logs++;
+			say("sensors-ssc: %s rests (display off) err=%d\n", name, err);
+		}
+	} else if (err != 0) {
 		say("sensors-ssc: %s %s failed err=%d\n", lookup ? "SUID lookup" : "subscription", name, err);
 	} else if (lookup) {
 		say("sensors-ssc: SUID lookup \"%s\"%s -> err=%d\n", name, all_matches ? " (all)" : "", err);
@@ -1840,18 +1911,23 @@ sensors_ssc_tick(void)
 		annibale_qrtr_fresh();
 	}
 
+	ssc_follow_demand();
 	lck_mtx_lock(&sensors_lck);
 	uint64_t generation = ssc_service_generation;
 	uint32_t lookups = ssc_pending_lookups;
 	uint32_t configs = ssc_pending_configs;
+	uint32_t stops = ssc_pending_stops;
 	lck_mtx_unlock(&sensors_lck);
 	for (unsigned i = 0; i < SSC_SENSOR_COUNT; i++) {
 		uint32_t bit = 1u << i;
 		if (lookups & bit) {
-			ssc_run_request(i, true, generation);
+			ssc_run_request(i, SSC_LOOKUP, generation);
 		}
 		if (configs & bit) {
-			ssc_run_request(i, false, generation);
+			ssc_run_request(i, SSC_CONFIG, generation);
+		}
+		if (stops & bit) {
+			ssc_run_request(i, SSC_STOP, generation);
 		}
 	}
 }

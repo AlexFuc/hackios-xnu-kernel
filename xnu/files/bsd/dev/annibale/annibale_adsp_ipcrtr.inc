@@ -1,5 +1,5 @@
 /*
- * ADSP SMEM GLINK "IPCRTR" transport -> annibale_qrtr (node 2).
+ * ADSP SMEM GLINK "IPCRTR" transport to QRTR node 5.
  *
  * Matches sm8750-xiaomi-annibale.dtb (qcom,adsp_qrtr):
  *   qcom,glink-channels = "IPCRTR";
@@ -7,10 +7,10 @@
  *   qcom,intents = <0x800 0x05 0x2000 0x03 0x4400 0x02>;
  *   qcom,no-wake-svc = <0x190>;   (QMI SNS_CLIENT)
  *
- * Included by annibale_adsp.c after glink_take_their_intent() and before glink_poll_rx().
- * Completed QRTR packets and node attachment are handed to annibale_qrtr outside glink_rx_lock
- * because annibale_qrtr_input() may reply via adsp_qrtr_send() -> glink_take_their_intent() ->
- * glink_poll_rx().
+ * Included by annibale_adsp.c. Drop glink_rx_lock before attaching the node or
+ * handing a packet to QRTR. A callback can send a reply while holding qrtr_calling.
+ * If the peer has no free intent, that path returns EAGAIN instead of re-entering
+ * the receiver and taking qrtr_calling a second time.
  */
 
 #define QRTR_NODE_ADSP          5u      /* b5r30 s001.log: ADSP sends HELLO FROM NODE 5 (DTB net-id=2 is link id) */
@@ -119,6 +119,36 @@ adsp_qrtr_send(const void *data, uint32_t length)
 	return 0;
 }
 
+/* The remote processor publishes a complete fragment before advancing the
+ * write cursor. Use aligned loads only within that fragment and FIFO span. */
+static void
+adsp_ipcrtr_copy(uint32_t q_off, uint32_t q_sz, uint32_t r, uint8_t *dst, uint32_t count)
+{
+	uint32_t at = (uint32_t)(((uint64_t)r + 16ULL) % q_sz);
+
+	while (count != 0u) {
+		uint32_t part = count < q_sz - at ? count : q_sz - at;
+		const volatile uint8_t *src = smem_base + q_off + at;
+		count -= part;
+		at = 0;
+		while (part != 0u && ((uintptr_t)src & 7u) != 0u) {
+			*dst++ = *src++;
+			part--;
+		}
+		while (part >= sizeof(uint64_t)) {
+			uint64_t word = *(const volatile uint64_t *)(uintptr_t)src;
+			memcpy(dst, &word, sizeof(word));
+			src += sizeof(word);
+			dst += sizeof(word);
+			part -= sizeof(word);
+		}
+		while (part != 0u) {
+			*dst++ = *src++;
+			part--;
+		}
+	}
+}
+
 /*
  * Feed one GLINK_TX_DATA / GLINK_TX_DATA_CONT chunk for IPCRTR under glink_rx_lock.
  * On completion (left == 0), returns a heap-copied packet in *out_buf / *out_len for
@@ -128,6 +158,11 @@ static void
 adsp_ipcrtr_rx_chunk(uint16_t cmd, uint16_t param, uint32_t q_off, uint32_t q_sz, uint32_t r,
     uint32_t chunk, uint32_t left, uint8_t **out_buf, uint32_t *out_len)
 {
+	if (smem_base == NULL || q_sz == 0u || r >= q_sz || chunk > q_sz ||
+	    (uint64_t)q_off + (uint64_t)q_sz > SMEM_SIZE) {
+		adsp_ipcrtr_rx.in_progress = false;
+		return;
+	}
 	if (cmd == GLINK_TX_DATA) {
 		uint64_t total = (uint64_t)chunk + (uint64_t)left;
 		if (total > ADSP_IPCRTR_REASM_MAX || total == 0) {
@@ -142,9 +177,7 @@ adsp_ipcrtr_rx_chunk(uint16_t cmd, uint16_t param, uint32_t q_off, uint32_t q_sz
 		adsp_ipcrtr_rx.oversize = false;
 		adsp_ipcrtr_rx.cid = param;
 		adsp_ipcrtr_rx.total_len = (uint32_t)total;
-		for (uint32_t i = 0; i < chunk; i++) {
-			smem_peek(q_off + (((uint64_t)r + 16ULL + i) % q_sz), &adsp_ipcrtr_rx.buf[i], 1);
-		}
+		adsp_ipcrtr_copy(q_off, q_sz, r, adsp_ipcrtr_rx.buf, chunk);
 		adsp_ipcrtr_rx.assembled_len = chunk;
 	} else {
 		if (!adsp_ipcrtr_rx.in_progress || adsp_ipcrtr_rx.cid != param) {
@@ -166,10 +199,7 @@ adsp_ipcrtr_rx_chunk(uint16_t cmd, uint16_t param, uint32_t q_off, uint32_t q_sz
 			}
 			return;
 		}
-		for (uint32_t i = 0; i < chunk; i++) {
-			smem_peek(q_off + (((uint64_t)r + 16ULL + i) % q_sz),
-			    &adsp_ipcrtr_rx.buf[adsp_ipcrtr_rx.assembled_len + i], 1);
-		}
+		adsp_ipcrtr_copy(q_off, q_sz, r, adsp_ipcrtr_rx.buf + adsp_ipcrtr_rx.assembled_len, chunk);
 		adsp_ipcrtr_rx.assembled_len += chunk;
 	}
 

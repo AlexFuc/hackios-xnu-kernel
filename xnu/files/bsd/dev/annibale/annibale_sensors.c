@@ -31,6 +31,7 @@
 
 #include <kern/clock.h>
 #include <kern/locks.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
@@ -51,6 +52,7 @@
 extern bool AnnibaleSPUStart(void);
 extern int annibale_spu_set_virtual_id(uint64_t value);
 extern int annibale_spu_post_event(uint64_t registry_id, const void *data, uint32_t length);
+extern event_t annibale_display_power_event(void);
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern vm_offset_t ml_io_map_wcomb(vm_offset_t phys_addr, vm_size_t size);
@@ -265,6 +267,36 @@ SYSCTL_PROC(_kern_annibale, OID_AUTO, motion_clock_gyro, CTLTYPE_STRING | CTLFLA
     &ssc_gyro, 0, motion_clock_stream_sysctl, "A", "SSC gyroscope report-clock numeric observations");
 SYSCTL_PROC(_kern_annibale, OID_AUTO, motion_clock_mag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
     &ssc_mag, 0, motion_clock_stream_sysctl, "A", "SSC magnetometer report-clock numeric observations");
+
+static int
+sensors_ssc_sleep_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1,
+    __unused int arg2, struct sysctl_req *req)
+{
+	char text[160];
+	bool dark = annibale_display_is_off();
+	uint32_t streaming, pcfg, pstop, stops, resumes;
+	bool up, paused;
+
+	lck_mtx_lock(&sensors_lck);
+	up = ssc_srv_up;
+	paused = ssc_sleep_paused;
+	streaming = ssc_streaming;
+	pcfg = ssc_pending_configs;
+	pstop = ssc_pending_stops;
+	stops = ssc_sleep_stops;
+	resumes = ssc_sleep_resumes;
+	lck_mtx_unlock(&sensors_lck);
+	int n = snprintf(text, sizeof(text),
+	    "up=%u dark=%u paused=%u streaming=0x%x pending_cfg=0x%x pending_stop=0x%x stops=%u resumes=%u",
+	    up ? 1u : 0u, dark ? 1u : 0u, paused ? 1u : 0u, streaming, pcfg, pstop, stops, resumes);
+	if (n < 0 || (size_t)n >= sizeof(text)) {
+		return EOVERFLOW;
+	}
+	return SYSCTL_OUT(req, text, (size_t)n + 1);
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, sensors_ssc_sleep, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, sensors_ssc_sleep_sysctl, "A", "SSC dark-screen stream pause/resume telemetry");
 #include "annibale_waffle_periph.inc"
 
 /* ---- bitbang hardware driver ------------------------------------------------------------------------ */
@@ -898,9 +930,16 @@ sensors_thread(__unused void *parameter, __unused wait_result_t result)
 		}
 		sensors_ssc_init();
 		for (;;) {
+			bool dark_before = annibale_display_is_off();
 			sensors_ssc_tick();
 			poll_hardware_sensors();
-			delay_for_interval(250, NSEC_PER_MSEC);
+			uint32_t wait_ms = dark_before ? 1000u : 250u;
+			assert_wait_timeout(annibale_display_power_event(), THREAD_UNINT, wait_ms, NSEC_PER_MSEC);
+			if (annibale_display_is_off() != dark_before) {
+				clear_wait(current_thread(), THREAD_AWAKENED);
+			} else {
+				thread_block(THREAD_CONTINUE_NULL);
+			}
 		}
 	}
 	tlmm_base = ml_io_map(TLMM_BASE_PHYS, TLMM_MAP_SIZE);

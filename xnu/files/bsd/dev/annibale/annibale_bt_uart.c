@@ -581,6 +581,12 @@ annibale_bt_uart_unmask_irq(void)
 	}
 }
 
+bool
+annibale_bt_uart_irq_attached(void)
+{
+	return __atomic_load_n(&uart_irq_attached, __ATOMIC_ACQUIRE) != 0;
+}
+
 uint32_t
 annibale_bt_uart_poll(void)
 {

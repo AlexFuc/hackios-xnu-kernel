@@ -72,6 +72,7 @@ qbg_dump(struct peripheral *p)
 #define QBG_MV_MIN              2800            /* outside these a sample is not a battery's (B4's first read 1051 mV) */
 #define QBG_MV_MAX              4600
 #define QBG_PERIOD_S            5u
+#define QBG_DARK_PERIOD_S       15u
 #define QBG_LOGGED              12u
 
 static struct peripheral qbg_main = { .name = "the PM8550B's QBG", .ppid = 0x74f, .function = QBG_FUNCTION };
@@ -114,7 +115,10 @@ extern bool annibale_waffle_battmgr_poll(bool force);
 extern bool annibale_waffle_battmgr_build_state(int32_t chgr_hw_state, int32_t curr_sign, uint32_t temp_cap_c,
     struct annibale_battery_state *out, int32_t *raw_temp_hundredths_out);
 extern bool annibale_waffle_battmgr_charge_tick(int32_t chgr_hw_state, bool external, int32_t raw_temp_c100,
-    int32_t volt_uv);
+    int32_t volt_uv, int32_t soc_pct100);
+extern int annibale_waffle_battery_power_capture_ms(void);
+extern void annibale_waffle_battery_power_sample(const struct annibale_battery_state *state);
+extern event_t annibale_display_power_event(void);
 
 /* Inverse of PmicDxe 0x2ac74 (pm_scpq_chgr_set_wdog_timeout): 5-bit code -> milliseconds (250..32000). */
 static uint32_t
@@ -313,10 +317,13 @@ qbg_battery_thread(__unused void *parameter, __unused wait_result_t result)
 		battmgr_curr_sign = -1;
 	}
 
-	for (;; delay_for_interval(QBG_PERIOD_S, NSEC_PER_SEC)) {
+	for (;;) {
 		int32_t chgr = -1;
 		uint8_t chgr_status = 0;
 		bool usbin_hw = false;
+		bool last_charging = false;
+		int32_t last_temp_c100 = last_battmgr_temp_c100;
+		int cap_ms = annibale_waffle_battery_power_capture_ms();
 
 		if (qbg_chgr.found && spmi_read(&qbg_chgr, QBG_CHGR_STATUS_1, &chgr_status, 1) == NULL) {
 			chgr = chgr_status & 7;
@@ -336,19 +343,24 @@ qbg_battery_thread(__unused void *parameter, __unused wait_result_t result)
 			struct annibale_battery_state bm_state;
 			int32_t raw_temp = 0;
 
-			(void)annibale_waffle_battmgr_poll(false);
+			(void)annibale_waffle_battmgr_poll(cap_ms >= 250);
 			if (annibale_waffle_battmgr_build_state(chgr, battmgr_curr_sign, battmgr_tempcap,
 			    &bm_state, &raw_temp)) {
 				if (raw_temp > 0 && raw_temp < 10000) {
 					last_battmgr_temp_c100 = raw_temp;
+					last_temp_c100 = raw_temp;
 				}
 				if (battmgr_chg != 0u) {
 					(void)annibale_waffle_battmgr_charge_tick(chgr, bm_state.external != 0,
-					    raw_temp, bm_state.voltage_uv);
+					    raw_temp, bm_state.voltage_uv, bm_state.percent_hundredths);
 				}
 				smooth = bm_state.percent_hundredths;
 				shown = bm_state.percent_hundredths;
+				last_charging = (bm_state.status == 1);
 				annibale_battery_report(&bm_state);
+				if (cap_ms != 0) {
+					annibale_waffle_battery_power_sample(&bm_state);
+				}
 				if (!using_battmgr || (bm_logs % 6u) == 0u) {
 					int32_t tmag = raw_temp < 0 ? -raw_temp : raw_temp;
 					printf("qbg: battmgr%s: %d.%02d%%, %d mV, %d mA, %s%d.%02d C, ext=%d st=%d usb=%d (%d mV, %d mA)\n",
@@ -361,7 +373,7 @@ qbg_battery_thread(__unused void *parameter, __unused wait_result_t result)
 				}
 				using_battmgr = true;
 				bm_logs++;
-				continue;
+				goto wait_next;
 			}
 			if (using_battmgr) {
 				using_battmgr = false;
@@ -374,7 +386,7 @@ qbg_battery_thread(__unused void *parameter, __unused wait_result_t result)
 			if (failed++ < 5) {
 				printf("qbg: battery: the read failed (%s)\n", problem);
 			}
-			continue;
+			goto wait_next;
 		}
 		uint32_t vraw = block[QBG_VOLTAGE - QBG_BLOCK_BASE] | ((uint32_t)block[QBG_VOLTAGE - QBG_BLOCK_BASE + 1] << 8);
 		uint32_t iraw = block[QBG_CURRENT - QBG_BLOCK_BASE] | ((uint32_t)block[QBG_CURRENT - QBG_BLOCK_BASE + 1] << 8);
@@ -382,7 +394,7 @@ qbg_battery_thread(__unused void *parameter, __unused wait_result_t result)
 			if (failed++ < 5) {
 				printf("qbg: battery: no voltage in %#x+%02x (%#x)\n", qbg_main.ppid, QBG_VOLTAGE, vraw);
 			}
-			continue;
+			goto wait_next;
 		}
 		int32_t uv = (int32_t)(((uint64_t)vraw * QBG_UV_PER_COUNT_X100) / 100u);
 		int32_t discharge_ua = iraw == QBG_NONE ? 0 : (int32_t)(int16_t)iraw * QBG_UA_PER_COUNT_X100 / 100;
@@ -392,7 +404,7 @@ qbg_battery_thread(__unused void *parameter, __unused wait_result_t result)
 			if (failed++ < 5) {
 				printf("qbg: battery: %d mV is no battery's: sample skipped\n", uv / 1000);
 			}
-			continue;
+			goto wait_next;
 		}
 		bool charging = discharge_ua < -20000;          /* taking more than 20 mA: something supplies it */
 		bool external = charging || usbin_hw;
@@ -400,6 +412,7 @@ qbg_battery_thread(__unused void *parameter, __unused wait_result_t result)
 			external = chgr != QBG_CHGR_DISABLE || external;
 			charging = (chgr >= 1 && chgr <= 4) || charging;
 		}
+		last_charging = charging;
 
 		smooth = smooth < 0 ? qbg_percent_hundredths(ocv_mv) : (7 * smooth + qbg_percent_hundredths(ocv_mv)) / 8;
 		if (shown < 0) {
@@ -426,6 +439,9 @@ qbg_battery_thread(__unused void *parameter, __unused wait_result_t result)
 		/* QBG estimates SoC from terminal voltage; it cannot measure pack
 		 * design capacity, learned full charge, charge counter or cycles. */
 		annibale_battery_report(&state);
+		if (cap_ms != 0) {
+			annibale_waffle_battery_power_sample(&state);
+		}
 
 		if (samples++ < QBG_LOGGED) {
 			printf("qbg: battery: %d mV, %d mA discharging, about %d.%02d %% (open circuit %d mV)\n", uv / 1000,
@@ -436,6 +452,21 @@ qbg_battery_thread(__unused void *parameter, __unused wait_result_t result)
 				    block[r + 6] | block[r + 7] << 8, block[r + 8] | block[r + 9] << 8, block[r + 10] | block[r + 11] << 8,
 				    block[r + 12] | block[r + 13] << 8, block[r + 14] | block[r + 15] << 8);
 			}
+		}
+
+wait_next:
+		{
+			uint32_t wait_ms;
+			cap_ms = annibale_waffle_battery_power_capture_ms();
+			if (cap_ms >= 250) {
+				wait_ms = (uint32_t)cap_ms;
+			} else if (annibale_display_is_off() && !last_charging && last_temp_c100 < 4100) {
+				wait_ms = QBG_DARK_PERIOD_S * 1000u;
+			} else {
+				wait_ms = QBG_PERIOD_S * 1000u;
+			}
+			assert_wait_timeout(annibale_display_power_event(), THREAD_UNINT, wait_ms, NSEC_PER_MSEC);
+			thread_block(THREAD_CONTINUE_NULL);
 		}
 	}
 }

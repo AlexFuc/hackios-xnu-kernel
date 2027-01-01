@@ -169,11 +169,15 @@ static uint64_t now_us(void) { return 0; }
 static void sleep_us(uint32_t us) { (void)us; }
 static void glink_poll_rx(void) { g_poll_rx_calls++; }
 static uint8_t g_smem[0x4000];
-static bool smem_peek(uint32_t off, void *dst, uint32_t len) {
+#define SMEM_SIZE sizeof(g_smem)
+static volatile uint8_t *smem_base = g_smem;
+static bool __unused smem_peek(uint32_t off, void *dst, uint32_t len) {
     assert(off + len <= sizeof(g_smem));
     memcpy(dst, g_smem + off, len);
     return true;
 }
+static bool mock_display_off;
+bool annibale_display_is_off(void) { return mock_display_off; }
 void annibale_qrtr_attach_node(uint32_t peer_node, int (*send)(const void *, uint32_t)) {
     (void)peer_node; (void)send;
 }
@@ -1682,6 +1686,48 @@ int main(void) {
             assert(accel_ioctl(ANNIBALE_SENSORS_GET_ENVIRONMENT_V2, &env2) == 0);
             assert(env2.back_received_at == clock_ticks && env2.back_als_lux == 200u && env2.back_raw == 800u);
             assert((env2.valid & ANNIBALE_ENV_VALID_BACK_RAW) != 0);
+        }
+        /* Phase 5C: dark-screen pause stops display-dependent streams (accel/ALS/mag) via
+         * SNS_CLIENT_MSGID_DISABLE (10), keeps proximity running, and cleanly resumes on wake. */
+        {
+            sensors_ssc_tick(); /* subscribe proximity & rear ALS discovered above */
+            assert((ssc_streaming & (1u << SSC_ACCEL)) != 0u);
+            assert((ssc_streaming & (1u << SSC_PROX)) != 0u);
+            g_qrtr_tx_count = 0;
+            uint32_t stops0 = ssc_sleep_stops, resumes0 = ssc_sleep_resumes;
+            mock_display_off = true;
+            sensors_ssc_tick();
+            assert(g_qrtr_tx_count > 0u);
+            assert((ssc_streaming & (1u << SSC_ACCEL)) == 0u);
+            assert((ssc_streaming & (1u << SSC_PROX)) != 0u); /* prox stays active for calls */
+            assert(ssc_sleep_stops > stops0);
+            /* Verify at least one outbound QMI packet carries fixed32 msg_id = 10 (DISABLE) */
+            const uint8_t dis_tag[5] = { 0x15u, 0x0au, 0x00u, 0x00u, 0x00u };
+            bool saw_disable = false;
+            for (uint32_t t = 0; t < g_qrtr_tx_count; t++) {
+                for (size_t i = 0; i + 5u <= g_qrtr_tx_lens[t]; i++) {
+                    if (memcmp(g_qrtr_tx_pkts[t] + i, dis_tag, 5u) == 0) saw_disable = true;
+                }
+            }
+            assert(saw_disable);
+
+            /* Wake display -> stopped streams re-subscribe and pending_gap is armed */
+            g_qrtr_tx_count = 0;
+            mock_display_off = false;
+            sensors_ssc_tick();
+            assert((ssc_streaming & (1u << SSC_ACCEL)) != 0u);
+            assert((ssc_streaming & (1u << SSC_PROX)) != 0u);
+            assert(ssc_sleep_resumes == resumes0 + 1u);
+            assert(ssc_accel.pending_gap);
+        }
+        /* Bounds guard on adsp_ipcrtr_rx_chunk (Phase 5C aligned 64-bit SMEM copy) */
+        {
+            uint8_t *bad_buf = NULL;
+            uint32_t bad_len = 0;
+            adsp_ipcrtr_rx_chunk(GLINK_TX_DATA, 9u, 0u, 0u, 0u, 16u, 0u, &bad_buf, &bad_len);
+            assert(bad_buf == NULL && bad_len == 0u);
+            adsp_ipcrtr_rx_chunk(GLINK_TX_DATA, 9u, SMEM_SIZE, 64u, 0u, 16u, 0u, &bad_buf, &bad_len);
+            assert(bad_buf == NULL && bad_len == 0u);
         }
         struct annibale_motion_drain_v1 reset_d = {.sensor = 0};
         struct annibale_color_snapshot_v1 reset_c;

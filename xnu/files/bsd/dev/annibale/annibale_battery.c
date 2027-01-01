@@ -35,6 +35,7 @@ extern void annibale_modem_init(void);
 /* iokit/Kernel/AnnibaleSMC.cpp: the AppleSMC-class stub iOS services match on */
 extern bool AnnibaleSMCStart(void);                            /* iokit/Kernel/AnnibaleSMC.cpp */
 extern bool AnnibaleBatteryStart(void);                        /* iokit/Kernel/AnnibaleBattery.cpp */
+extern event_t annibale_display_power_event(void);
 
 #define ARB_CORE_PHYS           0x0c400000UL
 #define ARB_CORE_SIZE           0x003000UL
@@ -252,8 +253,13 @@ static struct {
 	bool     waffle_subscribed;
 	bool     waffle_oplus_verified;
 	bool     waffle_chg_last_en;
+	bool     waffle_chg_policy_dirty;
 	uint32_t waffle_poll_round;
 	uint32_t waffle_chg_ticks;
+	uint32_t waffle_chg_last_icl_ua;
+	uint32_t waffle_chg_last_ichg_ua;
+	int32_t  waffle_chg_last_soc_pct100;
+	int32_t  waffle_chg_last_temp_c100;
 	uint32_t waffle_set_ok;
 	uint32_t waffle_set_err;
 	uint32_t waffle_last_set_op;
@@ -434,8 +440,33 @@ spmi_read_reg(struct spmi_peripheral *mod, uint8_t reg, uint8_t *val)
 	return false;
 }
 
+static void
+waffle_battery_wake(void)
+{
+	thread_wakeup(annibale_display_power_event());
+}
+
+#define BATTERY_POWER_ON_CHANGE() waffle_battery_wake()
 #include "annibale_battery_trace.inc"
 #include "annibale_battery_power.inc"
+
+int annibale_waffle_battery_power_capture_ms(void);
+void annibale_waffle_battery_power_sample(const struct annibale_battery_state *state);
+
+int
+annibale_waffle_battery_power_capture_ms(void)
+{
+	return os_atomic_load(&battery_power_capture, relaxed);
+}
+
+void
+annibale_waffle_battery_power_sample(const struct annibale_battery_state *state)
+{
+	if (state == NULL || os_atomic_load(&battery_power_capture, relaxed) == 0) {
+		return;
+	}
+	battery_power_record_direct(state, state->usb_voltage_uv, state->usb_current_ua);
+}
 
 /* Maps the SPMI arbiter's windows for the observer reads and finds the QBG and CHGR (the last channel of each). */
 static void
@@ -973,7 +1004,90 @@ bool annibale_waffle_battmgr_poll(bool force);
 bool annibale_waffle_battmgr_build_state(int32_t chgr_hw_state, int32_t curr_sign, uint32_t temp_cap_c,
     struct annibale_battery_state *out, int32_t *raw_temp_hundredths_out);
 bool annibale_waffle_battmgr_charge_tick(int32_t chgr_hw_state, bool external, int32_t raw_temp_c100,
-    int32_t volt_uv);
+    int32_t volt_uv, int32_t soc_pct100);
+
+/* Opt-in OnePlus 12 SoC charge limit: 0 = disabled (default 100%), or 50..100% with 3% hysteresis. */
+static int waffle_charge_limit;
+static bool waffle_charge_limit_inited;
+
+static int
+waffle_charge_limit_current(void)
+{
+	if (!__atomic_load_n(&waffle_charge_limit_inited, __ATOMIC_ACQUIRE)) {
+		uint32_t boot_lim = 0;
+		if (PE_parse_boot_argn("waffle_charge_limit", &boot_lim, sizeof(boot_lim)) &&
+		    (boot_lim == 0u || (boot_lim >= 50u && boot_lim <= 100u))) {
+			os_atomic_store(&waffle_charge_limit, (int)boot_lim, relaxed);
+		}
+		__atomic_store_n(&waffle_charge_limit_inited, true, __ATOMIC_RELEASE);
+	}
+	return os_atomic_load(&waffle_charge_limit, relaxed);
+}
+
+static int
+waffle_charge_limit_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	int val = waffle_charge_limit_current(), changed = 0;
+	int error = sysctl_io_number(req, val, sizeof(val), &val, &changed);
+
+	if (error == 0 && changed) {
+		if (val != 0 && (val < 50 || val > 100)) {
+			return EINVAL;
+		}
+		os_atomic_store(&waffle_charge_limit, val, relaxed);
+		__atomic_store_n(&waffle_charge_limit_inited, true, __ATOMIC_RELEASE);
+		lck_mtx_lock(&pmic_glink_lock);
+		pmic_glink_state.waffle_chg_policy_dirty = true;
+		lck_mtx_unlock(&pmic_glink_lock);
+		waffle_battery_wake();
+	}
+	return error;
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, waffle_charge_limit, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+    NULL, 0, waffle_charge_limit_sysctl, "I",
+    "OnePlus 12 SoC charge limit (0=disabled, 50..100=stop charging at N% with 3% hysteresis)");
+
+static int
+waffle_charge_status_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	char text[224];
+	int limit = waffle_charge_limit_current();
+	bool en, oplus;
+	uint32_t icl_ua, ichg_ua, ticks, ok_cnt, err_cnt;
+	int32_t soc, temp, last_res;
+
+	lck_mtx_lock(&pmic_glink_lock);
+	en = pmic_glink_state.waffle_chg_last_en;
+	oplus = pmic_glink_state.waffle_oplus_verified;
+	icl_ua = pmic_glink_state.waffle_chg_last_icl_ua;
+	ichg_ua = pmic_glink_state.waffle_chg_last_ichg_ua;
+	soc = pmic_glink_state.waffle_chg_last_soc_pct100;
+	temp = pmic_glink_state.waffle_chg_last_temp_c100;
+	ticks = pmic_glink_state.waffle_chg_ticks;
+	ok_cnt = pmic_glink_state.waffle_set_ok;
+	err_cnt = pmic_glink_state.waffle_set_err;
+	last_res = pmic_glink_state.waffle_last_set_result;
+	lck_mtx_unlock(&pmic_glink_lock);
+
+	int32_t tmag = temp < 0 ? -temp : temp;
+	int n = snprintf(text, sizeof(text),
+	    "limit=%d en=%u icl_ma=%u ichg_ma=%u soc=%d.%02d temp=%s%d.%02d oplus=%u ticks=%u ok=%u err=%u last=%d",
+	    limit, en ? 1u : 0u, icl_ua / 1000u, ichg_ua / 1000u,
+	    soc / 100, (soc < 0 ? -soc : soc) % 100,
+	    temp < 0 ? "-" : "", tmag / 100, tmag % 100,
+	    oplus ? 1u : 0u, ticks, ok_cnt, err_cnt, last_res);
+	if (n < 0 || (size_t)n >= sizeof(text)) {
+		return EOVERFLOW;
+	}
+	return SYSCTL_OUT(req, text, (size_t)n + 1);
+}
+
+SYSCTL_PROC(_kern_annibale, OID_AUTO, waffle_charge_status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, waffle_charge_status_sysctl, "A",
+    "OnePlus 12 ADSP battmgr charging policy and limit status");
 
 /*
  * Issue read-only standard Qualcomm battmgr GET queries (0x30 battery, 0x32 USB) through the active
@@ -1236,19 +1350,31 @@ annibale_waffle_battmgr_build_state(int32_t chgr_hw_state, int32_t curr_sign, ui
 
 static void
 waffle_battmgr_compute_limits(int32_t raw_usb_type, int32_t raw_temp_c100, int32_t volt_uv,
-    bool prev_en, uint32_t *icl_ua_out, uint32_t *ichg_ua_out, bool *enable_out)
+    int32_t soc_pct100, int32_t charge_limit_pct, bool prev_en,
+    uint32_t *icl_ua_out, uint32_t *ichg_ua_out, bool *enable_out)
 {
 	uint32_t icl_ua = (raw_usb_type >= 2) ? 1500000u : 900000u;
 	uint32_t ichg_ua = (raw_usb_type >= 2) ? 1500000u : 1200000u;
 	bool enable = true;
 
-	/* Hysteresis band: cut at >= 45.0 C / >= 4.46 V, resume only below 42.5 C and 4.40 V. */
+	/* Thermal/voltage safety cutoff has absolute priority: cut at >= 45.0 C / >= 4.46 V,
+	 * resume only below 42.5 C and 4.40 V. */
 	if (raw_temp_c100 < 0 || raw_temp_c100 >= 4500 || volt_uv >= 4460000 ||
 	    (!prev_en && (raw_temp_c100 >= 4250 || volt_uv >= 4400000))) {
 		enable = false;
 		icl_ua = 500000u;
 		ichg_ua = 0u;
-	} else if (raw_temp_c100 >= 4100) {
+	} else if (charge_limit_pct >= 50 && charge_limit_pct < 100 && soc_pct100 >= 0) {
+		int32_t cut_pct100 = charge_limit_pct * 100;
+		int32_t resume_pct100 = (charge_limit_pct - 3) * 100;
+		if (soc_pct100 >= cut_pct100 || (!prev_en && soc_pct100 > resume_pct100)) {
+			/* Keep USB 500 mA input for system power / debug while halting battery charge. */
+			enable = false;
+			icl_ua = 500000u;
+			ichg_ua = 0u;
+		}
+	}
+	if (enable && raw_temp_c100 >= 4100) {
 		/* Warm envelope (41..45 C): derate gently while keeping USB powered. */
 		if (icl_ua > 900000u) {
 			icl_ua = 900000u;
@@ -1266,15 +1392,24 @@ waffle_battmgr_compute_limits(int32_t raw_usb_type, int32_t raw_temp_c100, int32
  * prop 12/13 probe verification of OPLUS layout, BATT_SET(prop 24 OPLUS BATT_CHG_EN). Zero SPMI writes.
  */
 bool
-annibale_waffle_battmgr_charge_tick(int32_t chgr_hw_state, bool external, int32_t raw_temp_c100, int32_t volt_uv)
+annibale_waffle_battmgr_charge_tick(int32_t chgr_hw_state, bool external, int32_t raw_temp_c100,
+    int32_t volt_uv, int32_t soc_pct100)
 {
 	int (*tx_fn)(const void *data, uint32_t len) = NULL;
-	bool oplus_ok = false, prev_en = false;
+	bool oplus_ok = false, prev_en = false, policy_dirty = false;
 	int32_t raw_usb_type = 0, last_res = 0;
+	uint32_t prev_icl = 0, prev_ichg = 0;
 	uint32_t ticks = 0, ok_cnt = 0, err_cnt = 0;
 	uint64_t last_at = 0, now = mach_absolute_time(), fast_ticks = 0, keep_ticks = 0;
+	int limit_pct = waffle_charge_limit_current();
 
 	if (!external) {
+		lck_mtx_lock(&pmic_glink_lock);
+		pmic_glink_state.waffle_chg_last_en = true;
+		pmic_glink_state.waffle_chg_last_soc_pct100 = soc_pct100;
+		pmic_glink_state.waffle_chg_last_temp_c100 = raw_temp_c100;
+		pmic_glink_state.waffle_chg_policy_dirty = false;
+		lck_mtx_unlock(&pmic_glink_lock);
 		return false;
 	}
 	nanoseconds_to_absolutetime(BATTMGR_W_CHG_FAST_NS, &fast_ticks);
@@ -1285,6 +1420,9 @@ annibale_waffle_battmgr_charge_tick(int32_t chgr_hw_state, bool external, int32_
 	tx_fn = pmic_glink_state.tx_fn;
 	oplus_ok = pmic_glink_state.waffle_oplus_verified;
 	prev_en = pmic_glink_state.waffle_chg_last_en;
+	prev_icl = pmic_glink_state.waffle_chg_last_icl_ua;
+	prev_ichg = pmic_glink_state.waffle_chg_last_ichg_ua;
+	policy_dirty = pmic_glink_state.waffle_chg_policy_dirty;
 	last_at = pmic_glink_state.waffle_chg_last_at;
 	ticks = pmic_glink_state.waffle_chg_ticks;
 	ok_cnt = pmic_glink_state.waffle_set_ok;
@@ -1293,6 +1431,8 @@ annibale_waffle_battmgr_charge_tick(int32_t chgr_hw_state, bool external, int32_
 	raw_usb_type = pmic_glink_state.waffle_usb_at[BATTMGR_W_USB_REAL_TYPE] != 0 ?
 	    pmic_glink_state.waffle_usb_val[BATTMGR_W_USB_REAL_TYPE] :
 	    pmic_glink_state.waffle_usb_val[BATTMGR_W_USB_TYPE];
+	pmic_glink_state.waffle_chg_last_soc_pct100 = soc_pct100;
+	pmic_glink_state.waffle_chg_last_temp_c100 = raw_temp_c100;
 	lck_mtx_unlock(&pmic_glink_lock);
 
 	if (tx_fn == NULL) {
@@ -1302,11 +1442,13 @@ annibale_waffle_battmgr_charge_tick(int32_t chgr_hw_state, bool external, int32_
 
 	uint32_t icl_ua = 0, ichg_ua = 0;
 	bool enable = false;
-	waffle_battmgr_compute_limits(raw_usb_type, raw_temp_c100, volt_uv, last_at == 0 || prev_en, &icl_ua, &ichg_ua, &enable);
+	waffle_battmgr_compute_limits(raw_usb_type, raw_temp_c100, volt_uv, soc_pct100, limit_pct,
+	    last_at == 0 || prev_en, &icl_ua, &ichg_ua, &enable);
 
 	uint64_t elapsed = (last_at != 0 && now >= last_at) ? (now - last_at) : UINT64_MAX;
-	bool need_fast = (chgr_hw_state == CHGR_DISABLE) && (elapsed >= fast_ticks);
-	bool need_keep = (last_at == 0) || (enable != prev_en) || (elapsed >= keep_ticks);
+	bool need_fast = enable && (chgr_hw_state == CHGR_DISABLE) && (elapsed >= fast_ticks);
+	bool need_keep = (last_at == 0) || policy_dirty || (enable != prev_en) ||
+	    (icl_ua != prev_icl) || (ichg_ua != prev_ichg) || (elapsed >= keep_ticks);
 	if (!need_fast && !need_keep) {
 		lck_mtx_unlock(&waffle_battmgr_tx_lock);
 		return false;
@@ -1346,6 +1488,9 @@ annibale_waffle_battmgr_charge_tick(int32_t chgr_hw_state, bool external, int32_
 	lck_mtx_lock(&pmic_glink_lock);
 	pmic_glink_state.waffle_chg_last_at = mach_absolute_time();
 	pmic_glink_state.waffle_chg_last_en = enable;
+	pmic_glink_state.waffle_chg_last_icl_ua = icl_ua;
+	pmic_glink_state.waffle_chg_last_ichg_ua = ichg_ua;
+	pmic_glink_state.waffle_chg_policy_dirty = false;
 	if (sent) {
 		pmic_glink_state.waffle_chg_ticks++;
 		ticks = pmic_glink_state.waffle_chg_ticks;
@@ -1356,11 +1501,12 @@ annibale_waffle_battmgr_charge_tick(int32_t chgr_hw_state, bool external, int32_
 	lck_mtx_unlock(&pmic_glink_lock);
 	lck_mtx_unlock(&waffle_battmgr_tx_lock);
 
-	if (ticks <= 3u || enable != prev_en || (ticks % 6u) == 0u) {
+	if (ticks <= 3u || policy_dirty || enable != prev_en || (ticks % 6u) == 0u) {
 		int32_t tmag = raw_temp_c100 < 0 ? -raw_temp_c100 : raw_temp_c100;
-		printf("battery: waffle battmgr chg #%u: icl=%u mA ichg=%u mA en=%u (oplus=%u chgr=%d usb=%d T=%s%d.%02d C sets ok=%u err=%u last=%d)\n",
-		    ticks, icl_ua / 1000u, ichg_ua / 1000u, enable ? 1u : 0u, oplus_ok ? 1u : 0u,
-		    chgr_hw_state, raw_usb_type, raw_temp_c100 < 0 ? "-" : "", tmag / 100, tmag % 100,
+		printf("battery: waffle battmgr chg #%u: lim=%d icl=%u mA ichg=%u mA en=%u (oplus=%u chgr=%d usb=%d soc=%d.%02d%% T=%s%d.%02d C sets ok=%u err=%u last=%d)\n",
+		    ticks, limit_pct, icl_ua / 1000u, ichg_ua / 1000u, enable ? 1u : 0u, oplus_ok ? 1u : 0u,
+		    chgr_hw_state, raw_usb_type, soc_pct100 / 100, (soc_pct100 < 0 ? -soc_pct100 : soc_pct100) % 100,
+		    raw_temp_c100 < 0 ? "-" : "", tmag / 100, tmag % 100,
 		    ok_cnt, err_cnt, last_res);
 	}
 	return sent;

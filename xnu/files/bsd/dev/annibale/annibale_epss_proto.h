@@ -238,6 +238,13 @@ epss_hint_active(const struct epss_hint_state *s, uint64_t now)
 	return now < __atomic_load_n(&s->until, __ATOMIC_ACQUIRE);
 }
 
+/* Input may publish a newer touch timestamp concurrently with governor sampling. */
+static inline bool
+epss_touch_active(uint64_t now, uint64_t touched, uint64_t window)
+{
+	return touched != 0 && (touched > now || now - touched < window);
+}
+
 static inline void
 epss_hint_signal(struct epss_hint_state *s)
 {

@@ -22,7 +22,7 @@ battery_power_capture_sysctl(__unused struct sysctl_oid *oidp, __unused void *ar
 	int error = sysctl_io_number(req, enable, sizeof(enable), &enable, &changed);
 
 	if (error == 0 && changed) {
-		if (enable != 0 && enable != 1) {
+		if (enable != 0 && enable != 1 && (enable < 250 || enable > 60000)) {
 			return EINVAL;
 		}
 		lck_mtx_lock(&battery_power_lock);
@@ -32,12 +32,16 @@ battery_power_capture_sysctl(__unused struct sysctl_oid *oidp, __unused void *ar
 		}
 		os_atomic_store(&battery_power_capture, enable, relaxed);
 		lck_mtx_unlock(&battery_power_lock);
+#ifdef BATTERY_POWER_ON_CHANGE
+		BATTERY_POWER_ON_CHANGE();
+#endif
 	}
 	return error;
 }
 
 SYSCTL_PROC(_kern_annibale, OID_AUTO, battery_power_capture, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
-    NULL, 0, battery_power_capture_sysctl, "I", "1: start a fresh in-memory power window, 0: stop");
+    NULL, 0, battery_power_capture_sysctl, "I",
+    "0: stop, 1: start at regular cadence, 250..60000: sample interval in ms");
 
 static int
 battery_power_report_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
@@ -96,6 +100,41 @@ battery_power_sample(uint64_t asked, unsigned soc, const struct annibale_battery
 			.battery_uv = state->voltage_uv, .battery_ua = state->current_ua,
 			.temp_centi = state->temperature_hundredths, .soc = soc,
 			.shown = state->percent_hundredths / 100, .external = state->external, .status = state->status,
+		};
+		if (battery_power.count == POWER_SAMPLE_COUNT) {
+			os_atomic_store(&battery_power_capture, 0, relaxed);
+		}
+	}
+	lck_mtx_unlock(&battery_power_lock);
+}
+
+static void __unused
+battery_power_record_direct(const struct annibale_battery_state *state, int32_t usb_uv, int32_t usb_ua)
+{
+	uint64_t ns;
+	clock_sec_t secs;
+	clock_usec_t usecs;
+
+	if (state == NULL) {
+		return;
+	}
+	lck_mtx_lock(&battery_power_lock);
+	if (os_atomic_load(&battery_power_capture, relaxed) != 0 &&
+	    battery_power.count < POWER_SAMPLE_COUNT) {
+		struct battery_power_row *row = &battery_power.rows[battery_power.count++];
+		bool valid = state->external != 0 && usb_uv > 0 && usb_ua >= 0;
+		unsigned soc = state->percent_hundredths >= 0 ? (unsigned)(state->percent_hundredths / 100) : 0u;
+
+		clock_get_calendar_microtime(&secs, &usecs);
+		absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+		*row = (struct battery_power_row){
+			.uptime_ms = ns / NSEC_PER_MSEC, .utc_ms = (uint64_t)secs * 1000 + usecs / 1000,
+			.usb_uv = valid ? usb_uv : 0, .usb_ua = valid ? usb_ua : 0,
+			.battery_uv = state->voltage_uv, .battery_ua = state->current_ua,
+			.temp_centi = state->temperature_hundredths, .soc = (uint8_t)(soc > 100u ? 100u : soc),
+			.shown = (uint8_t)(soc > 100u ? 100u : soc),
+			.external = (uint8_t)(state->external ? 1u : 0u),
+			.status = (uint8_t)(state->status >= 0 && state->status <= 255 ? state->status : 0),
 		};
 		if (battery_power.count == POWER_SAMPLE_COUNT) {
 			os_atomic_store(&battery_power_capture, 0, relaxed);
