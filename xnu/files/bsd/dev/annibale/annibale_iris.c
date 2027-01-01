@@ -112,7 +112,7 @@ iris_ioctl_open_session(struct iris_session_params *params, int pid, const struc
 {
 	if (enc != NULL && (params->codec_type != IRIS_CODEC_H264 ||
 	    params->width > 1920 || params->height > 1920 || ((params->width | params->height) & 1u) ||
-	    params->width * params->height > IRIS_AVC_MAX_PIXELS ||
+	    (uint64_t)params->width * (uint64_t)params->height > IRIS_AVC_MAX_PIXELS ||
 	    enc->fps == 0 || enc->fps > 60 || enc->bitrate < IRIS_AVC_MIN_BITRATE || enc->bitrate > 50000000 ||
 	    enc->key_interval == 0 || enc->key_interval > IRIS_AVC_MAX_INTERVAL)) return EINVAL;
 	if ((params->codec_type != IRIS_CODEC_H264 && params->codec_type != IRIS_CODEC_HEVC) ||

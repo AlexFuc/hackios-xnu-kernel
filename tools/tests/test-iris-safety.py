@@ -157,6 +157,17 @@ int main(void) {
 	assert(iris_cdevsw.d_ioctl(0, IRIS_IOC_OPEN_ENCODER, (caddr_t)&enc, 0, &p1) == EINVAL);
 	assert(hardware_accesses == 0);
 
+	/* Live Photo 4:3 1920x1440 fits the widened AVC pixel budget: validation passes and
+	 * the request reaches hardware (offline here -> EOPNOTSUPP), while 1920x1441 is
+	 * rejected as EINVAL before any hardware access. */
+	assert(IRIS_AVC_MAX_PIXELS == 1920 * 1440);
+	enc.session.height = 1440;
+	enc.fps = 30;
+	enc.key_interval = 60;
+	assert(iris_cdevsw.d_ioctl(0, IRIS_IOC_OPEN_ENCODER, (caddr_t)&enc, 0, &p1) == EOPNOTSUPP);
+	enc.session.height = 1441;
+	assert(iris_cdevsw.d_ioctl(0, IRIS_IOC_OPEN_ENCODER, (caddr_t)&enc, 0, &p1) == EINVAL);
+
 	/* Hardware offline: GET_INFO omits HW_READY, OPEN_SESSION returns EOPNOTSUPP */
 	sim_fw_present = false;
 	sim_hw_ready = false;

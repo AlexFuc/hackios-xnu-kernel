@@ -161,7 +161,38 @@ main(void)
 	CFRelease(copy);
 	CFRelease(imm);
 	CFRelease(m);
-	puts("PASS: CoreFoundation FigCaptureSourceBacking HEVC=0 (HEIF preserved)");
+
+	/* Live Photo gating: without AppleJPEGDriver clear IrisSupported, preserving other keys. */
+	CFMutableDictionaryRef fm = CFDictionaryCreateMutable(
+	    kCFAllocatorDefault, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	CFDictionarySetValue(fm, CFSTR("IrisSupported"), kCFBooleanTrue);
+	CFDictionarySetValue(fm, CFSTR("LivePhotos"), kCFBooleanTrue);
+	CFMutableDictionaryRef fcopy = NULL;
+	bool fchanged = false;
+	CFDictionaryRef fres = annibale_align_format_iris_dict(fm, true, false, &fcopy, &fchanged);
+	assert(fres == fm && fcopy == NULL && fchanged);
+	assert(CFDictionaryGetValue(fm, CFSTR("IrisSupported")) == kCFBooleanFalse);
+	assert(CFDictionaryGetValue(fm, CFSTR("LivePhotos")) == kCFBooleanTrue);
+
+	/* With AppleJPEGDriver present, IrisSupported stays YES. */
+	CFDictionarySetValue(fm, CFSTR("IrisSupported"), kCFBooleanTrue);
+	fres = annibale_align_format_iris_dict(fm, true, true, &fcopy, &fchanged);
+	assert(fres == fm && fcopy == NULL && !fchanged);
+	assert(CFDictionaryGetValue(fm, CFSTR("IrisSupported")) == kCFBooleanTrue);
+
+	/* Immutable format dictionary: a mutable copy with IrisSupported NO is returned. */
+	const void *ikeys[] = { CFSTR("IrisSupported") };
+	const void *ivals[] = { kCFBooleanTrue };
+	CFDictionaryRef fimm = CFDictionaryCreate(
+	    kCFAllocatorDefault, ikeys, ivals, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	fres = annibale_align_format_iris_dict(fimm, false, false, &fcopy, &fchanged);
+	assert(fres == fcopy && fcopy != NULL && fchanged);
+	assert(CFDictionaryGetValue(fimm, CFSTR("IrisSupported")) == kCFBooleanTrue);
+	assert(CFDictionaryGetValue(fcopy, CFSTR("IrisSupported")) == kCFBooleanFalse);
+	CFRelease(fcopy);
+	CFRelease(fimm);
+	CFRelease(fm);
+	puts("PASS: CoreFoundation FigCaptureSourceBacking HEVC=0 (HEIF preserved) + IrisSupported gating");
 	return 0;
 }
 """

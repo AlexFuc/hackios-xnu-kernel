@@ -207,6 +207,36 @@ annibale_vt_has_hw_hevc_encoder(void)
 	CFRelease(list);
 	return found;
 }
+static bool
+annibale_has_hw_jpeg_driver(void)
+{
+	typedef CFMutableDictionaryRef (*matching_fn)(const char *);
+	typedef uint32_t (*get_matching_fn)(uint32_t, CFDictionaryRef);
+	typedef int (*release_fn)(uint32_t);
+	void *iokit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY | RTLD_NOLOAD);
+	if (iokit == NULL) {
+		iokit = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY | RTLD_LOCAL);
+	}
+	if (iokit == NULL) {
+		return false;
+	}
+	matching_fn matching = (matching_fn)dlsym(iokit, "IOServiceMatching");
+	get_matching_fn get_svc = (get_matching_fn)dlsym(iokit, "IOServiceGetMatchingService");
+	release_fn obj_rel = (release_fn)dlsym(iokit, "IOObjectRelease");
+	if (matching == NULL || get_svc == NULL || obj_rel == NULL) {
+		return false;
+	}
+	CFMutableDictionaryRef match = matching("AppleJPEGDriver");
+	if (match == NULL) {
+		return false;
+	}
+	uint32_t svc = get_svc(0u, match);
+	if (svc == 0u) {
+		return false;
+	}
+	obj_rel(svc);
+	return true;
+}
 #endif /* ANNIBALE_MEDIA_VIDEO_CAPS_HOST_TEST */
 
 /*
@@ -254,8 +284,98 @@ annibale_align_source_hevc_attr(CFTypeRef attributes, bool is_mutable, bool has_
 	return copy;
 }
 
+/*
+ * Align a FigCaptureSourceFormat _formatDictionary: when AppleJPEGDriver is absent
+ * (no apple_jpeg kernel device on waffle), clear "IrisSupported" from kCFBooleanTrue to
+ * kCFBooleanFalse so Live Photo's BWIntermediateJPEGCompressor (RequireHardwareCodec=@YES)
+ * never stalls still capture. When AppleJPEGDriver is present, preserve the native caps.
+ */
+static CFDictionaryRef
+annibale_align_format_iris_dict(CFTypeRef format_dict, bool is_mutable, bool has_hw_jpeg,
+    CFMutableDictionaryRef *owned_copy_out, bool *changed_out)
+{
+	if (owned_copy_out != NULL) {
+		*owned_copy_out = NULL;
+	}
+	if (changed_out != NULL) {
+		*changed_out = false;
+	}
+	if (has_hw_jpeg || format_dict == NULL || CFGetTypeID(format_dict) != CFDictionaryGetTypeID()) {
+		return (CFDictionaryRef)format_dict;
+	}
+	CFDictionaryRef dict = (CFDictionaryRef)format_dict;
+	if (CFDictionaryGetValue(dict, CFSTR("IrisSupported")) != kCFBooleanTrue) {
+		return dict;
+	}
+	if (is_mutable) {
+		CFDictionarySetValue((CFMutableDictionaryRef)dict, CFSTR("IrisSupported"), kCFBooleanFalse);
+		if (changed_out != NULL) {
+			*changed_out = true;
+		}
+		return dict;
+	}
+	CFMutableDictionaryRef copy = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, dict);
+	if (copy == NULL) {
+		return dict;
+	}
+	CFDictionarySetValue(copy, CFSTR("IrisSupported"), kCFBooleanFalse);
+	if (owned_copy_out != NULL) {
+		*owned_copy_out = copy;
+	}
+	if (changed_out != NULL) {
+		*changed_out = true;
+	}
+	return copy;
+}
+
 #ifndef ANNIBALE_MEDIA_VIDEO_CAPS_HOST_TEST
 static IMP original_source_backing_init;
+
+static unsigned
+annibale_align_source_format_iris(id fmt, bool has_hw_jpeg, unsigned depth)
+{
+	if (has_hw_jpeg || fmt == nil || depth > 2u) {
+		return 0u;
+	}
+	unsigned updated = 0u;
+	Class cls = object_getClass(fmt);
+	Ivar dict_ivar = cls != Nil ? class_getInstanceVariable(cls, "_formatDictionary") : NULL;
+	if (dict_ivar != NULL) {
+		id dict_obj = object_getIvar(fmt, dict_ivar);
+		if (dict_obj != nil) {
+			const char *dcls = object_getClassName(dict_obj);
+			bool is_mut = (dcls != NULL && strcmp(dcls, "__NSDictionaryM") == 0);
+			CFMutableDictionaryRef owned_copy = NULL;
+			bool changed = false;
+			(void)annibale_align_format_iris_dict((CFTypeRef)dict_obj, is_mut, has_hw_jpeg,
+			    &owned_copy, &changed);
+			if (owned_copy != NULL) {
+				/* 23G90 -[FigCaptureSourceFormat dealloc] owns the ivar with strong release. */
+				object_setIvar(fmt, dict_ivar, (id)owned_copy);
+				CFRelease((CFTypeRef)dict_obj);
+			}
+			if (changed) {
+				updated++;
+			}
+		}
+	}
+	static const char *const kSubFormatIvars[4] = {
+		"_cinematicFramingFormat",
+		"_smartCropFormat",
+		"_geometricDistortionCorrectionFormat",
+		"_fastSwitchingMainCaptureStreamFormat",
+	};
+	for (size_t i = 0; i < sizeof(kSubFormatIvars) / sizeof(kSubFormatIvars[0]); i++) {
+		Ivar sub_ivar = cls != Nil ? class_getInstanceVariable(cls, kSubFormatIvars[i]) : NULL;
+		if (sub_ivar != NULL) {
+			id sub_fmt = object_getIvar(fmt, sub_ivar);
+			if (sub_fmt != nil && sub_fmt != fmt) {
+				updated += annibale_align_source_format_iris(sub_fmt, has_hw_jpeg, depth + 1u);
+			}
+		}
+	}
+	return updated;
+}
 
 static id
 source_backing_init(id self, SEL cmd, uint32_t media_type, id attributes, id cached_properties,
@@ -263,6 +383,7 @@ source_backing_init(id self, SEL cmd, uint32_t media_type, id attributes, id cac
 {
 	typedef id (*init_fn)(id, SEL, uint32_t, id, id, id, id, id, id);
 	bool has_hw_hevc = annibale_vt_has_hw_hevc_encoder();
+	bool has_hw_jpeg = annibale_has_hw_jpeg_driver();
 	bool is_mutable = false;
 	if (attributes != nil) {
 		const char *cls_name = object_getClassName(attributes);
@@ -279,6 +400,29 @@ source_backing_init(id self, SEL cmd, uint32_t media_type, id attributes, id cac
 		if (logged < 4) {
 			logged++;
 			say("annibale: media: aligned FigCaptureSourceBacking HEVC=0 (no HW HEVC encoder; HEIF preserved)\n");
+		}
+	}
+	if (!has_hw_jpeg && formats != nil && CFGetTypeID((CFTypeRef)formats) == CFArrayGetTypeID()) {
+		CFArrayRef fmt_arr = (CFArrayRef)formats;
+		CFIndex n = CFArrayGetCount(fmt_arr);
+		unsigned iris_cleared = 0u;
+		for (CFIndex i = 0; i < n; i++) {
+			id fmt = (id)CFArrayGetValueAtIndex(fmt_arr, i);
+			iris_cleared += annibale_align_source_format_iris(fmt, false, 0u);
+		}
+		if (iris_cleared > 0u) {
+			static int iris_off_logged;
+			if (iris_off_logged < 4) {
+				iris_off_logged++;
+				say("annibale: media: aligned FigCaptureSourceFormat IrisSupported=0 (no AppleJPEGDriver; %u formats)\n",
+				    iris_cleared);
+			}
+		}
+	} else if (has_hw_jpeg) {
+		static int iris_on_logged;
+		if (iris_on_logged == 0) {
+			iris_on_logged = 1;
+			say("annibale: media: AppleJPEGDriver present; Live Photo IrisSupported preserved\n");
 		}
 	}
 	id result = ((init_fn)original_source_backing_init)(self, cmd, media_type, (id)aligned,
