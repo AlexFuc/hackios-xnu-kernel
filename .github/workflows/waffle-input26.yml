@@ -70,6 +70,7 @@ jobs:
           python3 tools/tests/test-waffle-jpegd.py
           python3 tools/tests/test-annibale-jpeg-dev.py
           python3 tools/tests/test-applejpeg-contract.py
+          python3 tools/tests/test-waffle-bkdm-pearl.py
 
       - name: K90 userland and the waffle patches
         run: |
@@ -451,6 +452,11 @@ jobs:
         run: |
           set -euo pipefail
           bash tools/waffle/build_waffle_jpegd.sh out
+
+      - name: waffle Face ID BKDM plugin (libBKDM1.dylib)
+        run: |
+          set -euo pipefail
+          bash tools/waffle/build_waffle_bkdm.sh out
 
       - name: waffle auth daemons (nacd + fairplayd)
         run: |

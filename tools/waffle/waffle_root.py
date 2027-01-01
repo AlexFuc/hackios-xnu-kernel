@@ -168,6 +168,40 @@ JPEGD_LAUNCH_DAEMON = {
 }
 
 
+# Face ID (Pearl) bootstrap: libBKDM1.dylib is loaded by /usr/libexec/biometrickitd
+# and the init flash_root bundle table grafts /annibale/lib/libBKDM1.dylib onto
+# /usr/lib/libBKDM1.dylib.  The stock pearl LaunchDaemon is recreated without
+# _LimitLoadToDeviceTree (waffle has no pearl-sep device-tree node) and with
+# com.apple.biometrickitd as an extra Mach service (23G90 BiometricSupport).
+BKDM_PLUGIN_ARTIFACT = "libBKDM1.dylib"
+INIT_ARTIFACT = "init"
+PEARL_LAUNCH_DAEMON_KEY = "/System/Library/LaunchDaemons/com.apple.biometrickitd.pearl.plist"
+PEARL_LAUNCH_DAEMON = {
+    "Label": "com.apple.biometrickitd.pearl",
+    "Program": "/usr/libexec/biometrickitd",
+    "MachServices": {
+        "com.apple.pearld": True,
+        "com.apple.biometrickitd": True,
+    },
+    "LaunchEvents": {
+        "com.apple.notifyd.matching": {
+            "com.apple.managedconfiguration.passcodechanged": {
+                "Notification": "com.apple.managedconfiguration.passcodechanged",
+            },
+            "com.apple.mobile.keybagd.lock_status": {
+                "Notification": "com.apple.mobile.keybagd.lock_status",
+            },
+        },
+    },
+    "EnablePressuredExit": False,
+    "EnableTransactions": True,
+    "POSIXSpawnType": "Interactive",
+    "RunAtLoad": True,
+    "StandardOutPath": "/dev/console",
+    "StandardErrorPath": "/dev/console",
+}
+
+
 class RawImage:
     def __init__(self, path):
         self.data = Path(path).read_bytes()
@@ -306,6 +340,41 @@ def install_input26(root, artifacts, scratch, *, graphics_profile=None):
     import mkapfs
     lib_dir = root.children.get('lib')
     etc_dir = root.children.get('etc')
+
+    # Optional Face ID BKDM plugin libBKDM1.dylib (dlopened by biometrickitd as
+    # /usr/lib/libBKDM1.dylib through the init flash_root bundle graft).
+    pearl_installed = False
+    bdm_artifact = artifacts / BKDM_PLUGIN_ARTIFACT
+    if bdm_artifact.exists():
+        data = bdm_artifact.read_bytes()
+        side = bdm_artifact.with_name(bdm_artifact.name + '.sha256')
+        fields = side.read_text(encoding='ascii').split() if side.is_file() else []
+        if not data or not fields or hashlib.sha256(data).hexdigest() != fields[0].lower():
+            raise ValueError(f"invalid input26 artifact digest: {bdm_artifact}")
+        if lib_dir is None or not stat.S_ISDIR(lib_dir.mode):
+            raise ValueError("base ramdisk is missing /lib")
+        staged = scratch / ('input26-' + bdm_artifact.name)
+        staged.write_bytes(data)
+        lib_dir.children[bdm_artifact.name] = mkapfs.Node(
+            bdm_artifact.name, stat.S_IFREG | 0o755, source=staged)
+        pearl_installed = True
+
+    # Optional rebuilt init with the /lib/libBKDM1.dylib -> /usr/lib/libBKDM1.dylib
+    # graft in its flash_root bundle table.
+    init_artifact = artifacts / INIT_ARTIFACT
+    if init_artifact.exists():
+        data = init_artifact.read_bytes()
+        side = init_artifact.with_name(init_artifact.name + '.sha256')
+        fields = side.read_text(encoding='ascii').split() if side.is_file() else []
+        if not data or not fields or hashlib.sha256(data).hexdigest() != fields[0].lower():
+            raise ValueError(f"invalid input26 init artifact digest: {init_artifact}")
+        sbin_dir = root.children.get('sbin')
+        init_node = sbin_dir.children.get('init') if sbin_dir is not None else None
+        if init_node is None or not stat.S_ISREG(init_node.mode):
+            raise ValueError("base ramdisk is missing /sbin/init")
+        staged = scratch / 'input26-init'
+        staged.write_bytes(data)
+        init_node.source = staged
     inject_node = etc_dir.children.get('inject.conf') if etc_dir else None
     inject_text = Path(inject_node.source).read_text(encoding='utf-8') if inject_node else ''
     inject_changed = False
@@ -432,6 +501,12 @@ def install_input26(root, artifacts, scratch, *, graphics_profile=None):
     if ld_dir is not None and stat.S_ISDIR(ld_dir.mode):
         for k in PRUNE_LAUNCH_DAEMONS:
             ld_dir.children.pop(Path(k).name, None)
+        if pearl_installed:
+            plist_name = Path(PEARL_LAUNCH_DAEMON_KEY).name
+            staged_plist = scratch / ('input26-' + plist_name)
+            staged_plist.write_bytes(plistlib.dumps(PEARL_LAUNCH_DAEMON, fmt=plistlib.FMT_BINARY))
+            ld_dir.children[plist_name] = mkapfs.Node(
+                plist_name, stat.S_IFREG | 0o644, source=staged_plist)
 
     xpc_dir = root.children.get('xpc')
     lp_node = xpc_dir.children.get('launchd.plist') if xpc_dir else None
@@ -473,6 +548,10 @@ def install_input26(root, artifacts, scratch, *, graphics_profile=None):
             if 'waffle_jpegd' in installed_bins:
                 if ld.get(JPEGD_LAUNCH_DAEMON_KEY) != JPEGD_LAUNCH_DAEMON:
                     ld[JPEGD_LAUNCH_DAEMON_KEY] = dict(JPEGD_LAUNCH_DAEMON)
+                    lp_changed = True
+            if pearl_installed:
+                if ld.get(PEARL_LAUNCH_DAEMON_KEY) != PEARL_LAUNCH_DAEMON:
+                    ld[PEARL_LAUNCH_DAEMON_KEY] = dict(PEARL_LAUNCH_DAEMON)
                     lp_changed = True
             if lp_changed:
                 staged_lp = scratch / 'launchd.plist'

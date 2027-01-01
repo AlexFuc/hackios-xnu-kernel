@@ -28,6 +28,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 SRC = ROOT / "tools/waffle/userland/src/waffle_faced.mm"
+CORE = ROOT / "tools/waffle/userland/src/waffle_face_core.mm"
 HARNESS = ROOT / "tools/tests/waffle_faced_host_harness.mm"
 NO_FACE = Path("/System/Library/CoreServices/DefaultBackground.jpg")
 
@@ -56,7 +57,7 @@ def build_host(build: Path, state_dir: Path) -> Path:
         "-DWAFFLE_FACED_VERSION=\"1.0.0\"",
         f'-DWFFACE_FACE_DIR="{state_dir}"',
         "-I", str(ROOT / "tools/waffle/userland/src"),
-        str(SRC), str(HARNESS),
+        str(CORE), str(SRC), str(HARNESS),
         "-framework", "Foundation", "-framework", "AVFoundation",
         "-framework", "Vision", "-framework", "CoreMedia",
         "-framework", "CoreVideo", "-framework", "CoreGraphics",

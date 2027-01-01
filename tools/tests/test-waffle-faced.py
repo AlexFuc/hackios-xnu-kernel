@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 KERNEL_HDR = ROOT / "xnu/files/bsd/sys/annibale_face.h"
 COMPAT_HDR = ROOT / "tools/waffle/userland/src/waffle_faced_compat.h"
 DAEMON_SRC = ROOT / "tools/waffle/userland/src/waffle_faced.mm"
+CORE_SRC = ROOT / "tools/waffle/userland/src/waffle_face_core.mm"
 SB_SRC = ROOT / "tools/waffle/userland/src/waffle_face_sb.m"
 BUILD_SH = ROOT / "tools/waffle/build_waffle_faced.sh"
 WAFFLE_ROOT = ROOT / "tools/waffle/waffle_root.py"
@@ -198,13 +199,13 @@ def run_harness():
 
 
 def test_daemon_static():
-    s = DAEMON_SRC.read_text()
+    s = DAEMON_SRC.read_text() + "\n" + CORE_SRC.read_text()
     for tok in (
         "WFFACE_KDEV_PATH",
         "WFFACE_IOC_MATCH",
         "WFFACE_IOC_GET_STATUS",
         "WFFACE_IOC_DROP_UNLOCK",
-        "for_credential_set = 0u",
+        "return wf_face_match_ext(uid, for_unlock, false, NULL, 0u, out);",
         "WFFACE_NOTIFY_UNLOCK",
         "WFFACE_NOTIFY_LOCKSTATE",
         "WFFACE_NOTIFY_BLANKED",
@@ -246,8 +247,9 @@ def test_daemon_static():
     for forbidden in ("CGImageDestination", "UIImageWriteToSavedPhotosAlbum",
                       "NSData dataWithBytes:&pb", "writeToFile:"):
         assert forbidden not in s, forbidden
-    # Only ever asks for the unlock grant.
-    assert "req.for_credential_set = 0u;" in s
+    # Only ever asks for the unlock grant: wf_face_match() passes for_credential_set=false.
+    assert "wf_face_match_ext(uid, for_unlock, false, NULL, 0u, out)" in s
+    assert "wf_face_match(_uid, true, &mreq)" in s
 
 
 def test_sb_static():
@@ -276,6 +278,7 @@ def test_build_script():
     s = BUILD_SH.read_text()
     for tok in (
         "waffle_faced.mm",
+        "waffle_face_core.mm",
         "waffle_face_sb.m",
         "-framework Vision",
         "-framework AVFoundation",

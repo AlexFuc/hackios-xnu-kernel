@@ -5,8 +5,9 @@
  * waffle_faced root daemon (front IMX615 + Vision face detection/feature
  * print matching) and the existing biometric policy hooks in
  * MiniAppleKeyStore (bio unlock arming) and MiniAppleCredentialManager
- * (ACM biometry satisfaction).  Only /annibale/bin/waffle_faced running as
- * root may submit a match; the daemon itself owns the enrollment template
+ * (ACM biometry satisfaction).  Only a root process whose executable vnode is
+ * /annibale/bin/waffle_faced or /usr/libexec/biometrickitd (driving the
+ * libBKDM1.dylib Face ID plugin) may submit a match; the daemon itself owns the enrollment template
  * store under /private/var/waffle_anisetted/face/.
  */
 
@@ -21,6 +22,7 @@
 #define ANNIBALE_FACE_DEVICE            "/dev/annibale-face"
 #define ANNIBALE_FACE_ABI_VERSION       1u
 #define ANNIBALE_FACE_DAEMON_PATH       "/annibale/bin/waffle_faced"
+#define ANNIBALE_FACE_BIOMETRICKITD_PATH "/usr/libexec/biometrickitd"
 #define ANNIBALE_FACE_BIO_UNLOCK_TTL    30u
 #define ANNIBALE_FACE_MAX_ACM_CTX       64u
 #define ANNIBALE_FACE_ANY_UID           0xffffffffu

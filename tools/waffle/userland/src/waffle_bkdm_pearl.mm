@@ -1,0 +1,1290 @@
+/*
+ * waffle_bkdm_pearl.m - OnePlus 12 (waffle, SM8650) Face ID (Pearl)
+ * biometrickitd plugin installed as /usr/lib/libBKDM1.dylib.
+ *
+ * Loaded by Apple's /usr/libexec/biometrickitd ("-module 1", or the default
+ * [1,2,3] list): dlopen("/usr/lib/libBKDM1.dylib", RTLD_LAZY), then
+ * BKDMInitialize() / BKDMTerminate().
+ *
+ * Architecture (mirrors the K90 Mesa plugin layout):
+ *   BiometricKitXPCServer subclass <- BiometricKit.framework XPC protocol
+ *     -> perform*Command: overrides (identity count/list, lockout state,
+ *        enroll, match, presence, cancel, protected config)
+ *     -> waffle_face_core.mm (front IMX615 AVFoundation capture, Vision face
+ *        detection + feature print, uid-501 templates in
+ *        /private/var/waffle_anisetted/face/)
+ *     -> /dev/annibale-face (ANNIBALE_FACE_IOC_MATCH for_unlock/credential_set)
+ *
+ * NOTE: only the identity type byte differs from the Touch ID Mesa plugin:
+ * WPEARL_IDENTITY_TYPE_FACE (2) instead of the finger type (1).  The wire
+ * records (ident/record/last-match/daemon-info) are identical to the verified
+ * 23G90 BiometricSupport layouts.
+ */
+
+#import <Foundation/Foundation.h>
+#import <IOKit/IOKitLib.h>
+#include <CommonCrypto/CommonDigest.h>
+#include <dispatch/dispatch.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <notify.h>
+#include <objc/message.h>
+#include <os/log.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#import "waffle_bkdm_private.h"
+#include "waffle_bkdm_policy.h"
+#include "waffle_face_core.h"
+
+os_log_t gWafflePearlLog;
+extern os_log_t __osLog;
+extern os_log_t __osLogTrace;
+
+#define WPEARL_IDENTITY_FILE        "bkdm-identity.bin"
+#define WPEARL_ENROLL_SAMPLES       8u
+#define WPEARL_ENROLL_TIMEOUT_MS    20000
+#define WPEARL_MATCH_TIMEOUT_MS     20000
+#define WPEARL_EXTEND_TIMEOUT_MS    30000
+#define WPEARL_PRESENCE_TIMEOUT_MS  15000
+#define WPEARL_MAX_BIO_FAILS        5u
+
+struct wpearl_device_state {
+	uint32_t flags;
+	uint32_t lockState;
+	uint64_t backoff;
+	uint8_t  rest[50];
+} __attribute__((packed));
+
+static bool
+wpearl_read_device_state(struct wpearl_device_state *state)
+{
+	typedef int (*ReadState)(int32_t, struct wpearl_device_state *);
+	static dispatch_once_t once;
+	static ReadState readState;
+	dispatch_once(&once, ^{
+		void *image = dlopen("/System/Library/PrivateFrameworks/AppleKeyStore.framework/AppleKeyStore",
+		    RTLD_LAZY | RTLD_LOCAL);
+		if (image != NULL) {
+			readState = (ReadState)dlsym(image, "aks_get_device_state");
+		}
+	});
+	return readState != NULL && readState(0, state) == 0;
+}
+
+static uint32_t
+wpearl_query_aks_flags(bool *out_ok)
+{
+	if (out_ok != NULL) {
+		*out_ok = false;
+	}
+	io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault,
+	    IOServiceMatching("AppleKeyStore"));
+	if (svc == IO_OBJECT_NULL) {
+		return 0;
+	}
+	io_connect_t conn = IO_OBJECT_NULL;
+	kern_return_t kr = IOServiceOpen(svc, mach_task_self(), 0, &conn);
+	IOObjectRelease(svc);
+	if (kr != KERN_SUCCESS || conn == IO_OBJECT_NULL) {
+		return 0;
+	}
+	uint64_t in_scalar = 0;
+	uint64_t out_scalar = 0;
+	uint32_t out_cnt = 1;
+	kr = IOConnectCallScalarMethod(conn, WPEARL_AKS_SELECTOR_GET_LOCK_STATE,
+	    &in_scalar, 1, &out_scalar, &out_cnt);
+	IOServiceClose(conn);
+	if (kr != KERN_SUCCESS || out_cnt < 1) {
+		return 0;
+	}
+	if (out_ok != NULL) {
+		*out_ok = true;
+	}
+	return (uint32_t)out_scalar;
+}
+
+@interface WafflePearlXPCServer : BiometricKitXPCServer {
+	int _faceFd;
+	dispatch_queue_t _hwQueue;
+	_Atomic uint64_t _activeSeq;
+	__weak BiometricOperation *_currentOp;
+	__weak BiometricMatchOperation *_extendEnrollOp;
+	uint32_t _bioFailCount;
+	BOOL _bioLockedOut;
+	int _lockNotifyToken;
+	int _passcodeNotifyToken;
+	BOOL _displayOn;
+	int _userUnlockEnabled;
+	int _userIdentEnabled;
+	int _userLoginEnabled;
+	int _userApplePayEnabled;
+	int _sysBiometryEnabled;
+	int _sysUnlockEnabled;
+	int _sysIdentEnabled;
+	int _sysLoginEnabled;
+	int _sysUnlockLifetime;
+	BOOL _templatePresent;
+	BOOL _hasIdentity;
+	uint8_t _identityUUID[16];
+	struct wpearl_last_match _lastMatch;
+}
+- (instancetype)initWithFaceFD:(int)fd;
+- (void)shutdown;
+- (int)performGetIdentitiesListCommand:(uint32_t)uid outBuffer:(NSMutableData *)buf;
+- (void)registerKeybagNotifications;
+- (void)loadEnrolledIdentity;
+- (BOOL)templatePresentForUid:(uint32_t)uid;
+- (BOOL)persistIdentityUUID:(const uint8_t *)uuid forUid:(uint32_t)uid;
+- (void)registerIdentityWithBase;
+- (BiometricKitIdentity *)makeIdentityWithUUID:(const uint8_t *)uuid;
+- (BiometricKitIdentity *)identityForResultWithUid:(uint32_t)uid uuid:(const uint8_t *)uuid;
+- (int)removeEnrolledIdentityForUid:(uint32_t)uid;
+- (BOOL)getEnabledForUnlock;
+- (void)finishInterruptedOperation:(BiometricOperation *)op;
+- (void)activateDeviceOperation:(BiometricOperation *)op;
+- (void)deliverMatchFailure:(uint32_t)uid
+                     client:(BiometricKitXPCExportedClientObject *)client
+                       cmdQ:(dispatch_queue_t)cmdQ
+                        seq:(uint64_t)seq
+                         op:(BiometricOperation *)op
+               noBioLockout:(BOOL)noBioLockout
+              stopOnSuccess:(BOOL)stopOnSuccess
+                    stopNow:(BOOL *)stopNow;
+@end
+
+@implementation WafflePearlXPCServer
+
+- (instancetype)initWithFaceFD:(int)fd
+{
+	_faceFd = fd;
+	_hwQueue = dispatch_queue_create("com.waffle.bkdm.pearl.hw", DISPATCH_QUEUE_SERIAL);
+	_activeSeq = 0;
+	_bioFailCount = 0;
+	_bioLockedOut = NO;
+	_lockNotifyToken = -1;
+	_passcodeNotifyToken = -1;
+	_displayOn = YES;
+	_userUnlockEnabled = 1;
+	_userIdentEnabled = 1;
+	_userLoginEnabled = 1;
+	_userApplePayEnabled = 1;
+	_sysBiometryEnabled = 1;
+	_sysUnlockEnabled = 1;
+	_sysIdentEnabled = 1;
+	_sysLoginEnabled = 1;
+	_sysUnlockLifetime = 30;
+	_templatePresent = NO;
+	_hasIdentity = NO;
+	memset(_identityUUID, 0, sizeof(_identityUUID));
+	memset(&_lastMatch, 0, sizeof(_lastMatch));
+
+	self = [super init];
+	if (self != nil) {
+		[self registerKeybagNotifications];
+		[self loadEnrolledIdentity];
+		[super setTemplatesAtBoot:_hasIdentity];
+		os_log_info(gWafflePearlLog ?: OS_LOG_DEFAULT,
+		    "WafflePearl: ready enrolled=%d", _hasIdentity ? 1 : 0);
+	}
+	return self;
+}
+
+- (void)shutdown
+{
+	atomic_fetch_add(&_activeSeq, 1);
+	_currentOp = nil;
+	_extendEnrollOp = nil;
+	if (_lockNotifyToken != -1) {
+		notify_cancel(_lockNotifyToken);
+		_lockNotifyToken = -1;
+	}
+	if (_passcodeNotifyToken != -1) {
+		notify_cancel(_passcodeNotifyToken);
+		_passcodeNotifyToken = -1;
+	}
+	if (_faceFd >= 0) {
+		(void)wf_face_drop();
+		close(_faceFd);
+		_faceFd = -1;
+	}
+}
+
+- (uint32_t)currentAccountUserID
+{
+	return WPEARL_ACCOUNT_UID;
+}
+
+- (BOOL)hasMultipleUserAccounts
+{
+	return NO;
+}
+
+- (BOOL)getEnabledForUnlock
+{
+	bool ok = false;
+	uint32_t flags = wpearl_query_aks_flags(&ok);
+	if (ok && (flags & WPEARL_AKS_FLAG_NO_PIN) != 0) {
+		return NO;
+	}
+	return (_userUnlockEnabled != 0 && _sysUnlockEnabled != 0 &&
+	    _sysBiometryEnabled != 0);
+}
+
+- (void)registerKeybagNotifications
+{
+	_lockNotifyToken = -1;
+	_passcodeNotifyToken = -1;
+	dispatch_queue_t q = [self cmdDispatchQueue] ?: dispatch_get_main_queue();
+	if (q == nil) {
+		return;
+	}
+	__weak WafflePearlXPCServer *weakSelf = self;
+	notify_register_dispatch("com.apple.mobile.keybagd.lock_status", &_lockNotifyToken, q,
+	    ^(int tok) {
+		(void)tok;
+		WafflePearlXPCServer *s = weakSelf;
+		if (s == nil) {
+			return;
+		}
+		bool ok = false;
+		uint32_t flags = wpearl_query_aks_flags(&ok);
+		if (ok && (flags & WPEARL_AKS_FLAG_LOCKED) == 0) {
+			s->_bioFailCount = 0;
+			if (s->_bioLockedOut) {
+				s->_bioLockedOut = NO;
+				[s postGeneralLockoutStateNotification];
+			}
+		}
+	});
+	notify_register_dispatch("com.apple.managedconfiguration.passcodechanged", &_passcodeNotifyToken,
+	    q, ^(int tok) {
+		(void)tok;
+		WafflePearlXPCServer *s = weakSelf;
+		if (s == nil) {
+			return;
+		}
+		s->_bioFailCount = 0;
+		s->_bioLockedOut = NO;
+		(void)wf_face_drop();
+		[s postGeneralLockoutStateNotification];
+	});
+}
+
+- (BOOL)templatePresentForUid:(uint32_t)uid
+{
+	float thr = 0.0f;
+	NSArray<VNFeaturePrintObservation *> *templates = wf_templates_for(uid, NAN, &thr);
+	return templates != nil && templates.count > 0u;
+}
+
+- (BOOL)persistIdentityUUID:(const uint8_t *)uuid forUid:(uint32_t)uid
+{
+	uint8_t blob[WPEARL_IDENTITY_BLOB_SIZE];
+	wpearl_identity_blob_encode(uid, uuid, blob);
+	int dirfd = wf_open_face_dir();
+	if (dirfd < 0) {
+		return NO;
+	}
+	int rc = wf_write_atomic_secure(dirfd, WPEARL_IDENTITY_FILE, blob, sizeof(blob));
+	close(dirfd);
+	return rc == 0;
+}
+
+- (BiometricKitIdentity *)makeIdentityWithUUID:(const uint8_t *)uuid
+{
+	BiometricKitIdentity *ident = [BiometricKitIdentity biometricKitIdentity];
+	if (ident == nil) {
+		ident = [[BiometricKitIdentity alloc] init];
+	}
+	if (ident == nil) {
+		return nil;
+	}
+	ident.uuid = [[NSUUID alloc] initWithUUIDBytes:uuid];
+	ident.userID = WPEARL_ACCOUNT_UID;
+	ident.type = WPEARL_IDENTITY_TYPE_FACE;
+	ident.attribute = 0;
+	ident.entity = 0;
+	ident.name = @"Face";
+	ident.creationTime = [NSDate date];
+	ident.matchCount = 0;
+	return ident;
+}
+
+- (void)registerIdentityWithBase
+{
+	if (!_hasIdentity) {
+		return;
+	}
+	NSUUID *uuid = [[NSUUID alloc] initWithUUIDBytes:_identityUUID];
+	BiometricKitIdentity *existing = [super getIdentityObjectByUserID:WPEARL_ACCOUNT_UID UUID:uuid];
+	if (existing != nil) {
+		return;
+	}
+	BiometricKitIdentity *ident = [self makeIdentityWithUUID:_identityUUID];
+	if (ident != nil) {
+		[super addIdentityObject:ident];
+	}
+}
+
+- (BiometricKitIdentity *)identityForResultWithUid:(uint32_t)uid uuid:(const uint8_t *)uuid
+{
+	NSUUID *u = [[NSUUID alloc] initWithUUIDBytes:uuid];
+	BiometricKitIdentity *ident = [super getIdentityObjectByUserID:uid UUID:u];
+	if (ident == nil) {
+		ident = [self makeIdentityWithUUID:uuid];
+	}
+	return ident;
+}
+
+- (void)loadEnrolledIdentity
+{
+	uint32_t uid = WPEARL_ACCOUNT_UID;
+	_templatePresent = [self templatePresentForUid:uid];
+	if (!_templatePresent) {
+		return;
+	}
+	uint8_t uuid[16] = { 0 };
+	BOOL haveUuid = NO;
+	int dirfd = wf_open_face_dir();
+	if (dirfd >= 0) {
+		size_t len = 0;
+		uint8_t *blob = wf_read_secure(dirfd, WPEARL_IDENTITY_FILE, &len,
+		    WPEARL_IDENTITY_BLOB_SIZE);
+		close(dirfd);
+		if (blob != NULL) {
+			uint32_t buid = 0;
+			if (wpearl_identity_blob_decode(blob, len, &buid, uuid) && buid == uid) {
+				haveUuid = YES;
+			}
+			free(blob);
+		}
+	}
+	if (!haveUuid) {
+		NSUUID *u = [NSUUID UUID];
+		[u getUUIDBytes:uuid];
+		(void)[self persistIdentityUUID:uuid forUid:uid];
+	}
+	memcpy(_identityUUID, uuid, sizeof(_identityUUID));
+	_hasIdentity = YES;
+	[self registerIdentityWithBase];
+}
+
+- (int)removeEnrolledIdentityForUid:(uint32_t)uid
+{
+	(void)wf_remove_templates(uid);
+	int dirfd = wf_open_face_dir();
+	if (dirfd >= 0) {
+		(void)unlinkat(dirfd, WPEARL_IDENTITY_FILE, 0);
+		(void)fsync(dirfd);
+		close(dirfd);
+	}
+	if (_hasIdentity && uid == WPEARL_ACCOUNT_UID) {
+		NSUUID *uuid = [[NSUUID alloc] initWithUUIDBytes:_identityUUID];
+		BiometricKitIdentity *existing = [super getIdentityObjectByUserID:uid UUID:uuid];
+		if (existing != nil) {
+			[super removeIdentityObject:existing];
+		}
+	}
+	_hasIdentity = NO;
+	_templatePresent = NO;
+	memset(_identityUUID, 0, sizeof(_identityUUID));
+	return 0;
+}
+
+- (int)initMatchOperation:(BiometricMatchOperation *)op
+                   filter:(NSDictionary *)filter
+                  options:(NSDictionary *)options
+                   client:(id)client
+{
+	BiometricKitIdentity *filterIdent = nil;
+	id rawIdent = filter[@"BKFilterIdentity"];
+	if ([rawIdent isKindOfClass:[BiometricKitIdentity class]]) {
+		filterIdent = (BiometricKitIdentity *)rawIdent;
+	} else if ([rawIdent isKindOfClass:[NSArray class]]) {
+		id first = [(NSArray *)rawIdent firstObject];
+		if ([first isKindOfClass:[BiometricKitIdentity class]]) {
+			filterIdent = (BiometricKitIdentity *)first;
+		}
+	}
+	NSNumber *extend = options[@"BKOptionMatchForExtendEnrollment"];
+	BOOL isExtend = filterIdent != nil && [extend isKindOfClass:[NSNumber class]] &&
+	    extend.boolValue;
+
+	NSMutableDictionary *normFilter = filter ? [filter mutableCopy] : [NSMutableDictionary dictionary];
+	if (normFilter[@"BKFilterUserID"] == nil) {
+		uint32_t uid = (filterIdent != nil && filterIdent.userID != 0) ?
+		    filterIdent.userID : WPEARL_ACCOUNT_UID;
+		normFilter[@"BKFilterUserID"] = @(uid);
+	}
+	NSMutableDictionary *normOpts = options ? [options mutableCopy] : [NSMutableDictionary dictionary];
+	if (filterIdent != nil && normOpts[@"BKOptionMatchSelectedIdentities"] == nil) {
+		normOpts[@"BKOptionMatchSelectedIdentities"] = @[filterIdent];
+	}
+	int rc = [super initMatchOperation:op filter:normFilter options:normOpts client:client];
+	if (rc != 0) {
+		os_log_error(gWafflePearlLog ?: OS_LOG_DEFAULT,
+		    "WafflePearl: initMatchOperation failed rc=%#x extend=%d", rc, (int)isExtend);
+		return rc;
+	}
+	if (isExtend && !op.forUnlock && !op.forCredentialSet) {
+		op.stopOnSuccess = NO;
+		_extendEnrollOp = op;
+	} else if (_extendEnrollOp == op) {
+		_extendEnrollOp = nil;
+	}
+	return 0;
+}
+
+- (int)performGetDeviceHardwareStateCommand:(uint32_t *)outState
+{
+	if (outState != NULL) {
+		*outState = 2u; /* 2 = healthy sensor hardware (23G90 BKDM convention) */
+	}
+	return 0;
+}
+
+- (int)performGetSKSLockStateCommand:(uint32_t)uid outState:(uint32_t *)outState
+{
+	(void)uid;
+	struct wpearl_device_state info = {};
+	bool ok = wpearl_read_device_state(&info);
+	uint32_t flags = info.flags;
+	if (ok && (flags & WPEARL_AKS_FLAG_LOCKED) == 0 &&
+	    (flags & WPEARL_AKS_FLAG_BEEN_UNLOCKED) != 0) {
+		_bioFailCount = 0;
+		_bioLockedOut = NO;
+	}
+	bool unlockEnabled = _userUnlockEnabled && _sysUnlockEnabled && _sysBiometryEnabled;
+	bool applePayEnabled = _userApplePayEnabled && _sysBiometryEnabled;
+	uint32_t state = wpearl_sks_lockout_state(ok, flags, info.backoff, _bioLockedOut,
+	    unlockEnabled, applePayEnabled);
+	if (outState != NULL) {
+		*outState = state;
+	}
+	return 0;
+}
+
+- (int)performRequestMaxIdentityCountCommand:(uint32_t *)outCount
+{
+	if (outCount != NULL) {
+		*outCount = WPEARL_MAX_IDENTITIES;
+	}
+	return 0;
+}
+
+- (int)performGetFreeIdentityCountCommand:(uint32_t)uid outCount:(uint32_t *)outCount
+{
+	uint32_t used = 0;
+	if (uid == WPEARL_ACCOUNT_UID && _templatePresent && _hasIdentity) {
+		used = 1;
+	}
+	if (outCount != NULL) {
+		*outCount = used < WPEARL_MAX_IDENTITIES ? (WPEARL_MAX_IDENTITIES - used) : 0u;
+	}
+	return 0;
+}
+
+- (int)performGetFreeIdentityCountCommand:(uint32_t)uid group:(const void *)group
+    outCount:(uint32_t *)outCount
+{
+	(void)group;
+	return [self performGetFreeIdentityCountCommand:uid outCount:outCount];
+}
+
+- (int)performGetTemplatesValidityCommand:(uint32_t)uid isValid:(BOOL *)outValid
+{
+	BOOL valid = (uid == WPEARL_ACCOUNT_UID) && _templatePresent && _hasIdentity;
+	BOOL recheck = [self templatePresentForUid:WPEARL_ACCOUNT_UID];
+	if (uid == WPEARL_ACCOUNT_UID && recheck != _templatePresent) {
+		_templatePresent = recheck;
+		valid = recheck && _hasIdentity;
+	}
+	if (outValid != NULL) {
+		*outValid = valid;
+	}
+	return 0;
+}
+
+- (int)performIsXARTAvailableCommand:(BOOL *)outAvail
+{
+	if (outAvail != NULL) {
+		*outAvail = NO;
+	}
+	return 0;
+}
+
+- (int)performGetBiometrickitdInfoCommand:(struct wpearl_daemon_info *)info
+{
+	if (info != NULL) {
+		memset(info, 0, sizeof(*info));
+		info->version = WPEARL_DAEMON_INFO_VERSION;
+		info->status = 0;
+		info->max_templates = WPEARL_MAX_IDENTITIES;
+		info->sensor_id = 0;
+	}
+	return 0;
+}
+
+- (int)performGetIdentitiesListCommand:(uint32_t)uid outBuffer:(NSMutableData *)buf
+{
+	if (buf == nil) {
+		return EINVAL;
+	}
+	[buf setLength:0];
+	if (uid != 0xffffffffu && uid != WPEARL_ACCOUNT_UID) {
+		return 0;
+	}
+	if (!_hasIdentity || !_templatePresent) {
+		return 0;
+	}
+	struct wpearl_ident rec;
+	memset(&rec, 0, sizeof(rec));
+	rec.uid = WPEARL_ACCOUNT_UID;
+	memcpy(rec.uuid, _identityUUID, 16);
+	[buf appendBytes:&rec length:sizeof(rec)];
+	return 0;
+}
+
+- (int)performGetIdentityRecordsCommand:(NSMutableData *)buf
+{
+	if (buf == nil) {
+		return EINVAL;
+	}
+	[buf setLength:0];
+	if (!_hasIdentity || !_templatePresent) {
+		return 0;
+	}
+	struct wpearl_record rec;
+	memset(&rec, 0, sizeof(rec));
+	rec.ident.uid = WPEARL_ACCOUNT_UID;
+	memcpy(rec.ident.uuid, _identityUUID, 16);
+	rec.flags = 1u;
+	[buf appendBytes:&rec length:sizeof(rec)];
+	return 0;
+}
+
+- (int)performGetBioDeviceListCommand:(NSMutableData *)buf
+{
+	if (buf != nil) {
+		[buf setLength:0];
+	}
+	return 0;
+}
+
+- (int)performRemoveIdentityCommand:(const struct wpearl_ident *)ident
+{
+	if (ident == NULL || ident->uid != WPEARL_ACCOUNT_UID) {
+		return EINVAL;
+	}
+	if (!_hasIdentity || memcmp(ident->uuid, _identityUUID, 16) != 0) {
+		return ESTALE;
+	}
+	int rc = [self removeEnrolledIdentityForUid:ident->uid];
+	if (rc == 0) {
+		[self updateEnrollmentChangedNotification:NO];
+	}
+	return rc;
+}
+
+- (int)performRemoveUserDataCommand:(uint32_t)uid
+{
+	if (uid != WPEARL_ACCOUNT_UID) {
+		return EINVAL;
+	}
+	int rc = [self removeEnrolledIdentityForUid:uid];
+	if (rc == 0) {
+		[self updateEnrollmentChangedNotification:NO];
+	}
+	return rc;
+}
+
+- (int)performDropUnlockTokenCommand
+{
+	(void)wf_face_drop();
+	return 0;
+}
+
+- (int)performDisplayStatusChangedCommand:(BOOL)on
+{
+	_displayOn = on;
+	return 0;
+}
+
+- (int)performForceBioLockoutCommand:(uint32_t)uid
+{
+	(void)uid;
+	_bioLockedOut = YES;
+	(void)wf_face_drop();
+	return 0;
+}
+
+- (int)performSaveBioLockoutRecordCommand:(NSMutableData *)buf
+{
+	if (buf != nil) {
+		[buf setLength:0];
+	}
+	return 0;
+}
+
+- (int)performLoadBioLockoutRecordCommand:(NSData *)data
+{
+	(void)data;
+	return 0;
+}
+
+- (int)performGetLastMatchEventCommand:(struct wpearl_last_match *)outEvent
+{
+	if (outEvent != NULL) {
+		memcpy(outEvent, &_lastMatch, sizeof(*outEvent));
+	}
+	return 0;
+}
+
+- (NSData *)pullAlignmentData
+{
+	return [NSData data];
+}
+
+- (int)performGetCatacombStateCommand:(NSMutableData *)buf
+{
+	if (buf != nil) {
+		[buf setLength:0];
+	}
+	return 0;
+}
+
+- (int)performGetCatacombUUIDCommand:(uint32_t)uid outUUID:(NSUUID **)outUUID
+{
+	(void)uid;
+	if (outUUID != NULL) {
+		uint8_t zero[16] = { 0 };
+		*outUUID = [[NSUUID alloc] initWithUUIDBytes:_hasIdentity ? _identityUUID : zero];
+	}
+	return 0;
+}
+
+- (int)performGetCatacombHashCommand:(uint32_t)uid outHash:(NSData **)outHash
+{
+	NSMutableData *identBuf = [NSMutableData data];
+	if (uid == WPEARL_ACCOUNT_UID) {
+		(void)[self performGetIdentitiesListCommand:uid outBuffer:identBuf];
+	}
+	uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+	CC_SHA256(identBuf.bytes, (CC_LONG)identBuf.length, digest);
+	if (outHash != NULL) {
+		*outHash = [NSData dataWithBytes:digest length:sizeof(digest)];
+	}
+	return 0;
+}
+
+- (int)performGetProtectedConfigCommand:(uint32_t)uid
+                             outSetCfg:(UserProtectedConfig **)outSet
+                       outEffectiveCfg:(UserProtectedConfig **)outEff
+{
+	(void)uid;
+	UserProtectedConfig *setCfg = [[UserProtectedConfig alloc] init];
+	setCfg.unlockEnabled = _userUnlockEnabled;
+	setCfg.identificationEnabled = _userIdentEnabled;
+	setCfg.loginEnabled = _userLoginEnabled;
+	setCfg.applePayEnabled = _userApplePayEnabled;
+	setCfg.attentionDetectionEnabled = 0;
+	setCfg.periocularMatchEnabled = 0;
+
+	UserProtectedConfig *effCfg = [[UserProtectedConfig alloc] init];
+	effCfg.unlockEnabled = (_userUnlockEnabled != 0 && _sysUnlockEnabled != 0 &&
+	    _sysBiometryEnabled != 0) ? 1 : 0;
+	effCfg.identificationEnabled = (_userIdentEnabled != 0 && _sysIdentEnabled != 0 &&
+	    _sysBiometryEnabled != 0) ? 1 : 0;
+	effCfg.loginEnabled = (_userLoginEnabled != 0 && _sysLoginEnabled != 0 &&
+	    _sysBiometryEnabled != 0) ? 1 : 0;
+	effCfg.applePayEnabled = (_userApplePayEnabled != 0 && _sysBiometryEnabled != 0) ? 1 : 0;
+	effCfg.attentionDetectionEnabled = 0;
+	effCfg.periocularMatchEnabled = 0;
+	if (outSet != NULL) {
+		*outSet = setCfg;
+	}
+	if (outEff != NULL) {
+		*outEff = effCfg;
+	}
+	return 0;
+}
+
+- (int)performGetSystemProtectedConfigCommand:(SystemProtectedConfig **)outCfg
+{
+	SystemProtectedConfig *cfg = [[SystemProtectedConfig alloc] init];
+	cfg.biometryEnabled = _sysBiometryEnabled;
+	cfg.unlockEnabled = _sysUnlockEnabled;
+	cfg.identificationEnabled = _sysIdentEnabled;
+	cfg.loginEnabled = _sysLoginEnabled;
+	cfg.unlockTokenMaxLifetime = _sysUnlockLifetime;
+	cfg.bioMatchLifespan = 30;
+	cfg.passcodeInputLifespan = 30;
+	cfg.periocularMatchEnabled = 0;
+	if (outCfg != NULL) {
+		*outCfg = cfg;
+	}
+	return 0;
+}
+
+- (int)performSetProtectedConfigCommand:(uint32_t)uid
+                                    cfg:(UserProtectedConfig *)cfg
+                               authData:(const void *)auth
+{
+	(void)uid;
+	(void)auth;
+	if (cfg != nil) {
+		if (cfg.unlockEnabled >= 0) _userUnlockEnabled = cfg.unlockEnabled ? 1 : 0;
+		if (cfg.identificationEnabled >= 0) _userIdentEnabled = cfg.identificationEnabled ? 1 : 0;
+		if (cfg.loginEnabled >= 0) _userLoginEnabled = cfg.loginEnabled ? 1 : 0;
+		if (cfg.applePayEnabled >= 0) _userApplePayEnabled = cfg.applePayEnabled ? 1 : 0;
+	}
+	return 0;
+}
+
+- (int)performSetSystemProtectedConfigCommand:(SystemProtectedConfig *)cfg
+                                     authData:(const void *)auth
+{
+	(void)auth;
+	if (cfg != nil) {
+		if (cfg.biometryEnabled >= 0) _sysBiometryEnabled = cfg.biometryEnabled ? 1 : 0;
+		if (cfg.unlockEnabled >= 0) _sysUnlockEnabled = cfg.unlockEnabled ? 1 : 0;
+		if (cfg.identificationEnabled >= 0) _sysIdentEnabled = cfg.identificationEnabled ? 1 : 0;
+		if (cfg.loginEnabled >= 0) _sysLoginEnabled = cfg.loginEnabled ? 1 : 0;
+		if (cfg.unlockTokenMaxLifetime > 0) _sysUnlockLifetime = cfg.unlockTokenMaxLifetime;
+	}
+	return 0;
+}
+
+/* On 23G90 the server appends the new operation before calling perform*.
+ * switchToNextBioOperation: retires the oldest active operation. */
+- (void)finishInterruptedOperation:(BiometricOperation *)op
+{
+	if (op == nil || [self activeBioOpsQueue].firstObject != op) {
+		return;
+	}
+	if (op.status == 4) {
+		uint32_t message = [op cancelledMessage];
+		if (message != 0) {
+			[self sendStatusMessage:message toClient:op.client];
+		}
+	}
+	[self switchToNextBioOperation:YES];
+}
+
+- (void)activateDeviceOperation:(BiometricOperation *)op
+{
+	BiometricOperation *previous = _currentOp;
+	_currentOp = op;
+	if (previous != nil && previous != op) {
+		[self finishInterruptedOperation:previous];
+	}
+}
+
+- (int)performEnrollCommand:(BiometricEnrollOperation *)op
+{
+	if (op == nil || op.userID != WPEARL_ACCOUNT_UID) {
+		return EINVAL;
+	}
+	uint64_t seq = atomic_fetch_add(&_activeSeq, 1) + 1;
+	uint32_t uid = op.userID;
+	BiometricKitXPCExportedClientObject *client = op.client;
+	dispatch_queue_t cmdQ = [self cmdDispatchQueue] ?: dispatch_get_main_queue();
+	[self activateDeviceOperation:op];
+
+	dispatch_async(_hwQueue, ^{
+		@autoreleasepool {
+		WFFaceCamera *cam = [[WFFaceCamera alloc] init];
+		NSError *err = nil;
+		if (![cam start:&err]) {
+			wf_log("bkdm.pearl: enroll camera start failed: %s",
+			    err ? err.localizedDescription.UTF8String : "unknown");
+			dispatch_async(cmdQ, ^{
+				if (atomic_load(&self->_activeSeq) == seq) {
+					if (self->_currentOp == op) {
+						self->_currentOp = nil;
+					}
+					[client enrollResult:nil details:nil];
+					[self switchToNextBioOperation:YES];
+				}
+			});
+			return;
+		}
+		NSMutableArray<VNFeaturePrintObservation *> *prints = [NSMutableArray array];
+		const NSUInteger want = WPEARL_ENROLL_SAMPLES;
+		int64_t deadline = wf_now_ms() + WPEARL_ENROLL_TIMEOUT_MS;
+		while (prints.count < want && atomic_load(&_activeSeq) == seq &&
+		    wf_now_ms() < deadline) {
+			@autoreleasepool {
+			CVPixelBufferRef pb = NULL;
+			if (![cam grabPixelBuffer:&pb timeoutMs:500]) {
+				continue;
+			}
+			wf_face_info info;
+			VNFeaturePrintObservation *fp = wf_face_print_from_pixel_buffer(pb, &info);
+			CVPixelBufferRelease(pb);
+			if (fp == nil || !info.ok || !info.usable) {
+				continue;
+			}
+			float nearest = INFINITY;
+			if (prints.count > 0 && wf_best_distance(fp, prints, &nearest) &&
+			    nearest < 0.04f) {
+				continue; /* duplicate pose */
+			}
+			[prints addObject:fp];
+			uint32_t progress = (uint32_t)((prints.count * 240u) / (want ? want : 1u));
+			if (progress < 12u) progress = 12u;
+			if (progress > 245u) progress = 245u;
+			uint32_t msg = WPEARL_STATUS_ENROLL_PROGRESS + progress;
+			dispatch_async(cmdQ, ^{
+				if (atomic_load(&self->_activeSeq) == seq) {
+					[self sendStatusMessage:msg toClient:client];
+				}
+			});
+			}
+		}
+		[cam stop];
+		if (atomic_load(&_activeSeq) != seq) {
+			return;
+		}
+		BOOL saved = NO;
+		if (prints.count >= want && prints.count >= 2u) {
+			float worst = 0.0f;
+			for (NSUInteger i = 0; i < prints.count && saved == NO; i++) {
+				for (NSUInteger j = i + 1; j < prints.count; j++) {
+					float d = 0.0f;
+					NSError *e = nil;
+					if ([prints[i] computeDistance:&d
+					    toFeaturePrintObservation:prints[j] error:&e] && d > worst) {
+						worst = d;
+					}
+				}
+			}
+			wf_log("bkdm.pearl: enroll samples=%u worst=%.3f",
+			    (unsigned)prints.count, worst);
+			if (worst <= WFFACE_DEFAULT_THRESHOLD) {
+				NSError *serr = nil;
+				saved = wf_save_templates(uid, prints, WFFACE_DEFAULT_THRESHOLD, &serr);
+				if (!saved) {
+					wf_log("bkdm.pearl: enroll save failed: %s",
+					    serr ? serr.localizedDescription.UTF8String : "unknown");
+				}
+			}
+		}
+		if (!saved) {
+			wf_log("bkdm.pearl: enroll failed samples=%u/%u",
+			    (unsigned)prints.count, (unsigned)want);
+			dispatch_async(cmdQ, ^{
+				if (atomic_load(&self->_activeSeq) == seq) {
+					if (self->_currentOp == op) {
+						self->_currentOp = nil;
+					}
+					[client enrollResult:nil details:nil];
+					[self switchToNextBioOperation:YES];
+				}
+			});
+			return;
+		}
+		struct { uint8_t b[16]; } uuidBox;
+		memset(&uuidBox, 0, sizeof(uuidBox));
+		BOOL reuse = self->_hasIdentity;
+		if (reuse) {
+			memcpy(uuidBox.b, self->_identityUUID, 16);
+		} else {
+			NSUUID *u = [NSUUID UUID];
+			[u getUUIDBytes:uuidBox.b];
+			(void)[self persistIdentityUUID:uuidBox.b forUid:uid];
+		}
+		BiometricKitIdentity *ident = [self makeIdentityWithUUID:uuidBox.b];
+		dispatch_sync(cmdQ, ^{
+			if (atomic_load(&self->_activeSeq) != seq) {
+				return;
+			}
+			memcpy(self->_identityUUID, uuidBox.b, 16);
+			self->_hasIdentity = YES;
+			self->_templatePresent = YES;
+			[self registerIdentityWithBase];
+			if (self->_currentOp == op) {
+				self->_currentOp = nil;
+			}
+			[self sendStatusMessage:(WPEARL_STATUS_ENROLL_PROGRESS + 255u) toClient:client];
+			[client enrollResult:ident details:nil];
+			[self updateEnrollmentChangedNotification:YES];
+			[self switchToNextBioOperation:YES];
+		});
+		}
+	});
+	return 0;
+}
+
+- (void)deliverMatchFailure:(uint32_t)uid
+                     client:(BiometricKitXPCExportedClientObject *)client
+                       cmdQ:(dispatch_queue_t)cmdQ
+                        seq:(uint64_t)seq
+                         op:(BiometricOperation *)op
+               noBioLockout:(BOOL)noBioLockout
+              stopOnSuccess:(BOOL)stopOnSuccess
+                    stopNow:(BOOL *)stopNow
+{
+	__block BOOL lockedNow = NO;
+	dispatch_sync(cmdQ, ^{
+		if (atomic_load(&self->_activeSeq) != seq) {
+			if (stopNow != NULL) {
+				*stopNow = YES;
+			}
+			return;
+		}
+		if (!noBioLockout) {
+			self->_bioFailCount++;
+			if (self->_bioFailCount >= WPEARL_MAX_BIO_FAILS) {
+				self->_bioLockedOut = YES;
+				(void)wf_face_drop();
+				[self postGeneralLockoutStateNotification];
+			}
+		}
+		uint64_t nowMs = (uint64_t)([[NSDate date] timeIntervalSince1970] * 1000.0);
+		self->_lastMatch.time_ms = nowMs;
+		self->_lastMatch.result = 0u;
+		memset(&self->_lastMatch.ident, 0, sizeof(self->_lastMatch.ident));
+		uint32_t sks = 0;
+		[self performGetSKSLockStateCommand:uid outState:&sks];
+		lockedNow = !noBioLockout && wpearl_sks_is_locked_out(sks);
+		if (lockedNow) {
+			if (self->_currentOp == op) {
+				self->_currentOp = nil;
+			}
+			[self sendStatusMessage:WPEARL_STATUS_FINGER_OFF toClient:client];
+		}
+		NSDictionary *details = @{
+			@"BKMatchDetailLockoutState": @(sks),
+			@"BKMatchDetailUnlocked": @NO,
+			@"BKMatchDetailCredentialAdded": @NO,
+			@"BKMatchDetailResultIgnored": @NO,
+		};
+		[client matchResult:nil details:details];
+		if (lockedNow) {
+			[self switchToNextBioOperation:YES];
+		}
+	});
+	if (lockedNow && stopNow != NULL) {
+		*stopNow = YES;
+	}
+}
+
+- (int)performMatchCommand:(BiometricMatchOperation *)op
+{
+	if (op == nil) {
+		return EINVAL;
+	}
+	uint64_t seq = atomic_fetch_add(&_activeSeq, 1) + 1;
+	[self activateDeviceOperation:op];
+	uint32_t uid = op.userID;
+	BOOL forUnlock = op.forUnlock;
+	BOOL forCredentialSet = op.forCredentialSet;
+	BOOL isExtend = (op == _extendEnrollOp) && !forUnlock && !forCredentialSet;
+	BOOL stopOnSuccess = isExtend ? NO : (op.stopOnSuccess || forUnlock || forCredentialSet);
+	BOOL noBioLockout = op.noBioLockout;
+	NSData *acmData = [op.acmContext copy];
+	NSData *selectedBlob = [op.selectedIdentitiesBlob copy];
+	BiometricKitXPCExportedClientObject *client = op.client;
+	dispatch_queue_t cmdQ = [self cmdDispatchQueue] ?: dispatch_get_main_queue();
+
+	dispatch_async(_hwQueue, ^{
+		@autoreleasepool {
+		float threshold = 0.0f;
+		NSArray<VNFeaturePrintObservation *> *templates = wf_templates_for(uid, NAN, &threshold);
+		if (templates == nil || templates.count == 0u || !self->_hasIdentity) {
+			dispatch_async(cmdQ, ^{
+				if (atomic_load(&self->_activeSeq) == seq) {
+					if (self->_currentOp == op) {
+						self->_currentOp = nil;
+					}
+					[self switchToNextBioOperation:YES];
+				}
+			});
+			return;
+		}
+		WFFaceCamera *cam = [[WFFaceCamera alloc] init];
+		NSError *err = nil;
+		if (![cam start:&err]) {
+			wf_log("bkdm.pearl: match camera start failed: %s",
+			    err ? err.localizedDescription.UTF8String : "unknown");
+			dispatch_async(cmdQ, ^{
+				if (atomic_load(&self->_activeSeq) == seq) {
+					if (self->_currentOp == op) {
+						self->_currentOp = nil;
+					}
+					[self switchToNextBioOperation:YES];
+				}
+			});
+			return;
+		}
+		wfface_policy policy;
+		wfface_policy_default(&policy);
+		policy.threshold = threshold;
+		wfface_sm sm;
+		wfface_sm_init(&sm);
+		int64_t deadline = wf_now_ms() +
+		    (isExtend ? WPEARL_EXTEND_TIMEOUT_MS : WPEARL_MATCH_TIMEOUT_MS);
+		int64_t lastRejectNotify = 0;
+		BOOL stopNow = NO;
+		while (!stopNow && atomic_load(&_activeSeq) == seq && wf_now_ms() < deadline) {
+			@autoreleasepool {
+			CVPixelBufferRef pb = NULL;
+			if (![cam grabPixelBuffer:&pb timeoutMs:400]) {
+				continue;
+			}
+			wf_face_info info;
+			float best = INFINITY;
+			BOOL settled = wf_inspect_frame(pb, templates, &info, &best);
+			CVPixelBufferRelease(pb);
+			if (!settled) {
+				break;
+			}
+			int64_t now = wf_now_ms();
+			wfface_feed_result feed = wfface_sm_feed(&sm, &policy, info.ok, info.usable,
+			    isfinite(best) ? best : -1.0f, now);
+			if (feed == WFFACE_FEED_MATCH) {
+				const uint8_t *acm = NULL;
+				uint32_t acmLen = 0;
+				if (acmData != nil && acmData.length > 0 &&
+				    acmData.length <= WFFACE_MAX_ACM_CTX) {
+					acm = (const uint8_t *)acmData.bytes;
+					acmLen = (uint32_t)acmData.length;
+				}
+				BOOL armUnlock = forUnlock && [self getEnabledForUnlock];
+				struct wfface_match_req mreq;
+				memset(&mreq, 0, sizeof(mreq));
+				int rc = wf_face_match_ext(uid, armUnlock, forCredentialSet != NO,
+				    acm, acmLen, &mreq);
+				BOOL allowed = (rc == 0) &&
+				    wpearl_selection_allows((const uint8_t *)selectedBlob.bytes,
+				        selectedBlob.length, uid, self->_identityUUID);
+				if (rc == 0 && allowed) {
+					__block BOOL shouldStop = stopOnSuccess;
+					dispatch_sync(cmdQ, ^{
+						if (atomic_load(&self->_activeSeq) != seq) {
+							shouldStop = YES;
+							return;
+						}
+						if (stopOnSuccess) {
+							if (self->_currentOp == op) {
+								self->_currentOp = nil;
+							}
+							[self sendStatusMessage:WPEARL_STATUS_FINGER_OFF toClient:client];
+						}
+						self->_bioFailCount = 0;
+						BiometricKitIdentity *ident = [self identityForResultWithUid:uid
+						    uuid:self->_identityUUID];
+						if (ident != nil) {
+							ident.matchCount += 1;
+						}
+						uint64_t nowMs = (uint64_t)([[NSDate date] timeIntervalSince1970] * 1000.0);
+						self->_lastMatch.time_ms = nowMs;
+						self->_lastMatch.result = 1u;
+						self->_lastMatch.ident.uid = uid;
+						memcpy(self->_lastMatch.ident.uuid, self->_identityUUID, 16);
+						uint32_t sks = 0;
+						[self performGetSKSLockStateCommand:uid outState:&sks];
+						NSDictionary *details = @{
+							@"BKMatchDetailLockoutState": @(sks),
+							@"BKMatchDetailUnlocked": @(mreq.bio_unlock_armed != 0),
+							@"BKMatchDetailCredentialAdded": @(mreq.acm_granted != 0),
+							@"BKMatchDetailResultIgnored": @NO,
+						};
+						[client matchResult:ident details:details];
+						if (stopOnSuccess) {
+							[self switchToNextBioOperation:YES];
+						}
+					});
+					if (shouldStop) {
+						stopNow = YES;
+						break;
+					}
+				} else {
+					wf_log("bkdm.pearl: match gate rejected rc=%d allowed=%d",
+					    rc, allowed ? 1 : 0);
+					[self deliverMatchFailure:uid client:client cmdQ:cmdQ seq:seq op:op
+					    noBioLockout:noBioLockout stopOnSuccess:stopOnSuccess stopNow:&stopNow];
+				}
+			} else if (feed == WFFACE_FEED_REJECT && info.ok && info.usable) {
+				if (now - lastRejectNotify >= 1200) {
+					lastRejectNotify = now;
+					[self deliverMatchFailure:uid client:client cmdQ:cmdQ seq:seq op:op
+					    noBioLockout:noBioLockout stopOnSuccess:stopOnSuccess stopNow:&stopNow];
+				}
+			} else if (feed == WFFACE_FEED_WINDOW_DONE) {
+				wfface_sm_end_window(&sm, &policy, now);
+			}
+			}
+		}
+		[cam stop];
+		}
+	});
+	return 0;
+}
+
+- (int)performPresenceDetectCommand:(BiometricPresenceDetectOperation *)op
+{
+	if (op == nil) {
+		return EINVAL;
+	}
+	uint64_t seq = atomic_fetch_add(&_activeSeq, 1) + 1;
+	[self activateDeviceOperation:op];
+	BiometricKitXPCExportedClientObject *client = op.client;
+	dispatch_queue_t cmdQ = [self cmdDispatchQueue] ?: dispatch_get_main_queue();
+	dispatch_async(_hwQueue, ^{
+		@autoreleasepool {
+		WFFaceCamera *cam = [[WFFaceCamera alloc] init];
+		NSError *err = nil;
+		if (![cam start:&err]) {
+			return;
+		}
+		int64_t deadline = wf_now_ms() + WPEARL_PRESENCE_TIMEOUT_MS;
+		while (atomic_load(&_activeSeq) == seq && wf_now_ms() < deadline) {
+			@autoreleasepool {
+			CVPixelBufferRef pb = NULL;
+			if (![cam grabPixelBuffer:&pb timeoutMs:400]) {
+				continue;
+			}
+			wf_face_info info;
+			VNFeaturePrintObservation *fp = wf_face_print_from_pixel_buffer(pb, &info);
+			CVPixelBufferRelease(pb);
+			if (fp == nil || !info.ok || !info.usable) {
+				continue;
+			}
+			__block BOOL done = NO;
+			dispatch_sync(cmdQ, ^{
+				if (atomic_load(&self->_activeSeq) == seq) {
+					if (self->_currentOp == op) {
+						self->_currentOp = nil;
+					}
+					[self sendStatusMessage:WPEARL_STATUS_FINGER_ON toClient:client];
+					[self switchToNextBioOperation:YES];
+					done = YES;
+				}
+			});
+			if (done) {
+				break;
+			}
+			}
+		}
+		[cam stop];
+		}
+	});
+	return 0;
+}
+
+- (int)performCancelCommand
+{
+	atomic_fetch_add(&_activeSeq, 1);
+	BiometricOperation *op = _currentOp;
+	if (op != nil && op.status == 4) {
+		dispatch_queue_t cmdQ = [self cmdDispatchQueue] ?: dispatch_get_main_queue();
+		dispatch_async(cmdQ, ^{
+			if (self->_currentOp == op && op.status == 4) {
+				self->_currentOp = nil;
+				[self finishInterruptedOperation:op];
+			}
+		});
+	}
+	return 0;
+}
+
+@end
+
+static NSXPCListener *gPearlListener = nil;
+static NSXPCListener *gPearlCompatListener = nil;
+static WafflePearlXPCServer *gPearlServer = nil;
+static dispatch_queue_t gPearlListenerQueue = nil;
+
+extern "C" {
+
+__attribute__((visibility("default")))
+int
+BKDMInitialize(void)
+{
+	@autoreleasepool {
+		os_log_t log = os_log_create("com.apple.BiometricKit", "Daemon-Pearl");
+		if (log != nil) {
+			gWafflePearlLog = log;
+			__osLog = log;
+			__osLogTrace = log;
+		}
+		log = gWafflePearlLog ?: OS_LOG_DEFAULT;
+
+		int fd = open(WFFACE_KDEV_PATH, O_RDWR | O_CLOEXEC);
+		if (fd < 0) {
+			os_log_info(log, "WafflePearl: %s unavailable (errno=%d), skipping Face ID module",
+			    WFFACE_KDEV_PATH, errno);
+			/* 19 (ENODEV): biometrickitd treats the module as absent hardware without aborting. */
+			return ENODEV;
+		}
+		gPearlServer = [[WafflePearlXPCServer alloc] initWithFaceFD:fd];
+		if (gPearlServer == nil) {
+			close(fd);
+			return EINVAL;
+		}
+		gPearlListenerQueue = dispatch_queue_create("com.apple.biometrickitd.xpcListenerQueue",
+		    DISPATCH_QUEUE_SERIAL);
+		NSXPCListener *(*initMach)(id, SEL, NSString *) =
+		    (NSXPCListener *(*)(id, SEL, NSString *))objc_msgSend;
+		for (NSString *name in @[@"com.apple.pearld", @"com.apple.biometrickitd"]) {
+			NSXPCListener *l = initMach([NSXPCListener alloc],
+			    sel_registerName("initWithMachServiceName:"), name);
+			if (l == nil) {
+				os_log_error(log, "WafflePearl: listener %{public}@ unavailable", name);
+				continue;
+			}
+			l.delegate = gPearlServer;
+			if ([l respondsToSelector:@selector(_setQueue:)] && gPearlListenerQueue != nil) {
+				[l _setQueue:gPearlListenerQueue];
+			}
+			[l resume];
+			if (gPearlListener == nil) {
+				gPearlListener = l;
+			} else {
+				gPearlCompatListener = l;
+			}
+		}
+		if (gPearlListener == nil && gPearlCompatListener == nil) {
+			[gPearlServer shutdown];
+			gPearlServer = nil;
+			return EINVAL;
+		}
+		os_log_info(log, "WafflePearl: Face ID XPC listener active on com.apple.pearld");
+		return 0;
+	}
+}
+
+__attribute__((visibility("default")))
+void
+BKDMTerminate(void)
+{
+	@autoreleasepool {
+		if (gPearlListener != nil) {
+			[gPearlListener invalidate];
+			gPearlListener = nil;
+		}
+		if (gPearlCompatListener != nil) {
+			[gPearlCompatListener invalidate];
+			gPearlCompatListener = nil;
+		}
+		if (gPearlServer != nil) {
+			[gPearlServer shutdown];
+			gPearlServer = nil;
+		}
+		gPearlListenerQueue = nil;
+	}
+}
+
+} /* extern "C" */

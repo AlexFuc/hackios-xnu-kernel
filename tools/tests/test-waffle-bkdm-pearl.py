@@ -1,0 +1,382 @@
+#!/usr/bin/env python3
+"""Host tests for the OnePlus 12 (waffle) Face ID BKDM plugin (libBKDM1.dylib).
+
+Covers:
+  - pure-C policy/wire/identity-blob helpers from waffle_bkdm_policy.h
+    compiled on the host (C11 and C++17, ASan+UBSan)
+  - static contracts tying waffle_bkdm_pearl.mm -> build_waffle_bkdm.sh ->
+    waffle_root.py (init/libBKDM1/pearl LaunchDaemon) -> annibale_face kernel
+    trust path -> CI workflow
+"""
+from pathlib import Path
+import importlib.util
+import re
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[2]
+SRC = ROOT / "tools/waffle/userland/src"
+POLICY_H = SRC / "waffle_bkdm_policy.h"
+PRIVATE_H = SRC / "waffle_bkdm_private.h"
+PLUGIN = SRC / "waffle_bkdm_pearl.mm"
+CORE_H = SRC / "waffle_face_core.h"
+BUILD_SH = ROOT / "tools/waffle/build_waffle_bkdm.sh"
+WAFFLE_ROOT = ROOT / "tools/waffle/waffle_root.py"
+INIT_PATCH = ROOT / "tools/waffle/userland/pearl-bkdm.patch"
+FACE_H = ROOT / "xnu/files/bsd/sys/annibale_face.h"
+FACE_C = ROOT / "xnu/files/bsd/dev/annibale/annibale_face.c"
+CI_YML = ROOT / ".github/workflows/waffle-input26.yml"
+
+C_HARNESS = r"""
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+#include "waffle_bkdm_policy.h"
+
+static void check_structs(void)
+{
+    assert(sizeof(struct wpearl_ident) == 20u);
+    assert(sizeof(struct wpearl_record) == 40u);
+    assert(sizeof(struct wpearl_last_match) == 32u);
+    assert(sizeof(struct wpearl_daemon_info) == 23u);
+    assert(sizeof(struct wpearl_catacomb_state) == 8u);
+    assert(sizeof(struct wpearl_ident) == 20u);
+    assert(WPEARL_IDENTITY_TYPE_FACE == 2);
+    assert(WPEARL_MAX_IDENTITIES == 1u);
+    assert(WPEARL_ACCOUNT_UID == 501u);
+}
+
+static void check_sks(void)
+{
+    /* not queried or no passcode => unavailable */
+    assert(wpearl_sks_lockout_state(false, 0, 0, false, true, true) == WPEARL_SKS_UNAVAILABLE);
+    assert(wpearl_sks_lockout_state(true, WPEARL_AKS_FLAG_NO_PIN, 0, false, true, true) ==
+        WPEARL_SKS_UNAVAILABLE);
+    /* before first unlock */
+    assert(wpearl_sks_lockout_state(true, 0, 0, false, true, true) ==
+        WPEARL_SKS_BEFORE_FIRST_UNLOCK);
+    /* healthy after first unlock */
+    uint32_t st = wpearl_sks_lockout_state(true,
+        WPEARL_AKS_FLAG_BEEN_UNLOCKED, 0, false, true, true);
+    assert(st == (WPEARL_SKS_UNLOCK_AVAILABLE | WPEARL_SKS_APPLE_PAY_AVAILABLE));
+    assert(st == 0x208u);
+    assert(!wpearl_sks_is_locked_out(st));
+    /* passcode lockout (backoff / threshold) */
+    st = wpearl_sks_lockout_state(true, WPEARL_AKS_FLAG_BEEN_UNLOCKED | WPEARL_AKS_FLAG_THRESHOLD,
+        0, false, true, true);
+    assert(st == WPEARL_SKS_PASSCODE_LOCKOUT && wpearl_sks_is_locked_out(st));
+    st = wpearl_sks_lockout_state(true, WPEARL_AKS_FLAG_BEEN_UNLOCKED, 30, false, true, true);
+    assert((st & WPEARL_SKS_PASSCODE_LOCKOUT) != 0u);
+    /* bio lockout alone */
+    st = wpearl_sks_lockout_state(true, WPEARL_AKS_FLAG_BEEN_UNLOCKED, 0, true, true, true);
+    assert(st == WPEARL_SKS_BIO_LOCKOUT && wpearl_sks_is_locked_out(st));
+    /* both */
+    st = wpearl_sks_lockout_state(true, WPEARL_AKS_FLAG_BEEN_UNLOCKED, 5, true, true, true);
+    assert(st == (WPEARL_SKS_PASSCODE_LOCKOUT | WPEARL_SKS_BIO_LOCKOUT));
+    /* disabled unlock removes the unlock-available bit */
+    st = wpearl_sks_lockout_state(true, WPEARL_AKS_FLAG_BEEN_UNLOCKED, 0, false, false, true);
+    assert((st & WPEARL_SKS_UNLOCK_AVAILABLE) == 0u);
+    assert((st & WPEARL_SKS_APPLE_PAY_AVAILABLE) != 0u);
+}
+
+static void check_selection(void)
+{
+    uint8_t uuid[16] = { 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16 };
+    uint8_t other[16] = { 9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9 };
+    /* no selection blob => allow anything */
+    assert(wpearl_selection_allows(NULL, 0, 501u, uuid));
+    assert(wpearl_selection_allows((const uint8_t *)"", 3, 501u, uuid));
+    /* empty list => allow */
+    uint32_t zero = 0;
+    assert(wpearl_selection_allows((const uint8_t *)&zero, sizeof(zero), 501u, uuid));
+    /* explicit matching identity */
+    struct { uint32_t count; struct wpearl_ident id; } one;
+    one.count = 1;
+    one.id.uid = 501u;
+    memcpy(one.id.uuid, uuid, 16);
+    assert(wpearl_selection_allows((const uint8_t *)&one, sizeof(one), 501u, uuid));
+    assert(!wpearl_selection_allows((const uint8_t *)&one, sizeof(one), 501u, other));
+    /* wildcard uid still requires the uuid to match */
+    one.id.uid = 0xffffffffu;
+    assert(wpearl_selection_allows((const uint8_t *)&one, sizeof(one), 501u, uuid));
+    assert(!wpearl_selection_allows((const uint8_t *)&one, sizeof(one), 501u, other));
+    /* two-entry list, second matches */
+    struct { uint32_t count; struct wpearl_ident ids[2]; } two;
+    two.count = 2;
+    two.ids[0].uid = 502u;
+    memcpy(two.ids[0].uuid, other, 16);
+    two.ids[1].uid = 501u;
+    memcpy(two.ids[1].uuid, uuid, 16);
+    assert(wpearl_selection_allows((const uint8_t *)&two, sizeof(two), 501u, uuid));
+}
+
+static void check_identity_blob(void)
+{
+    uint8_t uuid[16] = { 0xaa,0xbb,0xcc,0xdd,1,2,3,4,5,6,7,8,9,10,11,12 };
+    uint8_t blob[WPEARL_IDENTITY_BLOB_SIZE];
+    uint32_t uid = 0;
+    uint8_t out[16];
+    memset(out, 0, sizeof(out));
+    wpearl_identity_blob_encode(501u, uuid, blob);
+    assert(blob[0] == 'W' && blob[7] == '\0');
+    assert(wpearl_identity_blob_decode(blob, sizeof(blob), &uid, out));
+    assert(uid == 501u && memcmp(out, uuid, 16) == 0);
+    /* wrong length rejected */
+    assert(!wpearl_identity_blob_decode(blob, sizeof(blob) - 1u, &uid, out));
+    assert(!wpearl_identity_blob_decode(NULL, sizeof(blob), &uid, out));
+    /* crc tamper rejected */
+    blob[20] ^= 0x01u;
+    assert(!wpearl_identity_blob_decode(blob, sizeof(blob), &uid, out));
+    blob[20] ^= 0x01u;
+    /* magic tamper rejected */
+    blob[0] = 'X';
+    assert(!wpearl_identity_blob_decode(blob, sizeof(blob), &uid, out));
+    blob[0] = 'W';
+    /* version tamper rejected */
+    blob[8] = 9;
+    assert(!wpearl_identity_blob_decode(blob, sizeof(blob), &uid, out));
+    blob[8] = WPEARL_IDENTITY_BLOB_VERSION;
+    /* zero uuid rejected if crc fixed */
+    uint8_t zero_uuid[16] = { 0 };
+    uint8_t zblob[WPEARL_IDENTITY_BLOB_SIZE];
+    wpearl_identity_blob_encode(501u, zero_uuid, zblob);
+    assert(!wpearl_identity_blob_decode(zblob, sizeof(zblob), &uid, out));
+    /* invalid uid rejected if crc fixed */
+    uint8_t ublob[WPEARL_IDENTITY_BLOB_SIZE];
+    wpearl_identity_blob_encode(1u, uuid, ublob);
+    assert(!wpearl_identity_blob_decode(ublob, sizeof(ublob), &uid, out));
+}
+
+int main(void)
+{
+    check_structs();
+    check_sks();
+    check_selection();
+    check_identity_blob();
+    return 0;
+}
+"""
+
+
+def run_host_c(suffix: str, extra_flags):
+    with tempfile.TemporaryDirectory(prefix="bkdm-policy-") as td:
+        c = Path(td) / ("harness" + suffix)
+        exe = Path(td) / "harness"
+        c.write_text(C_HARNESS)
+        cmd = ["xcrun", "--sdk", "macosx", "clang", "-O1", "-g",
+               "-Wall", "-Wextra", "-Werror", "-Wshadow",
+               "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+               "-I", str(SRC)] + list(extra_flags) + [str(c), "-o", str(exe)]
+        subprocess.run(cmd, check=True)
+        subprocess.run([str(exe)], check=True)
+
+
+def test_policy_host():
+    run_host_c(".c", ["-std=c11"])
+    run_host_c(".cc", ["-x", "c++", "-std=c++17"])
+
+
+def test_header_parity():
+    hdr = FACE_H.read_text()
+    assert '#define ANNIBALE_FACE_DAEMON_PATH       "/annibale/bin/waffle_faced"' in hdr
+    assert '#define ANNIBALE_FACE_BIOMETRICKITD_PATH "/usr/libexec/biometrickitd"' in hdr
+    c = FACE_C.read_text()
+    assert "ANNIBALE_FACE_BIOMETRICKITD_PATH" in c
+    assert "face_trusted_paths[]" in c
+    assert "vnode_lookup(face_trusted_paths[i], VNODE_LOOKUP_NOFOLLOW_ANY" in c
+
+
+def test_plugin_static():
+    s = PLUGIN.read_text()
+    for tok in (
+        '#import "waffle_bkdm_private.h"',
+        '#include "waffle_bkdm_policy.h"',
+        '#include "waffle_face_core.h"',
+        "@interface WafflePearlXPCServer : BiometricKitXPCServer",
+        "initWithFaceFD:",
+        "performEnrollCommand:",
+        "performMatchCommand:",
+        "performPresenceDetectCommand:",
+        "performCancelCommand",
+        "performGetIdentitiesListCommand:",
+        "performGetIdentityRecordsCommand:",
+        "performGetBioDeviceListCommand:",
+        "performGetFreeIdentityCountCommand:",
+        "group:(const void *)group",
+        "performGetSKSLockStateCommand:",
+        "performGetDeviceHardwareStateCommand:",
+        "performRequestMaxIdentityCountCommand:",
+        "performGetTemplatesValidityCommand:",
+        "performGetBiometrickitdInfoCommand:",
+        "performIsXARTAvailableCommand:",
+        "performRemoveIdentityCommand:",
+        "performRemoveUserDataCommand:",
+        "performDropUnlockTokenCommand",
+        "performDisplayStatusChangedCommand:",
+        "performForceBioLockoutCommand:",
+        "performGetLastMatchEventCommand:",
+        "performGetProtectedConfigCommand:",
+        "performSetProtectedConfigCommand:",
+        "initMatchOperation:",
+        "filter:(NSDictionary *)filter",
+        "WPEARL_IDENTITY_TYPE_FACE",
+        "WPEARL_ACCOUNT_UID",
+        "wf_face_match_ext(",
+        "wf_face_match_ext(uid, armUnlock",
+        "wf_save_templates(",
+        "wf_templates_for(",
+        "wf_inspect_frame(",
+        "wf_best_distance(",
+        "wf_face_drop()",
+        "BKDMInitialize",
+        "BKDMTerminate",
+        'extern "C"',
+        'sel_registerName("initWithMachServiceName:")',
+        '@"com.apple.pearld"',
+        '@"com.apple.biometrickitd"',
+        "return ENODEV;",
+        "AppleKeyStore",
+        "WPEARL_AKS_SELECTOR_GET_LOCK_STATE",
+        "wpearl_selection_allows(",
+        "wpearl_sks_lockout_state(",
+        "WPEARL_STATUS_ENROLL_PROGRESS",
+        "WPEARL_IDENTITY_FILE",
+        "wpearl_identity_blob_decode",
+        "wpearl_identity_blob_encode",
+        "@\"BKMatchDetailLockoutState\"",
+        "@\"BKMatchDetailUnlocked\"",
+        "@\"BKMatchDetailCredentialAdded\"",
+        "@\"BKMatchDetailResultIgnored\"",
+        "forCredentialSet",
+    ):
+        assert tok in s, tok
+    # Credential set passes the ACM context through to the kernel gate.
+    assert "acmData.length <= WFFACE_MAX_ACM_CTX" in s
+    assert "wf_face_drop()" in s
+    # The plugin must not bypass the kernel gate by touching AKS directly for unlock.
+    assert "MiniAppleKeyStoreArmBioUnlock" not in s
+    # No embedded private headers beyond the declared Biometric stubs.
+    assert "PrivateFrameworks/BiometricSupport" not in s
+
+
+def test_private_header():
+    h = PRIVATE_H.read_text()
+    for tok in (
+        "@interface BiometricKitXPCServer : NSObject <NSXPCListenerDelegate>",
+        "- (void)sendStatusMessage:(uint32_t)msg toClient:",
+        "- (void)switchToNextBioOperation:(BOOL)stopCurrent;",
+        "- (void)updateEnrollmentChangedNotification:(BOOL)enrolled;",
+        "- (void)postGeneralLockoutStateNotification;",
+        "- (BiometricKitIdentity *)getIdentityObjectByUserID:(uint32_t)uid UUID:(NSUUID *)uuid;",
+        "- (void)addIdentityObject:(BiometricKitIdentity *)identity;",
+        "- (void)removeIdentityObject:(BiometricKitIdentity *)identity;",
+        "@interface BiometricKitIdentity : NSObject <NSSecureCoding, NSCopying>",
+        "@interface UserProtectedConfig : NSObject",
+        "@interface SystemProtectedConfig : NSObject",
+        '#include "waffle_bkdm_policy.h"',
+    ):
+        assert tok in h, tok
+
+
+def test_build_script():
+    s = BUILD_SH.read_text()
+    for tok in (
+        "arm64e",
+        "-fobjc-arc",
+        "-dynamiclib -install_name /usr/lib/libBKDM1.dylib",
+        '-F"$SRC/stubs"',
+        "-framework BiometricSupport -framework BiometricKit",
+        "-framework Vision",
+        "-framework AVFoundation",
+        "-framework IOKit",
+        '"$SRC/waffle_face_core.mm" "$SRC/waffle_bkdm_pearl.mm"',
+        "-Wl,-adhoc_codesign",
+        "codesign --verify --strict",
+        "nm -gU \"$OUT/libBKDM1.dylib\" | grep -q '_BKDMInitialize'",
+        "nm -gU \"$OUT/libBKDM1.dylib\" | grep -q '_BKDMTerminate'",
+        "/dev/annibale-face",
+        "com.apple.pearld",
+        "shasum -a 256 \"$OUT/libBKDM1.dylib\"",
+    ):
+        assert tok in s, tok
+    for f in (SRC / "stubs/BiometricKit.framework/BiometricKit.tbd",
+              SRC / "stubs/BiometricSupport.framework/BiometricSupport.tbd"):
+        assert f.is_file(), f
+        t = f.read_text()
+        assert "BiometricKitXPCServer" in t or "BiometricKitIdentity" in t
+
+
+def load_waffle_root():
+    if "camera_profiles" not in sys.modules:
+        spec = importlib.util.spec_from_file_location(
+            "camera_profiles", ROOT / "tools/waffle/camera_profiles.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        sys.modules["camera_profiles"] = mod
+    spec = importlib.util.spec_from_file_location("waffle_root", WAFFLE_ROOT)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_root_wiring():
+    wr = load_waffle_root()
+    assert wr.BKDM_PLUGIN_ARTIFACT == "libBKDM1.dylib"
+    assert wr.INIT_ARTIFACT == "init"
+    assert wr.PEARL_LAUNCH_DAEMON_KEY == (
+        "/System/Library/LaunchDaemons/com.apple.biometrickitd.pearl.plist")
+    d = wr.PEARL_LAUNCH_DAEMON
+    assert d["Label"] == "com.apple.biometrickitd.pearl"
+    assert d["Program"] == "/usr/libexec/biometrickitd"
+    assert d["MachServices"] == {"com.apple.pearld": True, "com.apple.biometrickitd": True}
+    assert "_LimitLoadToDeviceTree" not in d
+    assert d["LaunchEvents"]["com.apple.notifyd.matching"][
+        "com.apple.managedconfiguration.passcodechanged"]["Notification"] == (
+            "com.apple.managedconfiguration.passcodechanged")
+    assert d["RunAtLoad"] is True
+    src = WAFFLE_ROOT.read_text()
+    for tok in (
+        "bdm_artifact = artifacts / BKDM_PLUGIN_ARTIFACT",
+        "lib_dir.children[bdm_artifact.name] = mkapfs.Node(",
+        "init_artifact = artifacts / INIT_ARTIFACT",
+        "init_node.source = staged",
+        "if pearl_installed:",
+        "ld[PEARL_LAUNCH_DAEMON_KEY] = dict(PEARL_LAUNCH_DAEMON)",
+        "ld_dir.children[plist_name] = mkapfs.Node(",
+    ):
+        assert tok in src, tok
+
+
+def test_init_patch():
+    p = INIT_PATCH.read_text()
+    assert "diff --git a/userland/src/boot/init_mount.inc b/userland/src/boot/init_mount.inc" in p
+    assert '+		{ "/lib/libBKDM1.dylib", "/flash/usr/lib/libBKDM1.dylib",' in p
+    assert '+		  "our Face ID BKDM plugin at /usr/lib/libBKDM1.dylib" },' in p
+
+
+def test_ci_wiring():
+    s = CI_YML.read_text()
+    assert "bash tools/waffle/build_waffle_bkdm.sh out" in s
+    assert "python3 tools/tests/test-waffle-bkdm-pearl.py" in s
+    m = (ROOT.parent / "scripts/mac_host_tests.py")
+    if m.is_file():
+        assert "waffle-bkdm-pearl" in m.read_text()
+
+
+def main():
+    test_policy_host()
+    test_header_parity()
+    test_plugin_static()
+    test_private_header()
+    test_build_script()
+    test_root_wiring()
+    test_init_patch()
+    test_ci_wiring()
+    print("waffle_bkdm_pearl host tests: PASS")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

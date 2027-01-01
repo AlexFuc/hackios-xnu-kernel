@@ -44,6 +44,7 @@ int main(void) {
     /* ABI constants */
     assert(strcmp(ANNIBALE_FACE_DEVICE, "/dev/annibale-face") == 0);
     assert(strcmp(ANNIBALE_FACE_DAEMON_PATH, "/annibale/bin/waffle_faced") == 0);
+    assert(strcmp(ANNIBALE_FACE_BIOMETRICKITD_PATH, "/usr/libexec/biometrickitd") == 0);
     assert(ANNIBALE_FACE_BIO_UNLOCK_TTL == 30u);
     assert(ANNIBALE_FACE_ABI_VERSION == 1u);
     return 0;
@@ -75,7 +76,9 @@ def test_driver_static():
         "ANNIBALE_FACE_DAEMON_PATH",
         "suser(kauth_cred_get(), NULL) != 0",
         "proc_getexecutablevnode(current_proc())",
-        "vnode_lookup(ANNIBALE_FACE_DAEMON_PATH, VNODE_LOOKUP_NOFOLLOW_ANY",
+        "ANNIBALE_FACE_BIOMETRICKITD_PATH",
+        "face_trusted_paths[]",
+        "vnode_lookup(face_trusted_paths[i], VNODE_LOOKUP_NOFOLLOW_ANY",
         "MiniAppleKeyStoreArmBioUnlock(ANNIBALE_FACE_BIO_UNLOCK_TTL)",
         "MiniAppleCredentialManagerGrantBiometry(req.acm_context",
         "MiniAppleKeyStoreDropBioUnlock()",

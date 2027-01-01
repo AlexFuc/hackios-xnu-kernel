@@ -2,7 +2,8 @@
  * annibale_face.c - OnePlus 12 (waffle, SM8650) software Face ID kernel gate.
  *
  * /dev/annibale-face (0600 root:wheel, waffle only) lets the root daemon
- * /annibale/bin/waffle_faced turn a successful front-camera face match
+ * /annibale/bin/waffle_faced (or /usr/libexec/biometrickitd loading the
+ * libBKDM1.dylib Face ID plugin) turn a successful front-camera face match
  * (Vision face detection + feature-print comparison in userland) into the
  * existing biometric policy grants:
  *   - MiniAppleKeyStoreArmBioUnlock(TTL)      -> AKS bio unlock window
@@ -11,7 +12,8 @@
  *
  * Nothing here performs recognition; the daemon owns enrollment templates in
  * /private/var/waffle_anisetted/face/ (0600).  Only a root process whose
- * executable vnode is ANNIBALE_FACE_DAEMON_PATH may submit grants.
+ * executable vnode is ANNIBALE_FACE_DAEMON_PATH or
+ * ANNIBALE_FACE_BIOMETRICKITD_PATH may submit grants.
  */
 
 #include <IOKit/IOBSD.h>
@@ -46,6 +48,11 @@ static uint32_t face_unlock_armed;
 static uint32_t face_acm_granted;
 static int32_t face_last_errno;
 
+static const char *const face_trusted_paths[] = {
+	ANNIBALE_FACE_DAEMON_PATH,
+	ANNIBALE_FACE_BIOMETRICKITD_PATH,
+};
+
 static bool
 face_caller_is_daemon(void)
 {
@@ -56,12 +63,19 @@ face_caller_is_daemon(void)
 	if (actual == NULLVP) {
 		return false;
 	}
-	vnode_t expected = NULLVP;
 	bool ok = false;
-	if (vnode_lookup(ANNIBALE_FACE_DAEMON_PATH, VNODE_LOOKUP_NOFOLLOW_ANY,
-	    &expected, vfs_context_kernel()) == 0) {
-		ok = (actual == expected);
-		vnode_put(expected);
+	for (size_t i = 0; i < sizeof(face_trusted_paths) / sizeof(face_trusted_paths[0]); i++) {
+		vnode_t expected = NULLVP;
+		if (vnode_lookup(face_trusted_paths[i], VNODE_LOOKUP_NOFOLLOW_ANY,
+		    &expected, vfs_context_kernel()) == 0) {
+			if (actual == expected) {
+				ok = true;
+			}
+			vnode_put(expected);
+		}
+		if (ok) {
+			break;
+		}
 	}
 	vnode_put(actual);
 	return ok;
@@ -190,6 +204,6 @@ annibale_face_init(void)
 		return;
 	}
 	face_registered = true;
-	printf("annibale-face: registered %s (mode 0600, trust %s)\n",
-	    ANNIBALE_FACE_DEVICE, ANNIBALE_FACE_DAEMON_PATH);
+	printf("annibale-face: registered %s (mode 0600, trust %s and %s)\n",
+	    ANNIBALE_FACE_DEVICE, ANNIBALE_FACE_DAEMON_PATH, ANNIBALE_FACE_BIOMETRICKITD_PATH);
 }
