@@ -57,4 +57,17 @@
 #define ANNIBALE_FP_WAFFLE_SENSOR_LOC   "720::2353"      /* x::y, panel pixels */
 #define ANNIBALE_FP_WAFFLE_SENSOR_ROT   "77.5"
 
+/*
+ * TEE TA probe (read-only, adb + KernelSU root, 2027-01-01):
+ *   - TA image present: /vendor/firmware_mnt/image/fingerpr.mdt + .b00..b08
+ *     (GUID-named TAs alongside; no separate "spi" or "goodix" image name)
+ *   - TEE device exposed: /dev/smcinvoke (system:drmrpc, 0660); /dev/qseecom
+ *     is absent on Android 16 / QSEECom replaced by SMCInvoke
+ *   - HAL: /odm/bin/hw/vendor.oplus.hardware.biometrics.fingerprint@2.1-service_uff
+ *     + libQSEEComAPI.so / vendor.qti.hardware.qseecom-V1-ndk.so
+ * Consequence: Touch ID needs either an iOS-side SMCInvoke TEE client able to
+ * load the signed Android fingerprint TA and speak its command protocol, or a
+ * clean-room Goodix G7s transport + matching stack. Both are multi-week
+ * reverse-engineering efforts; the QFS4008 (K90) path stays gated off.
+ */
 #endif /* _ANNIBALE_FP_WAFFLE_H_ */
