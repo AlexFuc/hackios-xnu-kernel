@@ -44,6 +44,7 @@ INPUT26_OPTIONAL_BINS = (
     "waffle_probe",
     "waffle_anisetted",
     "waffle_nacd",
+    "waffle_fairplayd",
 )
 PRUNE_LAUNCH_DAEMONS = (
     "/System/Library/LaunchDaemons/com.apple.mobile.lockdown.plist",
@@ -104,6 +105,27 @@ NACD_LAUNCH_DAEMON = {
     },
     "StandardOutPath": "/private/var/tmp/waffle_nacd.log",
     "StandardErrorPath": "/private/var/tmp/waffle_nacd.log",
+}
+
+FAIRPLAYD_LAUNCH_DAEMON_KEY = "/System/Library/LaunchDaemons/com.annibale.waffle-fairplayd.plist"
+FAIRPLAYD_LAUNCH_DAEMON = {
+    "Label": "com.annibale.waffle-fairplayd",
+    "ProgramArguments": ["/annibale/bin/waffle_fairplayd", "--port", "6968"],
+    "RunAtLoad": True,
+    "KeepAlive": True,
+    "EnablePressuredExit": False,
+    "ExitTimeOut": 3,
+    "ThrottleInterval": 2,
+    "ProcessType": "Interactive",
+    "UserName": "root",
+    "JetsamProperties": {
+        "ActiveSoftMemoryLimit": 64,
+        "InactiveHardMemoryLimit": 48,
+        "JetsamMemoryLimit": 64,
+        "JetsamPriority": 100,
+    },
+    "StandardOutPath": "/private/var/tmp/waffle_fairplayd.log",
+    "StandardErrorPath": "/private/var/tmp/waffle_fairplayd.log",
 }
 
 
@@ -400,6 +422,10 @@ def install_input26(root, artifacts, scratch, *, graphics_profile=None):
             if 'waffle_nacd' in installed_bins:
                 if ld.get(NACD_LAUNCH_DAEMON_KEY) != NACD_LAUNCH_DAEMON:
                     ld[NACD_LAUNCH_DAEMON_KEY] = dict(NACD_LAUNCH_DAEMON)
+                    lp_changed = True
+            if 'waffle_fairplayd' in installed_bins:
+                if ld.get(FAIRPLAYD_LAUNCH_DAEMON_KEY) != FAIRPLAYD_LAUNCH_DAEMON:
+                    ld[FAIRPLAYD_LAUNCH_DAEMON_KEY] = dict(FAIRPLAYD_LAUNCH_DAEMON)
                     lp_changed = True
             if lp_changed:
                 staged_lp = scratch / 'launchd.plist'

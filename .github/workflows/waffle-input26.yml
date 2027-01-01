@@ -424,12 +424,13 @@ jobs:
           ! otool -L out/waffle_anisetted | grep -q PrivateFrameworks
           shasum -a 256 out/waffle_anisetted | tee out/waffle_anisetted.sha256
 
-      - name: waffle_nacd
+      - name: waffle auth daemons (nacd + fairplayd)
         run: |
           set -euo pipefail
           command -v cmake >/dev/null || brew install cmake
           command -v ninja >/dev/null || brew install ninja
           bash tools/waffle/build_waffle_nacd.sh out
+          bash tools/waffle/build_waffle_fairplayd.sh out
 
       - uses: actions/upload-artifact@v4
         with:
