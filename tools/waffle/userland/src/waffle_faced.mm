@@ -329,6 +329,7 @@ wf_expand_roi(CGRect roi)
 static VNFeaturePrintObservation *
 wf_face_print_from_pixel_buffer(CVPixelBufferRef pb, wf_face_info *info)
 {
+	VNFeaturePrintObservation *result = nil;
 	memset(info, 0, sizeof(*info));
 	@autoreleasepool {
 		VNImageRequestHandler *detHandler = [[VNImageRequestHandler alloc]
@@ -379,10 +380,11 @@ wf_face_print_from_pixel_buffer(CVPixelBufferRef pb, wf_face_info *info)
 		VNFeaturePrintObservation *fp = fpReq.results.firstObject;
 		if (fp == nil || fp.data.length == 0 || fp.elementCount == 0) {
 			wf_log("feature print returned no data");
-			return nil;
+		} else {
+			result = fp;
 		}
-		return fp;
 	}
+	return result;
 }
 
 static BOOL
@@ -855,6 +857,7 @@ wf_cmd_enroll(uint32_t uid, uint32_t want, float threshold, int timeout_s)
 	int64_t deadline = wf_now_ms() + (int64_t)timeout_s * 1000;
 	int64_t nextLog = 0;
 	while (prints.count < want && wf_now_ms() < deadline && !g_stop_requested) {
+		@autoreleasepool {
 		CVPixelBufferRef pb = NULL;
 		if (![cam grabPixelBuffer:&pb timeoutMs:500]) {
 			continue;
@@ -891,6 +894,7 @@ wf_cmd_enroll(uint32_t uid, uint32_t want, float threshold, int timeout_s)
 		wf_log("enroll: sample %u/%u area=%.3f width=%.2f (nearest=%.3f)", (unsigned)prints.count,
 		    want, info.area_frac, (double)info.bbox.size.width,
 		    prints.count > 1 ? nearest : 0.0f);
+		}
 	}
 	[cam stop];
 	if (prints.count < want) {
@@ -985,6 +989,7 @@ wf_cmd_match_once(uint32_t uid, bool notify_unlock, float threshold_override, in
 	int64_t lastLog = 0;
 	int result = 1;
 	while (wf_now_ms() < deadline && !g_stop_requested) {
+		@autoreleasepool {
 		CVPixelBufferRef pb = NULL;
 		if (![cam grabPixelBuffer:&pb timeoutMs:400]) {
 			continue;
@@ -1037,6 +1042,7 @@ wf_cmd_match_once(uint32_t uid, bool notify_unlock, float threshold_override, in
 				}
 			}
 			break;
+		}
 		}
 	}
 	[cam stop];
@@ -1150,6 +1156,7 @@ wf_cmd_match_once(uint32_t uid, bool notify_unlock, float threshold_override, in
 
 	int64_t lastTemplateCheck = wf_now_ms();
 	while (!g_stop_requested) {
+		@autoreleasepool {
 		int64_t now = wf_now_ms();
 		if (now - lastTemplateCheck >= 5000) {
 			lastTemplateCheck = now;
@@ -1316,6 +1323,7 @@ wf_cmd_match_once(uint32_t uid, bool notify_unlock, float threshold_override, in
 		}
 		if (!_cameraRunning) {
 			wf_sleep_ms(120);
+		}
 		}
 	}
 
