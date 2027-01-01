@@ -67,6 +67,9 @@ jobs:
           python3 tools/tests/test-metal-rotation-resolve.py
           python3 tools/tests/test-metal-g31-trace.py
           python3 tools/waffle/tests/test_telephony_status.py
+          python3 tools/tests/test-waffle-jpegd.py
+          python3 tools/tests/test-annibale-jpeg-dev.py
+          python3 tools/tests/test-applejpeg-contract.py
 
       - name: K90 userland and the waffle patches
         run: |
@@ -443,6 +446,11 @@ jobs:
         run: |
           set -euo pipefail
           bash tools/waffle/build_waffle_faced.sh out
+
+      - name: waffle AppleJPEG worker daemon (jpegd)
+        run: |
+          set -euo pipefail
+          bash tools/waffle/build_waffle_jpegd.sh out
 
       - name: waffle auth daemons (nacd + fairplayd)
         run: |

@@ -48,6 +48,7 @@ INPUT26_OPTIONAL_BINS = (
     "waffle_nacd",
     "waffle_fairplayd",
     "waffle_faced",
+    "waffle_jpegd",
 )
 PRUNE_LAUNCH_DAEMONS = (
     "/System/Library/LaunchDaemons/com.apple.mobile.lockdown.plist",
@@ -152,6 +153,18 @@ FACED_LAUNCH_DAEMON = {
     },
     "StandardOutPath": "/private/var/tmp/waffle_faced.log",
     "StandardErrorPath": "/private/var/tmp/waffle_faced.log",
+}
+
+JPEGD_LAUNCH_DAEMON_KEY = "/System/Library/LaunchDaemons/com.annibale.waffle-jpegd.plist"
+JPEGD_LAUNCH_DAEMON = {
+    "Label": "com.annibale.waffle-jpegd",
+    "ProgramArguments": ["/annibale/bin/waffle_jpegd", "--daemon"],
+    "RunAtLoad": True,
+    "KeepAlive": False,
+    "ProcessType": "Background",
+    "UserName": "root",
+    "StandardOutPath": "/private/var/tmp/waffle_jpegd.log",
+    "StandardErrorPath": "/private/var/tmp/waffle_jpegd.log",
 }
 
 
@@ -456,6 +469,10 @@ def install_input26(root, artifacts, scratch, *, graphics_profile=None):
             if 'waffle_faced' in installed_bins:
                 if ld.get(FACED_LAUNCH_DAEMON_KEY) != FACED_LAUNCH_DAEMON:
                     ld[FACED_LAUNCH_DAEMON_KEY] = dict(FACED_LAUNCH_DAEMON)
+                    lp_changed = True
+            if 'waffle_jpegd' in installed_bins:
+                if ld.get(JPEGD_LAUNCH_DAEMON_KEY) != JPEGD_LAUNCH_DAEMON:
+                    ld[JPEGD_LAUNCH_DAEMON_KEY] = dict(JPEGD_LAUNCH_DAEMON)
                     lp_changed = True
             if lp_changed:
                 staged_lp = scratch / 'launchd.plist'

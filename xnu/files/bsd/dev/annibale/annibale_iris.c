@@ -261,6 +261,10 @@ static const struct cdevsw iris_cdevsw = {
 	.d_type = 0
 };
 
+#ifndef ANNIBALE_IRIS_HOST_TEST
+#include "annibale_jpeg_dev.inc"
+#endif
+
 bool
 iris_probe_firmware_locked(void)
 {
@@ -320,4 +324,7 @@ annibale_iris_init(void)
 	if (iris_is_waffle()) {
 		waffle_iris_boot_probe();
 	}
+#ifndef ANNIBALE_IRIS_HOST_TEST
+	annibale_jpeg_init();
+#endif
 }
