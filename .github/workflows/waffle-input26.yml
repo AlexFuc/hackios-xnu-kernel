@@ -39,7 +39,7 @@ jobs:
     runs-on: ${{ github.event_name == 'workflow_dispatch' && inputs.macos_runner || 'macos-26' }}
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
@@ -423,6 +423,13 @@ jobs:
           otool -L out/waffle_anisetted
           ! otool -L out/waffle_anisetted | grep -q PrivateFrameworks
           shasum -a 256 out/waffle_anisetted | tee out/waffle_anisetted.sha256
+
+      - name: waffle_nacd
+        run: |
+          set -euo pipefail
+          command -v cmake >/dev/null || brew install cmake
+          command -v ninja >/dev/null || brew install ninja
+          bash tools/waffle/build_waffle_nacd.sh out
 
       - uses: actions/upload-artifact@v4
         with:

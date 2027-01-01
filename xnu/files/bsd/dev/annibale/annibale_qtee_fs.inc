@@ -815,22 +815,9 @@ qtee_listener_dispatch_fs(uint8_t *buf, size_t buf_len)
 			}
 		}
 		if (idx >= 0) {
-			bool in_use = false;
-			for (uint32_t f = 0; f < QTEE_VFS_MAX_FDS; f++) {
-				if (qtee_vfs_fds[f].used && (int)qtee_vfs_fds[f].node_idx == idx) {
-					in_use = true;
-					break;
-				}
-			}
-			if (in_use) {
-				/* Keep node data alive until last open fd closes; unlink path only. */
-				qtee_vfs_nodes[idx].path[0] = '\0';
-			} else {
-				if (qtee_vfs_nodes[idx].data != NULL) {
-					kfree_data(qtee_vfs_nodes[idx].data, qtee_vfs_nodes[idx].cap);
-					qtee_vfs_total_bytes -= qtee_vfs_nodes[idx].cap;
-				}
-				bzero(&qtee_vfs_nodes[idx], sizeof(qtee_vfs_nodes[idx]));
+			if (qtee_vfs_nodes[idx].data != NULL) {
+				kfree_data(qtee_vfs_nodes[idx].data, qtee_vfs_nodes[idx].cap);
+				qtee_vfs_total_bytes -= qtee_vfs_nodes[idx].cap;
 			}
 			bzero(&qtee_vfs_nodes[idx], sizeof(qtee_vfs_nodes[idx]));
 			qtee_vfs_note_mutation(path, idx, true);

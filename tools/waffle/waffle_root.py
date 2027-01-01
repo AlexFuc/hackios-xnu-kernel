@@ -43,6 +43,7 @@ APP_EXTRA_PROCS = ("WebSheet", "com.apple.WebKit.WebContent.EnhancedSecurity")
 INPUT26_OPTIONAL_BINS = (
     "waffle_probe",
     "waffle_anisetted",
+    "waffle_nacd",
 )
 PRUNE_LAUNCH_DAEMONS = (
     "/System/Library/LaunchDaemons/com.apple.mobile.lockdown.plist",
@@ -82,6 +83,27 @@ ANISETTED_LAUNCH_DAEMON = {
     },
     "StandardOutPath": "/private/var/tmp/waffle_anisetted.log",
     "StandardErrorPath": "/private/var/tmp/waffle_anisetted.log",
+}
+
+NACD_LAUNCH_DAEMON_KEY = "/System/Library/LaunchDaemons/com.annibale.waffle-nacd.plist"
+NACD_LAUNCH_DAEMON = {
+    "Label": "com.annibale.waffle-nacd",
+    "ProgramArguments": ["/annibale/bin/waffle_nacd", "--port", "19836"],
+    "RunAtLoad": True,
+    "KeepAlive": True,
+    "EnablePressuredExit": False,
+    "ExitTimeOut": 3,
+    "ThrottleInterval": 2,
+    "ProcessType": "Interactive",
+    "UserName": "root",
+    "JetsamProperties": {
+        "ActiveSoftMemoryLimit": 96,
+        "InactiveHardMemoryLimit": 64,
+        "JetsamMemoryLimit": 96,
+        "JetsamPriority": 100,
+    },
+    "StandardOutPath": "/private/var/tmp/waffle_nacd.log",
+    "StandardErrorPath": "/private/var/tmp/waffle_nacd.log",
 }
 
 
@@ -374,6 +396,10 @@ def install_input26(root, artifacts, scratch, *, graphics_profile=None):
             if 'waffle_anisetted' in installed_bins:
                 if ld.get(ANISETTED_LAUNCH_DAEMON_KEY) != ANISETTED_LAUNCH_DAEMON:
                     ld[ANISETTED_LAUNCH_DAEMON_KEY] = dict(ANISETTED_LAUNCH_DAEMON)
+                    lp_changed = True
+            if 'waffle_nacd' in installed_bins:
+                if ld.get(NACD_LAUNCH_DAEMON_KEY) != NACD_LAUNCH_DAEMON:
+                    ld[NACD_LAUNCH_DAEMON_KEY] = dict(NACD_LAUNCH_DAEMON)
                     lp_changed = True
             if lp_changed:
                 staged_lp = scratch / 'launchd.plist'
