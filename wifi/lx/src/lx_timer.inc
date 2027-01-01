@@ -37,6 +37,8 @@ static bool work_queue_locked(struct workqueue_struct *, struct work_struct *);
 static bool work_can_queue_locked(struct workqueue_struct *, struct work_struct *);
 
 static struct timer_list *armed[16];
+static struct timer_list *firing;
+static void *ticker_thread;
 static struct {
 	struct delayed_work *work;
 	unsigned long when;
@@ -47,6 +49,7 @@ int lx_radio_state_mode(void);
 static void
 ticker(void *argument)
 {
+	ticker_thread = lx_os_thread_self();
 	for (;;) {
 		struct timer_list *due = NULL;
 		int mode;
@@ -121,10 +124,16 @@ ticker(void *argument)
 				}
 			}
 		}
+		firing = due;
 		lx_os_unlock();
-		/* (a timer that a part of the driver not built yet would have given its function has none) */
-		if (due != NULL && due->function_415 != NULL) {
-			due->function_415(due);
+		if (due != NULL) {
+			if (due->function_415 != NULL) {
+				due->function_415(due);
+			}
+			lx_os_lock();
+			firing = NULL;
+			lx_os_wakeup(&firing);
+			lx_os_unlock();
 		}
 	}
 }
@@ -184,13 +193,16 @@ work_cancel_timer_locked(struct work_struct *work)
 	return (false);
 }
 
-/* (A timer's function that is running on the ticker's thread at this moment is not waited for.) */
+/* A running callback may rearm itself. Drain it before removing its final registration. */
 int
 timer_delete_sync(struct timer_list *timer)
 {
 	int was = 0;
 
 	lx_os_lock();
+	while (firing == timer && ticker_thread != lx_os_thread_self()) {
+		lx_os_sleep(&firing, 0);
+	}
 	for (unsigned i = 0; i < nitems(armed); i++) {
 		if (armed[i] == timer) {
 			armed[i] = NULL;

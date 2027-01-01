@@ -70,8 +70,8 @@ lx_rsn_select(const uint8_t *elements, unsigned elements_len, uint16_t capabilit
 		policy->mfpr = (at[0] & 0x40) != 0;
 		policy->mfpc = (at[0] & 0x80) != 0;
 	}
-	if (policy->group_cipher != 4 && !(security == 3 && policy->group_cipher == 2)) {
-		return ("it ciphers frames to everybody with something other than CCMP (TKIP, for old stations), which is not done here");
+	if (policy->group_cipher != 4 && policy->group_cipher != 2) {
+		return ("it ciphers frames to everybody with an unsupported group cipher");
 	}
 	if (!ccmp) {
 		return ("it does not offer CCMP");

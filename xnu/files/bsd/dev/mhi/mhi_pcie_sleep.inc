@@ -8,16 +8,20 @@
  *
  * The driver holds a vote from the firmware's start on and gives it up once it is up (mhi_pcie_may_sleep()).
  * wifi_card_sleep=0, or kern.annibale.wifi_card_sleep in a run, keeps the card awake as before.
- * A card that does not wake in WAKE_LIMIT_US is not let to sleep again.
+ * The IPCR thread owns recovery after a failed wake. No sender waits for M0 with the UL mutex held.
  */
 
-#define MHI_CONTROL             0x38
-#define MHI_STATUS              0x48
+#ifndef MHI_CTRL
+#define MHI_CTRL                0x38u
+#endif
+#ifndef MHI_STATUS
+#define MHI_STATUS              0x48u
+#endif
+#define MHI_STATUS_SYSERR       (1u << 2)
 #define MHI_STATE(v)            (((v) >> 8) & 0xff)
 #define MHI_M0                  2u
 #define MHI_M1                  3u
 #define MHI_M2                  4u
-#define WAKE_CHANNEL            127
 #define WAKE_LIMIT_US           500000u
 
 #define CAP_EXPRESS             0x10u               /* ... and in the extended list: */
@@ -34,13 +38,15 @@
 
 static LCK_GRP_DECLARE(sleep_lock_group, "mhi-sleep");
 static LCK_SPIN_DECLARE(sleep_lock, &sleep_lock_group);
-static uint32_t wake_doorbell;                  /* 0 before the first firmware runs: the card is awake */
 static struct {
 	unsigned votes;
 	bool wanted, off;                       /* the driver is up; the option says no */
 	bool link;                              /* ASPM and the substates are on */
 	bool given;                             /* M2 was given, and M0 not seen since */
-	bool failed;
+	bool failed, sys_err;
+	uint64_t pending[DB_COUNT];             /* latest nonzero DMA write pointer for each deferred doorbell */
+	uint64_t waiting_since;
+	uint32_t last_status, deferred, failures, resumptions;
 	uint32_t sleeps, wakes, late, slowest_us;
 } card_sleep;
 
@@ -102,57 +108,136 @@ link_sleep(bool on)
 	return true;
 }
 
-/* A vote for the card to be awake, without waiting until it is: a doorbell of MHI's reaches it in M2 as well. */
-static void
+/* The first voter requests wake. IPCR queues its transfer without waiting for M0. */
+static bool
 card_vote(void)
 {
+	bool asleep;
+
 	lck_spin_lock(&sleep_lock);
-	if (card_sleep.votes++ == 0 && wake_doorbell != 0) {
-		doorbell(wake_doorbell, 1);
+	card_sleep.votes++;
+	if (db.wake != 0 && !card_sleep.failed) {
+		/* An outstanding IPCR transfer can outlive the link. */
+		if (!mhi_pcie_link_active()) {
+			card_sleep.failed = true;
+		} else if (card_sleep.votes == 1) {
+			doorbell(db.wake, 1);
+		}
 	}
+	asleep = card_sleep.given;
 	lck_spin_unlock(&sleep_lock);
+	return asleep;
 }
 
 static void
 card_unvote(void)
 {
 	lck_spin_lock(&sleep_lock);
-	if (card_sleep.votes != 0 && --card_sleep.votes == 0 && wake_doorbell != 0) {
-		doorbell(wake_doorbell, 0);
+	if (card_sleep.votes != 0 && --card_sleep.votes == 0 && db.wake != 0 &&
+	    !card_sleep.failed && mhi_pcie_link_active()) {
+		doorbell(db.wake, 0);
 	}
 	lck_spin_unlock(&sleep_lock);
 }
 
-/* A vote, and the card awake when this returns: its registers can be reached until mhi_pcie_rest(). */
-void
+/* sleep_lock serializes M2 entry, the M0 check and the actual writes. */
+static uint32_t
+card_status_locked(void)
+{
+	uint32_t status = mhi_pcie_link_active() ? rd(bar + MHI_STATUS) : UINT32_MAX;
+	card_sleep.last_status = status;
+	if (status == UINT32_MAX || (status & MHI_STATUS_SYSERR) || MHI_STATE(status) == MHI_SYS_ERR) {
+		card_sleep.failed = true;
+		card_sleep.sys_err = status != UINT32_MAX;
+		return MHI_SYS_ERR;
+	}
+	return MHI_STATE(status);
+}
+
+static bool
+card_flush_locked(void)
+{
+	if (card_sleep.failed || card_status_locked() != MHI_M0) {
+		return false;
+	}
+	card_sleep.wakes += card_sleep.given;
+	card_sleep.given = false;
+	for (unsigned i = 0; i < DB_COUNT; i++) {
+		if (card_sleep.pending[i] != 0) {
+			doorbell(db.offset[i], card_sleep.pending[i]);
+			card_sleep.pending[i] = 0;
+		}
+	}
+	card_sleep.waiting_since = 0;
+	return true;
+}
+
+static void
+card_notify(enum mhi_db ring, uint64_t wp)
+{
+	lck_spin_lock(&sleep_lock);
+	card_sleep.pending[ring] = wp;
+	/* Acknowledging the M1 event must not immediately wake the card we just put in M2. */
+	if ((card_sleep.given && !card_sleep.votes) || !card_flush_locked()) {
+		card_sleep.deferred++;
+		if (card_sleep.votes && !card_sleep.waiting_since) {
+			card_sleep.waiting_since = mach_absolute_time();
+		}
+	}
+	lck_spin_unlock(&sleep_lock);
+}
+
+/* The event thread is also the timeout owner for asynchronous sends. */
+static bool
+card_poll(bool *waiting)
+{
+	lck_spin_lock(&sleep_lock);
+	if (card_sleep.waiting_since && !card_flush_locked()) {
+		uint64_t ns;
+		absolutetime_to_nanoseconds(mach_absolute_time() - card_sleep.waiting_since, &ns);
+		if (ns >= WAKE_LIMIT_US * NSEC_PER_USEC) {
+			card_sleep.failed = true;
+		}
+	}
+	*waiting = card_sleep.waiting_since != 0;
+	bool good = !card_sleep.failed;
+	lck_spin_unlock(&sleep_lock);
+	return good;
+}
+
+/* A late M0 event and an awake MMIO client can both complete the same wake. */
+bool
 mhi_pcie_awake(void)
 {
 	uint64_t began = mach_absolute_time(), us = 0;
-	uint32_t state = MHI_M0;
+	bool asleep = card_vote();
 
-	card_vote();
-	if (!card_sleep.given) {
-		return;
-	}
-	while ((state = MHI_STATE(rd(bar + MHI_STATUS))) != MHI_M0 && us < WAKE_LIMIT_US) {
+	for (;;) {
+		lck_spin_lock(&sleep_lock);
+		if (!card_sleep.failed && (!asleep || card_flush_locked())) {
+			card_sleep.slowest_us = MAX(card_sleep.slowest_us, (uint32_t)us);
+			lck_spin_unlock(&sleep_lock);
+			return true;
+		}
+		if (card_sleep.failed || us >= WAKE_LIMIT_US) {
+			card_sleep.failed = true;
+			card_sleep.votes--;
+			lck_spin_unlock(&sleep_lock);
+			return false;
+		}
+		lck_spin_unlock(&sleep_lock);
 		absolutetime_to_nanoseconds(mach_absolute_time() - began, &us);
 		us /= NSEC_PER_USEC;
 	}
+}
+
+bool
+mhi_pcie_radio_ready(void)
+{
 	lck_spin_lock(&sleep_lock);
-	if (state == MHI_M0) {
-		card_sleep.wakes += card_sleep.given;
-		card_sleep.given = false;
-		card_sleep.slowest_us = MAX(card_sleep.slowest_us, (uint32_t)us);
-	} else if (!card_sleep.failed) {
-		card_sleep.failed = true;
-		card_sleep.votes++;             /* (never taken back) */
-	} else {
-		state = MHI_M0;                 /* (said once) */
-	}
+	bool ready = !card_sleep.failed;
 	lck_spin_unlock(&sleep_lock);
-	if (state != MHI_M0) {
-		printf("pcie: the card does not wake (MHI state %u after %llu us): it is kept awake from here on\n", state, us);
-	}
+	return ready;
 }
 
 void
@@ -166,17 +251,25 @@ static void
 card_state(uint32_t state)
 {
 	lck_spin_lock(&sleep_lock);
-	if (state == MHI_M1 && card_sleep.votes == 0 && MHI_STATE(rd(bar + MHI_STATUS)) == MHI_M1) {
-		card_sleep.given = true;
-		card_sleep.sleeps++;
-		wr(bar + MHI_CONTROL, (rd(bar + MHI_CONTROL) & ~0xff00u) | MHI_M2 << 8);
+	if (state == MHI_M1 && !card_sleep.failed && !card_sleep.votes && !card_sleep.waiting_since &&
+	    card_status_locked() == MHI_M1) {
+		uint32_t ctrl = rd(bar + MHI_CTRL);
+		if (ctrl == UINT32_MAX) {
+			card_sleep.failed = true;
+		} else {
+			card_sleep.given = true;
+			card_sleep.sleeps++;
+			wr(bar + MHI_CTRL, (ctrl & ~0xff00u) | MHI_M2 << 8);
+		}
 	} else if (state == MHI_M1) {
 		card_sleep.late++;              /* (awake again meanwhile, or about to be: it will ask anew) */
-	} else if (state == MHI_M0 && MHI_STATE(rd(bar + MHI_STATUS)) == MHI_M0) {
-		card_sleep.given = false;
+	} else if (state == MHI_M0) {
+		(void)card_flush_locked();
 	}
 	lck_spin_unlock(&sleep_lock);
 }
+
+static LCK_MTX_DECLARE(sleep_change, &sleep_lock_group);
 
 /* The firmware has just started: awake, whatever was the case with the one before it. */
 void
@@ -184,14 +277,15 @@ mhi_pcie_wake(void)
 {
 	lck_spin_lock(&sleep_lock);
 	card_sleep.votes = 1;
-	card_sleep.given = card_sleep.failed = card_sleep.link = false;
-	wake_doorbell = MHI_CHDB(WAKE_CHANNEL);
-	doorbell(wake_doorbell, 1);
+	card_sleep.given = card_sleep.failed = card_sleep.sys_err = card_sleep.link = false;
+	card_sleep.waiting_since = 0;
+	memset(card_sleep.pending, 0, sizeof(card_sleep.pending));
+	if (db.wake != 0) {
+		doorbell(db.wake, 1);
+	}
 	lck_spin_unlock(&sleep_lock);
 	printf("pcie: the card is asked to stay awake (the wake doorbell)\n");
 }
-
-static LCK_MTX_DECLARE(sleep_change, &sleep_lock_group);
 
 /* The driver's own vote, given up (the card sleeps when it has nothing to do) or taken again. */
 static void
@@ -199,7 +293,10 @@ sleep_apply(void)
 {
 	bool yes = card_sleep.wanted && !card_sleep.off;
 
-	if (yes && !card_sleep.link && wake_doorbell != 0) {
+	if (!mhi_pcie_radio_ready() || db.wake == 0 || !mhi_pcie_endpoint_ready()) {
+		return;
+	}
+	if (yes && !card_sleep.link) {
 		if (link_sleep(true)) {
 			card_sleep.link = true;
 			printf("pcie: the link's L1.2 is on, and the card may sleep\n");
@@ -208,7 +305,9 @@ sleep_apply(void)
 			printf("pcie: the link has no L1.2: the card is kept awake\n");
 		}
 	} else if (!yes && card_sleep.link) {
-		mhi_pcie_awake();
+		if (!mhi_pcie_awake()) {
+			return;
+		}
 		(void)link_sleep(false);
 		card_sleep.link = false;
 	}
@@ -233,12 +332,18 @@ mhi_pcie_sleep_end(void)
 {
 	uint64_t began = mach_absolute_time(), ns = 0;
 
-	if (!card_sleep.link) {
+	if (!card_sleep.link || card_sleep.failed || !mhi_pcie_endpoint_ready()) {
 		return;
 	}
-	doorbell(wake_doorbell, 1);
-	while (card_sleep.given && MHI_STATE(rd(bar + MHI_STATUS)) != MHI_M0 && ns < 50 * NSEC_PER_MSEC) {
-		absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
+	if (db.wake != 0 && bar != 0) {
+		doorbell(db.wake, 1);
+		while (card_sleep.given && MHI_STATE(rd(bar + MHI_STATUS)) != MHI_M0 && ns < 50 * NSEC_PER_MSEC) {
+			absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
+		}
+		if (ns >= 50 * NSEC_PER_MSEC || !mhi_pcie_endpoint_ready()) {
+			return;
+		}
+		card_sleep.given = false;
 	}
 	(void)link_sleep(false);
 	card_sleep.link = false;
@@ -247,10 +352,12 @@ mhi_pcie_sleep_end(void)
 static int
 card_sleep_sysctl(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
 {
-	char text[160];
-	int length = scnprintf(text, sizeof(text), "link=%u asleep=%u votes=%u sleeps=%u wakes=%u late=%u slowest_us=%u failed=%u",
+	char text[256];
+	int length = scnprintf(text, sizeof(text),
+	    "link=%u asleep=%u votes=%u sleeps=%u wakes=%u late=%u slowest_us=%u failed=%u deferred=%u faults=%u resumed=%u status=%#x",
 	    card_sleep.link, card_sleep.given, card_sleep.votes, card_sleep.sleeps, card_sleep.wakes, card_sleep.late,
-	    card_sleep.slowest_us, card_sleep.failed);
+	    card_sleep.slowest_us, card_sleep.failed, card_sleep.deferred, card_sleep.failures, card_sleep.resumptions,
+	    card_sleep.last_status);
 
 	return SYSCTL_OUT(req, text, (size_t)length + 1);
 }

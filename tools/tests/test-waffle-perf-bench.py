@@ -30,6 +30,7 @@ def main() -> int:
         'strcmp(argv[1], "perf-storage")',
         'strcmp(argv[1], "perf-cpu")',
         'strcmp(argv[1], "perf-gpu")',
+        'strcmp(argv[1], "perf-wireless")',
     ):
         assert needle in probe_text, f"missing in waffle_probe.m: {needle}"
 
@@ -41,6 +42,11 @@ def main() -> int:
         "kern.annibale.perf_gaming",
         "kern.annibale.gpu_fault",
         "kern.annibale.gpu_rests",
+        "kern.annibale.wifi_card",
+        "kern.annibale.wifi_rings",
+        "kern.annibale.btstat",
+        "WAFFLE_SIOCGA80211",
+        "cmd_perf_wireless",
     ):
         assert needle in inc_text, f"missing in waffle_perf_bench.inc: {needle}"
 

@@ -142,6 +142,7 @@ linuxkpi_ieee80211_iffree(struct ieee80211_hw *hw)
 {
 	struct lx_radio *radio = lx_radio_of(hw);
 
+	lx_wiphy_work_shutdown(hw->wiphy);
 	if (radio->work != NULL) {
 		destroy_workqueue(radio->work);
 		radio->work = NULL;
@@ -934,7 +935,11 @@ linuxkpi_ieee80211_rx(struct ieee80211_hw *hw, struct sk_buff *skb, struct ieee8
 
 	radio->frames++;
 	if (status->flag & RX_FLAG_8023) {
-		ethernet_received(radio, skb);
+		if (!(status->flag & (RX_FLAG_FAILED_FCS_CRC | RX_FLAG_MMIC_ERROR))) {
+			ethernet_received(radio, skb);
+		} else {
+			radio->others++;
+		}
 	} else if (skb->len >= 36 && (skb->data[0] == 0x80 || skb->data[0] == 0x50)) {	/* a beacon, an answer to a probe */
 		if (skb->data[0] == 0x80 && status->freq && !(status->flag & RX_FLAG_FAILED_FCS_CRC)) {
 			lx_awdl_receive(hw, skb->data, skb->len, status->freq, status->signal, false);
@@ -947,7 +952,8 @@ linuxkpi_ieee80211_rx(struct ieee80211_hw *hw, struct sk_buff *skb, struct ieee8
 			lx_awdl_receive(hw, skb->data, skb->len, status->freq, status->signal, false);
 		}
 		management_received(radio, skb->data, skb->len, status);
-	} else if (to_ethernet(skb, (status->flag & RX_FLAG_IV_STRIPPED) != 0)) {
+	} else if (!(status->flag & (RX_FLAG_FAILED_FCS_CRC | RX_FLAG_MMIC_ERROR)) &&
+	    to_ethernet(skb, (status->flag & RX_FLAG_IV_STRIPPED) != 0)) {
 		ethernet_received(radio, skb);
 	} else {
 		radio->others++;
@@ -1044,7 +1050,7 @@ lx_scan(struct lx_radio *radio, const uint8_t *name, unsigned name_length, bool 
 	int channels = 0, ret;
 
 	for (unsigned band = 0; band < NUM_NL80211_BANDS; band++) {
-		channels += hw->wiphy->bands[band] != NULL ? hw->wiphy->bands[band]->n_channels : 0;
+		channels += lx_band_supported(band) && hw->wiphy->bands[band] != NULL ? hw->wiphy->bands[band]->n_channels : 0;
 	}
 	request = kzalloc(sizeof(*request) + channels * sizeof(request->req.channels[0]), GFP_KERNEL);
 	if (request == NULL) {
@@ -1052,7 +1058,7 @@ lx_scan(struct lx_radio *radio, const uint8_t *name, unsigned name_length, bool 
 	}
 	request->req.wiphy = hw->wiphy;
 	for (unsigned band = 0; band < NUM_NL80211_BANDS; band++) {
-		struct ieee80211_supported_band *has = hw->wiphy->bands[band];
+		struct ieee80211_supported_band *has = lx_band_supported(band) ? hw->wiphy->bands[band] : NULL;
 
 		for (int i = 0; has != NULL && i < has->n_channels; i++) {
 			bool wanted = what == NULL || what->frequency_count == 0;
@@ -1102,18 +1108,29 @@ lx_scan(struct lx_radio *radio, const uint8_t *name, unsigned name_length, bool 
 	printf("lx: THE DRIVER IS ASKED TO SCAN %d channels, %s: %d\n", request->req.n_channels, quiet ? "listening only" :
 	    name_length != 0 ? "asking for one network by name where it may send" : "asking for any network where it may send", ret);
 	if (ret == 0) {
+		bool aborted = false;
+
 		lx_os_lock();
 		while (radio->scan == 1 && lx_os_nanoseconds() - began < 40000000000ull) {
+			if (what != NULL && lx_os_scan_cancelled()) {
+				aborted = true;
+				break;
+			}
 			lx_os_sleep(&radio->scan, 100 * 1000000ull);
 		}
 		lx_os_unlock();
-		printf("lx: %llu ms later the scan is %s\n", (lx_os_nanoseconds() - began) / 1000000ull, radio->scan == 2 ? "OVER" :
-		    radio->scan == 3 ? "GIVEN UP by the driver" : "NOT OVER: the driver has not said so");
+		printf("lx: %llu ms later the scan is %s\n", (lx_os_nanoseconds() - began) / 1000000ull, aborted ?
+		    "CANCELLED by power-off" : radio->scan == 2 ? "OVER" : radio->scan == 3 ? "GIVEN UP by the driver" :
+		    "NOT OVER: the driver has not said so");
 		say_heard(radio);
 		if (radio->scan == 1 && radio->ops->cancel_hw_scan != NULL) {
 			mutex_lock(&hw->wiphy->mtx);
 			radio->ops->cancel_hw_scan(hw, radio->vif);
 			mutex_unlock(&hw->wiphy->mtx);
+		}
+		if (aborted) {
+			kfree(request);
+			return (ECANCELED);
 		}
 	}
 	kfree(request);

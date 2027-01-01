@@ -22,6 +22,7 @@
 #define ELEMENTS_MOST	ANNIBALE_STA_ELEMENTS_MOST
 
 int lx_ath12k_noise_dbm(struct ieee80211_hw *hw, unsigned int frequency);
+void lx_wiphy_work_shutdown(struct wiphy *wiphy);
 
 unsigned lx_ath12k_tx_rate_mbps(struct ieee80211_hw *hw, unsigned int frequency, const uint8_t *address);
 
@@ -158,6 +159,7 @@ extern const uint8_t no_network[ETH_ALEN];	/* the address of the network an inte
 extern const uint8_t wmm[4];			/* the start of a vendor element: Microsoft's, which is how WMM is announced */
 
 struct lx_radio *lx_radio_of(struct ieee80211_hw *hw);
+static inline bool lx_band_supported(unsigned band) { return (band == NL80211_BAND_2GHZ || band == NL80211_BAND_5GHZ); }
 unsigned lx_channel_of(unsigned frequency);		/* the channel's number, of its frequency in MHz */
 /* an element of a frame's elements by its number (and a vendor's by the bytes it begins with); NULL if it is not there */
 const uint8_t *lx_element(const uint8_t *elements, unsigned length, unsigned number);

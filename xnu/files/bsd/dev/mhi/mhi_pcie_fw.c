@@ -49,6 +49,7 @@ static char board_seen[32];
 void mhi_pcie_note_driver(int error);
 void mhi_pcie_note_board(const char *name);
 
+extern kern_return_t thread_terminate(thread_t thread);
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern vm_offset_t io_map(vm_map_offset_t phys_addr, vm_size_t size, unsigned int flags, vm_prot_t prot, bool unmappable);
 extern uint64_t kvtophys(vm_offset_t va);
@@ -231,6 +232,8 @@ extern void mhi_pcie_msi_init(uint64_t msi_phys);
 uint64_t mhi_pcie_get_sink_pa(void);
 
 static uint64_t mhi_pcie_sink_pa;
+static uint64_t firmware_dma_start;
+static bool firmware_restart;
 
 uint64_t
 mhi_pcie_get_sink_pa(void)
@@ -404,7 +407,9 @@ card_power_up(void)
 	bhi = rd(bar + 0x28);
 	printf("pcie: step 7: after the MHI reset: status %#x, execution environment %#x\n", rd(bar + 0x48),
 	    bhi_offset_valid(bhi) ? rd(bar + bhi + 0x28) : UINT32_MAX);
-	annibale_bt_start(true);
+	if (!firmware_restart) {
+		annibale_bt_start(true);
+	}
 }
 
 /*
@@ -468,12 +473,19 @@ static uint8_t *ctx_va;
 static uint64_t ctx_pa, ev_pa[EVENT_RINGS], cmd_pa;
 static uint64_t events_acked[EVENT_RINGS];        /* events_ack(): the read pointer last taken, per ring */
 
-static void
-contexts(uint64_t pa)
+#include "mhi_pcie_db.inc"
+
+static bool
+contexts(uint64_t pa, uint32_t bhi)
 {
 	uint32_t ev_off = CHANNELS * CTX, cmd_off = ev_off + EVENT_RINGS * CTX, cur = (cmd_off + CTX + 4095) & ~4095u;
 	uint64_t ev_base[EVENT_RINGS], cmd_base, v64;
-	uint32_t erdb, v32;
+	uint32_t v32;
+
+	if (!mhi_pcie_link_active() || !mhi_doorbells_init(bhi)) {
+		return false;
+	}
+	bzero(events_acked, sizeof(events_acked));      /* a new load starts with nothing taken */
 
 #define W32(at, v) do { v32 = (v); memcpy(ctx_va + (at), &v32, 4); } while (0)
 #define W64(at, v) do { v64 = (v); memcpy(ctx_va + (at), &v64, 8); } while (0)
@@ -523,13 +535,10 @@ contexts(uint64_t pa)
 	wr(bar + 0xa0, UINT32_MAX);
 	wr(bar + 0xa4, 0);
 	wr(bar + 0x10, (rd(bar + 0x10) & ~0xffff0000u) | EVENT_RINGS << 16);
-	erdb = rd(bar + 0x20);
-	/* a 64-bit doorbell takes its high half first, as Linux's mhi_write_db: the low write rings it */
-	for (uint32_t i = 0; erdb <= BAR_MAP - 8 * EVENT_RINGS && i < EVENT_RINGS; i++) {
-		wr(bar + erdb + 8 * i + 4, (uint32_t)((ev_base[i] + ev_len[i] - ELEMENT) >> 32));
-		wr(bar + erdb + 8 * i, (uint32_t)(ev_base[i] + ev_len[i] - ELEMENT));
+	for (uint32_t i = 0; i < EVENT_RINGS; i++) {
+		doorbell(db.offset[DB_ER0 + i], ev_base[i] + ev_len[i] - ELEMENT);
 	}
-	memset(events_acked, 0, sizeof(events_acked));  /* a new load starts with nothing taken */
+	return true;
 }
 
 /* the host's half of the event rings: what the device posted is taken, the ring given back (UniXNU eventAck) */
@@ -537,7 +546,6 @@ static unsigned
 events_ack(void)
 {
 	uint64_t *acked = events_acked;
-	uint32_t erdb = rd(bar + 0x20);
 	unsigned moved = 0;
 
 	for (unsigned r = 0; r < EVENT_RINGS; r++) {
@@ -547,15 +555,13 @@ events_ack(void)
 		memcpy(&base, c + 12, 8);
 		memcpy(&len, c + 20, 8);
 		memcpy(&rp, c + 28, 8);
-		if (rp == acked[r] || rp < base || rp >= base + len) {
+		if (rp == acked[r] || rp < base || rp >= base + len || (rp - base) % ELEMENT || !mhi_pcie_link_active()) {
 			continue;
 		}
 		acked[r] = rp;
 		wp = rp == base ? base + len - ELEMENT : rp - ELEMENT;
 		memcpy(c + 36, &wp, 8);
-		__builtin_arm_dsb(0xf);
-		wr(bar + erdb + 8 * r + 4, (uint32_t)(wp >> 32));
-		wr(bar + erdb + 8 * r, (uint32_t)wp);
+		doorbell(db.offset[DB_ER0 + r], wp);
 		moved++;
 	}
 	return moved;
@@ -781,12 +787,17 @@ mhi_pcie_firmware(const struct mhi_pcie_card *card)
 		printf("pcie: step 7: no BAR0 to map\n");
 		return false;
 	}
+	if (mhi_pcie_sink_pa == 0 && dma_alloc(4096, &mhi_pcie_sink_pa) == NULL) {
+		return false;
+	}
+	/* The MSI sink and ath12k pool precede the per-boot MHI allocations. */
+	firmware_dma_start = dma.used;
 	if (!stage_image(seg_pa, &size, &segments)) {
 		return false;
 	}
 	table = dma_alloc(4096, &table_pa);
 	ctx_va = dma_alloc(32 << 10, &ctx_pa);
-	if (table == NULL || ctx_va == NULL || (mhi_pcie_sink_pa == 0 && dma_alloc(4096, &mhi_pcie_sink_pa) == NULL)) {
+	if (table == NULL || ctx_va == NULL) {
 		return false;
 	}
 	sink_pa = mhi_pcie_sink_pa;
@@ -832,7 +843,7 @@ mhi_pcie_firmware(const struct mhi_pcie_card *card)
 		bt_launched = true;
 		first_power = attempt == 0 ? uptime_ms() : first_power;
 		card_link_setup(sink_pa);
-		if (mhi_boot_open(&boot, &io) != 0) {
+		if (mhi_boot_open(&boot, &io) != 0 || boot.bhi > BAR_MAP - 0x40 || boot.bhie > BAR_MAP - 0x80) {
 			printf("pcie: step 7: MHI registers out of shape (BHI %#x, BHIe %#x)\n", rd(bar + 0x28), rd(bar + 0x2c));
 			load_seen.phase = MhiFailed;
 			load_seen.error = MhiErrLayout;
@@ -844,7 +855,17 @@ mhi_pcie_firmware(const struct mhi_pcie_card *card)
 			ms(50);
 			continue;
 		}
-		contexts(ctx_pa);
+		if (!contexts(ctx_pa, boot.bhi)) {
+			load_seen.phase = MhiFailed;
+			load_seen.error = MhiErrLayout;
+			load_seen.ended_ms = uptime_ms();
+			load_seen.ended = true;
+			if (attempt >= retries || (bt_launched && uptime_ms() - first_power > 2000)) {
+				break;
+			}
+			ms(50);
+			continue;
+		}
 		__builtin_arm_dsb(0xf);
 		mhi_pcie_pause("step 7: the boot loader through BHI");
 		uint32_t seq = (0x5eedu + attempt) & MHI_SEQ_MASK;
@@ -860,7 +881,10 @@ mhi_pcie_firmware(const struct mhi_pcie_card *card)
 		unsigned dead_polls = 0, err_polls = 0;
 		while (phase != MhiDone && phase != MhiFailed && uptime_ms() - start < RUN_LIMIT_MS) {
 			if (phase == MhiNeedContexts) {
-				contexts(ctx_pa);               /* the boot loader clears the MHI registers when it starts */
+				if (!contexts(ctx_pa, boot.bhi)) {
+					phase = MhiFailed;
+					break;
+				}
 				phase = mhi_boot_contexts_done(&boot);
 			} else {
 				phase = mhi_boot_step(&boot);

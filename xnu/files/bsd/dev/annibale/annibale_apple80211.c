@@ -125,6 +125,12 @@ static uint8_t conn_bssid[6], conn_ssid[32], conn_ssid_len;
 
 /* ---- channels ---------------------------------------------------------------------------------------- */
 
+static bool
+channel_supported_freq(unsigned frequency)
+{
+	return frequency >= 2412 && frequency < 5925;
+}
+
 static unsigned
 channel_number(unsigned frequency)
 {
@@ -316,9 +322,9 @@ get(struct apple80211req *request)
 		static const char name[256] = "annibale: ath12k for the WCN7850";
 		return give(request, name, sizeof(name));
 	}
-	case 12: {                              /* CARD_CAPABILITIES: 21 bytes (indices 0..167, AWDL at 32) */
+	case 12: {                              /* CARD_CAPABILITIES: 21 bytes (indices 0..167, TKIP at 1, AWDL at 32) */
 		uint8_t bits[21] = { 0 };
-		static const uint8_t has[] = { 2, 3, 6, 9, 10, 14, 17, 19 };
+		static const uint8_t has[] = { 1, 2, 3, 6, 9, 10, 14, 17, 19 };
 		for (unsigned i = 0; i < sizeof(has); i++) {
 			bits[has[i] / 8] |= (uint8_t)(1u << (has[i] % 8));
 		}
@@ -380,39 +386,44 @@ get(struct apple80211req *request)
 	case 254: {                             /* the channels the radio may tune to */
 		struct apple80211_channels *answer;
 		struct annibale_sta_channel channels[96];
-		unsigned count = annibale_sta_channels(channels, 96);
+		unsigned count = annibale_sta_channels(channels, 96), out = 0;
 
 		if (count == 0 || (answer = kalloc_data(sizeof(*answer), Z_WAITOK | Z_ZERO)) == NULL) {
 			return count == 0 ? ENXIO : ENOMEM;
 		}
 		answer->version = 1;
-		answer->count = count;
 		for (unsigned i = 0; i < count; i++) {
-			channel_fill(&answer->channels[i], channels[i].frequency, channels[i].flags);
+			if (channel_supported_freq(channels[i].frequency)) {
+				channel_fill(&answer->channels[out++], channels[i].frequency, channels[i].flags);
+			}
 		}
-		error = give(request, answer, sizeof(*answer));
+		answer->count = out;
+		error = out == 0 ? ENXIO : give(request, answer, sizeof(*answer));
 		kfree_data(answer, sizeof(*answer));
 		return error;
 	}
 	case 207: {                             /* ... and more of each */
 		struct apple80211_channels_info *answer;
 		struct annibale_sta_channel channels[96];
-		unsigned count = annibale_sta_channels(channels, 96);
+		unsigned count = annibale_sta_channels(channels, 96), out = 0;
 
 		if (count == 0 || (answer = kalloc_data(sizeof(*answer), Z_WAITOK | Z_ZERO)) == NULL) {
 			return count == 0 ? ENXIO : ENOMEM;
 		}
-		answer->count = (uint16_t)count;
 		for (unsigned i = 0; i < count; i++) {
 			struct apple80211_channel channel;
 
+			if (!channel_supported_freq(channels[i].frequency)) {
+				continue;
+			}
 			channel_fill(&channel, channels[i].frequency, channels[i].flags);
-			answer->number[i] = (uint8_t)channel.channel;
-			answer->dfs[i] = (channels[i].flags & ANNIBALE_STA_CHANNEL_RADAR) != 0;
-			answer->passive[i] = (channels[i].flags & ANNIBALE_STA_CHANNEL_PASSIVE) != 0;
-			answer->flags[i] = channel.flags;
+			answer->number[out] = (uint8_t)channel.channel;
+			answer->dfs[out] = (channels[i].flags & ANNIBALE_STA_CHANNEL_RADAR) != 0;
+			answer->passive[out] = (channels[i].flags & ANNIBALE_STA_CHANNEL_PASSIVE) != 0;
+			answer->flags[out++] = channel.flags;
 		}
-		error = give(request, answer, sizeof(*answer));
+		answer->count = (uint16_t)out;
+		error = out == 0 ? ENXIO : give(request, answer, sizeof(*answer));
 		kfree_data(answer, sizeof(*answer));
 		return error;
 	}
@@ -451,8 +462,10 @@ get(struct apple80211req *request)
 		error = there ? give_network(request, bss) : EIO;
 		if (!there) {
 			lck_mtx_lock(&apple80211_lock);
-			result_readers[r].data = 0;
-			result_readers[r].next = 0;
+			if (result_readers[r].data == request->req_data) {
+				result_readers[r].data = 0;
+				result_readers[r].next = 0;
+			}
 			lck_mtx_unlock(&apple80211_lock);
 		}
 		kfree_data(bss, sizeof(*bss));
@@ -624,6 +637,16 @@ set_scan(const struct apple80211req *request, char *said, size_t said_size)
 			what->ssid_length = (uint8_t)asked->ssid_length;
 			memcpy(what->ssid, asked->ssid, asked->ssid_length);
 		}
+		if (asked->ssid_length == 0 && asked->name_count == 1 &&
+		    to_copy >= offsetof(struct apple80211_scan_request, names) + sizeof(asked->names[0])) {
+			uint32_t name_len;
+
+			memcpy(&name_len, asked->names[0] + 4, sizeof(name_len));
+			if (name_len > 0 && name_len <= sizeof(what->ssid)) {
+				what->ssid_length = (uint8_t)name_len;
+				memcpy(what->ssid, asked->names[0] + 8, name_len);
+			}
+		}
 		scan_type = asked->scan_type;
 		what->dwell_ms = asked->dwell_ms;
 		chan_count = asked->channel_count;
@@ -696,12 +719,8 @@ set_scan(const struct apple80211req *request, char *said, size_t said_size)
 	} else if (!waffle && chan_count != 0 && what->frequency_count == 0 && chan_count <= 64) {
 		error = EINVAL;         /* (nothing of what is asked for is a channel of this radio's) */
 	} else {
-		lck_mtx_lock(&apple80211_lock);
+		/* Keep active SCAN_RESULT cursors intact until ANNIBALE_STA_SCAN_DONE replaces heard[]. */
 		error = annibale_sta_ask_scan(what);
-		if (error == 0) {
-			bzero(result_readers, sizeof(result_readers));
-		}
-		lck_mtx_unlock(&apple80211_lock);
 	}
 out:
 	if (raw != NULL) kfree_data(raw, raw_cap);
@@ -820,6 +839,7 @@ set(const struct apple80211req *request, char *said, size_t said_size)
 		return annibale_sta_ask_power(asked.state[0] != 0);
 	}
 	case 90:                                /* SCANCACHE_CLEAR */
+		annibale_sta_clear_heard();
 		lck_mtx_lock(&apple80211_lock);
 		bzero(result_readers, sizeof(result_readers));
 		lck_mtx_unlock(&apple80211_lock);
@@ -1113,6 +1133,8 @@ annibale_apple80211_summary(void)
 	}
 }
 
+#include "annibale_apple80211_awdl.inc"
+
 /* An Apple80211 request for the radio's interface, from the process that is running now. */
 errno_t
 annibale_apple80211_ioctl(u_long command, void *data, bool awdl)
@@ -1128,30 +1150,7 @@ annibale_apple80211_ioctl(u_long command, void *data, bool awdl)
 	}
 	proc_selfname(who, sizeof(who));
 	if (awdl) {
-		/* A virtual interface must never proxy a join or power request to en0. */
-		error = EOPNOTSUPP;
-		if (!is_set && request->req_type == 96) {
-			uint32_t role = 6;
-			request->req_val = (int32_t)role;
-			error = give(request, &role, sizeof(role));
-		} else if (!is_set && request->req_type == 97) {
-			static const char parent[16] = "en0";
-			error = request->req_len < 4 ? EINVAL : give(request, parent, sizeof(parent));
-		} else if (!is_set && request->req_type == 117) {
-			uint32_t sync[3] = { 1, 0, AnnibaleAWDLRole() != 0 };
-			request->req_val = (int32_t)sync[2];
-			error = give(request, sync, sizeof(sync));
-		} else if (!is_set && request->req_type == 134) {
-			uint32_t state[6] = { 1, AnnibaleAWDLRole() };
-			request->req_val = (int32_t)state[1];
-			error = give(request, state, sizeof(state));
-		} else if (is_set && request->req_type == 120) {
-			error = annibale_awdl_services(request->req_data, request->req_len);
-		} else if (is_set && request->req_type == 415) {
-			error = annibale_awdl_presence(request->req_data, request->req_len);
-		} else if (!is_set && (request->req_type == 12 || request->req_type == 19)) {
-			error = get(request);
-		}
+		error = awdl_ioctl(request, is_set);
 		strlcpy(what, " on awdl0", sizeof(what));
 	} else {
 		error = is_set ? set(request, what, sizeof(what)) : get(request);

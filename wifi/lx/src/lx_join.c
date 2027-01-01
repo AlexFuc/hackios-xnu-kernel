@@ -257,8 +257,13 @@ select_heard_target(struct lx_radio *radio, const struct annibale_sta_join *what
 static struct ieee80211_key_conf *
 key_set(struct lx_radio *radio, const uint8_t *key, unsigned key_len, unsigned index, bool pairwise, uint32_t cipher, int *error)
 {
-	struct ieee80211_key_conf *conf = kzalloc(sizeof(*conf) + key_len, GFP_KERNEL);
+	struct ieee80211_key_conf *conf;
 
+	if (cipher == WLAN_CIPHER_SUITE_TKIP && key_len != 32u) {
+		*error = -EINVAL;
+		return (NULL);
+	}
+	conf = kzalloc(sizeof(*conf) + key_len, GFP_KERNEL);
 	if (conf == NULL) {
 		*error = -ENOMEM;
 		return (NULL);
@@ -270,10 +275,23 @@ key_set(struct lx_radio *radio, const uint8_t *key, unsigned key_len, unsigned i
 	conf->icv_len = cipher == WLAN_CIPHER_SUITE_TKIP ? 4 : 8;
 	conf->flags = pairwise ? IEEE80211_KEY_FLAG_PAIRWISE : 0;
 	conf->link_id = -1;
-	memcpy(conf->key, key, key_len);
+	if (cipher == WLAN_CIPHER_SUITE_TKIP) {
+		/* IEEE 802.11 EAPOL-Key delivers TKIP GTK as [enc:16][AP-TX/STA-RX MIC:8][STA-TX/AP-RX MIC:8],
+		 * whereas mac80211/ath12k expects TX MIC at +16 and RX MIC at +24. */
+		memcpy(conf->key, key, 16);
+		memcpy(conf->key + NL80211_TKIP_DATA_OFFSET_TX_MIC_KEY, key + 24, 8);
+		memcpy(conf->key + NL80211_TKIP_DATA_OFFSET_RX_MIC_KEY, key + 16, 8);
+	} else {
+		memcpy(conf->key, key, key_len);
+	}
 	mutex_lock(&radio->wiphy->mtx);
 	*error = radio->ops->set_key(&radio->hw, SET_KEY, radio->vif, pairwise ? radio->sta : NULL, conf);
 	mutex_unlock(&radio->wiphy->mtx);
+	if (*error != 0 && !(cipher == WLAN_CIPHER_SUITE_AES_CMAC && lx_sae_igtk_set_ok(*error))) {
+		explicit_bzero(conf->key, conf->keylen);
+		kfree(conf);
+		return (NULL);
+	}
 	return (conf);
 }
 
@@ -305,20 +323,27 @@ static void
 group_rekey(struct work_struct *work)
 {
 	struct lx_radio *radio = __containerof(work, struct lx_radio, group_work);
-	struct ieee80211_key_conf *old = radio->group_key;
+	struct ieee80211_key_conf *old = radio->group_key, *fresh;
 	uint32_t gtk_cipher = (radio->rsn_policy.group_cipher == 2 || radio->wpa.group_length == 32) ?
 	    WLAN_CIPHER_SUITE_TKIP : WLAN_CIPHER_SUITE_CCMP;
 	unsigned gtk_len = gtk_cipher == WLAN_CIPHER_SUITE_TKIP ? 32u : 16u;
 	int error = 0;
 
 	radio->rekeys++;
-	radio->group_key = key_set(radio, radio->wpa.group, gtk_len, radio->wpa.group_index, false, gtk_cipher, &error);
-	lx_tell("lx: the group's new key (number %u) is given to the driver: %d\n", radio->wpa.group_index, error);
-	key_drop(radio, &old, false);
+	fresh = key_set(radio, radio->wpa.group, gtk_len, radio->wpa.group_index, false, gtk_cipher, &error);
+	lx_tell("lx: the group's new key (number %u, %u bytes) is given to the driver: %d\n", radio->wpa.group_index,
+	    radio->wpa.group_length, error);
+	if (error == 0 && fresh != NULL) {
+		radio->group_key = fresh;
+		key_drop(radio, &old, false);
+	}
 	if (radio->wpa.have_igtk) {
-		struct ieee80211_key_conf *old_igtk = radio->igtk_key;
-		radio->igtk_key = key_set(radio, radio->wpa.igtk, 16u, radio->wpa.igtk_index, false, WLAN_CIPHER_SUITE_AES_CMAC, &error);
-		key_drop(radio, &old_igtk, false);
+		struct ieee80211_key_conf *old_igtk = radio->igtk_key, *fresh_igtk;
+		fresh_igtk = key_set(radio, radio->wpa.igtk, 16u, radio->wpa.igtk_index, false, WLAN_CIPHER_SUITE_AES_CMAC, &error);
+		if (lx_sae_igtk_set_ok(error) && fresh_igtk != NULL) {
+			radio->igtk_key = fresh_igtk;
+			key_drop(radio, &old_igtk, false);
+		}
 	}
 }
 
@@ -818,7 +843,12 @@ station_join(struct lx_radio *radio, const struct annibale_sta_join *what)
 	}
 	lx_pause_ms(30);			/* (for message 4 to have left unciphered, before there is a key to cipher with) */
 	radio->pairwise_key = key_set(radio, radio->wpa.pairwise, 16u, 0, true, WLAN_CIPHER_SUITE_CCMP, &ret);
-	if (ret == 0) radio->group_key = key_set(radio, radio->wpa.group, 16u, radio->wpa.group_index, false, WLAN_CIPHER_SUITE_CCMP, &ret);
+	if (ret == 0) {
+		uint32_t gtk_cipher = (radio->rsn_policy.group_cipher == 2 || radio->wpa.group_length == 32) ?
+		    WLAN_CIPHER_SUITE_TKIP : WLAN_CIPHER_SUITE_CCMP;
+		unsigned gtk_len = gtk_cipher == WLAN_CIPHER_SUITE_TKIP ? 32u : 16u;
+		radio->group_key = key_set(radio, radio->wpa.group, gtk_len, radio->wpa.group_index, false, gtk_cipher, &ret);
+	}
 	if (ret == 0 && radio->wpa.have_igtk) {
 		radio->igtk_key = key_set(radio, radio->wpa.igtk, 16u, radio->wpa.igtk_index, false, WLAN_CIPHER_SUITE_AES_CMAC, &ret);
 		if (lx_sae_igtk_set_ok(ret)) ret = 0;		/* ath12k returns +1 for host-SW BIP-CMAC-128 */
@@ -1122,7 +1152,7 @@ boundary_channels(struct annibale_sta_channel *channels, unsigned most)
 	unsigned count = 0;
 
 	for (unsigned band = 0; radio != NULL && band < NUM_NL80211_BANDS; band++) {
-		const struct ieee80211_supported_band *has = radio->wiphy->bands[band];
+		const struct ieee80211_supported_band *has = lx_band_supported(band) ? radio->wiphy->bands[band] : NULL;
 
 		for (int i = 0; has != NULL && i < has->n_channels && count < most; i++) {
 			if (!(has->channels[i].flags & IEEE80211_CHAN_DISABLED)) {

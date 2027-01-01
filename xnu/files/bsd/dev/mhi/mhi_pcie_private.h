@@ -61,7 +61,7 @@ const struct mhi_pcie_board *mhi_pcie_board(void);
 
 int mhi_pcie_say(const char *format, ...) __printflike(1, 2);
 void mhi_pcie_pause(const char *what);
-bool mhi_pcie_power_up(const struct mhi_pcie_windows *windows);
+bool mhi_pcie_power_up(const struct mhi_pcie_windows *windows, bool restart);
 bool mhi_pcie_firmware(const struct mhi_pcie_card *card);
 void mhi_pcie_note_driver(int error);              /* step 10's outcome, for the run's-end report */
 void mhi_pcie_note_board(const char *name);        /* the board data the driver was given, likewise */
@@ -70,7 +70,15 @@ void *mhi_pcie_dma_alloc(uint64_t bytes, uint64_t *pa);
 void mhi_pcie_wlfw(void);
 void mhi_pcie_wake(void);
 /* the card's sleep (mhi_pcie_sleep.inc): its registers past 0xfe0 are reached between mhi_pcie_awake() and _rest() */
-void mhi_pcie_awake(void);
+bool mhi_pcie_awake(void);
+bool mhi_pcie_link_active(void);
+bool mhi_pcie_endpoint_ready(void);
+void mhi_pcie_stop_dma(void);
+void mhi_pcie_assert_perst(vm_offset_t base);
+bool mhi_pcie_retrain(void);
+int annibale_lx_recover(void);
+bool mhi_pcie_restart(void);
+bool mhi_pcie_radio_ready(void);
 void mhi_pcie_rest(void);
 void mhi_pcie_may_sleep(bool yes);                              /* the driver is up / goes down */
 void mhi_pcie_sleep_end(void);                                  /* the run ends */
@@ -78,6 +86,7 @@ void annibale_bt_uart_park(vm_offset_t tlmm_base);
 void annibale_bt_start(bool before_wlan_firmware);
 bool mhi_pcie_reset_bt(void);
 void annibale_bt_ios_early(void);
+void annibale_bt_ios_ended(void);
 
 /* step 10: the card for the Wi-Fi driver (annibale_lx.c), set up by mhi_pcie.c when pcie=10 starts it */
 bool mhi_pcie_radio(void);                                      /* the driver runs on the card */

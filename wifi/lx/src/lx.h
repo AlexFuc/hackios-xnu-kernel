@@ -3,7 +3,9 @@
 #define _LX_H_
 
 int	lx_base_init(void);		/* lx_base.c: the thread that counts the ticks and runs the timers */
+void	lx_thread_release(void);	/* Return the current thread's LinuxKPI slot on exit. */
 int	lx_pool_init(void);		/* lx_base.c: the memory the radio reads and writes; 0, or an errno */
+void	lx_pool_release_rings(void);	/* Only after PERST and driver teardown. */
 #define LX_DATA_BUDGET 64		/* completed frames per ring and service pass */
 bool	lx_tx_ready(const volatile bool *joined); /* only the station's bulk TX worker may wait */
 long	lx_stub(const char *name);	/* lx_base.c: what a function that is not there yet does */

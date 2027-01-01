@@ -125,7 +125,7 @@ int linuxkpi_warn_dump_stack;
 
 /*
  * FreeBSD's code finds "the current thread" and LinuxKPI's hangs its "current task" on it. A
- * thread of the kernel's gets one of these the first time it is seen here, and keeps it.
+ * thread gets a slot on first use. Driver restarts replace the workers and the rings thread.
  */
 static struct lx_thread {
 	void *volatile self;			/* lx_os_thread_self() of the thread that has it; NULL: free */
@@ -141,17 +141,35 @@ lx_thread(void)
 	void *self = lx_os_thread_self();
 
 	for (unsigned i = 0; i < nitems(lx_threads); i++) {
-		if (lx_threads[i].self == self) {
+		if (__atomic_load_n(&lx_threads[i].self, __ATOMIC_ACQUIRE) == self) {
 			return (&lx_threads[i]);
 		}
 	}
 	for (unsigned i = 0; i < nitems(lx_threads); i++) {
-		if (lx_threads[i].self == NULL && __sync_bool_compare_and_swap(&lx_threads[i].self, NULL, self)) {
+		if (__sync_bool_compare_and_swap(&lx_threads[i].self, NULL, self)) {
 			lx_threads[i].td.td_tid = 100 + i;
 			return (&lx_threads[i]);
 		}
 	}
 	lx_os_panic("lx: more threads in the Wi-Fi driver than it has room for");
+}
+
+void
+lx_thread_release(void)
+{
+	void *self = lx_os_thread_self();
+
+	for (unsigned i = 0; i < nitems(lx_threads); i++) {
+		struct lx_thread *t = &lx_threads[i];
+		if (__atomic_load_n(&t->self, __ATOMIC_RELAXED) == self) {
+			bzero(&t->td, sizeof(t->td));
+			bzero(&t->task, sizeof(t->task));
+			t->waiting_on = NULL;
+			t->deadline = 0;
+			__atomic_store_n(&t->self, NULL, __ATOMIC_RELEASE);
+			return;
+		}
+	}
 }
 
 struct thread *
@@ -425,6 +443,7 @@ struct lx_workqueue {
 	unsigned first, count;
 	struct work_struct *running;
 	void *thread;
+	enum { LX_WQ_ACTIVE, LX_WQ_DRAINING, LX_WQ_DONE } state;
 	char name[24];
 };
 
@@ -434,14 +453,21 @@ worker(void *argument)
 	struct lx_workqueue *queue = argument;
 	struct work_struct *work;
 
+	lx_os_lock();
 	queue->thread = lx_os_thread_self();
 	for (;;) {
-		lx_os_lock();
 		queue->running = NULL;
 		lx_os_wakeup(&queue->running);
-		while (queue->count == 0) {
+		while (queue->count == 0 && queue->state == LX_WQ_ACTIVE) {
 			/* Both immediate and delayed work wake this queue under lx_lock. */
 			lx_os_sleep(queue, 0);
+		}
+		if (queue->count == 0) {
+			lx_thread_release();
+			queue->state = LX_WQ_DONE;
+			lx_os_wakeup(&queue->state);
+			lx_os_unlock();
+			return;
 		}
 		work = queue->waiting[queue->first];
 		queue->first = (queue->first + 1) % nitems(queue->waiting);
@@ -451,6 +477,7 @@ worker(void *argument)
 		lx_os_unlock();
 		lx_clock_read();
 		work->func(work);
+		lx_os_lock();
 	}
 }
 
@@ -473,13 +500,33 @@ linux_create_workqueue_common(const char *name, int cpus)
 void
 linux_destroy_workqueue(struct workqueue_struct *wq)
 {
-	/* (its thread stays, asleep: queues are made once here and never given up while the kernel runs) */
+	struct lx_workqueue *queue = __containerof(wq, struct lx_workqueue, shown);
+
+	lx_os_lock();
+	queue->state = LX_WQ_DRAINING;
+	/* The ticker and the worker transfer ownership under this same lock. */
+	for (unsigned i = 0; i < nitems(later); i++) {
+		if (later[i].work != NULL && later[i].work->work.work_queue == wq) {
+			struct work_struct *work = &later[i].work->work;
+			later[i].work = NULL;
+			work->work_queue = NULL;
+			atomic_set(&work->state, WORK_IDLE);
+		}
+	}
+	lx_os_wakeup(queue);
+	while (queue->state != LX_WQ_DONE) {
+		lx_os_sleep(&queue->state, 0);
+	}
+	lx_os_unlock();
+	lx_os_free(queue, sizeof(*queue));
 }
 
 static bool
 work_can_queue_locked(struct workqueue_struct *wq, struct work_struct *work)
 {
-	if (atomic_read(&work->state) != WORK_IDLE) {
+	struct lx_workqueue *queue = __containerof(wq, struct lx_workqueue, shown);
+
+	if (queue->state != LX_WQ_ACTIVE || atomic_read(&work->state) != WORK_IDLE) {
 		return (false);
 	}
 	if (work->work_queue != NULL && work->work_queue != wq) {
@@ -571,10 +618,8 @@ iounmap(void *address)
  * Memory the radio itself reads and writes: its rings, and the buffers it fills. The radio
  * reaches memory through the SoC's SMMU, which lets it see what it has been shown and nothing
  * else; so all such memory comes out of one piece, taken once, which the kernel's side shows
- * the radio and says the radio's address of (lx_os_radio_memory()). That piece is not behind
- * the processor's cache: there is nothing to do between our writing and the radio's reading,
- * or the other way round. The first part of it is handed out for good, a stretch at a time
- * (rings); the rest is slots of one size, taken and given back (buffers).
+ * the radio and returns its DMA address. Ring storage belongs to one driver instance.
+ * Packet slots have separate lifetimes and must survive a restart until returned.
  */
 #ifndef LX_POOL_MB				/* (the build may say otherwise: ath12k's firmware takes 16 MB of rings' memory) */
 #define LX_POOL_MB	44u
@@ -626,6 +671,17 @@ struct coherent_chunk {
 static struct coherent_chunk coherent_chunks[COHERENT_CHUNKS];
 static unsigned coherent_chunk_count;
 
+void
+lx_pool_release_rings(void)
+{
+	/* Small ring allocations can outnumber the reuse table. Reclaim the
+	 * whole ring region once its only DMA client and workers are gone. */
+	lx_os_lock();
+	coherent_chunk_count = 0;
+	pool.rings_used = 0;
+	lx_os_unlock();
+}
+
 void *
 linux_dma_alloc_coherent(struct device *dev, size_t size, dma_addr_t *dma_handle, gfp_t flag)
 {
@@ -644,7 +700,7 @@ linux_dma_alloc_coherent(struct device *dev, size_t size, dma_addr_t *dma_handle
 	size = roundup2(size, 64);
 	lx_os_lock();
 	for (unsigned i = 0; i < coherent_chunk_count; i++) {
-		if (!coherent_chunks[i].in_use && coherent_chunks[i].size >= size &&
+		if (!coherent_chunks[i].in_use && !(coherent_chunks[i].pa & (align - 1)) && coherent_chunks[i].size >= size &&
 		    coherent_chunks[i].size <= size + (size >= PAGE_SIZE ? PAGE_SIZE : 256)) {
 			coherent_chunks[i].in_use = true;
 			*dma_handle = coherent_chunks[i].pa;

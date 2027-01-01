@@ -1,9 +1,4 @@
 /* ---- step 8 (pcie=8): IPCR channels 20/21 under QRTR (included by mhi_pcie_fw.c) ---------------------------- */
-#define MHI_CRDB                0x70
-#define MHI_CHDB(n)             (rd(bar + 0x18) + 8 * (n))
-#define MHI_ERDB(n)             (rd(bar + 0x20) + 8 * (n))
-#define IPCR_UL                 20u
-#define IPCR_DL                 21u
 #define IPCR_ELEMENTS           16u
 #define IPCR_BUFFER             0x8000u
 #define PKT_TRANSFER            0x02u
@@ -28,17 +23,10 @@ static uint8_t *dl_buffer[IPCR_ELEMENTS], *ul_buffer[IPCR_ELEMENTS];
 static uint64_t dl_buffer_pa[IPCR_ELEMENTS], ul_buffer_pa[IPCR_ELEMENTS];
 static uint8_t dl_at[IPCR_ELEMENTS];            /* which buffer each element of channel 21's ring holds */
 static unsigned commands_done, ul_pending;
+static bool ipcr_online;                        /* protected by ul_lock */
 
 static void put64(uint8_t *at, uint64_t v) { memcpy(at, &v, 8); }
 static uint64_t get64(const uint8_t *at) { uint64_t v; memcpy(&v, at, 8); return v; }
-
-static void
-doorbell(uint32_t reg, uint64_t value)
-{
-	__builtin_arm_dsb(0xf);
-	wr(bar + reg + 4, (uint32_t)(value >> 32));
-	wr(bar + reg, (uint32_t)value);
-}
 
 #include "mhi_pcie_sleep.inc"
 
@@ -76,6 +64,10 @@ ipcr_send(const void *data, uint32_t length)
 		return EMSGSIZE;
 	}
 	lck_mtx_lock(&ul_lock);
+	if (!ipcr_online || !mhi_pcie_radio_ready()) {
+		lck_mtx_unlock(&ul_lock);
+		return ENOTCONN;
+	}
 	if (ul_pending >= IPCR_ELEMENTS - 1) {
 		lck_mtx_unlock(&ul_lock);
 		return ENOBUFS;
@@ -85,7 +77,7 @@ ipcr_send(const void *data, uint32_t length)
 	ring_put(&ul, ctx_va + IPCR_UL * CTX + 36, ul_buffer_pa[slot], length, PKT_TRANSFER << 16 | TRE_IEOT);
 	ul_pending++;
 	card_vote();                            /* (until it is reported sent: event()) */
-	doorbell(MHI_CHDB(IPCR_UL), ul.wp);
+	card_notify(DB_UL, ul.wp);
 	lck_mtx_unlock(&ul_lock);
 	thread_wakeup((event_t)&dl);
 	return 0;
@@ -110,7 +102,7 @@ event(unsigned r, const uint8_t *el)
 
 		annibale_qrtr_input(dl_buffer[i], MIN(d0 & 0xffff, IPCR_BUFFER));
 		dl_queue(i);
-		doorbell(MHI_CHDB(IPCR_DL), dl.wp);
+		card_notify(DB_DL, dl.wp);
 	} else if (type == EV_TRANSFER && (d1 >> 24) == IPCR_UL) {
 		lck_mtx_lock(&ul_lock);
 		if (ul_pending != 0) {
@@ -125,13 +117,19 @@ event(unsigned r, const uint8_t *el)
 		    code, pointer, d0, d1);
 	}
 	if (type == EV_STATE_CHANGE && code == MHI_SYS_ERR) {
-		uint32_t bhi = rd(bar + 0x28);
+		uint32_t bhi = db.bhi;
+
+		lck_spin_lock(&sleep_lock);
+		card_sleep.failed = card_sleep.sys_err = true;
+		lck_spin_unlock(&sleep_lock);
+		if (!mhi_pcie_endpoint_ready()) {
+			return;
+		}
 		bool ok = bhi_offset_valid(bhi);
 		uint32_t ee = ok ? rd(bar + bhi + 0x28) : UINT32_MAX;
 		uint32_t d[4] = { ok ? rd(bar + bhi + 0x30) : UINT32_MAX, ok ? rd(bar + bhi + 0x34) : UINT32_MAX,
 			          ok ? rd(bar + bhi + 0x38) : UINT32_MAX, ok ? rd(bar + bhi + 0x3c) : UINT32_MAX };
 
-		card_vote();                    /* (for good) */
 		printf("pcie: step 8: SYS_ERR: MHI status %#x, execution environment %#x; BHI ERRCODE %#x ERRDBG1 %#x ERRDBG2 %#x "
 		    "ERRDBG3 %#x\n", rd(bar + 0x48), ee, d[0], d[1], d[2], d[3]);
 		if (!syserr_seen) {
@@ -155,7 +153,7 @@ events(unsigned r)
 	uint8_t *ring = ctx_va + (ev_pa[r] - ctx_pa);
 	unsigned moved = 0;
 
-	if (device < ev_pa[r] || device >= end) {
+	if (device < ev_pa[r] || device >= end || (device - ev_pa[r]) % ELEMENT != 0) {
 		return 0;
 	}
 	while (ev_local[r] != device && moved < ev_len[r] / ELEMENT) {
@@ -170,7 +168,7 @@ events(unsigned r)
 		uint64_t wp = ev_local[r] == ev_pa[r] ? end - ELEMENT : ev_local[r] - ELEMENT;
 
 		put64(c + 36, wp);
-		doorbell(MHI_ERDB(r), wp);
+		card_notify(DB_ER0 + r, wp);
 	}
 	return moved;
 }
@@ -202,6 +200,9 @@ channel(struct ring *r, uint32_t number, uint32_t type)
 	    (unsigned long long)(IPCR_ELEMENTS * ELEMENT), get64(c + 28), get64(c + 36),
 	    get64(cmd_ctx + 28), get64(cmd_ctx + 36), get64(er0_ctx + 28), get64(er0_ctx + 36));
 	ring_put(&cmd, cmd_ctx + 36, 0, 0, number << 24 | PKT_START_CHAN << 16);
+	if (!mhi_pcie_link_active() || (rd(bar + MHI_STATUS) & 0xff04u) != (MHI_M0 << 8)) {
+		return false;
+	}
 	doorbell(MHI_CRDB, cmd.wp);
 	for (start = uptime_ms(); commands_done == before && uptime_ms() - start < 2000;) {
 		events(0);
@@ -216,10 +217,13 @@ channel(struct ring *r, uint32_t number, uint32_t type)
 /*
  * The link's thread. The event rings have no interrupt: they are looked at every 2 ms while datagrams move, every
  * 10 ms for IPCR_LIVELY looks after the last one or after one of ours (whose answer comes in milliseconds), and every
- * IPCR_QUIET_MS when nothing is going on: what the card then says unasked can wait that long.
+ * IPCR_QUIET_MS when nothing is going on (or IPCR_OFF_MS with the panel off).
  */
 #define IPCR_LIVELY             200
 #define IPCR_QUIET_MS           100
+#define IPCR_OFF_MS             1000
+
+#include "mhi_pcie_recovery.inc"
 
 static void
 ipcr_thread(__unused void *parameter, __unused wait_result_t result)
@@ -227,13 +231,30 @@ ipcr_thread(__unused void *parameter, __unused wait_result_t result)
 	unsigned quiet = 0;
 
 	for (;;) {
-		unsigned moved = events(0) + events(1);
+		bool waiting;
+		if (!card_poll(&waiting)) {
+			if (ipcr_recover()) {
+				continue;
+			}
+			thread_terminate(current_thread());
+			return;
+		}
+		unsigned moved = events(0);
+		moved += events(1);
 		uint32_t to_ms;
 
 		annibale_qrtr_fresh();
 		quiet = moved != 0 ? 0 : quiet + 1;
-		to_ms = moved != 0 ? 2 : quiet < IPCR_LIVELY ? 10 : IPCR_QUIET_MS;
+		to_ms = waiting || moved != 0 ? 2 : quiet < IPCR_LIVELY ? 10 :
+		    annibale_display_is_off() ? IPCR_OFF_MS : IPCR_QUIET_MS;
 		assert_wait_timeout((event_t)&dl, THREAD_UNINT, to_ms, NSEC_PER_MSEC);
+		/* A sender can finish between the poll and assert_wait_timeout. */
+		lck_spin_lock(&sleep_lock);
+		bool retry = card_sleep.failed || (!waiting && card_sleep.waiting_since != 0);
+		lck_spin_unlock(&sleep_lock);
+		if (retry) {
+			clear_wait(current_thread(), THREAD_AWAKENED);
+		}
 		if (thread_block(THREAD_CONTINUE_NULL) == THREAD_AWAKENED) {
 			quiet = 0;
 		}
@@ -245,6 +266,11 @@ mhi_pcie_ipcr(void)
 {
 	thread_t thread;
 
+	if (!mhi_pcie_endpoint_ready() || (rd(bar + MHI_STATUS) & 0xff04u) != (MHI_M0 << 8)) {
+		return false;
+	}
+	commands_done = ul_pending = 0;
+	mhi_pcie_wake();
 	cmd.va = ctx_va + (cmd_pa - ctx_pa);
 	cmd.pa = cmd_pa;
 	cmd.elements = CMD_ELEMENTS;
@@ -252,12 +278,15 @@ mhi_pcie_ipcr(void)
 	for (unsigned r = 0; r < EVENT_RINGS; r++) {
 		uint64_t device = get64(ctx_va + CHANNELS * CTX + r * CTX + 28);
 
+		if (device < ev_pa[r] || device >= ev_pa[r] + ev_len[r] || (device - ev_pa[r]) % ELEMENT) {
+			return false;
+		}
 		ev_local[r] = device;
 		put64(ctx_va + CHANNELS * CTX + r * CTX + 36, device == ev_pa[r] ? ev_pa[r] + ev_len[r] - ELEMENT :
 		    device - ELEMENT);
-		doorbell(MHI_ERDB(r), get64(ctx_va + CHANNELS * CTX + r * CTX + 36));
+		doorbell(db.offset[DB_ER0 + r], get64(ctx_va + CHANNELS * CTX + r * CTX + 36));
 	}
-	uint32_t bhi = rd(bar + 0x28);
+	uint32_t bhi = db.bhi;
 	printf("pcie: step 8: MHI state %u, execution environment %#x; event rings at %#llx %#llx, command ring %#llx\n",
 	    (rd(bar + 0x48) >> 8) & 0xff, bhi_offset_valid(bhi) ? rd(bar + bhi + 0x28) : UINT32_MAX, ev_local[0], ev_local[1], cmd.wp);
 	for (unsigned i = 0; i < IPCR_ELEMENTS; i++) {
@@ -272,11 +301,23 @@ mhi_pcie_ipcr(void)
 		printf("pcie: step 8: the IPCR channels did not start\n");
 		return false;
 	}
+	for (uint8_t i = 0; i < IPCR_ELEMENTS - 1; i++) dl_queue(i);
+	card_notify(DB_DL, dl.wp);
+	if (!mhi_pcie_radio_ready()) {
+		return false;
+	}
+	lck_mtx_lock(&ul_lock);
+	ipcr_online = true;
+	lck_mtx_unlock(&ul_lock);
 	annibale_qrtr_attach(ipcr_send);
 	annibale_qmi_set_transport(&annibale_qrtr);
-	for (uint8_t i = 0; i < IPCR_ELEMENTS - 1; i++) dl_queue(i);
-	doorbell(MHI_CHDB(IPCR_DL), dl.wp);
-	if (kernel_thread_start(ipcr_thread, NULL, &thread) != KERN_SUCCESS) return false;
+	if (kernel_thread_start(ipcr_thread, NULL, &thread) != KERN_SUCCESS) {
+		annibale_qrtr_attach(NULL);
+		lck_mtx_lock(&ul_lock);
+		ipcr_online = false;
+		lck_mtx_unlock(&ul_lock);
+		return false;
+	}
 	thread_set_thread_name(thread, "wifi-ipcr");
 	thread_deallocate(thread);
 	return true;

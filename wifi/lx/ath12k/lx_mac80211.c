@@ -67,6 +67,16 @@ linuxkpi_wiphy_work_queue(struct wiphy *wiphy, struct wiphy_work *work)
 	queue_work(works.queue, &works.runner);
 }
 
+/* ieee80211_free_hw() frees the wiphy and its lock immediately after iffree. */
+void
+lx_wiphy_work_shutdown(struct wiphy *wiphy)
+{
+	if (works.ready && works.wiphy == wiphy) {
+		destroy_workqueue(works.queue);
+		memset(&works, 0, sizeof(works));
+	}
+}
+
 /* (called with the radio's lock held, as in Linux: what has not begun does not) */
 void
 linuxkpi_wiphy_work_cancel(struct wiphy *wiphy, struct wiphy_work *work)

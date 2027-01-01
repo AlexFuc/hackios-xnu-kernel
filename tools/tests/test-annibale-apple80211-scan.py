@@ -76,7 +76,9 @@ void lck_mtx_unlock(lck_mtx_t *mtx);
 #define __DECONST(type, var) ((type)(uintptr_t)(var))
 #endif
 typedef uint64_t user_addr_t;
+#ifndef USER_ADDR_NULL
 #define USER_ADDR_NULL ((user_addr_t)0)
+#endif
 typedef int errno_t;
 size_t strlcpy(char *dst, const char *src, size_t size);
 int memset_s(void *s, size_t smax, int c, size_t n);
@@ -85,7 +87,9 @@ int memset_s(void *s, size_t smax, int c, size_t n);
     "sys/errno.h": r"""
 #ifndef _STUB_SYS_ERRNO_H_
 #define _STUB_SYS_ERRNO_H_
-#include <errno.h>
+#undef KERNEL
+#include_next <sys/errno.h>
+#define KERNEL 1
 #ifndef EAUTH
 #define EAUTH 80
 #endif
@@ -199,6 +203,10 @@ static unsigned posted_events;
 static uint32_t last_event_code;
 static struct annibale_sta_bss fake_heard[2];
 static unsigned fake_heard_count;
+static unsigned clear_heard_calls;
+static unsigned awdl_wake_calls;
+static struct annibale_sta_channel fake_channels[8];
+static unsigned fake_channel_count;
 
 bool annibale_platform_is_waffle(void) { return fake_waffle; }
 bool annibale_sta_present(void) { return fake_sta_present; }
@@ -217,7 +225,13 @@ int annibale_sta_set_key(const struct annibale_sta_key *key) {
     return 0;
 }
 int annibale_sta_ask_leave(void) { return 0; }
-unsigned annibale_sta_channels(struct annibale_sta_channel *ch, unsigned most) { (void)ch; (void)most; return 0; }
+void annibale_sta_clear_heard(void) { clear_heard_calls++; fake_heard_count = 0; }
+void annibale_sta_awdl_wake(void) { awdl_wake_calls++; }
+unsigned annibale_sta_channels(struct annibale_sta_channel *ch, unsigned most) {
+    unsigned n = fake_channel_count < most ? fake_channel_count : most;
+    if (n != 0) memcpy(ch, fake_channels, n * sizeof(*ch));
+    return n;
+}
 void annibale_sta_state(struct annibale_sta_state *state) { *state = fake_state; }
 const unsigned char *lx_os_awdl_address(void) {
     static const unsigned char mac[6] = { 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee };
@@ -642,11 +656,10 @@ static void test_caller_tag_preservation(void) {
         expected_tag[i] = (uint8_t)(0x40u + i);
     }
 
-    init_heard_cache();
-
-    /* Reset reader via SCANCACHE_CLEAR (90) */
+    /* Reset reader via SCANCACHE_CLEAR (90), then repopulate heard cache for next scan */
     struct apple80211req clr = make_req(90, NULL, 0);
     assert(annibale_apple80211_ioctl(SIOCSA80211, &clr, false) == 0);
+    init_heard_cache();
 
     /* Waffle 0x8e0 request: caller_tag at 0x88c preserved AND timestamp at 0x8d0 set */
     fake_waffle = true;
@@ -668,6 +681,7 @@ static void test_caller_tag_preservation(void) {
 
     /* K90 0x8e0 request: caller_tag NOT copied back (zeroed, K90 behavior preserved) */
     assert(annibale_apple80211_ioctl(SIOCSA80211, &clr, false) == 0);
+    init_heard_cache();
     fake_waffle = false;
     memset(res_buf, 0, 0x8e0);
     memcpy(res_buf + 0x88c, expected_tag, 64);
@@ -989,6 +1003,93 @@ static void test_8021x_ioctls_and_k90_gating(void) {
     free(a26);
 }
 
+static void test_phase5b_hardening(void) {
+    /* 1. TKIP capability bit 1 advertised on both waffle and K90 */
+    for (int w = 0; w <= 1; w++) {
+        uint8_t caps[21] = { 0 };
+        fake_waffle = (w != 0);
+        struct apple80211req req = make_req(12, caps, sizeof(caps));
+        assert(annibale_apple80211_ioctl(SIOCGA80211, &req, false) == 0);
+        assert((caps[1 / 8] & (1u << (1 % 8))) != 0);
+    }
+
+    /* 2. 6 GHz channels (>= 5925 MHz) filtered out of 27/254 and 207 */
+    fake_waffle = true;
+    fake_channel_count = 4;
+    fake_channels[0] = (struct annibale_sta_channel){ .frequency = 2412, .flags = 0 };
+    fake_channels[1] = (struct annibale_sta_channel){ .frequency = 5180, .flags = 0 };
+    fake_channels[2] = (struct annibale_sta_channel){ .frequency = 5955, .flags = 0 };
+    fake_channels[3] = (struct annibale_sta_channel){ .frequency = 6115, .flags = 0 };
+    struct apple80211_channels *ch_out = calloc(1, sizeof(*ch_out));
+    assert(ch_out != NULL);
+    struct apple80211req req = make_req(254, ch_out, sizeof(*ch_out));
+    assert(annibale_apple80211_ioctl(SIOCGA80211, &req, false) == 0);
+    assert(ch_out->count == 2u && ch_out->channels[0].channel == 1u && ch_out->channels[1].channel == 36u);
+    free(ch_out);
+
+    struct apple80211_channels_info *ci_out = calloc(1, sizeof(*ci_out));
+    assert(ci_out != NULL);
+    req = make_req(207, ci_out, sizeof(*ci_out));
+    assert(annibale_apple80211_ioctl(SIOCGA80211, &req, false) == 0);
+    assert(ci_out->count == 2u && ci_out->number[0] == 1u && ci_out->number[1] == 36u);
+    free(ci_out);
+    fake_channel_count = 0;
+
+    /* 3. SCANCACHE_CLEAR (90) clears sta heard list and resets cursors */
+    fake_heard_count = 2;
+    clear_heard_calls = 0;
+    req = make_req(90, NULL, 0);
+    assert(annibale_apple80211_ioctl(SIOCSA80211, &req, false) == 0);
+    assert(clear_heard_calls == 1 && fake_heard_count == 0);
+
+    /* 4. Single-entry SCAN_SSID_LIST in SCAN_REQ (10) extracts hidden SSID */
+    struct apple80211_scan_request *sr = calloc(1, sizeof(*sr));
+    assert(sr != NULL);
+    sr->version = 1;
+    sr->scan_type = 1;
+    sr->name_count = 1;
+    uint32_t nlen = 6;
+    memcpy(sr->names[0] + 4, &nlen, sizeof(nlen));
+    memcpy(sr->names[0] + 8, "Hidden", 6);
+    ask_scan_calls = 0;
+    memset(&last_scan, 0, sizeof(last_scan));
+    req = make_req(10, sr, sizeof(*sr));
+    assert(annibale_apple80211_ioctl(SIOCSA80211, &req, false) == 0);
+    assert(ask_scan_calls == 1 && last_scan.ssid_length == 6 && memcmp(last_scan.ssid, "Hidden", 6) == 0);
+    free(sr);
+
+    /* 5. AWDL_PEER_TRAFFIC_REGISTRATION (164) on awdl0: bounds, wake, round-trip get */
+    assert(strcmp(type_name(164), "AWDL_PEER_TRAFFIC_REGISTRATION") == 0);
+    uint8_t pt[184] = { 0 };
+    uint32_t ver = 1, uid_len = 7, active = 1;
+    memcpy(pt + 0x00, &ver, 4);
+    memcpy(pt + 0x0c, &uid_len, 4);
+    memcpy(pt + 0x10, "airdrop", 7);
+    memcpy(pt + 0xa8, &active, 4);
+
+    /* Too short -> EINVAL */
+    req = make_req(164, pt, 100);
+    assert(annibale_apple80211_ioctl(SIOCSA80211, &req, true) == EINVAL);
+
+    /* Valid active=1 -> 0 and wakes AWDL */
+    awdl_wake_calls = 0;
+    req = make_req(164, pt, sizeof(pt));
+    assert(annibale_apple80211_ioctl(SIOCSA80211, &req, true) == 0);
+    assert(awdl_wake_calls == 1);
+
+    /* GET 164 round-trips cached blob */
+    uint8_t pt_out[184] = { 0 };
+    req = make_req(164, pt_out, sizeof(pt_out));
+    assert(annibale_apple80211_ioctl(SIOCGA80211, &req, true) == 0);
+    assert(memcmp(pt, pt_out, sizeof(pt)) == 0);
+
+    /* Invalid uid_len > 128 -> EINVAL */
+    uid_len = 129;
+    memcpy(pt + 0x0c, &uid_len, 4);
+    req = make_req(164, pt, sizeof(pt));
+    assert(annibale_apple80211_ioctl(SIOCSA80211, &req, true) == EINVAL);
+}
+
 int main(void) {
     assert(strcmp(type_name(86), "SCAN_REQ_MULTIPLE") == 0);
     assert(strcmp(type_name(47), "BACKGROUND_SCAN") == 0);
@@ -1003,7 +1104,8 @@ int main(void) {
     test_colocated_network_scope_id();
     test_sae_k90_gating();
     test_8021x_ioctls_and_k90_gating();
-    printf("All Annibale Apple80211 waffle/K90 scan & 802.1X IOCTL tests passed.\n");
+    test_phase5b_hardening();
+    printf("All Annibale Apple80211 waffle/K90 scan, 802.1X & Phase 5B IOCTL tests passed.\n");
     return 0;
 }
 """

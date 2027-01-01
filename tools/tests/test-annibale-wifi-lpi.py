@@ -34,6 +34,9 @@ enum { THREAD_AWAKENED = 0, THREAD_TIMED_OUT = 1 };
 #define THREAD_UNINT 0
 #define THREAD_CONTINUE_NULL 0
 #define NSEC_PER_MSEC 1000000u
+#define NSEC_PER_SEC  1000000000u
+static bool mock_display_off;
+static bool annibale_display_is_off(void) { return mock_display_off; }
 #define os_atomic_load(p, order) (*(p))
 #define os_atomic_store(p, v, order) (*(p) = (v))
 #define os_atomic_xchg(p, v, order) ({ __typeof__(*(p)) old_ = *(p); *(p) = (v); old_; })

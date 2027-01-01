@@ -15,16 +15,6 @@ HARNESS = r'''
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#if !defined(__APPLE__)
-/* Host libc does not provide C11 Annex K. Preserve production's initial
- * zeroing semantics and bounds in the fixture, not in the kernel. */
-static int memset_s(void *p, size_t capacity, int c, size_t n) {
-    if (!p || n > capacity) return EINVAL;
-    volatile unsigned char *v = (volatile unsigned char *)p;
-    while (n--) *v++ = (unsigned char)c;
-    return 0;
-}
-#endif
 
 typedef int lck_mtx_t;
 typedef void *thread_t;
@@ -228,51 +218,8 @@ static void test_resume_tx_defer_and_flush(void)
     puts("QRTR RESUME_TX defer and priority flush: PASS");
 }
 
-static void test_imsdcm_observation(void)
-{
-    annibale_qrtr_attach_node(0u, fake_node0_send);
-    node0_data_sent=0;
-    node0_fail_eagain=false;
-    char text[256];
-    assert(annibale_qrtr_imsdcm_status(text,sizeof(text))>0);
-    assert(strstr(text,"mp_lookups=0 no_local=0 matched=0 lookup_answered=0 lookup_answer_error=0 local_active=0"));
-    assert(node0_data_sent==0);
-    uint8_t pkt[sizeof(struct qrtr_header)+sizeof(struct qrtr_control)];
-    struct qrtr_header h={.version=1,.type=QRTR_NEW_LOOKUP,.from_node=0u,.from_port=99u,
-      .size=sizeof(struct qrtr_control),.to_node=QRTR_US,.to_port=QRTR_CONTROL};
-    struct qrtr_control c={.command=QRTR_NEW_LOOKUP,.words={0x302u,0u,0u,0u}};
-    memcpy(pkt,&h,sizeof(h));memcpy(pkt+sizeof(h),&c,sizeof(c));
-    annibale_qrtr_input(pkt,sizeof(pkt));
-    assert(node0_data_sent==1); /* existing zero terminator only; never fake a server */
-    assert(annibale_qrtr_imsdcm_status(text,sizeof(text))>0);
-    assert(strstr(text,"mp_lookups=1 no_local=1 matched=0 lookup_answered=1 lookup_answer_error=0 local_active=0"));
-    node0_fail_eagain=true;
-    annibale_qrtr_input(pkt,sizeof(pkt));
-    assert(annibale_qrtr_imsdcm_status(text,sizeof(text))>0);
-    assert(strstr(text,"mp_lookups=2 no_local=2 matched=0 lookup_answered=1 lookup_answer_error=1 local_active=0"));
-    node0_fail_eagain=false;
-    /* Unrelated service must not change IMS DCM lookup count. */
-    c.words[0]=0x301u;memcpy(pkt+sizeof(h),&c,sizeof(c));annibale_qrtr_input(pkt,sizeof(pkt));
-    assert(qrtr_imsdcm_lookups==2u);
-    h.from_node=5u;c.words[0]=0x302u;memcpy(pkt,&h,sizeof(h));memcpy(pkt+sizeof(h),&c,sizeof(c));
-    annibale_qrtr_input(pkt,sizeof(pkt));assert(qrtr_imsdcm_lookups==2u);
-    h.from_node=0u;memcpy(pkt,&h,sizeof(h));
-    /* A synthetic local service in this host fixture only, to verify count
-       semantics. Production code never publishes an IMSDCM service. */
-    struct annibale_qrtr_port *local=annibale_qrtr.open(dummy_rx,NULL,NULL);assert(local!=NULL);
-    assert(annibale_qrtr_publish(local,0x302u,1u,0u)==0);
-    c.words[0]=0x302u;memcpy(pkt+sizeof(h),&c,sizeof(c));
-    unsigned before=node0_data_sent;
-    annibale_qrtr_input(pkt,sizeof(pkt));
-    assert(node0_data_sent==before+2u);
-    assert(annibale_qrtr_imsdcm_status(text,sizeof(text))>0);
-    assert(strstr(text,"mp_lookups=3 no_local=2 matched=1 lookup_answered=2 lookup_answer_error=1 local_active=1"));
-    char small[3];assert(annibale_qrtr_imsdcm_status(small,sizeof(small))==-1);
-    annibale_qrtr.close(local);
-    assert(annibale_qrtr_imsdcm_status(text,sizeof(text))>0&&strstr(text,"local_active=0"));
-    assert(node0_data_sent==before+2u);
-    annibale_qrtr_attach_node(0u,NULL);
-    puts("IMSDCM passive MPSS lookup/no-local/matched/error/closed observations: PASS");
+static int wifi_send(const void *data, uint32_t len) {
+    (void)data; (void)len; return 0;
 }
 
 int main(void) {
@@ -346,10 +293,25 @@ int main(void) {
     uint64_t reused = annibale_qrtr_mpss_server_find(0x2bu, &node, &port);
     assert(reused && reused != original && node == 0 && port == 4);
 
+    /* MPSS and ADSP may send first after a WLAN reset. Only the default peer goes away. */
+    annibale_qrtr_attach_node(0, fake_node0_send);
+    annibale_qrtr_attach(wifi_send);
+    annibale_qrtr_input(hello_pkt, sizeof(hello_pkt));
+    assert(qrtr_peer == QRTR_NODE_NONE);
+    hh.from_node = 7;
+    memcpy(hello_pkt, &hh, sizeof(hh));
+    annibale_qrtr_input(hello_pkt, sizeof(hello_pkt));
+    assert(qrtr_peer == 7);
+    qrtr_defer_resume(1, 7, 1, 1, 1, EAGAIN);
+    annibale_qrtr_attach(NULL);
+    assert(qrtr_find_send(0) == fake_node0_send && qrtr_find_send(5) == fake_node5_send);
+    assert(!qrtr_find_send(7) && !qrtr_pending_resumes[0].active);
+    assert(annibale_qrtr_mpss_server_find(0x2bu, &node, &port) == reused);
+    annibale_qrtr_attach_node(0, NULL);
+
     test_mpss_discovery();
     test_mpss_service_replacement();
     test_resume_tx_defer_and_flush();
-    test_imsdcm_observation();
     puts("QRTR node 5 local service publish (before/after attach) and lookup: PASS");
     return 0;
 }

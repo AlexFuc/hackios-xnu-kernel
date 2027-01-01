@@ -210,11 +210,11 @@ bus_read32(struct ath12k_base *ab, u32 offset)
 	bool awake = offset >= ACCESS_ALWAYS_OFF;
 	u32 value;
 
-	if (awake) {
-		lx_os_radio_awake(1);
+	if (awake && lx_os_radio_awake(1) != 0) {
+		return (~0u);
 	}
 	spin_lock_bh(&bus.window_lock);
-	value = ioread32(reach(offset));
+	value = lx_os_radio_ready() ? ioread32(reach(offset)) : ~0u;
 	spin_unlock_bh(&bus.window_lock);
 	if (awake) {
 		lx_os_radio_awake(0);
@@ -228,12 +228,14 @@ bus_write32(struct ath12k_base *ab, u32 offset, u32 value)
 {
 	bool awake = offset >= ACCESS_ALWAYS_OFF;
 
-	if (awake) {
-		lx_os_radio_awake(1);
+	if (awake && lx_os_radio_awake(1) != 0) {
+		return;
 	}
 	spin_lock_bh(&bus.window_lock);
-	__asm __volatile("dsb sy");		/* (what was written to a ring is in memory before the chip is told of it) */
-	iowrite32(value, reach(offset));
+	if (lx_os_radio_ready()) {
+		__asm __volatile("dsb sy" ::: "memory");
+		iowrite32(value, reach(offset));
+	}
 	spin_unlock_bh(&bus.window_lock);
 	if (awake) {
 		lx_os_radio_awake(0);
@@ -572,6 +574,7 @@ bus_looks(void *argument)
 		}
 		lx_os_unlock();
 	}
+	lx_thread_release();
 	bus.looks = false;
 }
 
@@ -826,7 +829,9 @@ probe(struct ath12k_base **out)
 	}
 	spin_lock_init(&bus.window_lock);
 	bus.window = ~0u;
-	bus.mem = lx_os_map_registers(physical, size);
+	if (bus.mem == NULL) {
+		bus.mem = lx_os_map_registers(physical, size);
+	}
 	device.kobj.name = "wifi";
 	ab = ath12k_core_alloc(&device, 0, ATH12K_BUS_PCI);
 	if (bus.mem == NULL || ab == NULL) {
@@ -850,13 +855,17 @@ probe(struct ath12k_base **out)
 	}
 	ab->hw_rev = ATH12K_HW_WCN7850_HW20;
 	unsigned lpi = lx_os_option("wifi_lpi"), msi_probe = lx_os_option("wifi_msi_probe");
+	/* The new mapping needs its own CE and DP interrupts before it can replace polling. */
+	lx_os_lock();
+	bus.view = (struct lpi_view){ 0 };
 	bus.msi_address = 0;
 	bus.lpi = LPI_OFF;
+	lx_os_unlock();
 	if (lpi != 0) {
 		/* 1: the GIC's ITS is brought up and tries itself, and no vector of the radio is asked for */
 		unsigned vectors = lpi >= 2 ? CE_VECTORS | DP_VECTORS : 0;
 
-		if (lx_os_irq_open(vectors, lpi >= 3 ? &bus.looks : NULL, &bus.msi_address, &bus.msi_data) == 0 && vectors != 0) {
+		if (lx_os_irq_open(vectors, lpi >= 3 ? (const void *)&bus.looks : NULL, &bus.msi_address, &bus.msi_data) == 0 && vectors != 0) {
 			bus.lpi = lpi >= 3 ? LPI_DRIVE : LPI_COUNT;
 		} else {
 			bus.msi_address = 0;
@@ -925,8 +934,8 @@ lpi_close(void)
 	}
 }
 
-int
-lx_start(void)
+static int
+start_driver(void)
 {
 	struct ath12k_base *ab;
 	unsigned long long began;
@@ -992,6 +1001,14 @@ lx_start(void)
 	return (ret);
 }
 
+int
+lx_start(void)
+{
+	int error = start_driver();
+	lx_thread_release();
+	return (error);
+}
+
 /* The thread that counts the ticks, and the memory the radio is shown: once. 0, or an errno. */
 int
 lx_prepare(void)
@@ -1009,11 +1026,32 @@ lx_stop(void)
 		return;
 	}
 	driver = NULL;
+	bool resetting = !lx_os_radio_ready();
+	if (resetting) {
+		set_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags);
+		/* Drain any BAR access that passed the readiness check before asserting PERST. */
+		spin_lock_bh(&bus.window_lock);
+		lx_os_radio_stop_dma();
+		spin_unlock_bh(&bus.window_lock);
+	}
 	lx_os_radio_may_sleep(0);
 	lx_station_withdraw();
 	lx_station_leave();
+	set_bit(ATH12K_FLAG_UNREGISTERING, &ab->dev_flags);
+	cancel_work_sync(&ab->reset_work);
+	cancel_work_sync(&ab->dump_work);
+	bus_quiet();
+	ath12k_core_hw_group_cleanup(ab->ag);
 	ath12k_core_deinit(ab);
 	lpi_close();
+	ath12k_hal_srng_deinit(ab);
+	ath12k_ce_free_pipes(ab);
+	ath12k_wifi7_arch_deinit(ab);
+	ath12k_core_free(ab);
+	if (resetting) {
+		lx_pool_release_rings();
+	}
+	lx_thread_release();
 	lx_tell("lx: the driver is down again\n");
 }
 

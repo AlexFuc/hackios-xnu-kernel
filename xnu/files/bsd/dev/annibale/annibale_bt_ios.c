@@ -89,11 +89,15 @@ bt_ring_used(void)
 	return bt_ring_in - bt_ring_out;
 }
 
+#include "annibale_bt_hci_adapt.inc"
+
 static void
 bt_finish_wire_frame(void)
 {
 	uint32_t start = bt_ring_in, n = bt_ring_staged - start;
 	static const uint8_t supported[] = { 0x04, 0x0e, 0x44, 0x01, 0x02, 0x10, 0x00 };
+
+	bt_hci_adapt_rx(start, n);
 
 	/* The local responder supplies Read/Write Default Erroneous Data Reporting.
 	 * Advertise them in the controller's supported-command event only. */
@@ -223,10 +227,15 @@ bt_ring_fill(void)
 	bt_stat_wire_rx_bytes += polled;
 	rx = annibale_bt_uart_rx(&have);
 	uint32_t consumed = 0;
-	while (consumed < have && (bt_h4_discard || bt_ring_staged - bt_ring_out < BT_RING)) {
-		uint8_t b = rx[consumed++];
+	while (consumed < have) {
+		uint8_t b = rx[consumed];
+		bool ring_full = !bt_h4_discard && bt_ring_staged - bt_ring_out >= BT_RING;
 
 		if (bt_h4_rem != 0) {
+			if (ring_full) {
+				break;
+			}
+			consumed++;
 			if (!bt_h4_discard) {
 				bt_ring[bt_ring_staged++ % BT_RING] = b;
 			}
@@ -240,6 +249,10 @@ bt_ring_fill(void)
 			continue;
 		}
 		if (bt_h4_type != 0) {
+			if (ring_full) {
+				break;
+			}
+			consumed++;
 			if (!bt_h4_discard) {
 				bt_ring[bt_ring_staged++ % BT_RING] = b;
 			}
@@ -266,6 +279,7 @@ bt_ring_fill(void)
 			continue;
 		}
 		if (b == IBS_WAKE_IND) {
+			consumed++;
 			bt_ibs_asleep = false;
 			send_wake_ack = true;
 			if (ibs_said++ < 8) {
@@ -274,6 +288,7 @@ bt_ring_fill(void)
 			continue;
 		}
 		if (b == IBS_SLEEP_IND) {
+			consumed++;
 			bt_ibs_asleep = true;
 			if (ibs_said++ < 8) {
 				bt_say("bt: chip sent IBS sleep (0xfe)\n");
@@ -281,10 +296,15 @@ bt_ring_fill(void)
 			continue;
 		}
 		if (b == IBS_WAKE_ACK) {
+			consumed++;
 			bt_ibs_asleep = false;
 			continue;
 		}
 		if (b == 0x04 || b == 0x02 || b == 0x03) {
+			if (ring_full) {
+				break;
+			}
+			consumed++;
 			if (!bt_h4_discard) {
 				bt_ring[bt_ring_staged++ % BT_RING] = b;
 			}
@@ -292,6 +312,7 @@ bt_ring_fill(void)
 			bt_h4_hdr_pos = 0;
 			continue;
 		}
+		consumed++;
 		if (ibs_said++ < 8) {
 			bt_say("bt: dropped non-H4 byte %#04x at packet boundary\n", b);
 		}
@@ -364,6 +385,7 @@ sysctl_btstat SYSCTL_HANDLER_ARGS
 	uint32_t session = 0, last_opcode = 0, last_status = 0;
 	uint32_t spec[3] = { 0, 0, 0 };
 	uint64_t actual0, actual1, actual2;
+	struct bt_hci_adapt adapt_snap;
 
 	if (bt_ring_lock == NULL) {
 		return ENXIO;
@@ -394,6 +416,7 @@ sysctl_btstat SYSCTL_HANDLER_ARGS
 	actual0 = btsk_bufsz;
 	actual1 = btsk_tx_slots;
 	actual2 = btsk_rx_slots;
+	adapt_snap = bt_hci_adapt;
 	lck_mtx_unlock(bt_ring_lock);
 	snprintf(text, sizeof(text),
 	    "ready=%d ended=%d session=%u baud_host=%u host_tx_bytes=%llu host_tx_frames=%llu "
@@ -401,7 +424,9 @@ sysctl_btstat SYSCTL_HANDLER_ARGS
 	    "stale_bytes=%llu session_drops=%llu rx_attach_fail=%llu tx_bad_packets=%llu "
 	    "cmd_tx=%llu acl_tx=%llu sco_tx=%llu event_rx=%llu acl_rx=%llu sco_rx=%llu acl_completed=%llu "
 	    "irq_events=%llu pumps=%llu last_opcode=%#x last_status=%#x "
-	    "spec_requested=%u/%u/%u spec_actual=%llu/%llu/%llu",
+	    "spec_requested=%u/%u/%u spec_actual=%llu/%llu/%llu "
+	    "le_mask_edits=%llu sco_rewrites=%llu "
+	    "name=%u/%u/%#x eir=%u/%u inq=%u lescan=%u/%u/%u:%u:%u:%u",
 	    __atomic_load_n(&bt_serving, __ATOMIC_ACQUIRE), __atomic_load_n(&bt_ended, __ATOMIC_ACQUIRE), session,
 	    annibale_bt_uart_get_baud(), (unsigned long long)host_tx_bytes, (unsigned long long)host_tx_frames,
 	    (unsigned long long)wire_tx_bytes, (unsigned long long)wire_rx_bytes, (unsigned long long)rx_frames,
@@ -412,7 +437,13 @@ sysctl_btstat SYSCTL_HANDLER_ARGS
 	    (unsigned long long)sco_rx, (unsigned long long)acl_completed,
 	    (unsigned long long)__atomic_load_n(&bt_stat_irq_events, __ATOMIC_RELAXED),
 	    (unsigned long long)__atomic_load_n(&bt_stat_pumps, __ATOMIC_RELAXED), last_opcode, last_status, spec[0],
-	    spec[1], spec[2], (unsigned long long)actual0, (unsigned long long)actual1, (unsigned long long)actual2);
+	    spec[1], spec[2], (unsigned long long)actual0, (unsigned long long)actual1, (unsigned long long)actual2,
+	    (unsigned long long)adapt_snap.le_mask_edits, (unsigned long long)adapt_snap.sco_rewrites,
+	    adapt_snap.name_writes, adapt_snap.name_len, adapt_snap.name_status,
+	    adapt_snap.eir_writes, adapt_snap.eir_name_len, adapt_snap.inquiry_cmds,
+	    adapt_snap.le_scan_param_cmds, adapt_snap.le_scan_enables,
+	    adapt_snap.le_scan_type, adapt_snap.le_scan_filter, adapt_snap.le_scan_enabled,
+	    adapt_snap.le_scan_filter_dup);
 	return sysctl_handle_string(oidp, text, sizeof(text), req);
 }
 
@@ -605,11 +636,17 @@ bt_kctl_connect(kern_ctl_ref ref __unused, struct sockaddr_ctl *sac, void **unit
 		bt_say("bt: control socket unit %u unavailable after %d ms\n", sac->sc_unit, waited);
 		return ENXIO;
 	}
-	if (__atomic_exchange_n(&bt_kctl_up, 1, __ATOMIC_ACQ_REL)) {
-		bt_say("bt: control socket unit %u refused: another unit owns the stream\n", sac->sc_unit);
-		return EBUSY;
+	lck_mtx_lock(bt_ring_lock);
+	int claim_err = bt_handoff_kctl_claim(&bt_handoff, sac->sc_unit);
+	if (claim_err == 0) {
+		bt_kctl_unit = sac->sc_unit;
+		__atomic_store_n(&bt_kctl_up, 1, __ATOMIC_RELEASE);
 	}
-	bt_kctl_unit = sac->sc_unit;
+	lck_mtx_unlock(bt_ring_lock);
+	if (claim_err != 0) {
+		bt_say("bt: control socket unit %u refused: another unit owns the stream\n", sac->sc_unit);
+		return claim_err;
+	}
 	bt_say("bt: connected to com.apple.uart.sk.bluetooth (unit %u, waited %d ms, ready %d)\n",
 	    sac->sc_unit, waited, ready);
 	return 0;
@@ -618,9 +655,12 @@ bt_kctl_connect(kern_ctl_ref ref __unused, struct sockaddr_ctl *sac, void **unit
 static errno_t
 bt_kctl_disconnect(kern_ctl_ref ref __unused, u_int32_t unit, void *unitinfo __unused)
 {
-	if (unit == bt_kctl_unit) {
+	lck_mtx_lock(bt_ring_lock);
+	if (bt_handoff_kctl_release(&bt_handoff, unit)) {
 		__atomic_store_n(&bt_kctl_up, 0, __ATOMIC_RELEASE);
+		wakeup(&btsk_active_ch);
 	}
+	lck_mtx_unlock(bt_ring_lock);
 	bt_say("bt: disconnected from com.apple.uart.sk.bluetooth\n");
 	return 0;
 }
@@ -720,16 +760,16 @@ bt_ios_put(const uint8_t *p, uint32_t n)
 		}
 		return handled < 0 ? -handled : 0;
 	}
-	errno_t error = bt_uart_send_locked(p, n);
-	if (error == 0) {
-		bool ready;
+	uint8_t edited[4 + 255];
+	uint32_t edited_n = bt_hci_adapt_tx(p, n, edited);
+	errno_t error = edited_n != 0 ? bt_uart_send_locked(edited, edited_n) : bt_uart_send_locked(p, n);
+	bool ready;
 
-		lck_mtx_lock(bt_ring_lock);
-		ready = bt_ring_used() != 0;
-		lck_mtx_unlock(bt_ring_lock);
-		if (ready) {
-			btsk_kick();
-		}
+	lck_mtx_lock(bt_ring_lock);
+	ready = bt_ring_used() != 0;
+	lck_mtx_unlock(bt_ring_lock);
+	if (ready) {
+		btsk_kick();
 	}
 	return error;
 }
@@ -1151,8 +1191,11 @@ annibale_bt_ios_early(void)
 void
 annibale_bt_ios_ended(void)
 {
+	extern void AnnibaleBTSetPowerState(bool on);
+
 	if (!__atomic_load_n(&bt_serving, __ATOMIC_ACQUIRE)) {
 		__atomic_store_n(&bt_ended, 1, __ATOMIC_RELEASE);
+		AnnibaleBTSetPowerState(false);
 		bt_say("bt: bring-up ended without the chip; /dev/uart.bluetooth and the control socket answer ENXIO\n");
 	}
 }
@@ -1160,26 +1203,29 @@ annibale_bt_ios_ended(void)
 void
 annibale_bt_ios_serve(const uint8_t addr[6])
 {
+	extern void AnnibaleBTSetPowerState(bool on);
 	thread_t thread;
 
 	annibale_bt_ios_early();
-	if (bt_ring == NULL) {
+	if (bt_ring == NULL || bt_ring_lock == NULL || bt_kctl == NULL || uuid_is_null(btsk_nx_uuid)) {
+		bt_say("bt: cannot serve: early Bluetooth resources incomplete\n");
 		return;
 	}
+	lck_mtx_lock(bt_ring_lock);
+	bt_ring_fill();
+	lck_mtx_unlock(bt_ring_lock);
+	if (kernel_thread_start(bt_pump_thread, NULL, &thread) != KERN_SUCCESS) {
+		bt_say("bt: cannot start bt-uart-pump thread; refusing to serve\n");
+		return;
+	}
+	thread_set_thread_name(thread, "bt-uart-pump");
+	thread_deallocate(thread);
+	annibale_bt_uart_enable_irq();
 	if (addr != NULL && (addr[0] | addr[1] | addr[2] | addr[3] | addr[4] | addr[5]) != 0) {
 		AnnibaleBTSetAddress(addr);
 	}
-	extern void AnnibaleBTSetPowerState(bool on);
-	AnnibaleBTSetPowerState(true);
 	AnnibaleBTSetTransportSpeed(annibale_bt_uart_get_baud());
-	lck_mtx_lock(bt_ring_lock);
-	bt_ring_fill();
+	AnnibaleBTSetPowerState(true);
 	__atomic_store_n(&bt_serving, 1, __ATOMIC_RELEASE);
-	lck_mtx_unlock(bt_ring_lock);
-	if (kernel_thread_start(bt_pump_thread, NULL, &thread) == KERN_SUCCESS) {
-		thread_set_thread_name(thread, "bt-uart-pump");
-		thread_deallocate(thread);
-	}
-	annibale_bt_uart_enable_irq();
 	bt_say("bt: /dev/uart.bluetooth and com.apple.uart.sk.bluetooth serving; iOS's bluetoothd drives the chip now\n");
 }

@@ -60,10 +60,13 @@ int	 lx_os_firmware(const char *name, const void **data, unsigned long *size);
 int	 lx_os_rproc_boot(void);
 /*
  * The card sleeps between its work once lx_os_radio_may_sleep(1) has allowed it. Its registers from 0xfe0 on are then
- * to be reached between lx_os_radio_awake(1), which returns when it is awake, and lx_os_radio_awake(0).
+ * to be reached between lx_os_radio_awake(1), which returns zero on success, and lx_os_radio_awake(0).
+ * On failure the vote has already been dropped. Skip the register access.
  */
 void	 lx_os_radio_may_sleep(int yes);
-void	 lx_os_radio_awake(int awake);
+int	 lx_os_radio_awake(int awake);
+int	 lx_os_radio_ready(void);
+void	 lx_os_radio_stop_dma(void);
 /* the radio's own address (six bytes), if the machine has one for it: 1, or 0 and nothing written */
 int	 lx_os_radio_address(unsigned char *address);
 /*
@@ -81,6 +84,7 @@ unsigned lx_os_awdl_services(unsigned char *buffer, unsigned capacity);
 void     lx_os_awdl_hostname(char *label, unsigned capacity);
 void     lx_os_awdl_sync(unsigned role);
 bool     lx_os_awdl_yield(void);
+bool     lx_os_scan_cancelled(void);
 void     lx_os_awdl_seen(const unsigned char *mac, int rssi, unsigned long long until_ns);
 void	 lx_os_awdl_action(const unsigned char *frame, unsigned length, unsigned frequency, int signal,
     unsigned long long timestamp);

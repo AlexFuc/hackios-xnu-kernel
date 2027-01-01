@@ -64,12 +64,15 @@ struct work_struct { struct workqueue_struct *work_queue; unsigned state; };
 struct delayed_work { struct work_struct work; };
 struct timer_list { unsigned long expires; void (*function_415)(struct timer_list *); };
 static struct timer_list *armed[16];
+static struct timer_list *firing;
+static void *ticker_thread;
 static struct { struct delayed_work *work; unsigned long when; } later[16];
 static bool queue_room;
 static unsigned queues, timer_calls, lock_held, sleeps;
 static unsigned long long first_sleep;
 static jmp_buf pause_ticker;
 static int lx_radio_state_mode(void) { return 0; }
+static void *lx_os_thread_self(void) { return (void *)1; }
 static void lx_os_lock(void) { assert(lock_held==0); lock_held=1; }
 static void lx_os_unlock(void) { assert(lock_held==1); lock_held=0; }
 static void lx_os_wakeup(void *event) { (void)event; }

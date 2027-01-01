@@ -526,31 +526,6 @@ le_scan(void)
 	return unique;
 }
 
-/* The FIFO may stop in the middle of an H4 startup event. Keep its header with its body. */
-static uint32_t
-discard_startup_rx(void)
-{
-	uint32_t have, used = 0;
-	const uint8_t *rx = annibale_bt_uart_rx(&have);
-
-	while (used < have && rx[used] == H4_EVENT) {
-		uint32_t left = have - used;
-		if (left < 3 || left < 3u + rx[used + 2]) {
-			break;
-		}
-		used += 3u + rx[used + 2];
-	}
-	if (used < have && rx[used] != H4_EVENT) {
-		used = have;
-	}
-	if (have != 0) {
-		annibale_bt_hex("before ROM command", rx, have < 32 ? have : 32);
-		bt_say("bt: before ROM command: %u bytes buffered, %u retained for event reassembly\n", have, have - used);
-		annibale_bt_uart_take(used);
-	}
-	return have - used;
-}
-
 static void
 report_rom_events(void)
 {
@@ -579,6 +554,42 @@ report_rom_events(void)
 	    events, vendors, dumps, first_seq, last_seq, have - used);
 }
 
+/* The FIFO may stop in the middle of an H4 startup event. Keep its header with its body.
+ * Sets *qca_dump_out if any complete QCA crash-dump event (04 ff <len> 01 08 ...) was observed. */
+static uint32_t
+discard_startup_rx(bool *qca_dump_out)
+{
+	uint32_t have, used = 0, dumps = 0;
+	const uint8_t *rx = annibale_bt_uart_rx(&have);
+
+	while (used < have && rx[used] == H4_EVENT) {
+		uint32_t left = have - used;
+		if (left < 3 || left < 3u + rx[used + 2]) {
+			break;
+		}
+		uint32_t size = 3u + rx[used + 2];
+		if (rx[used + 1] == 0xff && size >= 8 && rx[used + 3] == 1 && rx[used + 4] == 8) {
+			dumps++;
+		}
+		used += size;
+	}
+	if (dumps != 0) {
+		report_rom_events();
+	}
+	if (used < have && rx[used] != H4_EVENT) {
+		used = have;
+	}
+	if (have != 0) {
+		annibale_bt_hex("before ROM command", rx, have < 32 ? have : 32);
+		bt_say("bt: before ROM command: %u bytes buffered, %u retained for event reassembly\n", have, have - used);
+		annibale_bt_uart_take(used);
+	}
+	if (qca_dump_out != NULL) {
+		*qca_dump_out = dumps != 0;
+	}
+	return have - used;
+}
+
 /* bt=2: the UART up and the ROM answering, at oversampling 16 (QUP 2.5 and later), else 32 */
 static bool
 rom_answers(bool before_wlan_firmware)
@@ -587,7 +598,8 @@ rom_answers(bool before_wlan_firmware)
 
 	for (unsigned attempt = 0; attempt <= last; attempt++) {
 		uint8_t ev[64];
-		uint32_t n;
+		uint32_t n, retained;
+		bool qca_dump = false;
 
 		if (attempt != 0 && before_wlan_firmware && !annibale_bt_uart_reset()) {
 			return false;
@@ -597,7 +609,13 @@ rom_answers(bool before_wlan_firmware)
 		}
 		ms(50);
 		(void)annibale_bt_uart_poll();
-		if (discard_startup_rx() != 0) {
+		retained = discard_startup_rx(&qca_dump);
+		if (qca_dump && before_wlan_firmware && attempt < last) {
+			/* Controller already asserted into QCA crash dump; reset BT_EN before burning a 1 s TX timeout. */
+			annibale_bt_uart_status("startup qca-dump");
+			continue;
+		}
+		if (retained != 0) {
 			/* Give the tail of a startup event time to arrive before sending
 			 * a command. Stale bytes must never absorb the command reply. */
 			(void)hci_event(ev, sizeof(ev), hci_deadline(10));

@@ -329,12 +329,17 @@ domain_state(uint32_t value)
 	}
 }
 
-/* Whether the root complex's registers may be read: both domains on and the needed clocks running. */
+/* Whether the root complex's registers may be read: both domains on and the needed clocks running.
+ * During active MHI operation mstr_axi can report CLK_OFF while idle even though the host still
+ * holds bit 1 in GCC_BRANCH_VOTE (0x52008) on both SM8650 and SM8750. */
 static bool
-pcie_regs_readable(bool report)
+pcie_regs_readable(bool report, bool mhi)
 {
+	if (gcc == 0) {
+		return false;
+	}
 	uint32_t a = rd(gcc + GDSC_PCIE0), b = rd(gcc + GDSC_PCIE0_PHY);
-	bool readable = (a & GDSC_PWR_ON) && (b & GDSC_PWR_ON);
+	bool readable = a != UINT32_MAX && b != UINT32_MAX && (a & GDSC_PWR_ON) && (b & GDSC_PWR_ON);
 
 	if (report) {
 		printf("pcie: the clock controller's PCIe power domains: root complex %#010x is %s, the phy %#010x is %s\n",
@@ -351,6 +356,12 @@ pcie_regs_readable(bool report)
 			    (unsigned long)(GCC_PHYS + pcie0_clocks[i].offset), cbcr, (cbcr & CBCR_CLK_OFF) ? "off" : "running");
 		}
 		if (i < PCIE0_CLOCKS_NEEDED && (cbcr & CBCR_CLK_OFF)) {
+			if (mhi && cbcr != UINT32_MAX && pcie0_clocks[i].offset == board->cbcr_mstr_axi) {
+				uint32_t votes = rd(gcc + 0x52008);
+				if (votes != UINT32_MAX && (votes & (1u << 1))) {
+					continue;
+				}
+			}
 			readable = false;
 		}
 	}
@@ -616,7 +627,7 @@ mhi_pcie_msi_report(char *text, unsigned size)
 	char route[240];
 
 	if (!mhi_pcie_radio() || gcc == 0 || parf == 0 || dm_core == 0 ||
-	    !pcie_regs_readable(false) || !gic_v3_spi_state(PCIE_GLOBAL_INTID, &enabled, &pending) ||
+	    !pcie_regs_readable(false, true) || !gic_v3_spi_state(PCIE_GLOBAL_INTID, &enabled, &pending) ||
 	    gic_v3_spi_route_report(PCIE_GLOBAL_INTID, "global", route, sizeof(route)) < 0) {
 		return -1;
 	}
@@ -801,7 +812,7 @@ read_apps_smmu_header(void)
 	uint32_t scr0, gbpa, gfsr, gfsynr0, gfsynr1, idr0, idr1;
 
 	mhi_pcie_pause("step 6: map apps SMMU global registers");
-	if (!pcie_regs_readable(true) || !(rd(dm_core + PCIE20_LINKCTRLSTATUS) & LINK_ACTIVE) ||
+	if (!pcie_regs_readable(true, false) || !(rd(dm_core + PCIE20_LINKCTRLSTATUS) & LINK_ACTIVE) ||
 	    ep_vendor != WCN_VENDOR || ep_device != WCN7850_DEVICE) {
 		printf("pcie: step 6: PCIe power, link or endpoint check failed; apps SMMU left unread\n");
 		return;
@@ -857,7 +868,7 @@ read_mhi_boot(vm_offset_t mhi, uint32_t where)
 	uint32_t bhi, bhie;
 
 	mhi_pcie_pause("step 5: BHI, BHIe and RID-to-SID registers");
-	if (!pcie_regs_readable(true)) {
+	if (!pcie_regs_readable(true, false)) {
 		printf("pcie: step 5: power or clocks unavailable; stopped\n");
 		return;
 	}
@@ -894,6 +905,24 @@ read_mhi_boot(vm_offset_t mhi, uint32_t where)
 }
 
 static void
+map_bar0(uint32_t where)
+{
+	vm_offset_t iatu = dm_core + IATU_OFF;
+
+	/* outbound region 1, memory: cpu == pci over the BAR (dw_pcie_prog_outbound_atu's layout) */
+	wr(iatu + IATU_CTRL2(1), 0);
+	wr(iatu + IATU_CTRL1(1), 0);
+	wr(iatu + IATU_LBAR(1), where);
+	wr(iatu + IATU_UBAR(1), 0);
+	wr(iatu + IATU_LAR(1), where + BAR0_SIZE - 1);
+	wr(iatu + IATU_LTAR(1), where);
+	wr(iatu + IATU_UTAR(1), 0);
+	wr(iatu + IATU_CTRL2(1), IATU_ENABLE);
+	printf("pcie: outbound region 1 maps %#x..%#x to the same PCI addresses (ctrl2 %#010x)\n", where,
+	    where + BAR0_SIZE - 1, rd(iatu + IATU_CTRL2(1)));
+}
+
+static void
 read_mhi(bool boot_status)
 {
 	vm_offset_t mhi;
@@ -920,19 +949,7 @@ read_mhi(bool boot_status)
 		return;
 	}
 	if (power) {
-		vm_offset_t iatu = dm_core + IATU_OFF;
-
-		/* outbound region 1, memory: cpu == pci over the BAR (dw_pcie_prog_outbound_atu's layout) */
-		wr(iatu + IATU_CTRL2(1), 0);
-		wr(iatu + IATU_CTRL1(1), 0);
-		wr(iatu + IATU_LBAR(1), where);
-		wr(iatu + IATU_UBAR(1), 0);
-		wr(iatu + IATU_LAR(1), where + BAR0_SIZE - 1);
-		wr(iatu + IATU_LTAR(1), where);
-		wr(iatu + IATU_UTAR(1), 0);
-		wr(iatu + IATU_CTRL2(1), IATU_ENABLE);
-		printf("pcie: outbound region 1 maps %#x..%#x to the same PCI addresses (ctrl2 %#010x)\n", where,
-		    where + BAR0_SIZE - 1, rd(iatu + IATU_CTRL2(1)));
+		map_bar0(where);
 	}
 	mhi = ml_io_map(where & ~0xfffUL, 0x1000 + (where & 0xfff));
 	if (mhi == 0) {
@@ -1001,24 +1018,65 @@ mhi_pcie_pause(const char *what)
 static struct mhi_pcie_card radio_card;         /* set when the driver is started on it */
 
 bool
+mhi_pcie_link_active(void)
+{
+	if (dm_core == 0 || !pcie_regs_readable(false, true)) {
+		return false;
+	}
+	uint32_t status = rd(dm_core + PCIE20_LINKCTRLSTATUS);
+	return status != UINT32_MAX && (status & LINK_ACTIVE) != 0;
+}
+
+bool
+mhi_pcie_endpoint_ready(void)
+{
+	return conf != 0 && mhi_pcie_link_active() &&
+	    ep_conf(0) == ((uint32_t)WCN7850_DEVICE << 16 | WCN_VENDOR);
+}
+
+bool
 mhi_pcie_radio(void)
 {
 	return radio_card.bar0 != 0;
 }
 
+void
+mhi_pcie_stop_dma(void)
+{
+	/* Hold board PERST (GPIO94 on OnePlus 12 / GPIO102 on K90) before ath12k releases DMA buffers. */
+	mhi_pcie_assert_perst(tlmm);
+}
+
+bool
+mhi_pcie_retrain(void)
+{
+	struct mhi_pcie_windows windows = { parf, phy, dm_core, gcc, tlmm };
+	if (!mhi_pcie_power_up(&windows, true) || !mhi_pcie_link_active()) {
+		return false;
+	}
+	config_window();
+	if (!mhi_pcie_endpoint_ready()) {
+		return false;
+	}
+	assign_bar0();
+	if ((ep_bar0 & ~0xfu) != radio_card.bar0 || ep_bar1 != 0) {
+		return false;
+	}
+	map_bar0(radio_card.bar0);
+	return mhi_pcie_endpoint_ready();
+}
+
 /*
- * The driver's power-up: the firmware to mission mode (step 7), the card kept awake, then QRTR on the IPCR channels
- * (step 8). The wake vote comes before the channels start (2026-12-18): three RDDMs (R12b, R12c, R16) end on the same
- * assertion of the card's MHI core (mhi_core_patched.c:3173), R12c's after M0 and before channel 20 had started.
+ * The driver's power-up: the firmware to mission mode (step 7), then QRTR on the IPCR channels
+ * (step 8; mhi_pcie_ipcr() takes the wake vote before starting channels 20/21).
  */
 int
 mhi_pcie_radio_boot(void)
 {
-	if (!mhi_pcie_radio() || !mhi_pcie_firmware(&radio_card)) {
+	if (!mhi_pcie_radio() || !mhi_pcie_firmware(&radio_card) || !mhi_pcie_ipcr()) {
 		return EIO;
 	}
-	mhi_pcie_wake();
-	return mhi_pcie_ipcr() ? 0 : EIO;
+	return 0;
 }
 
 bool
@@ -1110,6 +1168,8 @@ mhi_pcie_radio_file(const char *name, uint64_t *size)
 	return file == NULL ? NULL : annibale_image_file("fw", file, size, &disk);
 }
 
+static bool bt_early_armed;
+
 static void
 pcie_thread(void *parameter, __unused wait_result_t result)
 {
@@ -1124,7 +1184,7 @@ pcie_thread(void *parameter, __unused wait_result_t result)
 		goto out;
 	}
 	mhi_pcie_pause("read the clock controller");
-	readable = pcie_regs_readable(true);
+	readable = pcie_regs_readable(true, false);
 	const struct mhi_pcie_board *board = mhi_pcie_board();
 	const struct { const char *what; unsigned pin; const char *alt1; } card_pins[] = CARD_PINS(board);
 
@@ -1142,11 +1202,11 @@ pcie_thread(void *parameter, __unused wait_result_t result)
 		struct mhi_pcie_windows windows = { parf, phy, dm_core, gcc, tlmm };
 
 		printf("pcie: root complex 0 is off; pcie_power=1: powering it and the card up (mhi_pcie_power.c)\n");
-		if (!mhi_pcie_power_up(&windows)) {
+		if (!mhi_pcie_power_up(&windows, false)) {
 			printf("pcie: the power-up stopped; nothing more is read\n");
 			goto out;
 		}
-		readable = pcie_regs_readable(true);
+		readable = pcie_regs_readable(true, false);
 	}
 	if (!readable) {
 		printf("pcie: root complex 0 is powered down or unclocked, so its registers are left unread;\n"
@@ -1187,7 +1247,6 @@ pcie_thread(void *parameter, __unused wait_result_t result)
 			mhi_pcie_note_driver(error);
 			printf("pcie: step 10: the driver starts (annibale_lx.c): %d\n", error);
 		} else if (mhi_pcie_firmware(&card) && steps >= 8) {
-			mhi_pcie_wake();
 			if (mhi_pcie_ipcr() && steps >= 9) {
 				mhi_pcie_wlfw();
 			}
@@ -1197,6 +1256,8 @@ pcie_thread(void *parameter, __unused wait_result_t result)
 out:
 	if (power && readable) {
 		annibale_bt_start(false);
+	} else if (bt_early_armed) {
+		annibale_bt_ios_ended();
 	}
 	printf("pcie: the survey is over: %s%s; %s\n",
 	    link_up ? "the link is up" : "the link is down", ep_alive ? " and the card identified itself" : "",
@@ -1216,7 +1277,9 @@ mhi_pcie_init(void)
 	}
 	PE_parse_boot_argn("pcie_pause", &pause_s, sizeof(pause_s));
 	PE_parse_boot_argn("pcie_power", &power, sizeof(power));
+	bt_early_armed = false;
 	if (PE_parse_boot_argn("bt", &bt, sizeof(bt)) && bt >= 4) {
+		bt_early_armed = true;
 		annibale_bt_ios_early();
 	}
 	if (steps > 10) {
@@ -1224,5 +1287,7 @@ mhi_pcie_init(void)
 	}
 	if (kernel_thread_start(pcie_thread, (void *)(uintptr_t)steps, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
+	} else if (bt_early_armed) {
+		annibale_bt_ios_ended();
 	}
 }

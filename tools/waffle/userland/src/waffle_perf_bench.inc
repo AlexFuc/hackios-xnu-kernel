@@ -23,8 +23,10 @@
 #pragma clang diagnostic pop
 
 #include <math.h>
+#include <net/if.h>
 #include <pthread.h>
 #include <sys/ioctl.h>
+#include <sys/socket.h>
 #include <sys/sysctl.h>
 #include <time.h>
 
@@ -979,6 +981,273 @@ cmd_perf_gpu(void)
 		close(saved_err);
 	}
 	return (rc_gles == 0 && rc_mtl == 0 && fault_str[0] == '\0') ? 0 : 1;
+}
+
+/* ---- Phase 5B: Automated Wireless (Wi-Fi MHI/Apple80211/AWDL + Bluetooth HCI/Skywalk) ---- */
+
+#define WAFFLE_SIOCSA80211 0x802869c8UL
+#define WAFFLE_SIOCGA80211 0xc02869c9UL
+
+struct waffle_apple80211req {
+	char     req_if_name[16];
+	int32_t  req_type;
+	int32_t  req_val;
+	uint32_t req_len;
+	uint64_t req_data __attribute__((aligned(8)));
+};
+
+_Static_assert(sizeof(struct waffle_apple80211req) == 40, "apple80211req ABI");
+
+static int
+perf_a80211_ioctl(int fd, const char *ifname, bool is_set, int32_t type, int32_t *val, void *buf, uint32_t len)
+{
+	struct waffle_apple80211req req;
+	memset(&req, 0, sizeof(req));
+	strlcpy(req.req_if_name, ifname, sizeof(req.req_if_name));
+	req.req_type = type;
+	req.req_val = val ? *val : 0;
+	req.req_len = len;
+	req.req_data = (uint64_t)(uintptr_t)buf;
+	int rc = ioctl(fd, is_set ? WAFFLE_SIOCSA80211 : WAFFLE_SIOCGA80211, &req);
+	if (rc == 0 && val) *val = req.req_val;
+	return rc == 0 ? 0 : errno;
+}
+
+static int
+cmd_perf_wireless(void)
+{
+	setvbuf(stdout, NULL, _IOLBF, 0);
+	printf("waffle_probe: perf_wireless begin\n");
+	int fails = 0;
+
+	/* 1. Snapshot kernel Wi-Fi, GIC LPI & BT sysctls (zero PII) */
+	char wifi_card0[256] = "", wifi_rings0[384] = "", gic_lpi[256] = "", btstat[1024] = "";
+	uint32_t card_sleep0 = 0, powersave = 0, bt_ready = 0, bt_ended = 0;
+	bool has_card_sleep = perf_sysctl_u32("kern.annibale.wifi_card_sleep", &card_sleep0);
+	bool has_ps = perf_sysctl_u32("kern.annibale.wifi_powersave", &powersave);
+	bool has_bt_ready = perf_sysctl_u32("kern.annibale.bt_ready", &bt_ready);
+	bool has_bt_ended = perf_sysctl_u32("kern.annibale.bt_ended", &bt_ended);
+	perf_sysctl_str("kern.annibale.wifi_card", wifi_card0, sizeof(wifi_card0));
+	perf_sysctl_str("kern.annibale.wifi_rings", wifi_rings0, sizeof(wifi_rings0));
+	perf_sysctl_str("kern.annibale.gic_lpi", gic_lpi, sizeof(gic_lpi));
+	perf_sysctl_str("kern.annibale.btstat", btstat, sizeof(btstat));
+
+	printf("waffle_probe: perf_wireless wifi_card_before=[%s] card_sleep=%u(ok=%d) powersave=%u(ok=%d)\n",
+	    wifi_card0, card_sleep0, (int)has_card_sleep, powersave, (int)has_ps);
+	printf("waffle_probe: perf_wireless wifi_rings_before=[%s] gic_lpi=[%s]\n", wifi_rings0, gic_lpi);
+	printf("waffle_probe: perf_wireless bt ready=%u(ok=%d) ended=%u(ok=%d) btstat=[%s]\n",
+	    bt_ready, (int)has_bt_ready, bt_ended, (int)has_bt_ended, btstat);
+
+	if (!wifi_card0[0] || strstr(wifi_card0, "failed=0") == NULL || strstr(wifi_card0, "faults=0") == NULL) {
+		printf("waffle_probe: perf_wireless FAIL wifi_card fault/missing\n");
+		fails++;
+	}
+	if (!has_bt_ready || bt_ready != 1u || !has_bt_ended || bt_ended != 0u) {
+		printf("waffle_probe: perf_wireless FAIL bt_ready=%u bt_ended=%u\n", bt_ready, bt_ended);
+		fails++;
+	}
+	if (!btstat[0] || strstr(btstat, "baud_host=3000000") == NULL ||
+	    strstr(btstat, "bad_h4=0") == NULL || strstr(btstat, "rx_attach_fail=0") == NULL ||
+	    strstr(btstat, "tx_bad_packets=0") == NULL || strstr(btstat, "le_mask_edits=") == NULL ||
+	    strstr(btstat, "sco_rewrites=") == NULL) {
+		printf("waffle_probe: perf_wireless FAIL btstat contract mismatch\n");
+		fails++;
+	}
+
+	/* 2. Apple80211 en0 & awdl0 socket IOCTL contract verification */
+	int fd = socket(AF_INET, SOCK_DGRAM, 0);
+	if (fd < 0) {
+		printf("waffle_probe: perf_wireless FAIL socket errno=%d\n", errno);
+		return 1;
+	}
+
+	/* 2a. en0 CARD_CAPABILITIES (12): TKIP(1), SCAN_MULTIPLE(22), AWDL(32), PMF(52), WPA3-SAE(75) */
+	uint8_t caps[21] = { 0 };
+	int rc_caps = perf_a80211_ioctl(fd, "en0", false, 12, NULL, caps, sizeof(caps));
+	int cap_tkip = (caps[1 / 8] >> (1 % 8)) & 1;
+	int cap_smul = (caps[22 / 8] >> (22 % 8)) & 1;
+	int cap_awdl = (caps[32 / 8] >> (32 % 8)) & 1;
+	int cap_pmf  = (caps[52 / 8] >> (52 % 8)) & 1;
+	int cap_sae  = (caps[75 / 8] >> (75 % 8)) & 1;
+	printf("waffle_probe: perf_wireless en0_caps rc=%d tkip=%d scan_mult=%d awdl=%d pmf=%d sae=%d\n",
+	    rc_caps, cap_tkip, cap_smul, cap_awdl, cap_pmf, cap_sae);
+	if (rc_caps != 0 || !cap_tkip || !cap_smul || !cap_awdl || !cap_pmf || !cap_sae) fails++;
+
+	/* 2b. en0 HW_SUPPORTED_CHANNELS (254) & CHANNELS_INFO (207): 2.4/5 GHz only, 0 x 6 GHz */
+	uint8_t *ch_buf = (uint8_t *)calloc(1, 4824);
+	uint8_t *ci_buf = (uint8_t *)calloc(1, 10016);
+	uint32_t hw_ver = 0, hw_cnt = 0, ch_2g = 0, ch_5g = 0, ch_6g = 0;
+	uint16_t ci_cnt = 0;
+	int rc_254 = ch_buf ? perf_a80211_ioctl(fd, "en0", false, 254, NULL, ch_buf, 4824) : ENOMEM;
+	int rc_207 = ci_buf ? perf_a80211_ioctl(fd, "en0", false, 207, NULL, ci_buf, 10016) : ENOMEM;
+	if (rc_254 == 0 && ch_buf) {
+		memcpy(&hw_ver, ch_buf + 0, 4);
+		memcpy(&hw_cnt, ch_buf + 4, 4);
+		for (uint32_t i = 0; i < hw_cnt && i < 401; i++) {
+			uint32_t cnum = 0, cflags = 0;
+			memcpy(&cnum,   ch_buf + 8 + i * 12 + 4, 4);
+			memcpy(&cflags, ch_buf + 8 + i * 12 + 8, 4);
+			if (cflags & 0x2000u) ch_6g++;
+			else if (cflags & 0x8u) ch_2g++;
+			else if (cflags & 0x10u) ch_5g++;
+		}
+	}
+	if (rc_207 == 0 && ci_buf) {
+		memcpy(&ci_cnt, ci_buf + 12, 2);
+	}
+	free(ch_buf);
+	free(ci_buf);
+	printf("waffle_probe: perf_wireless en0_channels rc254=%d rc207=%d ver=%u hw_cnt=%u ci_cnt=%u ch2g=%u ch5g=%u ch6g=%u\n",
+	    rc_254, rc_207, hw_ver, hw_cnt, (unsigned)ci_cnt, ch_2g, ch_5g, ch_6g);
+	if (rc_254 != 0 || rc_207 != 0 || hw_ver != 1u || hw_cnt == 0u || hw_cnt != ci_cnt || ch_2g == 0u || ch_5g == 0u || ch_6g != 0u) {
+		fails++;
+	}
+
+	/* 2c. en0 STATE (13), POWER (19), live 2-ch scan (10), SCANCACHE_CLEAR (90), and power-off cancel */
+	int32_t st_val = -1;
+	uint32_t st_words[2] = { 0, 0 };
+	uint32_t pwr[6] = { 0 };
+	int rc_st = perf_a80211_ioctl(fd, "en0", false, 13, &st_val, st_words, sizeof(st_words));
+	int rc_pw = perf_a80211_ioctl(fd, "en0", false, 19, NULL, pwr, sizeof(pwr));
+	uint32_t orig_power = pwr[2];
+	uint32_t cur_power = orig_power;
+	int rc_pw_on = 0;
+	if (rc_pw == 0 && orig_power == 0u) {
+		uint32_t set_on[6] = { 1u, 1u, 1u, 0u, 0u, 0u };
+		rc_pw_on = perf_a80211_ioctl(fd, "en0", true, 19, NULL, set_on, sizeof(set_on));
+		/* Suppress automatic standing-network rejoin so our 2-ch scan runs immediately without altering standing. */
+		(void)perf_a80211_ioctl(fd, "en0", true, 22, NULL, NULL, 0);
+		usleep(450000);
+		memset(pwr, 0, sizeof(pwr));
+		rc_pw = perf_a80211_ioctl(fd, "en0", false, 19, NULL, pwr, sizeof(pwr));
+		cur_power = pwr[2];
+	}
+	printf("waffle_probe: perf_wireless en0_state rc13=%d state=%u rc19=%d orig_power=%u set_on_rc=%d power=%u\n",
+	    rc_st, st_words[1], rc_pw, orig_power, rc_pw_on, cur_power);
+	if (rc_st != 0 || rc_pw != 0 || rc_pw_on != 0 || cur_power != 1u) fails++;
+
+	/* Live 2-channel active scan (ch 1 + ch 36) -> count results (zero PII) -> SCANCACHE_CLEAR (90) */
+	uint8_t *scan_req = (uint8_t *)calloc(1, 5456);
+	uint8_t *scan_res = (uint8_t *)calloc(1, 1164);
+	int rc_scan = ENOMEM, rc_clear = ENOMEM, rc_post_clear = 0;
+	int scan_wait_ms = 0, heard_cnt = 0;
+	int rc_cancel_scan = 0, rc_pw_restore = 0;
+	uint32_t restored_power = cur_power;
+	if (scan_req && scan_res && cur_power == 1u) {
+		uint32_t v1 = 1u, stype = 1u, ccnt = 2u;
+		uint16_t dwell = 60u;
+		uint32_t ch1[3]  = { 1u, 1u,  0x02u | 0x08u | 0x80u }; /* 2412 MHz 20MHz 2GHz ACTIVE */
+		uint32_t ch36[3] = { 1u, 36u, 0x02u | 0x10u | 0x80u }; /* 5180 MHz 20MHz 5GHz ACTIVE */
+		memcpy(scan_req + 0x00, &v1, 4);
+		memcpy(scan_req + 0x34, &stype, 4);
+		memcpy(scan_req + 0x3c, &dwell, 2);
+		memcpy(scan_req + 0x44, &ccnt, 4);
+		memcpy(scan_req + 0x48 + 0 * 12, ch1, 12);
+		memcpy(scan_req + 0x48 + 1 * 12, ch36, 12);
+		rc_scan = perf_a80211_ioctl(fd, "en0", true, 10, NULL, scan_req, 5456);
+		if (rc_scan == 0) {
+			/* Wait for scan to enter and finish (up to 4.5s) */
+			usleep(250000);
+			scan_wait_ms = 250;
+			for (int i = 0; i < 60; i++) {
+				uint32_t w[2] = { 0, 0 };
+				(void)perf_a80211_ioctl(fd, "en0", false, 13, NULL, w, sizeof(w));
+				if (w[1] != 1u && w[1] != 2u) break;
+				usleep(100000);
+				scan_wait_ms += 100;
+			}
+			for (int i = 0; i < 128; i++) {
+				memset(scan_res, 0, 1164);
+				int r = perf_a80211_ioctl(fd, "en0", false, 11, NULL, scan_res, 1164);
+				if (r != 0) break;
+				heard_cnt++;
+			}
+		}
+		rc_clear = perf_a80211_ioctl(fd, "en0", true, 90, NULL, NULL, 0);
+		memset(scan_res, 0, 1164);
+		rc_post_clear = perf_a80211_ioctl(fd, "en0", false, 11, NULL, scan_res, 1164);
+
+		/* If Wi-Fi started OFF, exercise live scan-cancel-by-power-off and restore user OFF state */
+		if (orig_power == 0u) {
+			uint32_t ccnt6 = 6u;
+			uint16_t dwell2 = 100u;
+			uint32_t chs[6][3] = {
+				{ 1u, 1u,   0x02u | 0x08u | 0x80u },
+				{ 1u, 6u,   0x02u | 0x08u | 0x80u },
+				{ 1u, 11u,  0x02u | 0x08u | 0x80u },
+				{ 1u, 36u,  0x02u | 0x10u | 0x80u },
+				{ 1u, 40u,  0x02u | 0x10u | 0x80u },
+				{ 1u, 149u, 0x02u | 0x10u | 0x80u },
+			};
+			memcpy(scan_req + 0x3c, &dwell2, 2);
+			memcpy(scan_req + 0x44, &ccnt6, 4);
+			memcpy(scan_req + 0x48, chs, sizeof(chs));
+			rc_cancel_scan = perf_a80211_ioctl(fd, "en0", true, 10, NULL, scan_req, 5456);
+			usleep(50000);
+			uint32_t set_off[6] = { 1u, 1u, 0u, 0u, 0u, 0u };
+			rc_pw_restore = perf_a80211_ioctl(fd, "en0", true, 19, NULL, set_off, sizeof(set_off));
+			usleep(500000);
+			memset(pwr, 0, sizeof(pwr));
+			(void)perf_a80211_ioctl(fd, "en0", false, 19, NULL, pwr, sizeof(pwr));
+			restored_power = pwr[2];
+		}
+	}
+	free(scan_req);
+	free(scan_res);
+	printf("waffle_probe: perf_wireless en0_scan rc=%d wait_ms=%d heard=%d clear_rc=%d post_clear_rc=%d cancel_rc=%d restore_rc=%d restored_power=%u\n",
+	    rc_scan, scan_wait_ms, heard_cnt, rc_clear, rc_post_clear, rc_cancel_scan, rc_pw_restore, restored_power);
+	if (rc_scan != 0 || rc_clear != 0 || rc_post_clear != EIO ||
+	    (orig_power == 0u && (rc_cancel_scan != 0 || rc_pw_restore != 0 || restored_power != 0u))) {
+		fails++;
+	}
+
+	/* 2d. awdl0 virtual role (96), parent (97), and ioctl 164 (AWDL_PEER_TRAFFIC_REGISTRATION) */
+	uint32_t awdl_role = 0;
+	char awdl_parent[16] = { 0 };
+	int rc_r96 = perf_a80211_ioctl(fd, "awdl0", false, 96, NULL, &awdl_role, sizeof(awdl_role));
+	int rc_p97 = perf_a80211_ioctl(fd, "awdl0", false, 97, NULL, awdl_parent, sizeof(awdl_parent));
+	uint8_t pt_in[184] = { 0 }, pt_out[184] = { 0 };
+	uint32_t ver = 1u, uid_len = 5u, active = 0u, bad_uid = 129u;
+	memcpy(pt_in + 0x00, &ver, 4);
+	memcpy(pt_in + 0x0c, &uid_len, 4);
+	memcpy(pt_in + 0x10, "probe", 5);
+	memcpy(pt_in + 0xa8, &active, 4);
+	int rc_164_short = perf_a80211_ioctl(fd, "awdl0", true, 164, NULL, pt_in, 100);
+	int rc_164_set   = perf_a80211_ioctl(fd, "awdl0", true, 164, NULL, pt_in, sizeof(pt_in));
+	int rc_164_get   = perf_a80211_ioctl(fd, "awdl0", false, 164, NULL, pt_out, sizeof(pt_out));
+	int pt_match = (rc_164_set == 0 && rc_164_get == 0 && memcmp(pt_in, pt_out, sizeof(pt_in)) == 0) ? 1 : 0;
+	memcpy(pt_in + 0x0c, &bad_uid, 4);
+	int rc_164_bad = perf_a80211_ioctl(fd, "awdl0", true, 164, NULL, pt_in, sizeof(pt_in));
+	printf("waffle_probe: perf_wireless awdl0 role=%u(rc=%d) parent=[%s](rc=%d) ioc164_short=%d set=%d get=%d match=%d bad_uid=%d\n",
+	    awdl_role, rc_r96, awdl_parent, rc_p97, rc_164_short, rc_164_set, rc_164_get, pt_match, rc_164_bad);
+	if (rc_r96 != 0 || awdl_role != 6u || rc_p97 != 0 || strcmp(awdl_parent, "en0") != 0 ||
+	    rc_164_short != EINVAL || rc_164_set != 0 || rc_164_get != 0 || !pt_match || rc_164_bad != EINVAL) {
+		fails++;
+	}
+	close(fd);
+
+	/* 3. Live MHI card_sleep toggle (1 -> 0 -> 1) verifying L1.2/M2 clean wake & re-enable */
+	char wifi_card_off[256] = "", wifi_card_after[256] = "", wifi_rings_after[384] = "";
+	int toggle_ok = 0;
+	if (has_card_sleep) {
+		bool s0 = perf_sysctl_set_u32("kern.annibale.wifi_card_sleep", 0u);
+		usleep(500000);
+		perf_sysctl_str("kern.annibale.wifi_card", wifi_card_off, sizeof(wifi_card_off));
+		bool s1 = perf_sysctl_set_u32("kern.annibale.wifi_card_sleep", card_sleep0);
+		usleep(700000);
+		perf_sysctl_str("kern.annibale.wifi_card", wifi_card_after, sizeof(wifi_card_after));
+		perf_sysctl_str("kern.annibale.wifi_rings", wifi_rings_after, sizeof(wifi_rings_after));
+		toggle_ok = (s0 && s1 &&
+		    strstr(wifi_card_off, "failed=0") != NULL && strstr(wifi_card_off, "faults=0") != NULL &&
+		    strstr(wifi_card_after, "failed=0") != NULL && strstr(wifi_card_after, "faults=0") != NULL) ? 1 : 0;
+		printf("waffle_probe: perf_wireless card_sleep_toggle ok=%d off=[%s] restored=[%s]\n",
+		    toggle_ok, wifi_card_off, wifi_card_after);
+		printf("waffle_probe: perf_wireless wifi_rings_after=[%s]\n", wifi_rings_after);
+		if (!toggle_ok) fails++;
+	}
+
+	printf("waffle_probe: perf_wireless summary fails=%d\n", fails);
+	return fails == 0 ? 0 : 1;
 }
 
 #endif /* WAFFLE_PERF_BENCH_INC */
