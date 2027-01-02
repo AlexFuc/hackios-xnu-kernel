@@ -1272,9 +1272,11 @@ https_apple_ipv4_ex(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSDa
 	NSURL *u = [NSURL URLWithString:urlStr];
 	NSString *host = u.host;
 	if (!host.length) return nil;
-	/* Strict Apple/iCloud endpoint guard */
+	/* Strict Apple/iCloud/CDN endpoint guard (includes mzstatic/cdn-apple for SAP certs) */
 	NSString *hostLower = host.lowercaseString;
-	if (![hostLower hasSuffix:@".apple.com"] && ![hostLower hasSuffix:@".icloud.com"]) {
+	if (![hostLower hasSuffix:@".apple.com"] && ![hostLower hasSuffix:@".icloud.com"] &&
+	    ![hostLower hasSuffix:@".icloud.com.cn"] && ![hostLower hasSuffix:@".mzstatic.com"] &&
+	    ![hostLower hasSuffix:@".cdn-apple.com"] && ![hostLower hasSuffix:@".apple-cloudkit.com"]) {
 		fprintf(stderr, "[waffle_anisetted] REFUSE non-apple host: %s\n", host.UTF8String);
 		return nil;
 	}

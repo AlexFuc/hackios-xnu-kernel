@@ -68,7 +68,9 @@ wf_is_apple_store_host(NSString *host)
 {
 	if (![host isKindOfClass:[NSString class]] || host.length == 0) return false;
 	NSString *low = host.lowercaseString;
-	return [low hasSuffix:@".apple.com"] || [low hasSuffix:@".icloud.com"];
+	return [low hasSuffix:@".apple.com"] || [low hasSuffix:@".icloud.com"] ||
+	       [low hasSuffix:@".icloud.com.cn"] || [low hasSuffix:@".mzstatic.com"] ||
+	       [low hasSuffix:@".cdn-apple.com"] || [low hasSuffix:@".apple-cloudkit.com"];
 }
 
 static bool
