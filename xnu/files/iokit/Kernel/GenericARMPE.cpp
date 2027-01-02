@@ -390,6 +390,10 @@ setDTPropIfAbsent(IORegistryEntry * entry, const char * key, const void * bytes,
  *  - /arm-io/accel & /arm-io/gyro: accelerometer & gyroscope capabilities
  *  - /arm-io soc-generation="H18": performance-gaming-tier, arkit, a12+
  *  - /arm-io/isp camera-front=1: front-facing-camera
+ *  - /arm-io/pearl-sep: Face ID (Pearl) presence checked by BiometricKit
+ *    (BKDevicePearl +deviceAvailableWithFailure: looks up
+ *    IODeviceTree:/arm-io/pearl-sep) and by MobileGestalt; the stock pearl
+ *    LaunchDaemon uses the same node name in _LimitLoadToDeviceTree
  *  - /product/camera auto-focus=1: auto-focus-camera
  */
 static void
@@ -414,6 +418,13 @@ publishWaffleCapabilities(void)
 		IORegistryEntry * isp = ensureDTChild(armio, "/arm-io/isp", "isp");
 		setDTPropIfAbsent(isp, "camera-front", oneLE, sizeof(oneLE));
 		OSSafeReleaseNULL(isp);
+
+		/* Face ID (Pearl) presence: BiometricKit's BKDevicePearl checks
+		 * IODeviceTree:/arm-io/pearl-sep before offering Face ID enrollment;
+		 * our Pearl BKDM plugin (libBKDM1.dylib) provides the actual biometry. */
+		IORegistryEntry * pearl = ensureDTChild(armio, "/arm-io/pearl-sep", "pearl-sep");
+		setDTPropIfAbsent(pearl, "built-in", oneLE, sizeof(oneLE));
+		OSSafeReleaseNULL(pearl);
 		armio->release();
 	}
 	IORegistryEntry * product = IORegistryEntry::fromPath("/product", gIODTPlane);
