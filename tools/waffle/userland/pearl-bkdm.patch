@@ -1,7 +1,7 @@
 diff --git a/userland/src/boot/init_mount.inc b/userland/src/boot/init_mount.inc
 --- a/userland/src/boot/init_mount.inc
 +++ b/userland/src/boot/init_mount.inc
-@@ -668,6 +668,10 @@
+@@ -668,10 +668,19 @@
  		  "our audio HAL bundle in /System/Library/Audio/Plug-Ins/HAL" },
  		{ "/lib/AnnibaleMetal.bundle", "/flash/System/Library/Extensions/AnnibaleMetal.bundle",
  		  "our Metal driver bundle in /System/Library/Extensions" },
@@ -12,3 +12,13 @@ diff --git a/userland/src/boot/init_mount.inc b/userland/src/boot/init_mount.inc
  	};
  	for (unsigned i = 0; i < sizeof(bundles) / sizeof(bundles[0]); i++) {
  		if (stat(in_image(bundles[i].from), &fw_st) == 0) {
+-			check(mount_dir(bundles[i].to) && bind_dir(in_image(bundles[i].from), bundles[i].to),
++			struct stat target_st;
++			int target_ready = mount_dir(bundles[i].to);
++			if (!target_ready && lstat(bundles[i].to, &target_st) == 0 && (target_st.st_mode & S_IFMT) == S_IFREG) {
++				target_ready = 1;	/* bind a file over an existing system file */
++			}
++			check(target_ready && bind_dir(in_image(bundles[i].from), bundles[i].to),
+ 			    bundles[i].what);
+ 		}
+ 	}
