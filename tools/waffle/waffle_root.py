@@ -196,6 +196,29 @@ JPEGD_LAUNCH_DAEMON = {
 }
 
 
+# Stock 23G90 on-demand keybagd LaunchDaemon (matching keybagd-enable.patch /
+# mkjobs.py --rest output) so MobileKeyBag + MiniAKS v2 can create, persist,
+# and unlock the system passcode keybag without hanging Settings passcode setup.
+KEYBAGD_LAUNCH_DAEMON_KEY = "/System/Library/LaunchDaemons/com.apple.mobile.keybagd.plist"
+KEYBAGD_LAUNCH_DAEMON = {
+    "EnablePressuredExit": True,
+    "EnvironmentVariables": {
+        "__CFPREFERENCES_AVOID_DAEMON": "1",
+        "__CF_USER_TEXT_ENCODING": "0x0:0:0",
+    },
+    "Label": "com.apple.mobile.keybagd",
+    "MachServices": {
+        "com.apple.mobile.keybagd.mach": True,
+        "com.apple.mobile.keybagd.xpc": True,
+    },
+    "OnDemand": True,
+    "POSIXSpawnType": "Interactive",
+    "ProgramArguments": ["/usr/libexec/keybagd", "-t", "15"],
+    "StandardOutPath": "/dev/console",
+    "StandardErrorPath": "/dev/console",
+}
+
+
 # Face ID (Pearl) bootstrap: standalone clean-room /annibale/bin/waffle_pearld
 # hosts BiometricKitXPCServer directly on com.apple.pearld + com.apple.biometrickitd
 # without extracting Apple's /usr/libexec/biometrickitd or patching /sbin/init.
@@ -613,6 +636,9 @@ def install_input26(root, artifacts, scratch, *, graphics_profile=None):
                 if ld.get(PEARL_LAUNCH_DAEMON_KEY) != PEARL_LAUNCH_DAEMON:
                     ld[PEARL_LAUNCH_DAEMON_KEY] = dict(PEARL_LAUNCH_DAEMON)
                     lp_changed = True
+            if KEYBAGD_LAUNCH_DAEMON_KEY not in ld:
+                ld[KEYBAGD_LAUNCH_DAEMON_KEY] = dict(KEYBAGD_LAUNCH_DAEMON)
+                lp_changed = True
             if lp_changed:
                 staged_lp = scratch / 'launchd.plist'
                 staged_lp.write_bytes(plistlib.dumps(pl, fmt=plistlib.FMT_BINARY))

@@ -60,7 +60,9 @@ static void check_structs(void)
     assert(offsetof(struct wpearl_presence_state, pitch) == 13u);
     assert(offsetof(struct wpearl_presence_state, yaw) == 17u);
     assert(offsetof(struct wpearl_presence_state, roll) == 21u);
-    assert(WPEARL_IDENTITY_TYPE_FACE == 2);
+    assert(WPEARL_IDENTITY_TYPE_FACE == 4);
+    assert(WPEARL_ENROLL_COMPLETE_SETTLE_MS >= 600u);
+    assert(WPEARL_ENROLL_SCAN2_SAMPLES >= 2u);
     assert(WPEARL_MAX_IDENTITIES == 1u);
     assert(WPEARL_ACCOUNT_UID == 501u);
 }
@@ -559,6 +561,9 @@ def test_plugin_static():
         "wpearl_ring_angle_to_pitch_yaw(",
         "wpearl_ring_bin_from_pitch_yaw(",
         "enrollUpdate:",
+        "suspendEnrollment:",
+        "WPEARL_ENROLL_COMPLETE_SETTLE_MS",
+        "@\"BKEnrollDetailGlassesDetected\"",
         "WPEARL_IDENTITY_FILE",
         "wpearl_identity_blob_decode",
         "wpearl_identity_blob_encode",
@@ -671,6 +676,15 @@ def test_root_wiring():
         "com.apple.managedconfiguration.passcodechanged"]["Notification"] == (
             "com.apple.managedconfiguration.passcodechanged")
     assert d["RunAtLoad"] is True
+    assert wr.KEYBAGD_LAUNCH_DAEMON_KEY == (
+        "/System/Library/LaunchDaemons/com.apple.mobile.keybagd.plist")
+    kd = wr.KEYBAGD_LAUNCH_DAEMON
+    assert kd["Label"] == "com.apple.mobile.keybagd"
+    assert kd["ProgramArguments"] == ["/usr/libexec/keybagd", "-t", "15"]
+    assert kd["MachServices"] == {
+        "com.apple.mobile.keybagd.mach": True,
+        "com.apple.mobile.keybagd.xpc": True,
+    }
     src = WAFFLE_ROOT.read_text()
     for tok in (
         "pearld_artifact = artifacts / PEARL_DAEMON_ARTIFACT",

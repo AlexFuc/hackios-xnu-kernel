@@ -25,11 +25,20 @@
 extern "C" {
 #endif
 
-/* BiometricKitIdentity type for a Face ID identity (Touch ID finger is 1). */
-#define WPEARL_IDENTITY_TYPE_FACE   2
+/* BiometricKitIdentity server type for Face ID (23G90 BKIdentity maps 4->2, 1->1). */
+#define WPEARL_IDENTITY_TYPE_FACE   4
 #define WPEARL_MAX_IDENTITIES       1u
 #define WPEARL_ACCOUNT_UID          501u
 #define WPEARL_DAEMON_INFO_VERSION  1u
+/* Wait past BiometricKitUI's 0.50 s State 7->8 transition delay so
+ * finishedWithIdentity's 0.40 s dispatch_after captures startingState==8
+ * and setState:10 is never dropped by state-startingState mismatch.
+ * Debounce Pass 1's 1.0 s State 5->6 transition window before accepting Pass 2's
+ * final completeEnrollmentWithClient: call. */
+#define WPEARL_ENROLL_COMPLETE_SETTLE_MS 700u
+#define WPEARL_ENROLL_PASS1_QUIET_MS     1250u
+#define WPEARL_ENROLL_PASS1_DEBOUNCE_MS  1500u
+#define WPEARL_ENROLL_SCAN2_SAMPLES      4u
 
 /* 23G90 SKS lockout bitmask (identical to the Mesa plugin's verified values). */
 enum {

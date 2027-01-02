@@ -110,6 +110,7 @@ extern os_log_t gWafflePearlLog;
                   options:(NSDictionary *)options
                    client:(id)client;
 - (int)enrollContinue;
+- (int)suspendEnrollment:(BOOL)suspend withClient:(id)client;
 - (int)completeEnrollmentWithClient:(id)client;
 - (void)sendStatusMessage:(uint32_t)msg toClient:(BiometricKitXPCExportedClientObject *)client;
 - (void)switchToNextBioOperation:(BOOL)stopCurrent;

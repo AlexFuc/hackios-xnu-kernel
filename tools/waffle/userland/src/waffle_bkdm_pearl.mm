@@ -147,8 +147,12 @@ wpearl_query_aks_flags(bool *out_ok)
 	int _faceFd;
 	dispatch_queue_t _hwQueue;
 	_Atomic uint64_t _activeSeq;
-	_Atomic uint64_t _completeRequestedSeq;
-	_Atomic uint64_t _continueRequestedSeq;
+	_Atomic uint64_t _pass1CompleteSeq;
+	_Atomic int64_t _pass1CompleteAtMs;
+	_Atomic uint64_t _finalCompleteSeq;
+	_Atomic int64_t _finalCompleteAtMs;
+	_Atomic uint64_t _suspendSeq;
+	_Atomic BOOL _enrollClientToComplete;
 	dispatch_semaphore_t _enrollEventSem;
 	__weak BiometricOperation *_currentOp;
 	__weak BiometricMatchOperation *_extendEnrollOp;
@@ -219,8 +223,12 @@ wpearl_query_aks_flags(bool *out_ok)
 	_faceFd = fd;
 	_hwQueue = dispatch_queue_create("com.waffle.bkdm.pearl.hw", DISPATCH_QUEUE_SERIAL);
 	_activeSeq = 0;
-	_completeRequestedSeq = 0;
-	_continueRequestedSeq = 0;
+	_pass1CompleteSeq = 0;
+	_pass1CompleteAtMs = 0;
+	_finalCompleteSeq = 0;
+	_finalCompleteAtMs = 0;
+	_suspendSeq = 0;
+	_enrollClientToComplete = YES;
 	_enrollEventSem = dispatch_semaphore_create(0);
 	_bioFailCount = 0;
 	_bioLockedOut = NO;
@@ -852,7 +860,11 @@ wpearl_query_aks_flags(bool *out_ok)
                    options:(NSDictionary *)options
                     client:(id)client
 {
-	wklog("initEnrollOperation type=%d uid=%u opts=%s", biometricType, userID,
+	NSNumber *ctc = options[@"BKOptionEnrollClientToComplete"];
+	BOOL clientToComplete = [ctc isKindOfClass:[NSNumber class]] ? ctc.boolValue : NO;
+	atomic_store(&_enrollClientToComplete, clientToComplete);
+	wklog("initEnrollOperation type=%d uid=%u clientToComplete=%d opts=%s",
+	    biometricType, userID, clientToComplete ? 1 : 0,
 	    options ? options.description.UTF8String : "nil");
 	return [super initEnrollOperation:op biometricType:biometricType userID:userID
 	    options:options client:client];
@@ -860,9 +872,22 @@ wpearl_query_aks_flags(bool *out_ok)
 
 - (int)enrollContinue
 {
+	/* 23G90 BiometricKit calls enrollContinue routinely from statusMessage:;
+	 * it does NOT signal Scan 2 or completion. */
+	return 0;
+}
+
+- (int)suspendEnrollment:(BOOL)suspend withClient:(id)client
+{
+	(void)client;
 	uint64_t cur = atomic_load(&_activeSeq);
-	atomic_store(&_continueRequestedSeq, cur);
-	wklog("enrollContinue seq=%llu", (unsigned long long)cur);
+	if (suspend) {
+		atomic_store(&_suspendSeq, cur);
+		wklog("suspendEnrollment suspend=1 seq=%llu", (unsigned long long)cur);
+	} else {
+		atomic_store(&_suspendSeq, 0);
+		wklog("suspendEnrollment suspend=0 (resume) seq=%llu", (unsigned long long)cur);
+	}
 	if (_enrollEventSem != nil) {
 		dispatch_semaphore_signal(_enrollEventSem);
 	}
@@ -873,8 +898,29 @@ wpearl_query_aks_flags(bool *out_ok)
 {
 	(void)client;
 	uint64_t cur = atomic_load(&_activeSeq);
-	atomic_store(&_completeRequestedSeq, cur);
-	wklog("completeEnrollmentWithClient seq=%llu", (unsigned long long)cur);
+	int64_t now = wf_now_ms();
+	/* 23G90 BiometricKitUI calls completeEnrollmentWithClient: TWICE on a single
+	 * BKEnrollPearlOperation:
+	 *   1st call: end of State 5 (Scan 1 -> 1.0 s delay -> State 6 "Continue").
+	 *             Duplicate calls may arrive within that 1.0 s window while state==5.
+	 *   2nd call: end of State 7 (Scan 2 -> 0.50 s delay -> State 8 -> enrollResult -> State 10). */
+	if (atomic_load(&_pass1CompleteSeq) != cur) {
+		atomic_store(&_pass1CompleteAtMs, now);
+		atomic_store(&_pass1CompleteSeq, cur);
+		wklog("completeEnrollmentWithClient seq=%llu pass=1 (State 5 -> State 6)",
+		    (unsigned long long)cur);
+	} else {
+		int64_t p1At = atomic_load(&_pass1CompleteAtMs);
+		if (now - p1At < (int64_t)WPEARL_ENROLL_PASS1_DEBOUNCE_MS) {
+			wklog("completeEnrollmentWithClient seq=%llu pass=1-dup (%lld ms)",
+			    (unsigned long long)cur, (long long)(now - p1At));
+		} else if (atomic_load(&_finalCompleteSeq) != cur) {
+			atomic_store(&_finalCompleteAtMs, now);
+			atomic_store(&_finalCompleteSeq, cur);
+			wklog("completeEnrollmentWithClient seq=%llu pass=2 FINAL (State 7 -> State 8)",
+			    (unsigned long long)cur);
+		}
+	}
 	if (_enrollEventSem != nil) {
 		dispatch_semaphore_signal(_enrollEventSem);
 	}
@@ -896,8 +942,12 @@ wpearl_clampf(float v, float lo, float hi)
 		return EINVAL;
 	}
 	uint64_t seq = atomic_fetch_add(&_activeSeq, 1) + 1;
-	atomic_store(&_completeRequestedSeq, 0);
-	atomic_store(&_continueRequestedSeq, 0);
+	atomic_store(&_pass1CompleteSeq, 0);
+	atomic_store(&_pass1CompleteAtMs, 0);
+	atomic_store(&_finalCompleteSeq, 0);
+	atomic_store(&_finalCompleteAtMs, 0);
+	atomic_store(&_suspendSeq, 0);
+	BOOL clientToComplete = atomic_load(&_enrollClientToComplete);
 	while (_enrollEventSem != nil &&
 	    dispatch_semaphore_wait(_enrollEventSem, DISPATCH_TIME_NOW) == 0) {
 	}
@@ -952,6 +1002,7 @@ wpearl_clampf(float v, float lo, float hi)
 
 		NSMutableArray<WFFacePrint *> *prints = [NSMutableArray array];
 		const NSUInteger want = WPEARL_ENROLL_SAMPLES;
+		NSUInteger targetPrints = want;
 		int64_t deadline = wf_now_ms() + WPEARL_ENROLL_TIMEOUT_MS;
 		struct wpearl_enroll_cluster_state cstate;
 		wpearl_enroll_cluster_init(&cstate);
@@ -964,6 +1015,7 @@ wpearl_clampf(float v, float lo, float hi)
 		__block uint32_t sweepIdx = 0u;
 		BOOL centerSent = NO;
 		BOOL ringWarmupDone = NO;
+		__block BOOL scan2Active = NO;
 		BOOL completedByClient = NO;
 		unsigned faceSeenCount = 0;
 		unsigned usableSeenCount = 0;
@@ -974,7 +1026,11 @@ wpearl_clampf(float v, float lo, float hi)
 
 		void (^emitSweepBins)(unsigned, uint16_t) = ^(unsigned count, uint16_t pct) {
 			for (unsigned k = 0; k < count && atomic_load(&self->_activeSeq) == seq; k++) {
-				if (atomic_load(&self->_completeRequestedSeq) == seq) {
+				if (atomic_load(&self->_finalCompleteSeq) == seq ||
+				    atomic_load(&self->_suspendSeq) == seq) {
+					break;
+				}
+				if (!scan2Active && atomic_load(&self->_pass1CompleteSeq) == seq) {
 					break;
 				}
 				unsigned bin = sweepIdx % WPEARL_RING_BINS;
@@ -1000,27 +1056,85 @@ wpearl_clampf(float v, float lo, float hi)
 			}
 		};
 
-		/* Main capture + interactive/guided Pearl ring loop. */
+		/* Main capture + interactive/guided Pearl ring loop:
+		 *   Pass 1 (State 4->5): lock center, collect 6 prints, fill Scan 1 ring ->
+		 *     client calls completeEnrollmentWithClient: #1 (State 5 -> 1.0 s -> State 6).
+		 *   Pass 2 (State 6->7): wait out 1.25 s quiet window, stream live poses + gentle
+		 *     sweep so Scan 2 fills smoothly once user taps "Continue" ->
+		 *     client calls completeEnrollmentWithClient: #2 (State 7 -> 0.50 s -> State 8). */
+		int64_t lastPass2NudgeMs = 0;
 		while (atomic_load(&_activeSeq) == seq && wf_now_ms() < deadline) {
-			if (atomic_load(&_completeRequestedSeq) == seq && prints.count >= 2u) {
+			if (atomic_load(&_finalCompleteSeq) == seq && prints.count >= 2u) {
 				completedByClient = YES;
 				break;
 			}
-			/* Legacy 2-phase handler: enrollContinue starts a fresh second ring pass. */
-			if (atomic_load(&_continueRequestedSeq) == seq) {
-				atomic_store(&_continueRequestedSeq, 0);
-				wklog("enroll continuing into second scan pass prints=%u", (unsigned)prints.count);
+			/* Pause cleanly if the host app backgrounds / suspends enrollment. */
+			if (atomic_load(&_suspendSeq) == seq) {
+				wklog("enroll paused (suspended) pass=%d prints=%u",
+				    scan2Active ? 2 : 1, (unsigned)prints.count);
+				while (atomic_load(&_activeSeq) == seq &&
+				    atomic_load(&_suspendSeq) == seq &&
+				    atomic_load(&_finalCompleteSeq) != seq) {
+					if (self->_enrollEventSem != nil) {
+						(void)dispatch_semaphore_wait(self->_enrollEventSem,
+						    dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC));
+					} else {
+						wf_sleep_ms(150);
+					}
+				}
+				deadline = wf_now_ms() + WPEARL_ENROLL_TIMEOUT_MS;
+				if (atomic_load(&_activeSeq) != seq) {
+					break;
+				}
+				if (atomic_load(&_finalCompleteSeq) == seq && prints.count >= 2u) {
+					completedByClient = YES;
+					break;
+				}
+			}
+			/* Transition Pass 1 -> Pass 2 once State 5 emits completeEnrollmentWithClient: #1. */
+			if (!scan2Active && atomic_load(&_pass1CompleteSeq) == seq) {
+				scan2Active = YES;
+				int64_t p1At = atomic_load(&_pass1CompleteAtMs);
+				wklog("enroll Pass 1 done -> quiet %u ms before Scan 2 (prints=%u)",
+				    WPEARL_ENROLL_PASS1_QUIET_MS, (unsigned)prints.count);
+				/* Stay quiet while BiometricKitUI's 1.0 s State 5->6 timer fires. */
+				while (atomic_load(&_activeSeq) == seq &&
+				    atomic_load(&_finalCompleteSeq) != seq) {
+					int64_t el = wf_now_ms() - p1At;
+					if (el >= (int64_t)WPEARL_ENROLL_PASS1_QUIET_MS) {
+						break;
+					}
+					wf_sleep_ms(40);
+				}
+				if (atomic_load(&_activeSeq) != seq) {
+					break;
+				}
 				pillMask = 0u;
 				sweepIdx = 0u;
-				centerSent = NO;
 				ringWarmupDone = NO;
-				deadline = wf_now_ms() + WPEARL_ENROLL_TIMEOUT_MS;
+				NSUInteger nextTarget = prints.count + WPEARL_ENROLL_SCAN2_SAMPLES;
+				if (nextTarget > WFFACE_TEMPLATE_MAX) {
+					nextTarget = WFFACE_TEMPLATE_MAX;
+				}
+				targetPrints = nextTarget;
+				/* Give user generous time on State 6 ("Continue") + Scan 2. */
+				deadline = wf_now_ms() + 90000;
+				lastPass2NudgeMs = wf_now_ms();
+				/* Ensure _bioKitCompletionPercentage reaches 1.0 for State 7 completion. */
+				dispatch_async(cmdQ, ^{
+					if (atomic_load(&self->_activeSeq) == seq) {
+						[self sendStatusMessage:(WPEARL_STATUS_ENROLL_PROGRESS + 255u) toClient:client];
+					}
+				});
+				wklog("enroll Pass 2 ready prints=%u target=%u",
+				    (unsigned)prints.count, (unsigned)targetPrints);
+				continue;
 			}
 			@autoreleasepool {
 			CVPixelBufferRef pb = NULL;
 			if (![cam grabPixelBuffer:&pb timeoutMs:350]) {
-				if (centerSent && prints.count >= want) {
-					emitSweepBins(2u, 100u);
+				if (centerSent && scan2Active && prints.count >= want) {
+					emitSweepBins(1u, 100u);
 				}
 				continue;
 			}
@@ -1028,13 +1142,13 @@ wpearl_clampf(float v, float lo, float hi)
 			WFFacePrint *fp = wf_face_print_from_pixel_buffer(pb, &info);
 			CVPixelBufferRelease(pb);
 			if (!info.ok) {
-				emitEnrollUpdate(0u, false, false,
+				emitEnrollUpdate(scan2Active ? 100u : 0u, false, false,
 				    WPEARL_NEUTRAL_PITCH_DEG, 0.0f, 0.0f, centerSent, sectorMask);
 				continue;
 			}
 			faceSeenCount++;
 			if (info.multiple_faces) {
-				emitEnrollUpdate(0u, true, true,
+				emitEnrollUpdate(scan2Active ? 100u : 0u, true, true,
 				    WPEARL_NEUTRAL_PITCH_DEG, 0.0f, 0.0f, centerSent, sectorMask);
 				continue;
 			}
@@ -1048,14 +1162,14 @@ wpearl_clampf(float v, float lo, float hi)
 			    ? wpearl_clampf(info.roll_rad * kRadToDeg, -30.0f, 30.0f) : 0.0f;
 
 			/* Calibrate BKUIPearlEnrollView _pitchCorrection on -20 deg and
-			 * transition State 4 (Positioning) -> State 5/7 (Scan) via center=3. */
+			 * transition State 4 (Positioning) -> State 5 (Scan 1) via center=3. */
 			if (!centerSent && info.usable) {
 				for (int c = 0; c < 6 && atomic_load(&_activeSeq) == seq; c++) {
 					emitEnrollUpdate(10u, true, false,
 					    WPEARL_NEUTRAL_PITCH_DEG, 0.0f, 0.0f, false, 0u);
 					wf_sleep_ms(20);
 				}
-				emitEnrollUpdate(100u, true, false,
+				emitEnrollUpdate(50u, true, false,
 				    WPEARL_NEUTRAL_PITCH_DEG, 0.0f, 0.0f, true, 0u);
 				centerSent = YES;
 				wklog("enroll center locked -> scan state (area=%.3f)", (double)info.area_frac);
@@ -1065,14 +1179,20 @@ wpearl_clampf(float v, float lo, float hi)
 			/* Once in Scan state, prime the >10 frame fill threshold with live pose. */
 			if (centerSent && !ringWarmupDone) {
 				ringWarmupDone = YES;
-				for (int w = 0; w < 11 && atomic_load(&_activeSeq) == seq; w++) {
+				uint16_t warmPct = scan2Active ? 100u : 50u;
+				for (int w = 0; w < 11 && atomic_load(&_activeSeq) == seq &&
+				    atomic_load(&_suspendSeq) != seq &&
+				    atomic_load(&_finalCompleteSeq) != seq; w++) {
+					if (!scan2Active && atomic_load(&_pass1CompleteSeq) == seq) {
+						break;
+					}
 					double ang = ((double)w / 11.0) * (kTwoPi / 8.0);
 					float pDeg = livePitchDeg;
 					float yDeg = liveYawDeg;
 					if (wpearl_ring_bin_from_pitch_yaw(pDeg, yDeg) < 0) {
 						wpearl_ring_angle_to_pitch_yaw(ang, kSweepRadiusDeg, &pDeg, &yDeg);
 					}
-					emitEnrollUpdate(100u, true, false, pDeg, yDeg, liveRollDeg, true, sectorMask);
+					emitEnrollUpdate(warmPct, true, false, pDeg, yDeg, liveRollDeg, true, sectorMask);
 					wf_sleep_ms(18);
 				}
 			}
@@ -1082,8 +1202,21 @@ wpearl_clampf(float v, float lo, float hi)
 				if (liveBin >= 0) {
 					pillMask |= (1u << (unsigned)liveBin);
 					sectorMask |= (uint8_t)(1u << (((unsigned)liveBin * 8u) / WPEARL_RING_BINS));
-					emitEnrollUpdate(100u, true, false,
+					emitEnrollUpdate(scan2Active ? 100u : 50u, true, false,
 					    livePitchDeg, liveYawDeg, liveRollDeg, true, sectorMask);
+				}
+				/* In Pass 2 (State 6/7), continuously sweep ring bins gently while a face
+				 * is visible so State 7 fills smoothly right after the user taps "Continue",
+				 * regardless of how long they pause on State 6. */
+				if (scan2Active && info.usable) {
+					int64_t nowNudge = wf_now_ms();
+					if (nowNudge - lastPass2NudgeMs >= 90) {
+						lastPass2NudgeMs = nowNudge;
+						if (pillMask == 0xffffffffu) {
+							pillMask = 0u;
+						}
+						emitSweepBins(2u, 100u);
+					}
 				}
 			}
 
@@ -1099,7 +1232,7 @@ wpearl_clampf(float v, float lo, float hi)
 				continue;
 			}
 
-			if (prints.count < want) {
+			if (prints.count < targetPrints) {
 				int64_t now = wf_now_ms();
 				int sec = info.has_pose
 				    ? wpearl_pose_sector_from_angles(info.yaw_rad, info.pitch_rad) : -1;
@@ -1140,13 +1273,19 @@ wpearl_clampf(float v, float lo, float hi)
 					if (sec >= 0) {
 						sectorMask |= (uint8_t)(1u << sec);
 					}
-					uint32_t progress = (uint32_t)((prints.count * 255u) / (want ? want : 1u));
-					if (progress < 16u) progress = 16u;
-					if (progress > 255u) progress = 255u;
+					uint32_t progress;
+					if (!scan2Active) {
+						progress = (uint32_t)((prints.count * 128u) / (want ? want : 1u));
+						if (progress < 16u) progress = 16u;
+						if (progress > 128u) progress = 128u;
+					} else {
+						progress = 255u;
+					}
 					uint32_t msg = WPEARL_STATUS_ENROLL_PROGRESS + progress;
-					wklog("enroll sample=%u/%u kind=%d progress=%u area=%.3f sec=%d mask=0x%02x pills=0x%08x yaw=%.2f pitch=%.2f d0=%.3f",
-					    (unsigned)prints.count, (unsigned)want, (int)activeKind, progress,
-					    (double)info.area_frac, sec, (unsigned)sectorMask, (unsigned)pillMask,
+					wklog("enroll sample=%u/%u pass=%d kind=%d progress=%u area=%.3f sec=%d mask=0x%02x pills=0x%08x yaw=%.2f pitch=%.2f d0=%.3f",
+					    (unsigned)prints.count, (unsigned)targetPrints, scan2Active ? 2 : 1,
+					    (int)activeKind, progress, (double)info.area_frac, sec,
+					    (unsigned)sectorMask, (unsigned)pillMask,
 					    (double)info.yaw_rad, (double)info.pitch_rad, (double)distAnchor);
 					dispatch_async(cmdQ, ^{
 						if (atomic_load(&self->_activeSeq) == seq) {
@@ -1154,46 +1293,43 @@ wpearl_clampf(float v, float lo, float hi)
 						}
 					});
 					/* Advance circular pills proportionally with each captured sample. */
-					if (centerSent) {
-						emitSweepBins(5u, 100u);
+					if (centerSent && !scan2Active) {
+						emitSweepBins(5u, 50u);
 					}
 				}
 			}
 
-			/* Once we have all required biometric samples, finish sweeping all 32 ring bins
-			 * and wait briefly for BiometricKitUI's completeEnrollmentWithClient: (or enrollContinue). */
-			if (prints.count >= want && centerSent) {
+			/* Pass 1 completion: once Scan 1 has all required samples, finish sweeping all
+			 * 32 ring bins and wait for State 5's completeEnrollmentWithClient: #1.
+			 * (Non-UI clients with clientToComplete=NO finalize directly here.) */
+			if (!scan2Active && prints.count >= targetPrints && centerSent) {
 				if (pillMask != 0xffffffffu) {
 					unsigned rem = 0u;
 					for (unsigned b = 0; b < WPEARL_RING_BINS; b++) {
 						if ((pillMask & (1u << b)) == 0u) rem++;
 					}
-					emitSweepBins(rem, 100u);
+					emitSweepBins(rem, 50u);
 				}
-				/* Extra full 16-point assurance pass so every pill in BKUIPearlPillContainerView hits 1.0. */
 				for (unsigned p = 0; p < 16u && atomic_load(&_activeSeq) == seq &&
-				    atomic_load(&_completeRequestedSeq) != seq; p++) {
+				    atomic_load(&_pass1CompleteSeq) != seq &&
+				    atomic_load(&_suspendSeq) != seq; p++) {
 					double ang = ((double)p / 16.0) * kTwoPi;
 					float pDeg = WPEARL_NEUTRAL_PITCH_DEG;
 					float yDeg = 0.0f;
 					wpearl_ring_angle_to_pitch_yaw(ang, kSweepRadiusDeg, &pDeg, &yDeg);
-					emitEnrollUpdate(100u, true, false, pDeg, yDeg, 0.0f, true, 0xffu);
+					emitEnrollUpdate(50u, true, false, pDeg, yDeg, 0.0f, true, 0xffu);
 					wf_sleep_ms(35);
 				}
-				dispatch_async(cmdQ, ^{
-					if (atomic_load(&self->_activeSeq) == seq) {
-						[self sendStatusMessage:(WPEARL_STATUS_ENROLL_PROGRESS + 255u) toClient:client];
-					}
-				});
-				wklog("enroll ring complete prints=%u wireFrames=%u waiting client complete",
+				if (!clientToComplete) {
+					break;
+				}
+				wklog("enroll Pass 1 ring complete prints=%u wireFrames=%u waiting State 5 complete",
 				    (unsigned)prints.count, wireFrame);
-				int64_t waitEnd = wf_now_ms() + 3500;
+				int64_t waitEnd = wf_now_ms() + 8000;
 				while (atomic_load(&_activeSeq) == seq && wf_now_ms() < waitEnd) {
-					if (atomic_load(&_completeRequestedSeq) == seq) {
-						completedByClient = YES;
-						break;
-					}
-					if (atomic_load(&_continueRequestedSeq) == seq) {
+					if (atomic_load(&_pass1CompleteSeq) == seq ||
+					    atomic_load(&_finalCompleteSeq) == seq ||
+					    atomic_load(&_suspendSeq) == seq) {
 						break;
 					}
 					if (self->_enrollEventSem != nil) {
@@ -1202,17 +1338,15 @@ wpearl_clampf(float v, float lo, float hi)
 					} else {
 						wf_sleep_ms(100);
 					}
-					if (atomic_load(&_completeRequestedSeq) == seq) {
-						completedByClient = YES;
+					if (atomic_load(&_pass1CompleteSeq) == seq ||
+					    atomic_load(&_finalCompleteSeq) == seq ||
+					    atomic_load(&_suspendSeq) == seq) {
 						break;
 					}
-					if (atomic_load(&_continueRequestedSeq) == seq) {
-						break;
-					}
-					/* Keep nudging ring gently while waiting for UI advanceEnrollmentState. */
-					emitSweepBins(2u, 100u);
+					emitSweepBins(2u, 50u);
 				}
-				if (atomic_load(&_continueRequestedSeq) == seq) {
+				if (atomic_load(&_pass1CompleteSeq) == seq ||
+				    atomic_load(&_suspendSeq) == seq) {
 					continue;
 				}
 				break;
@@ -1313,8 +1447,29 @@ wpearl_clampf(float v, float lo, float hi)
 			(void)[self persistIdentityUUID:uuidBox.b forUid:uid];
 		}
 		BiometricKitIdentity *ident = [self makeIdentityWithUUID:uuidBox.b];
-		wklog("enroll complete uid=%u frames=%llu wireFrames=%u clientComplete=%d sending enrollResult",
-		    uid, (unsigned long long)framesSeen, wireFrame, completedByClient ? 1 : 0);
+		/* Let BiometricKitUI's 0.50 s State 7->8 transition complete before
+		 * enrollResult triggers finishedWithIdentity's 0.40 s -> setState:10. */
+		int64_t completeAt = atomic_load(&self->_finalCompleteAtMs);
+		if (completeAt > 0) {
+			while (atomic_load(&self->_activeSeq) == seq) {
+				int64_t elapsed = wf_now_ms() - completeAt;
+				if (elapsed >= (int64_t)WPEARL_ENROLL_COMPLETE_SETTLE_MS) {
+					break;
+				}
+				int64_t rem = (int64_t)WPEARL_ENROLL_COMPLETE_SETTLE_MS - elapsed;
+				wf_sleep_ms((uint32_t)(rem > 50 ? 50 : rem));
+			}
+		}
+		if (atomic_load(&self->_activeSeq) != seq) {
+			wklog("enroll canceled during settle seq=%llu", (unsigned long long)seq);
+			return;
+		}
+		NSDictionary *enrollDetails = @{
+			@"BKEnrollDetailGlassesDetected": @NO,
+		};
+		wklog("enroll complete uid=%u type=%d frames=%llu wireFrames=%u clientComplete=%d sending enrollResult",
+		    uid, ident ? ident.type : -1, (unsigned long long)framesSeen, wireFrame,
+		    completedByClient ? 1 : 0);
 		dispatch_sync(cmdQ, ^{
 			if (atomic_load(&self->_activeSeq) != seq) {
 				return;
@@ -1327,7 +1482,7 @@ wpearl_clampf(float v, float lo, float hi)
 				self->_currentOp = nil;
 			}
 			[self sendStatusMessage:(WPEARL_STATUS_ENROLL_PROGRESS + 255u) toClient:client];
-			[client enrollResult:ident details:nil];
+			[client enrollResult:ident details:enrollDetails];
 			[self updateEnrollmentChangedNotification:YES];
 			[self switchToNextBioOperation:YES];
 		});
