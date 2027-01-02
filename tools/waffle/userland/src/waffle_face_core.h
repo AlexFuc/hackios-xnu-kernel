@@ -76,11 +76,15 @@ void wf_post_unlock_notify(void);
 	uint64_t _seq;
 	uint64_t _lastSeq;
 	BOOL _running;
+	BOOL _useNative;
+	BOOL _preferTap;
+	int _stopReq;
 	id _errObs;
 	id _intObs;
 	id _intEndObs;
 }
 - (BOOL)start:(NSError **)errOut;
+- (BOOL)startPreferTap:(BOOL)preferTap error:(NSError **)errOut;
 - (void)stop;
 - (BOOL)grabPixelBuffer:(CVPixelBufferRef *)out timeoutMs:(int)timeoutMs;
 - (BOOL)isRunning;

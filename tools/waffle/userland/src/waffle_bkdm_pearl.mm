@@ -836,6 +836,30 @@ wpearl_query_aks_flags(bool *out_ok)
 	}
 }
 
+- (int)initEnrollOperation:(BiometricEnrollOperation *)op
+             biometricType:(int)biometricType
+                    userID:(uint32_t)userID
+                   options:(NSDictionary *)options
+                    client:(id)client
+{
+	wklog("initEnrollOperation type=%d uid=%u opts=%s", biometricType, userID,
+	    options ? options.description.UTF8String : "nil");
+	return [super initEnrollOperation:op biometricType:biometricType userID:userID
+	    options:options client:client];
+}
+
+- (int)enrollContinue
+{
+	return 0;
+}
+
+- (int)completeEnrollmentWithClient:(id)client
+{
+	(void)client;
+	wklog("completeEnrollmentWithClient");
+	return 0;
+}
+
 - (int)performEnrollCommand:(BiometricEnrollOperation *)op
 {
 	if (op == nil || op.userID != WPEARL_ACCOUNT_UID) {
@@ -852,7 +876,7 @@ wpearl_query_aks_flags(bool *out_ok)
 		wklog("enroll start uid=%u seq=%llu", uid, (unsigned long long)seq);
 		WFFaceCamera *cam = [[WFFaceCamera alloc] init];
 		NSError *err = nil;
-		if (![cam start:&err]) {
+		if (![cam startPreferTap:YES error:&err]) {
 			const char *reason = err ? err.localizedDescription.UTF8String : "unknown";
 			wf_log("bkdm.pearl: enroll camera start failed: %s", reason);
 			wklog("enroll camera start failed: %s", reason);
@@ -872,6 +896,9 @@ wpearl_query_aks_flags(bool *out_ok)
 		NSMutableArray<VNFeaturePrintObservation *> *prints = [NSMutableArray array];
 		const NSUInteger want = WPEARL_ENROLL_SAMPLES;
 		int64_t deadline = wf_now_ms() + WPEARL_ENROLL_TIMEOUT_MS;
+		int64_t lastSampleMs = 0;
+		unsigned faceSeenCount = 0;
+		unsigned usableSeenCount = 0;
 		while (prints.count < want && atomic_load(&_activeSeq) == seq &&
 		    wf_now_ms() < deadline) {
 			@autoreleasepool {
@@ -882,21 +909,37 @@ wpearl_query_aks_flags(bool *out_ok)
 			wf_face_info info;
 			VNFeaturePrintObservation *fp = wf_face_print_from_pixel_buffer(pb, &info);
 			CVPixelBufferRelease(pb);
+			if (info.ok) {
+				faceSeenCount++;
+			}
 			if (fp == nil || !info.ok || !info.usable) {
 				continue;
 			}
-			float nearest = INFINITY;
-			if (prints.count > 0 && wf_best_distance(fp, prints, &nearest) &&
-			    nearest < 0.04f) {
-				continue; /* duplicate pose */
+			usableSeenCount++;
+			int64_t now = wf_now_ms();
+			if (prints.count > 0) {
+				float distAnchor = 0.0f;
+				NSError *de = nil;
+				if ([fp computeDistance:&distAnchor toFeaturePrintObservation:prints[0]
+				    error:&de] && distAnchor > 0.58f) {
+					wklog("enroll reject outlier distAnchor=%.3f", distAnchor);
+					continue;
+				}
+				float nearest = INFINITY;
+				BOOL steadyFallback = (lastSampleMs != 0 && (now - lastSampleMs) >= 650);
+				if (!steadyFallback && wf_best_distance(fp, prints, &nearest) &&
+				    nearest < 0.03f) {
+					continue; /* wait briefly for head motion or steady fallback */
+				}
 			}
 			[prints addObject:fp];
+			lastSampleMs = now;
 			uint32_t progress = (uint32_t)((prints.count * 240u) / (want ? want : 1u));
 			if (progress < 12u) progress = 12u;
 			if (progress > 245u) progress = 245u;
 			uint32_t msg = WPEARL_STATUS_ENROLL_PROGRESS + progress;
-			wklog("enroll sample=%u/%u progress=%u", (unsigned)prints.count,
-			    (unsigned)want, progress);
+			wklog("enroll sample=%u/%u progress=%u area=%.3f", (unsigned)prints.count,
+			    (unsigned)want, progress, (double)info.area_frac);
 			dispatch_async(cmdQ, ^{
 				if (atomic_load(&self->_activeSeq) == seq) {
 					[self sendStatusMessage:msg toClient:client];
@@ -907,14 +950,15 @@ wpearl_query_aks_flags(bool *out_ok)
 		uint64_t framesSeen = [cam framesReceived];
 		[cam stop];
 		if (atomic_load(&_activeSeq) != seq) {
-			wklog("enroll canceled seq=%llu frames=%llu",
-			    (unsigned long long)seq, (unsigned long long)framesSeen);
+			wklog("enroll canceled seq=%llu frames=%llu faces=%u usable=%u",
+			    (unsigned long long)seq, (unsigned long long)framesSeen,
+			    faceSeenCount, usableSeenCount);
 			return;
 		}
 		BOOL saved = NO;
 		if (prints.count >= want && prints.count >= 2u) {
 			float worst = 0.0f;
-			for (NSUInteger i = 0; i < prints.count && saved == NO; i++) {
+			for (NSUInteger i = 0; i < prints.count; i++) {
 				for (NSUInteger j = i + 1; j < prints.count; j++) {
 					float d = 0.0f;
 					NSError *e = nil;
@@ -926,14 +970,16 @@ wpearl_query_aks_flags(bool *out_ok)
 			}
 			wf_log("bkdm.pearl: enroll samples=%u worst=%.3f",
 			    (unsigned)prints.count, worst);
-			wklog("enroll consistency samples=%u frames=%llu worst=%.3f",
-			    (unsigned)prints.count, (unsigned long long)framesSeen, worst);
-			if (worst <= WFFACE_DEFAULT_THRESHOLD) {
+			wklog("enroll consistency samples=%u frames=%llu faces=%u worst=%.3f",
+			    (unsigned)prints.count, (unsigned long long)framesSeen,
+			    faceSeenCount, worst);
+			if (worst <= 0.65f) {
 				NSError *serr = nil;
 				saved = wf_save_templates(uid, prints, WFFACE_DEFAULT_THRESHOLD, &serr);
 				if (!saved) {
 					wf_log("bkdm.pearl: enroll save failed: %s",
 					    serr ? serr.localizedDescription.UTF8String : "unknown");
+					wklog("enroll save failed");
 				}
 			}
 		}
@@ -941,12 +987,12 @@ wpearl_query_aks_flags(bool *out_ok)
 			BOOL timedOut = (wf_now_ms() >= deadline);
 			uint32_t failStatus = timedOut ? WPEARL_STATUS_ENROLL_TIMEOUT :
 			    WPEARL_STATUS_ENROLL_FAILED;
-			wf_log("bkdm.pearl: enroll failed samples=%u/%u frames=%llu status=%u",
+			wf_log("bkdm.pearl: enroll failed samples=%u/%u frames=%llu faces=%u status=%u",
 			    (unsigned)prints.count, (unsigned)want,
-			    (unsigned long long)framesSeen, failStatus);
-			wklog("enroll failed samples=%u/%u frames=%llu status=%u",
+			    (unsigned long long)framesSeen, faceSeenCount, failStatus);
+			wklog("enroll failed samples=%u/%u frames=%llu faces=%u status=%u",
 			    (unsigned)prints.count, (unsigned)want,
-			    (unsigned long long)framesSeen, failStatus);
+			    (unsigned long long)framesSeen, faceSeenCount, failStatus);
 			dispatch_async(cmdQ, ^{
 				if (atomic_load(&self->_activeSeq) == seq) {
 					if (self->_currentOp == op) {
@@ -970,6 +1016,8 @@ wpearl_query_aks_flags(bool *out_ok)
 			(void)[self persistIdentityUUID:uuidBox.b forUid:uid];
 		}
 		BiometricKitIdentity *ident = [self makeIdentityWithUUID:uuidBox.b];
+		wklog("enroll complete uid=%u frames=%llu sending enrollResult",
+		    uid, (unsigned long long)framesSeen);
 		dispatch_sync(cmdQ, ^{
 			if (atomic_load(&self->_activeSeq) != seq) {
 				return;
@@ -1078,11 +1126,14 @@ wpearl_query_aks_flags(bool *out_ok)
 			});
 			return;
 		}
+		wklog("match start uid=%u seq=%llu unlock=%d cred=%d", uid,
+		    (unsigned long long)seq, forUnlock ? 1 : 0, forCredentialSet ? 1 : 0);
 		WFFaceCamera *cam = [[WFFaceCamera alloc] init];
 		NSError *err = nil;
-		if (![cam start:&err]) {
+		if (![cam startPreferTap:NO error:&err]) {
 			wf_log("bkdm.pearl: match camera start failed: %s",
 			    err ? err.localizedDescription.UTF8String : "unknown");
+			wklog("match camera start failed");
 			dispatch_async(cmdQ, ^{
 				if (atomic_load(&self->_activeSeq) == seq) {
 					if (self->_currentOp == op) {
@@ -1135,6 +1186,8 @@ wpearl_query_aks_flags(bool *out_ok)
 				    wpearl_selection_allows((const uint8_t *)selectedBlob.bytes,
 				        selectedBlob.length, uid, self->_identityUUID);
 				if (rc == 0 && allowed) {
+					wklog("match ok uid=%u best=%.3f armed=%u cred=%u", uid, best,
+					    mreq.bio_unlock_armed, mreq.acm_granted);
 					__block BOOL shouldStop = stopOnSuccess;
 					dispatch_sync(cmdQ, ^{
 						if (atomic_load(&self->_activeSeq) != seq) {
@@ -1178,12 +1231,14 @@ wpearl_query_aks_flags(bool *out_ok)
 				} else {
 					wf_log("bkdm.pearl: match gate rejected rc=%d allowed=%d",
 					    rc, allowed ? 1 : 0);
+					wklog("match gate rejected rc=%d allowed=%d", rc, allowed ? 1 : 0);
 					[self deliverMatchFailure:uid client:client cmdQ:cmdQ seq:seq op:op
 					    noBioLockout:noBioLockout stopOnSuccess:stopOnSuccess stopNow:&stopNow];
 				}
 			} else if (feed == WFFACE_FEED_REJECT && info.ok && info.usable) {
 				if (now - lastRejectNotify >= 1200) {
 					lastRejectNotify = now;
+					wklog("match reject uid=%u best=%.3f thr=%.3f", uid, best, threshold);
 					[self deliverMatchFailure:uid client:client cmdQ:cmdQ seq:seq op:op
 					    noBioLockout:noBioLockout stopOnSuccess:stopOnSuccess stopNow:&stopNow];
 				}

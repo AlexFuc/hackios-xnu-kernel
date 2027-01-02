@@ -18,21 +18,29 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 SRC = ROOT / "tools/waffle/userland/src"
 POLICY_H = SRC / "waffle_bkdm_policy.h"
+TAP_H = SRC / "waffle_face_tap.h"
 PRIVATE_H = SRC / "waffle_bkdm_private.h"
 PLUGIN = SRC / "waffle_bkdm_pearl.mm"
 CORE_H = SRC / "waffle_face_core.h"
+CORE_MM = SRC / "waffle_face_core.mm"
 BUILD_SH = ROOT / "tools/waffle/build_waffle_bkdm.sh"
 WAFFLE_ROOT = ROOT / "tools/waffle/waffle_root.py"
 INIT_PATCH = ROOT / "tools/waffle/userland/pearl-bkdm.patch"
+TAP_PATCH = ROOT / "tools/waffle/userland/phase3-face-tap.patch"
 FACE_H = ROOT / "xnu/files/bsd/sys/annibale_face.h"
 FACE_C = ROOT / "xnu/files/bsd/dev/annibale/annibale_face.c"
+CAM_H = ROOT / "xnu/files/bsd/sys/annibale_camera.h"
 CI_YML = ROOT / ".github/workflows/waffle-input26.yml"
 
 C_HARNESS = r"""
 #include <assert.h>
+#include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "waffle_bkdm_policy.h"
+#include "waffle_face_tap.h"
+#include "annibale_camera.h"
 
 static void check_structs(void)
 {
@@ -148,12 +156,113 @@ static void check_identity_blob(void)
     assert(!wpearl_identity_blob_decode(ublob, sizeof(ublob), &uid, out));
 }
 
+static void check_face_tap_abi_and_codec(void)
+{
+    /* Exact ABI parity with xnu/files/bsd/sys/annibale_camera.h */
+    assert(sizeof(struct waffle_face_tap_header) == WAFFLE_FACE_TAP_HEADER_SIZE);
+    assert(sizeof(struct wftap_cam_frame) == sizeof(struct annibale_camera_frame));
+    assert(sizeof(struct wftap_cam_command) == sizeof(struct annibale_camera_command));
+    assert(sizeof(struct wftap_cam_info) == sizeof(struct annibale_camera_info));
+    assert(sizeof(struct wftap_cam_profile) == sizeof(struct annibale_camera_profile));
+    assert(sizeof(struct wftap_cam_capture) == sizeof(struct annibale_camera_capture));
+    assert((unsigned long)WFTAP_CAMIOC_G_INFO == (unsigned long)CAMIOC_G_INFO);
+    assert((unsigned long)WFTAP_CAMIOC_CAPTURE == (unsigned long)CAMIOC_CAPTURE);
+    assert(WFTAP_CAM_FRONT_PROFILE_BYTES == ANNIBALE_CAMERA_FRONT_PROFILE_BYTES);
+    assert(WFTAP_CAM_INFO_NATIVE_PROFILE == ANNIBALE_CAM_INFO_FLAG_NATIVE_PROFILE);
+    assert(WFTAP_CAM_INFO_FRONT_MODE4 == ANNIBALE_CAM_INFO_FLAG_FRONT_MODE4);
+
+    /* Tap target dims & header encode/validate/tamper */
+    uint32_t dw = 0, dh = 0;
+    wftap_target_dims(1280u, 960u, &dw, &dh);
+    assert(dw == 320u && dh == 240u);
+    wftap_target_dims(3280u, 2464u, &dw, &dh);
+    assert(dw == 320u && dh == 240u);
+
+    struct waffle_face_tap_header hdr;
+    wftap_header_encode(&hdr, 320u, 240u, 42u, 123456u, WAFFLE_FACE_TAP_SENSOR_FRONT);
+    size_t total = sizeof(hdr) + 320u * 240u * 4u;
+    assert(wftap_header_valid(&hdr, total));
+    assert(!wftap_header_valid(&hdr, total - 1u));
+    hdr.seq ^= 1u;
+    assert(!wftap_header_valid(&hdr, total));
+    hdr.seq ^= 1u;
+    assert(wftap_header_valid(&hdr, total));
+
+    /* Capture completion helper */
+    struct wftap_cam_capture cap;
+    memset(&cap, 0, sizeof(cap));
+    cap.state = WFTAP_CAM_CAPTURE_STREAMING;
+    cap.flags = WFTAP_CAM_CAPTURE_BUF_DONE | WFTAP_CAM_CAPTURE_ADDR_MATCH;
+    assert(wftap_cam_capture_has_frame(&cap));
+    cap.error = 5u;
+    assert(!wftap_cam_capture_has_frame(&cap));
+
+    /* BGRA and NV12 (8-bit & 10-bit) downsamplers */
+    uint8_t src_bgra[64 * 64 * 4];
+    for (size_t i = 0; i < sizeof(src_bgra); i += 4) {
+        src_bgra[i + 0] = 0x10u; src_bgra[i + 1] = 0x80u;
+        src_bgra[i + 2] = 0xe0u; src_bgra[i + 3] = 0xffu;
+    }
+    uint8_t dst_bgra[32 * 32 * 4];
+    assert(wftap_downsample_bgra(src_bgra, 64u * 4u, 64u, 64u, dst_bgra, 32u, 32u));
+    assert(dst_bgra[0] == 0x10u && dst_bgra[1] == 0x80u && dst_bgra[2] == 0xe0u && dst_bgra[3] == 0xffu);
+
+    uint8_t y8[64 * 64], uv8[32 * 64];
+    memset(y8, 180, sizeof(y8));
+    memset(uv8, 128, sizeof(uv8));
+    memset(dst_bgra, 0, sizeof(dst_bgra));
+    assert(wftap_downsample_nv12(y8, 64u, uv8, 64u, false, false, 64u, 64u, dst_bgra, 32u, 32u));
+    assert(dst_bgra[0] == 180u && dst_bgra[1] == 180u && dst_bgra[2] == 180u && dst_bgra[3] == 255u);
+
+    uint16_t y10[64 * 64], uv10[32 * 64];
+    for (size_t i = 0; i < 64 * 64; i++) y10[i] = (uint16_t)(200u << 8);
+    for (size_t i = 0; i < 32 * 64; i++) uv10[i] = (uint16_t)(128u << 8);
+    assert(wftap_downsample_nv12((const uint8_t *)y10, 64u * 2u, (const uint8_t *)uv10, 64u * 2u,
+        true, false, 64u, 64u, dst_bgra, 32u, 32u));
+    assert(dst_bgra[0] == 200u && dst_bgra[1] == 200u && dst_bgra[2] == 200u);
+
+    /* Synthetic MIPI RAW10 -> BGRA across all 4 Bayer patterns */
+    const uint32_t rw = 64u, rh = 48u, rstride = (rw / 4u) * 5u;
+    uint8_t raw[48u * 80u];
+    memset(raw, 0, sizeof(raw));
+    for (uint32_t y = 0; y < rh; y++) {
+        uint8_t *row = raw + (size_t)y * rstride;
+        for (uint32_t x = 0; x < rw; x += 4u) {
+            uint16_t p = 264u; /* 200 above black=64 */
+            uint8_t *g = row + (size_t)(x >> 2) * 5u;
+            g[0] = (uint8_t)(p >> 2); g[1] = (uint8_t)(p >> 2);
+            g[2] = (uint8_t)(p >> 2); g[3] = (uint8_t)(p >> 2);
+            g[4] = (uint8_t)((p & 3u) | ((p & 3u) << 2) | ((p & 3u) << 4) | ((p & 3u) << 6));
+        }
+    }
+    uint8_t raw_out[32 * 24 * 4];
+    for (uint32_t bayer = 0; bayer < 4u; bayer++) {
+        float mg = 0.0f, bg = 0.0f;
+        memset(raw_out, 0, sizeof(raw_out));
+        assert(wftap_raw10_to_bgra(raw, rstride, rw, rh, bayer, 64u, raw_out, 32u, 24u, &mg, &bg));
+        assert(fabsf(mg - 200.0f) < 1.5f);
+        assert(raw_out[0] > 90u && raw_out[1] > 90u && raw_out[2] > 90u && raw_out[3] == 255u);
+    }
+
+    /* Bounded AE controller: dark -> increase, bright -> decrease, target -> deadband */
+    uint32_t nl = 0, ng = 0, nfl = 0;
+    assert(wftap_compute_ae(200u, 1024u, 1024u, 16384u, 2500u, 10000u, 24u, 30.0f, 80.0f, 64u,
+        &nl, &ng, &nfl));
+    assert(nl > 200u);
+    assert(wftap_compute_ae(1000u, 4096u, 1024u, 16384u, 2500u, 10000u, 24u, 600.0f, 920.0f, 64u,
+        &nl, &ng, &nfl));
+    assert((uint64_t)nl * ng < 1000ULL * 4096ULL);
+    assert(!wftap_compute_ae(500u, 1024u, 1024u, 16384u, 2500u, 10000u, 24u, 173.0f, 400.0f, 64u,
+        &nl, &ng, &nfl));
+}
+
 int main(void)
 {
     check_structs();
     check_sks();
     check_selection();
     check_identity_blob();
+    check_face_tap_abi_and_codec();
     return 0;
 }
 """
@@ -167,7 +276,7 @@ def run_host_c(suffix: str, extra_flags):
         cmd = ["xcrun", "--sdk", "macosx", "clang", "-O1", "-g",
                "-Wall", "-Wextra", "-Werror", "-Wshadow",
                "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
-               "-I", str(SRC)] + list(extra_flags) + [str(c), "-o", str(exe)]
+               "-I", str(SRC), "-I", str(CAM_H.parent)] + list(extra_flags) + [str(c), "-o", str(exe)]
         subprocess.run(cmd, check=True)
         subprocess.run([str(exe)], check=True)
 
@@ -374,12 +483,22 @@ def test_init_patch():
     assert '+		{ "/lib/libBKDM1.dylib", "/flash/usr/lib/libBKDM1.dylib",' in p
     assert '+		  "our Face ID BKDM plugin at /usr/lib/libBKDM1.dylib" },' in p
     assert "DIAG bundle" not in p
+    tp = TAP_PATCH.read_text()
+    assert "camera_device_stream.inc" in tp
+    assert "waffle_face_tap.h" in tp
+    assert "waffle_face_tap_maybe_publish" in tp
+    core = CORE_MM.read_text()
+    assert "startPreferTap:" in core
+    assert "wf_cam_open_direct" in core
+    assert "tryReadTapFrame:" in core
+    assert "wftap_raw10_to_bgra" in core
 
 
 def test_ci_wiring():
     s = CI_YML.read_text()
     assert "bash tools/waffle/build_waffle_bkdm.sh out" in s
     assert "python3 tools/tests/test-waffle-bkdm-pearl.py" in s
+    assert "waffle_face_tap.h" in s
     m = (ROOT.parent / "scripts/mac_host_tests.py")
     if m.is_file():
         assert "waffle-bkdm-pearl" in m.read_text()

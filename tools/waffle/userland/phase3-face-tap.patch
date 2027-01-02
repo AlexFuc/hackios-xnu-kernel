@@ -1,0 +1,129 @@
+diff --git a/userland/src/services/camera_device_stream.inc b/userland/src/services/camera_device_stream.inc
+--- a/userland/src/services/camera_device_stream.inc
++++ b/userland/src/services/camera_device_stream.inc
+@@ -4,6 +4,7 @@
+  */
+ #include <sys/sysctl.h>
+ #include "camera_preview_pool.h"
++#include "waffle_face_tap.h"
+ 
+ /*
+  * ModuleInfo follows V57/CameraSetup.plist's ModuleIDSchemeVersion 1 and BWFigVideoCaptureDevice.
+@@ -1019,6 +1020,107 @@
+ }
+ 
+ static void
++waffle_face_tap_maybe_publish(CVPixelBufferRef src_pb, uint32_t pf, uint32_t width, uint32_t height)
++{
++	static uint64_t last_check_ms = 0;
++	static uint64_t tap_seq = 0;
++	static uint8_t *tap_buf = NULL;
++	static size_t tap_cap = 0;
++	static bool logged_ok = false;
++	static bool logged_err = false;
++
++	if (src_pb == NULL || width < 32u || height < 32u) {
++		return;
++	}
++	struct timespec ts;
++	clock_gettime(CLOCK_MONOTONIC, &ts);
++	uint64_t mono_ms = (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
++	if (last_check_ms != 0 && mono_ms >= last_check_ms && mono_ms - last_check_ms < 160ULL) {
++		return;
++	}
++	last_check_ms = mono_ms;
++	if (access(WAFFLE_FACE_TAP_REQ_PATH, F_OK) != 0) {
++		return;
++	}
++
++	uint32_t dw = 0, dh = 0;
++	wftap_target_dims(width, height, &dw, &dh);
++	if (dw < WAFFLE_FACE_TAP_MIN_DIM || dh < WAFFLE_FACE_TAP_MIN_DIM) {
++		return;
++	}
++	size_t total = sizeof(struct waffle_face_tap_header) + (size_t)dw * (size_t)dh * 4u;
++	if (tap_cap < total) {
++		uint8_t *nb = realloc(tap_buf, total);
++		if (nb == NULL) {
++			return;
++		}
++		tap_buf = nb;
++		tap_cap = total;
++	}
++
++	uint8_t *pixels = tap_buf + sizeof(struct waffle_face_tap_header);
++	bool copied = false;
++	if (CVPixelBufferLockBaseAddress(src_pb, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess) {
++		if (pf == PF_BGRA) {
++			const uint8_t *sb = CVPixelBufferGetBaseAddress(src_pb);
++			size_t sbpr = CVPixelBufferGetBytesPerRow(src_pb);
++			copied = wftap_downsample_bgra(sb, sbpr, width, height, pixels, dw, dh);
++		} else if (CVPixelBufferGetPlaneCount(src_pb) >= 2u) {
++			const uint8_t *yp = CVPixelBufferGetBaseAddressOfPlane(src_pb, 0);
++			size_t ys = CVPixelBufferGetBytesPerRowOfPlane(src_pb, 0);
++			const uint8_t *uvp = CVPixelBufferGetBaseAddressOfPlane(src_pb, 1);
++			size_t uvs = CVPixelBufferGetBytesPerRowOfPlane(src_pb, 1);
++			bool is10 = (pf == PF_X420 || pf == PF_X422 || pf == PF_XF20);
++			bool is422 = (pf == PF_X422);
++			copied = wftap_downsample_nv12(yp, ys, uvp, uvs, is10, is422,
++			    width, height, pixels, dw, dh);
++		}
++		(void)CVPixelBufferUnlockBaseAddress(src_pb, kCVPixelBufferLock_ReadOnly);
++	}
++	if (!copied) {
++		return;
++	}
++
++	struct waffle_face_tap_header hdr;
++	wftap_header_encode(&hdr, dw, dh, ++tap_seq, mono_ms, WAFFLE_FACE_TAP_SENSOR_FRONT);
++	memcpy(tap_buf, &hdr, sizeof(hdr));
++
++	int fd = open(WAFFLE_FACE_TAP_TMP_PATH, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
++	if (fd < 0) {
++		if (!logged_err) {
++			logged_err = true;
++			say("face-tap: open %s failed (%s)", WAFFLE_FACE_TAP_TMP_PATH, strerror(errno));
++		}
++		return;
++	}
++	(void)fchmod(fd, 0644);
++	size_t off = 0;
++	while (off < total) {
++		ssize_t n = write(fd, tap_buf + off, total - off);
++		if (n < 0 && errno == EINTR) continue;
++		if (n <= 0) {
++			close(fd);
++			(void)unlink(WAFFLE_FACE_TAP_TMP_PATH);
++			return;
++		}
++		off += (size_t)n;
++	}
++	close(fd);
++	if (rename(WAFFLE_FACE_TAP_TMP_PATH, WAFFLE_FACE_TAP_FRAME_PATH) != 0) {
++		if (!logged_err) {
++			logged_err = true;
++			say("face-tap: rename to %s failed (%s)", WAFFLE_FACE_TAP_FRAME_PATH, strerror(errno));
++		}
++		(void)unlink(WAFFLE_FACE_TAP_TMP_PATH);
++		return;
++	}
++	if (!logged_ok) {
++		logged_ok = true;
++		say("face-tap: publishing %ux%u BGRA frames from sensor=2", dw, dh);
++	}
++}
++
++static void
+ deliver_unlocked(struct stream *s, struct output *out, CVPixelBufferPoolRef pool, void *handler,
+     const struct isp *isp, const struct annibale_camera_frame *f, const uint8_t *raw,
+     CFDictionaryRef metadata, const struct shot_env *env, struct preview_timing *timing,
+@@ -1055,6 +1157,9 @@
+ 	if (run_face_detect) {
+ 		face_detect_maybe_dispatch(s, pb, pf, width, height, env != NULL ? env->device_orientation : 0);
+ 	}
++	if (s->camera != NULL && s->camera->sensor == 2u) {
++		waffle_face_tap_maybe_publish(pb, pf, width, height);
++	}
+ 	bool vr = (pf == PF_420V || pf == PF_X420 || pf == PF_X422);
+ 	CVBufferSetAttachments(pb, colour_attachments(isp->color_space, vr), kCVAttachmentMode_ShouldPropagate);
+ 	attach_frame_intrinsics(pb, s, isp, f);

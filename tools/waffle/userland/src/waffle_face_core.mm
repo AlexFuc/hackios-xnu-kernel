@@ -37,6 +37,7 @@
 #include <unistd.h>
 
 #include "waffle_faced_compat.h"
+#include "waffle_face_tap.h"
 #include "waffle_face_core.h"
 
 #pragma mark - logging and time
@@ -354,17 +355,71 @@ wf_face_print_from_handlers(VNImageRequestHandler *detHandler, VNImageRequestHan
 }
 
 /* Detects the largest face in a pixel buffer and computes its feature print.
- * The pixel buffer is expected to be upright (the capture connection rotates
- * the front sensor to portrait and mirrors it) so no extra orientation is
- * applied here. */
+ * Sensor-native IMX615 frames arrive landscape (320x240) rotated 90 deg from
+ * portrait, whereas AVFoundation or portrait fixtures arrive upright.  Try the
+ * likely orientation first and fall back across the 4 cardinal EXIF orientations
+ * so both Path A (cameracaptured preview tap) and Path B (direct IMX615 RAW10)
+ * extract feature prints in the exact same upright coordinate frame. */
 VNFeaturePrintObservation *
 wf_face_print_from_pixel_buffer(CVPixelBufferRef pb, wf_face_info *info)
 {
-	VNImageRequestHandler *detHandler = [[VNImageRequestHandler alloc]
-	    initWithCVPixelBuffer:pb options:@{}];
-	VNImageRequestHandler *fpHandler = [[VNImageRequestHandler alloc]
-	    initWithCVPixelBuffer:pb options:@{}];
-	return wf_face_print_from_handlers(detHandler, fpHandler, info);
+	static uint32_t g_last_orient = (uint32_t)kCGImagePropertyOrientationRight;
+	static uint32_t g_logged_orient = 0u;
+	memset(info, 0, sizeof(*info));
+	if (pb == NULL) {
+		return nil;
+	}
+	size_t w = CVPixelBufferGetWidth(pb);
+	size_t h = CVPixelBufferGetHeight(pb);
+
+	CGImagePropertyOrientation cands[4];
+	unsigned ncand = 0u;
+	if (w < h) {
+		cands[ncand++] = kCGImagePropertyOrientationUp;
+		cands[ncand++] = kCGImagePropertyOrientationDown;
+		cands[ncand++] = kCGImagePropertyOrientationRight;
+		cands[ncand++] = kCGImagePropertyOrientationLeft;
+	} else {
+		CGImagePropertyOrientation hint =
+		    (CGImagePropertyOrientation)__atomic_load_n(&g_last_orient, __ATOMIC_RELAXED);
+		static const CGImagePropertyOrientation all[4] = {
+			kCGImagePropertyOrientationRight,
+			kCGImagePropertyOrientationLeft,
+			kCGImagePropertyOrientationUp,
+			kCGImagePropertyOrientationDown,
+		};
+		cands[ncand++] = hint;
+		for (unsigned i = 0u; i < 4u; i++) {
+			if (all[i] != hint) {
+				cands[ncand++] = all[i];
+			}
+		}
+	}
+
+	for (unsigned i = 0u; i < ncand; i++) {
+		CGImagePropertyOrientation orient = cands[i];
+		VNImageRequestHandler *detHandler = [[VNImageRequestHandler alloc]
+		    initWithCVPixelBuffer:pb orientation:orient options:@{}];
+		VNImageRequestHandler *fpHandler = [[VNImageRequestHandler alloc]
+		    initWithCVPixelBuffer:pb orientation:orient options:@{}];
+		wf_face_info candInfo;
+		VNFeaturePrintObservation *fp = wf_face_print_from_handlers(detHandler, fpHandler, &candInfo);
+		if (candInfo.ok) {
+			*info = candInfo;
+			if (w >= h) {
+				__atomic_store_n(&g_last_orient, (uint32_t)orient, __ATOMIC_RELAXED);
+			}
+			uint32_t prev = __atomic_exchange_n(&g_logged_orient, (uint32_t)orient,
+			    __ATOMIC_RELAXED);
+			if (prev != (uint32_t)orient) {
+				wf_log("vision: face orient=%u usable=%d area=%.3f (%zux%zu)",
+				    (unsigned)orient, candInfo.usable ? 1 : 0,
+				    (double)candInfo.area_frac, w, h);
+			}
+			return fp;
+		}
+	}
+	return nil;
 }
 
 /* Same pipeline on a still image file (offline enrollment and the automated
@@ -547,7 +602,134 @@ bad:
 	return nil;
 }
 
-#pragma mark - camera (front IMX615 through AVFoundation)
+#pragma mark - camera (dual-path direct IMX615 + preview tap, with AVFoundation fallback)
+
+#if TARGET_OS_IPHONE && !defined(WAFFLE_FACED_HOST_TEST)
+static int
+wf_cam_open_direct(struct wftap_cam_profile *profOut, int *errOut)
+{
+	struct {
+		struct wftap_cam_command command;
+		uint8_t bytes[WFTAP_CAM_FRONT_PROFILE_BYTES];
+	} packet;
+	memset(&packet, 0, sizeof(packet));
+	packet.command.command = WFTAP_CAM_CMD_PROFILE;
+	packet.command.bytes = WFTAP_CAM_FRONT_PROFILE_BYTES;
+
+	int device = open(WFTAP_CAM_DEVICE, O_RDWR | O_CLOEXEC);
+	if (device < 0) {
+		if (errOut) *errOut = errno;
+		return -1;
+	}
+	struct wftap_cam_info info;
+	memset(&info, 0, sizeof(info));
+	if (ioctl(device, WFTAP_CAMIOC_G_INFO, &info) != 0 ||
+	    (info.flags & WFTAP_CAM_INFO_FRONT_MODE4) == 0u) {
+		if (errOut) *errOut = errno ? errno : ENOTSUP;
+		close(device);
+		return -1;
+	}
+
+	int source = open(WFTAP_CAM_FRONT_PROFILE_PATH, O_RDONLY | O_CLOEXEC);
+	if (source < 0) {
+		if (errOut) *errOut = errno;
+		close(device);
+		return -1;
+	}
+	struct stat st;
+	if (fstat(source, &st) != 0 || st.st_size != (off_t)WFTAP_CAM_FRONT_PROFILE_BYTES) {
+		if (errOut) *errOut = EINVAL;
+		close(source);
+		close(device);
+		return -1;
+	}
+	size_t off = 0;
+	while (off < WFTAP_CAM_FRONT_PROFILE_BYTES) {
+		ssize_t n = read(source, packet.bytes + off, WFTAP_CAM_FRONT_PROFILE_BYTES - off);
+		if (n < 0 && errno == EINTR) continue;
+		if (n <= 0) {
+			if (errOut) *errOut = (n < 0) ? errno : EIO;
+			close(source);
+			close(device);
+			return -1;
+		}
+		off += (size_t)n;
+	}
+	close(source);
+
+	struct wftap_cam_profile prof;
+	memcpy(&prof, packet.bytes, sizeof(prof));
+	if (memcmp(prof.magic, WFTAP_CAM_PROFILE_MAGIC, 8) != 0 ||
+	    prof.bytes != WFTAP_CAM_FRONT_PROFILE_BYTES ||
+	    prof.sensor != WFTAP_CAM_FRONT_SENSOR ||
+	    prof.mode != WFTAP_CAM_FRONT_MODE ||
+	    prof.width < 64u || prof.height < 64u || prof.stride < prof.width) {
+		if (errOut) *errOut = EINVAL;
+		close(device);
+		return -1;
+	}
+
+	size_t pktLen = sizeof(packet.command) + WFTAP_CAM_FRONT_PROFILE_BYTES;
+	ssize_t wr = write(device, &packet, pktLen);
+	if (wr != (ssize_t)pktLen) {
+		if (errOut) *errOut = (wr < 0) ? errno : EIO;
+		close(device);
+		return -1;
+	}
+	memset(&info, 0, sizeof(info));
+	if (ioctl(device, WFTAP_CAMIOC_G_INFO, &info) != 0 ||
+	    (info.flags & WFTAP_CAM_INFO_NATIVE_PROFILE) == 0u) {
+		if (errOut) *errOut = EIO;
+		close(device);
+		return -1;
+	}
+	if (profOut != NULL) {
+		*profOut = prof;
+	}
+	return device;
+}
+
+static CVPixelBufferRef
+wf_make_bgra_pixel_buffer(const uint8_t *bgra, uint32_t width, uint32_t height)
+{
+	if (bgra == NULL || width == 0u || height == 0u) {
+		return NULL;
+	}
+	CVPixelBufferRef pb = NULL;
+	if (CVPixelBufferCreate(kCFAllocatorDefault, width, height,
+	    kCVPixelFormatType_32BGRA, NULL, &pb) != kCVReturnSuccess || pb == NULL) {
+		return NULL;
+	}
+	if (CVPixelBufferLockBaseAddress(pb, 0) != kCVReturnSuccess) {
+		CVPixelBufferRelease(pb);
+		return NULL;
+	}
+	uint8_t *dst = (uint8_t *)CVPixelBufferGetBaseAddress(pb);
+	size_t dstBpr = CVPixelBufferGetBytesPerRow(pb);
+	size_t srcBpr = (size_t)width * 4u;
+	if (dst == NULL || dstBpr < srcBpr) {
+		CVPixelBufferUnlockBaseAddress(pb, 0);
+		CVPixelBufferRelease(pb);
+		return NULL;
+	}
+	for (uint32_t y = 0; y < height; y++) {
+		memcpy(dst + (size_t)y * dstBpr, bgra + (size_t)y * srcBpr, srcBpr);
+	}
+	CVPixelBufferUnlockBaseAddress(pb, 0);
+	return pb;
+}
+
+static void
+wf_touch_tap_request(void)
+{
+	int fd = open(WAFFLE_FACE_TAP_REQ_PATH, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+	if (fd >= 0) {
+		(void)fchmod(fd, 0644);
+		(void)write(fd, "1\n", 2);
+		close(fd);
+	}
+}
+#endif /* TARGET_OS_IPHONE && !WAFFLE_FACED_HOST_TEST */
 
 @implementation WFFaceCamera
 
@@ -574,11 +756,281 @@ bad:
 	pthread_mutex_destroy(&_mu);
 }
 
+- (void)publishPixelBuffer:(CVPixelBufferRef)pb
+{
+	if (pb == NULL) {
+		return;
+	}
+	CVPixelBufferRetain(pb);
+	pthread_mutex_lock(&_mu);
+	if (_latest != NULL) {
+		CVPixelBufferRelease(_latest);
+	}
+	_latest = pb;
+	_seq++;
+	pthread_cond_broadcast(&_cv);
+	pthread_mutex_unlock(&_mu);
+}
+
+#if TARGET_OS_IPHONE && !defined(WAFFLE_FACED_HOST_TEST)
+- (BOOL)tryReadTapFrame:(uint64_t *)lastTapSeq
+                 tapBuf:(uint8_t **)bufPtr
+                 tapCap:(size_t *)capPtr
+{
+	int fd = open(WAFFLE_FACE_TAP_FRAME_PATH, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+	if (fd < 0) {
+		return NO;
+	}
+	struct stat st;
+	const size_t maxBytes = sizeof(struct waffle_face_tap_header) +
+	    (size_t)WAFFLE_FACE_TAP_MAX_DIM * (size_t)WAFFLE_FACE_TAP_MAX_DIM * 4u;
+	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+	    st.st_size < (off_t)sizeof(struct waffle_face_tap_header) ||
+	    (size_t)st.st_size > maxBytes) {
+		close(fd);
+		return NO;
+	}
+	size_t want = (size_t)st.st_size;
+	if (*capPtr < want) {
+		uint8_t *nb = (uint8_t *)realloc(*bufPtr, want);
+		if (nb == NULL) {
+			close(fd);
+			return NO;
+		}
+		*bufPtr = nb;
+		*capPtr = want;
+	}
+	size_t got = 0;
+	while (got < want) {
+		ssize_t n = read(fd, *bufPtr + got, want - got);
+		if (n < 0 && errno == EINTR) continue;
+		if (n <= 0) {
+			close(fd);
+			return NO;
+		}
+		got += (size_t)n;
+	}
+	close(fd);
+
+	struct waffle_face_tap_header hdr;
+	memcpy(&hdr, *bufPtr, sizeof(hdr));
+	if (!wftap_header_valid(&hdr, got) ||
+	    hdr.sensor != WAFFLE_FACE_TAP_SENSOR_FRONT ||
+	    hdr.seq == 0u || hdr.seq == *lastTapSeq) {
+		return NO;
+	}
+	int64_t now = wf_now_ms();
+	if (now - (int64_t)hdr.mono_ms > 2500 || (int64_t)hdr.mono_ms > now + 500) {
+		return NO;
+	}
+	CVPixelBufferRef pb = wf_make_bgra_pixel_buffer(*bufPtr + sizeof(hdr),
+	    hdr.width, hdr.height);
+	if (pb == NULL) {
+		return NO;
+	}
+	*lastTapSeq = hdr.seq;
+	[self publishPixelBuffer:pb];
+	CVPixelBufferRelease(pb);
+	return YES;
+}
+
+- (void)nativeCaptureLoop
+{
+	int camFd = -1;
+	struct wftap_cam_profile prof;
+	memset(&prof, 0, sizeof(prof));
+	uint8_t *rawBuf = NULL;
+	size_t rawCap = 0;
+	uint8_t *bgraBuf = NULL;
+	size_t bgraCap = 0;
+	uint8_t *tapBuf = NULL;
+	size_t tapCap = 0;
+	uint64_t lastTapSeq = 0;
+	int64_t tapWaitUntil = _preferTap ? (wf_now_ms() + 1200) : 0;
+	int64_t directRetryAt = 0;
+	int64_t lastEmitMs = 0;
+	unsigned directFrames = 0;
+	unsigned aeWait = 0;
+	BOOL loggedTap = NO;
+	BOOL loggedBusy = NO;
+
+	while (__atomic_load_n(&_stopReq, __ATOMIC_ACQUIRE) == 0) {
+		int64_t now = wf_now_ms();
+		if (camFd >= 0) {
+			struct wftap_cam_capture cap;
+			memset(&cap, 0, sizeof(cap));
+			if (ioctl(camFd, WFTAP_CAMIOC_CAPTURE, &cap) != 0 ||
+			    !wftap_cam_capture_has_frame(&cap)) {
+				wf_log("camera: direct capture failed errno=%d state=%u err=%u",
+				    errno, cap.state, cap.error);
+				close(camFd);
+				camFd = -1;
+				directRetryAt = wf_now_ms() + 800;
+				continue;
+			}
+			size_t mainTotal = sizeof(struct wftap_cam_frame) + (size_t)cap.bytes;
+			if (cap.width != prof.width || cap.height != prof.height ||
+			    cap.stride != prof.stride ||
+			    cap.bytes != (uint64_t)prof.stride * prof.height ||
+			    mainTotal > rawCap) {
+				wf_log("camera: direct capture geometry mismatch %ux%u",
+				    cap.width, cap.height);
+				close(camFd);
+				camFd = -1;
+				directRetryAt = wf_now_ms() + 800;
+				continue;
+			}
+			ssize_t nr = read(camFd, rawBuf, mainTotal);
+			if (nr < (ssize_t)mainTotal) {
+				wf_log("camera: direct read failed nr=%zd errno=%d", nr, errno);
+				close(camFd);
+				camFd = -1;
+				directRetryAt = wf_now_ms() + 800;
+				continue;
+			}
+			const struct wftap_cam_frame *f = (const struct wftap_cam_frame *)(const void *)rawBuf;
+			if (memcmp(f->magic, WFTAP_CAM_FRAME_MAGIC, 8) != 0 ||
+			    f->header_bytes != sizeof(*f) || f->format != 1u ||
+			    f->width != prof.width || f->height != prof.height ||
+			    f->stride != prof.stride) {
+				continue;
+			}
+			directFrames++;
+			uint32_t dw = 0, dh = 0;
+			wftap_target_dims(f->width, f->height, &dw, &dh);
+			size_t needBgra = (size_t)dw * (size_t)dh * 4u;
+			if (bgraCap < needBgra) {
+				uint8_t *nb = (uint8_t *)realloc(bgraBuf, needBgra);
+				if (nb == NULL) continue;
+				bgraBuf = nb;
+				bgraCap = needBgra;
+			}
+			float meanG = 0.0f, brightG = 0.0f;
+			const uint8_t *rawPixels = rawBuf + sizeof(*f);
+			if (!wftap_raw10_to_bgra(rawPixels, f->stride, f->width, f->height,
+			    f->bayer, f->black, bgraBuf, dw, dh, &meanG, &brightG)) {
+				continue;
+			}
+			if (aeWait > 0u) {
+				aeWait--;
+			} else {
+				uint32_t nLines = 0, nGain = 0, nFl = 0;
+				if (wftap_compute_ae(f->exposure_lines, f->gain, f->gain_unity,
+				    f->gain_max, f->frame_lines_min, f->frame_lines_max,
+				    f->margin, meanG, brightG, f->black, &nLines, &nGain, &nFl)) {
+					struct wftap_cam_command aeCmd;
+					memset(&aeCmd, 0, sizeof(aeCmd));
+					aeCmd.command = WFTAP_CAM_CMD_EXPOSURE;
+					aeCmd.a = nLines;
+					aeCmd.b = nGain;
+					aeCmd.c = nFl;
+					(void)write(camFd, &aeCmd, sizeof(aeCmd));
+					aeWait = 3u;
+				}
+			}
+			now = wf_now_ms();
+			if ((directFrames >= 2u || meanG >= 20.0f) &&
+			    (lastEmitMs == 0 || now - lastEmitMs >= 150)) {
+				CVPixelBufferRef pb = wf_make_bgra_pixel_buffer(bgraBuf, dw, dh);
+				if (pb != NULL) {
+					[self publishPixelBuffer:pb];
+					CVPixelBufferRelease(pb);
+					lastEmitMs = now;
+				}
+			}
+			continue;
+		}
+
+		/* Not holding /dev/annibale-camera: prefer preview tap while fresh. */
+		if ([self tryReadTapFrame:&lastTapSeq tapBuf:&tapBuf tapCap:&tapCap]) {
+			if (!loggedTap) {
+				wf_log("camera: receiving front preview tap frames (seq=%llu)",
+				    (unsigned long long)lastTapSeq);
+				loggedTap = YES;
+			}
+			directRetryAt = wf_now_ms() + 1500;
+			wf_sleep_ms(50);
+			continue;
+		}
+
+		if (now >= tapWaitUntil && now >= directRetryAt) {
+			int oerr = 0;
+			int fd = wf_cam_open_direct(&prof, &oerr);
+			if (fd >= 0) {
+				size_t needRaw = sizeof(struct wftap_cam_frame) +
+				    (size_t)prof.stride * (size_t)prof.height;
+				if (rawCap < needRaw) {
+					uint8_t *nb = (uint8_t *)realloc(rawBuf, needRaw);
+					if (nb == NULL) {
+						close(fd);
+						directRetryAt = wf_now_ms() + 800;
+						wf_sleep_ms(50);
+						continue;
+					}
+					rawBuf = nb;
+					rawCap = needRaw;
+				}
+				camFd = fd;
+				directFrames = 0;
+				aeWait = 0;
+				lastEmitMs = 0;
+				wf_log("camera: direct IMX615 opened %ux%u stride=%u bayer=%u",
+				    prof.width, prof.height, prof.stride, prof.bayer);
+				continue;
+			}
+			if (oerr == EBUSY && !loggedBusy) {
+				wf_log("camera: /dev/annibale-camera busy; using front preview tap");
+				loggedBusy = YES;
+			} else if (oerr != EBUSY) {
+				wf_log("camera: direct IMX615 open failed errno=%d", oerr);
+			}
+			directRetryAt = wf_now_ms() + 600;
+		}
+		wf_sleep_ms(50);
+	}
+
+	if (camFd >= 0) {
+		close(camFd);
+		camFd = -1;
+	}
+	free(rawBuf);
+	free(bgraBuf);
+	free(tapBuf);
+}
+#endif /* TARGET_OS_IPHONE && !WAFFLE_FACED_HOST_TEST */
+
 - (BOOL)start:(NSError **)errOut
+{
+	return [self startPreferTap:NO error:errOut];
+}
+
+- (BOOL)startPreferTap:(BOOL)preferTap error:(NSError **)errOut
 {
 	if (_running) {
 		return YES;
 	}
+#if TARGET_OS_IPHONE && !defined(WAFFLE_FACED_HOST_TEST)
+	if (access(WFTAP_CAM_DEVICE, F_OK) == 0) {
+		wf_touch_tap_request();
+		pthread_mutex_lock(&_mu);
+		_seq = 0;
+		_lastSeq = 0;
+		_useNative = YES;
+		_preferTap = preferTap;
+		__atomic_store_n(&_stopReq, 0, __ATOMIC_RELEASE);
+		_running = YES;
+		pthread_mutex_unlock(&_mu);
+		wf_log("camera: starting dual-path capture (preferTap=%d)", preferTap ? 1 : 0);
+		dispatch_async(_queue, ^{
+			@autoreleasepool {
+				[self nativeCaptureLoop];
+			}
+		});
+		return YES;
+	}
+#else
+	(void)preferTap;
+#endif
 	AVAuthorizationStatus auth = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
 	wf_log("camera auth status=%ld", (long)auth);
 	if (auth == AVAuthorizationStatusNotDetermined) {
@@ -750,6 +1202,26 @@ bad:
 
 - (void)stop
 {
+	if (_useNative) {
+		__atomic_store_n(&_stopReq, 1, __ATOMIC_RELEASE);
+		pthread_mutex_lock(&_mu);
+		uint64_t gotFrames = _seq;
+		_running = NO;
+		pthread_cond_broadcast(&_cv);
+		pthread_mutex_unlock(&_mu);
+		(void)unlink(WAFFLE_FACE_TAP_REQ_PATH);
+		dispatch_sync(_queue, ^{
+			pthread_mutex_lock(&self->_mu);
+			if (self->_latest != NULL) {
+				CVPixelBufferRelease(self->_latest);
+				self->_latest = NULL;
+			}
+			pthread_mutex_unlock(&self->_mu);
+		});
+		_useNative = NO;
+		wf_log("camera: dual-path stopped (frames=%llu)", (unsigned long long)gotFrames);
+		return;
+	}
 	if (_session == nil) {
 		return;
 	}
@@ -799,18 +1271,7 @@ bad:
 	(void)output;
 	(void)connection;
 	CVPixelBufferRef pb = CMSampleBufferGetImageBuffer(sampleBuffer);
-	if (pb == NULL) {
-		return;
-	}
-	CVPixelBufferRetain(pb);
-	pthread_mutex_lock(&_mu);
-	if (_latest != NULL) {
-		CVPixelBufferRelease(_latest);
-	}
-	_latest = pb;
-	_seq++;
-	pthread_cond_broadcast(&_cv);
-	pthread_mutex_unlock(&_mu);
+	[self publishPixelBuffer:pb];
 }
 
 - (BOOL)grabPixelBuffer:(CVPixelBufferRef *)out timeoutMs:(int)timeoutMs

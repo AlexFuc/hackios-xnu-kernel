@@ -177,7 +177,7 @@ jobs:
         run: |
           set -x
           cp ../../tools/waffle/userland/src/{waffle_videotoolbox_avc.mm,annibale_avc_vui.h,media_video_caps.inc} src/inject/
-          cp ../../tools/waffle/userland/src/{camera_pool_policy.h,camera_preview_pool.h,camera_isp_video.inc} src/services/
+          cp ../../tools/waffle/userland/src/{camera_pool_policy.h,camera_preview_pool.h,camera_isp_video.inc,waffle_face_tap.h} src/services/
           python3 ../../tools/waffle/tests/test_camera_exposure.py src/services/camera_isp.c
           python3 ../../tools/waffle/tests/test_camera_capture.py src/services
           python3 ../../tools/waffle/tests/test_camera_postprocess.py src/services

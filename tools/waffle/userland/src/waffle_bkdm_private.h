@@ -98,10 +98,17 @@ extern os_log_t gWafflePearlLog;
 - (NSArray<BiometricOperation *> *)activeBioOpsQueue;
 - (uint32_t)currentAccountUserID;
 - (BOOL)hasMultipleUserAccounts;
+- (int)initEnrollOperation:(BiometricEnrollOperation *)op
+             biometricType:(int)biometricType
+                    userID:(uint32_t)userID
+                   options:(NSDictionary *)options
+                    client:(id)client;
 - (int)initMatchOperation:(BiometricMatchOperation *)op
                    filter:(NSDictionary *)filter
                   options:(NSDictionary *)options
                    client:(id)client;
+- (int)enrollContinue;
+- (int)completeEnrollmentWithClient:(id)client;
 - (void)sendStatusMessage:(uint32_t)msg toClient:(BiometricKitXPCExportedClientObject *)client;
 - (void)switchToNextBioOperation:(BOOL)stopCurrent;
 - (void)updateEnrollmentChangedNotification:(BOOL)enrolled;
