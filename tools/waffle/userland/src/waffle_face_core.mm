@@ -13,6 +13,7 @@
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
 #import <Vision/Vision.h>
+#import <objc/message.h>
 
 #include <dispatch/dispatch.h>
 #include <errno.h>
@@ -579,6 +580,7 @@ bad:
 		return YES;
 	}
 	AVAuthorizationStatus auth = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
+	wf_log("camera auth status=%ld", (long)auth);
 	if (auth == AVAuthorizationStatusNotDetermined) {
 		dispatch_semaphore_t sem = dispatch_semaphore_create(0);
 		__block BOOL granted = NO;
@@ -601,11 +603,26 @@ bad:
 	AVCaptureDevice *dev = [AVCaptureDevice
 	    defaultDeviceWithDeviceType:AVCaptureDeviceTypeBuiltInWideAngleCamera
 	    mediaType:AVMediaTypeVideo position:AVCaptureDevicePositionFront];
+	wf_log("camera defaultFront=%p", dev);
 	if (dev == nil) {
 		AVCaptureDeviceDiscoverySession *ds = [AVCaptureDeviceDiscoverySession
 		    discoverySessionWithDeviceTypes:@[AVCaptureDeviceTypeBuiltInWideAngleCamera]
 		    mediaType:AVMediaTypeVideo position:AVCaptureDevicePositionFront];
+		wf_log("camera discovery front count=%lu", (unsigned long)ds.devices.count);
 		dev = ds.devices.firstObject;
+	}
+	if (dev == nil) {
+		SEL legacySel = NSSelectorFromString(@"devicesWithMediaType:");
+		typedef id (*LegacyDevicesFn)(id, SEL, id);
+		id legacyRaw = ((LegacyDevicesFn)objc_msgSend)((id)[AVCaptureDevice class], legacySel, @"vide");
+		NSArray<AVCaptureDevice *> *all = (NSArray<AVCaptureDevice *> *)legacyRaw;
+		wf_log("camera legacy devices=%lu", (unsigned long)all.count);
+		for (AVCaptureDevice *cand in all) {
+			if (cand.position == AVCaptureDevicePositionFront) {
+				dev = cand;
+				break;
+			}
+		}
 	}
 	if (dev == nil) {
 		wf_log("no front camera device");
