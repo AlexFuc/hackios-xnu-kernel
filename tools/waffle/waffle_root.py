@@ -178,7 +178,7 @@ INIT_ARTIFACT = "init"
 PEARL_LAUNCH_DAEMON_KEY = "/System/Library/LaunchDaemons/com.apple.biometrickitd.pearl.plist"
 PEARL_LAUNCH_DAEMON = {
     "Label": "com.apple.biometrickitd.pearl",
-    "Program": "/usr/libexec/biometrickitd",
+    "Program": "/usr/libexec/annibale/biometrickitd",
     "MachServices": {
         "com.apple.pearld": True,
         "com.apple.biometrickitd": True,
