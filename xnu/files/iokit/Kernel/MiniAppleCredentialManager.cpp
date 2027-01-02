@@ -13,6 +13,7 @@
 #include <sys/systm.h>
 #include <sys/proc.h>
 #include "../../bsd/sys/annibale_fp.h"
+#include "../../bsd/sys/annibale_face.h"
 
 #include "MiniDrivers.h"
 #include "MiniAppleCredentialManagerCore.h"
@@ -46,7 +47,8 @@ acmCanUseBiometry(void * ctx __unused)
 static bool
 acmGetBioHash(void * ctx __unused, uint8_t out_hash[32])
 {
-	return annibale_fp_current_bio_hash(out_hash);
+	return annibale_fp_current_bio_hash(out_hash) ||
+	    annibale_face_current_bio_hash(out_hash);
 }
 
 static void
@@ -267,6 +269,7 @@ AppleCredentialManagerUserClient::externalMethod(uint32_t selector, IOExternalMe
 
 	/* Prime persisted biometric DB hash strictly before taking gACMLock (no VFS I/O under lock). */
 	annibale_fp_prime_bio_hash();
+	annibale_face_prime_bio_hash();
 
 	size_t outLen = outCap;
 	IOLockLock(gACMLock);

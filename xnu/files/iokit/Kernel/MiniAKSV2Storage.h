@@ -15,6 +15,7 @@
 #include <sys/vnode_if.h>
 #include <kern/clock.h>
 #include "../../bsd/sys/annibale_fp.h"
+#include "../../bsd/sys/annibale_face.h"
 #include "../../bsd/sys/annibale_hwkm.h"
 #include "MiniAKSV2Runtime.h"
 
@@ -304,7 +305,8 @@ bioEnrolled(void *ctx_arg __unused)
 {
 	uint8_t hash[32];
 	annibale_fp_prime_bio_hash();
-	bool ok = annibale_fp_current_bio_hash(hash);
+	annibale_face_prime_bio_hash();
+	bool ok = annibale_fp_current_bio_hash(hash) || annibale_face_current_bio_hash(hash);
 	mini_aks_zero(hash, sizeof(hash));
 	return ok;
 }

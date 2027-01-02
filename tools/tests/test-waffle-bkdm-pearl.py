@@ -496,11 +496,33 @@ def test_header_parity():
     assert '#define ANNIBALE_FACE_DAEMON_PATH       "/annibale/bin/waffle_faced"' in hdr
     assert '#define ANNIBALE_FACE_BIOMETRICKITD_PATH "/usr/libexec/biometrickitd"' in hdr
     assert '#define ANNIBALE_FACE_PEARLD_PATH       "/annibale/bin/waffle_pearld"' in hdr
+    assert '#define ANNIBALE_FACE_IDENTITY_PATH     "/private/var/waffle_anisetted/face/bkdm-identity.bin"' in hdr
+    assert '#define ANNIBALE_FACE_TEMPLATE_PATH     "/private/var/waffle_anisetted/face/uid-501.bin"' in hdr
+    assert "void annibale_face_prime_bio_hash(void);" in hdr
+    assert "bool annibale_face_current_bio_hash(uint8_t out_hash[32]);" in hdr
     c = FACE_C.read_text()
     assert "ANNIBALE_FACE_BIOMETRICKITD_PATH" in c
     assert "ANNIBALE_FACE_PEARLD_PATH" in c
     assert "face_trusted_paths[]" in c
     assert "vnode_lookup(face_trusted_paths[i], VNODE_LOOKUP_NOFOLLOW_ANY" in c
+    assert "annibale_face_prime_bio_hash(void)" in c
+    assert "annibale_face_current_bio_hash(uint8_t out_hash[32])" in c
+    assert "face_hash_lock" in c
+    assert "SHA256_Update(&sctx, blob + 12u, 20u);" in c
+    for rel in (
+        "xnu/files/iokit/Kernel/MiniAKSV2Storage.h",
+        "xnu/files/iokit/Kernel/MiniAppleCredentialManager.cpp",
+        "xnu/files/iokit/Kernel/MiniAppleKeyStore.cpp",
+    ):
+        ks = (ROOT / rel).read_text()
+        assert "annibale_face.h" in ks, rel
+        assert "annibale_face_prime_bio_hash()" in ks, rel
+    assert "annibale_face_current_bio_hash(hash)" in (
+        ROOT / "xnu/files/iokit/Kernel/MiniAKSV2Storage.h"
+    ).read_text()
+    assert "annibale_face_current_bio_hash(out_hash)" in (
+        ROOT / "xnu/files/iokit/Kernel/MiniAppleCredentialManager.cpp"
+    ).read_text()
 
 
 def test_plugin_static():

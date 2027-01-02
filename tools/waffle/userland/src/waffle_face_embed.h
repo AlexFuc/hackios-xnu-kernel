@@ -402,8 +402,9 @@ wfface_embed_blob_decode(const uint8_t *buf, size_t len, float out[WFFACE_EMBED_
 #define WFFACE_ANFR_MAX_DIM         512u
 #define WFFACE_ANFR_BLOB_HEADER     24u
 /* Calibrated on assets/fixtures/faceid across poses, tilts & 0.5x dark:
- * same-person Euclidean L2 0.073..0.191 vs impostor 0.883..0.957. */
-#define WFFACE_ANFR_THRESHOLD       0.460f
+ * same-person Euclidean L2 0.073..0.191 (0.33..0.52 across ISP-tap -> direct-RAW10
+ * lockscreen capture) vs impostor 0.883..0.957. */
+#define WFFACE_ANFR_THRESHOLD       0.560f
 
 static inline size_t
 wfface_anfr_blob_size(uint32_t dim)

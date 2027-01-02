@@ -141,7 +141,7 @@ def main() -> int:
         rc, out, err = r.run("enroll", "--input-image", str(fx / "faceA1.jpg"),
                              "--input-image", str(fx / "faceA2.jpg"))
         expect(rc == 0 and "saved 2 templates" in err and "intra-template worst distance" in err and
-               "Apple VNCreateFaceprintRequest active" in err and "threshold 0.460" in err,
+               "Apple VNCreateFaceprintRequest active" in err and "threshold 0.560" in err,
                "enroll from images (ANFR)", rc=rc, out=out, err=err)
         expect(tmpl.is_file(), "template file missing")
         expect(stat.S_IMODE(tmpl.stat().st_mode) == 0o600, "template mode != 0600",

@@ -1169,7 +1169,7 @@ wpearl_clampf(float v, float lo, float hi)
 					    WPEARL_NEUTRAL_PITCH_DEG, 0.0f, 0.0f, false, 0u);
 					wf_sleep_ms(20);
 				}
-				emitEnrollUpdate(50u, true, false,
+				emitEnrollUpdate(100u, true, false,
 				    WPEARL_NEUTRAL_PITCH_DEG, 0.0f, 0.0f, true, 0u);
 				centerSent = YES;
 				wklog("enroll center locked -> scan state (area=%.3f)", (double)info.area_frac);
@@ -1179,7 +1179,6 @@ wpearl_clampf(float v, float lo, float hi)
 			/* Once in Scan state, prime the >10 frame fill threshold with live pose. */
 			if (centerSent && !ringWarmupDone) {
 				ringWarmupDone = YES;
-				uint16_t warmPct = scan2Active ? 100u : 50u;
 				for (int w = 0; w < 11 && atomic_load(&_activeSeq) == seq &&
 				    atomic_load(&_suspendSeq) != seq &&
 				    atomic_load(&_finalCompleteSeq) != seq; w++) {
@@ -1192,7 +1191,7 @@ wpearl_clampf(float v, float lo, float hi)
 					if (wpearl_ring_bin_from_pitch_yaw(pDeg, yDeg) < 0) {
 						wpearl_ring_angle_to_pitch_yaw(ang, kSweepRadiusDeg, &pDeg, &yDeg);
 					}
-					emitEnrollUpdate(warmPct, true, false, pDeg, yDeg, liveRollDeg, true, sectorMask);
+					emitEnrollUpdate(100u, true, false, pDeg, yDeg, liveRollDeg, true, sectorMask);
 					wf_sleep_ms(18);
 				}
 			}
@@ -1202,7 +1201,7 @@ wpearl_clampf(float v, float lo, float hi)
 				if (liveBin >= 0) {
 					pillMask |= (1u << (unsigned)liveBin);
 					sectorMask |= (uint8_t)(1u << (((unsigned)liveBin * 8u) / WPEARL_RING_BINS));
-					emitEnrollUpdate(scan2Active ? 100u : 50u, true, false,
+					emitEnrollUpdate(100u, true, false,
 					    livePitchDeg, liveYawDeg, liveRollDeg, true, sectorMask);
 				}
 				/* In Pass 2 (State 6/7), continuously sweep ring bins gently while a face
@@ -1294,7 +1293,7 @@ wpearl_clampf(float v, float lo, float hi)
 					});
 					/* Advance circular pills proportionally with each captured sample. */
 					if (centerSent && !scan2Active) {
-						emitSweepBins(5u, 50u);
+						emitSweepBins(5u, 100u);
 					}
 				}
 			}
@@ -1308,7 +1307,7 @@ wpearl_clampf(float v, float lo, float hi)
 					for (unsigned b = 0; b < WPEARL_RING_BINS; b++) {
 						if ((pillMask & (1u << b)) == 0u) rem++;
 					}
-					emitSweepBins(rem, 50u);
+					emitSweepBins(rem, 100u);
 				}
 				for (unsigned p = 0; p < 16u && atomic_load(&_activeSeq) == seq &&
 				    atomic_load(&_pass1CompleteSeq) != seq &&
@@ -1317,7 +1316,7 @@ wpearl_clampf(float v, float lo, float hi)
 					float pDeg = WPEARL_NEUTRAL_PITCH_DEG;
 					float yDeg = 0.0f;
 					wpearl_ring_angle_to_pitch_yaw(ang, kSweepRadiusDeg, &pDeg, &yDeg);
-					emitEnrollUpdate(50u, true, false, pDeg, yDeg, 0.0f, true, 0xffu);
+					emitEnrollUpdate(100u, true, false, pDeg, yDeg, 0.0f, true, 0xffu);
 					wf_sleep_ms(35);
 				}
 				if (!clientToComplete) {
@@ -1343,7 +1342,7 @@ wpearl_clampf(float v, float lo, float hi)
 					    atomic_load(&_suspendSeq) == seq) {
 						break;
 					}
-					emitSweepBins(2u, 50u);
+					emitSweepBins(2u, 100u);
 				}
 				if (atomic_load(&_pass1CompleteSeq) == seq ||
 				    atomic_load(&_suspendSeq) == seq) {
@@ -1598,6 +1597,10 @@ wpearl_clampf(float v, float lo, float hi)
 		}
 		wfface_policy policy;
 		wfface_policy_default(&policy);
+		if (templates.firstObject.kind == WFFacePrintKindAppleFace &&
+		    threshold < WFFACE_ANFR_THRESHOLD) {
+			threshold = WFFACE_ANFR_THRESHOLD;
+		}
 		policy.threshold = threshold;
 		wfface_sm sm;
 		wfface_sm_init(&sm);
@@ -1638,8 +1641,9 @@ wpearl_clampf(float v, float lo, float hi)
 				    wpearl_selection_allows((const uint8_t *)selectedBlob.bytes,
 				        selectedBlob.length, uid, self->_identityUUID);
 				if (rc == 0 && allowed) {
-					wklog("match ok uid=%u best=%.3f armed=%u cred=%u", uid, best,
-					    mreq.bio_unlock_armed, mreq.acm_granted);
+					wklog("match ok uid=%u best=%.3f thr=%.3f armReq=%d credReq=%d acmLen=%u armed=%u cred=%u",
+					    uid, best, threshold, armUnlock ? 1 : 0, forCredentialSet ? 1 : 0,
+					    acmLen, mreq.bio_unlock_armed, mreq.acm_granted);
 					__block BOOL shouldStop = stopOnSuccess;
 					dispatch_sync(cmdQ, ^{
 						if (atomic_load(&self->_activeSeq) != seq) {

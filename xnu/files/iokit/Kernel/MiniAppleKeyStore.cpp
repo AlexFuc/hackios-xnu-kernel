@@ -20,6 +20,7 @@
 #include <sys/systm.h>
 #include <sys/proc.h>
 #include "../../bsd/sys/annibale_fp.h"
+#include "../../bsd/sys/annibale_face.h"
 
 #include "MiniDrivers.h"
 #include "MiniAppleKeyStoreCore.h"
@@ -961,6 +962,7 @@ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArgum
 		if (!result) {
 			/* Prime persisted biometric DB hash strictly before taking gRefLock (no VFS I/O under lock). */
 			annibale_fp_prime_bio_hash();
+			annibale_face_prime_bio_hash();
 			uint64_t now = aksNowSec();
 			IOLockLock(gRefLock);
 			IOLockLock(gAKSLock);

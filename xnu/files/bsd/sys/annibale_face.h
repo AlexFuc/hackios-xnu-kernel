@@ -24,6 +24,8 @@
 #define ANNIBALE_FACE_DAEMON_PATH       "/annibale/bin/waffle_faced"
 #define ANNIBALE_FACE_BIOMETRICKITD_PATH "/usr/libexec/biometrickitd"
 #define ANNIBALE_FACE_PEARLD_PATH       "/annibale/bin/waffle_pearld"
+#define ANNIBALE_FACE_IDENTITY_PATH     "/private/var/waffle_anisetted/face/bkdm-identity.bin"
+#define ANNIBALE_FACE_TEMPLATE_PATH     "/private/var/waffle_anisetted/face/uid-501.bin"
 #define ANNIBALE_FACE_BIO_UNLOCK_TTL    30u
 #define ANNIBALE_FACE_MAX_ACM_CTX       64u
 #define ANNIBALE_FACE_ANY_UID           0xffffffffu
@@ -84,6 +86,8 @@ annibale_face_req_sane(const struct annibale_face_match_req *req)
 extern "C" {
 #endif
 void annibale_face_init(void);
+void annibale_face_prime_bio_hash(void);
+bool annibale_face_current_bio_hash(uint8_t out_hash[32]);
 #ifdef __cplusplus
 }
 #endif
