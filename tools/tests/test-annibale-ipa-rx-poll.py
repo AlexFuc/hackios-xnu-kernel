@@ -286,6 +286,16 @@ static void test_lowdma_pick_512k(void)
     pa = 0;
     assert(ipa_gsi_lowdma_pick(0xc7722000ULL, 128ULL, &pa) && pa == 0xcf6c0000ULL);
     assert(ipa_gsi_ring_valid(pa, XFER_LEN));
+
+    /* Dedicated 768 KiB waffle RX DMA pool at 0xc5000000..0xc50c0000 (strictly below AudioReach 0xc50d1000). */
+    pa = 0;
+    assert(ipa_gsi_lowdma_pick_rx_pool(0xbd1d1000ULL, 128ULL, 0x000c0000u, &pa));
+    assert(pa == 0xc5000000ULL);
+    assert(pa + 0x000c0000ULL <= 0xbd1d1000ULL + (127ULL << 20));
+    /* Reject if pool would collide with AudioReach (e.g. low=0xbd02c000 -> gap only 176 KiB). */
+    assert(!ipa_gsi_lowdma_pick_rx_pool(0xbd02c000ULL, 128ULL, 0x000c0000u, &pa));
+    /* Reject K90 audio overlap at 0xcf66f000..0xcf67f000 (low=0xc77d0000 -> arena_top=0xcf600000, aud_alt=0xcf6d0000). */
+    assert(!ipa_gsi_lowdma_pick_rx_pool(0xc77d0000ULL, 128ULL, 0x000c0000u, &pa));
 }
 
 int main(void)
@@ -327,7 +337,9 @@ KERNEL_HARNESS = r'''
 #include <string.h>
 
 #define IPA_GSI_HOST_TEST 1
+#ifndef __unused
 #define __unused __attribute__((unused))
+#endif
 #define __builtin_arm_dsb(x) __atomic_thread_fence(__ATOMIC_SEQ_CST)
 #define bzero(p, n) memset((p), 0, (n))
 

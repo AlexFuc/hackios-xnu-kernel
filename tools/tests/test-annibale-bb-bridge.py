@@ -1053,6 +1053,7 @@ def main():
         i = wds.index("struct bbq_wda_format {")
         sliced.append(wds[i:wds.index("};", i) + 2])
         for fname in ("bb_wds_seq_decide", "bb_wds_format_verified", "bb_wds_encode_set_format",
+                      "bb_wds_encode_set_format_dl",
                       "bbq_dpm_encode_open_port", "bbq_dpm_parse_open_rsp", "bbq_wda_parse_format"):
             i = wds.rindex("static", 0, wds.index(fname))
             sliced.append(wds[i:wds.index("\n}\n", i) + 3])

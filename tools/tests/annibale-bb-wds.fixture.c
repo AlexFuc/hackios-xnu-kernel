@@ -303,6 +303,18 @@ static void test_wda_set_rewrite(void) {
         (void)off;
     }
 
+    /* Waffle 8 KiB RX pool: wda_dl_max_size=8192 rewrites TLV 0x16 to 8192 cleanly. */
+    b.wda_dl_max_size = 8192u;
+    r = bbq_host(&b, 0, f, n, out, sizeof out);
+    assert(r.action == BBQ_FORWARD && r.rewritten);
+    {
+        const uint8_t *sdu = out + BBQ_HDR;
+        uint32_t sl = bbq_rd16(sdu + 5), vlen = 0;
+        const uint8_t *v = bbq_tlv(sdu + BBQ_SDU_HDR, sl, 0x16, &vlen);
+        assert(v != NULL && vlen >= 4u && bbq_rd32(v) == 8192u);
+    }
+    b.wda_dl_max_size = 0u;
+
     /* Host SET replies go back to the caller independently of bridge format verification. */
     uint32_t rn = wds_rsp(rsp, 0x0301, 0x0020, 1, 0x46, NULL, 0);
     r = bbq_modem(&b, (unsigned)slot, 0, 44, rsp, rn, out, sizeof out);
@@ -346,6 +358,9 @@ static void test_wds_seq(void) {
         assert(u[53] == 0x1c && bbq_rd32(u + 56) == 2048u);
     }
     assert(bb_wds_encode_set_format(buf, 66u, 9u) == 0u);
+    /* Waffle 8 KiB dl_max variant patches TLV 0x16 to 8192 while keeping all other TLVs identical. */
+    assert(bb_wds_encode_set_format_dl(buf, sizeof(buf), 9u, 8192u) == 67u);
+    assert(buf[BBQ_SDU_HDR + 28u] == 0x16 && bbq_rd32(buf + BBQ_SDU_HDR + 31u) == 8192u);
 
     /* Step gating: nothing after DPM proceeds unless DPM itself succeeded. */
     assert(bb_wds_seq_decide(BB_WDS_SEQ_DPM, BB_WDS_SEQ_EV_DPM_FAIL) == BB_WDS_SEQ_DONE);

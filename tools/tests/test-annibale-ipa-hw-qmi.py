@@ -134,9 +134,10 @@ static const struct ipa_ep_ops ipa_device_ep_ops = { hw_rd, hw_wr };
 #define NSEC_PER_USEC         1000u
 #define NSEC_PER_MSEC         1000000u
 static bool ipa_power_started, ipa_gsi_dma_active, ipa_data_is_ready, ipa_gsi_ring_from_lowdma;
-static vm_offset_t ipa_gsi_vbase, ipa_reg_vbase, ipa_gsi_ring_va;
-static uint64_t ipa_gsi_ring_pa;
-static uint32_t ipa_gsi_ring_size;
+static bool ipa_gsi_rx_pool_from_lowdma;
+static vm_offset_t ipa_gsi_vbase, ipa_reg_vbase, ipa_gsi_ring_va, ipa_gsi_rx_pool_va;
+static uint64_t ipa_gsi_ring_pa, ipa_gsi_rx_pool_pa;
+static uint32_t ipa_gsi_ring_size, ipa_gsi_rx_pool_size;
 static int ipa_evt_lock;
 static void lck_mtx_lock(int *l) { (void)l; }
 static void lck_mtx_unlock(int *l) { (void)l; }

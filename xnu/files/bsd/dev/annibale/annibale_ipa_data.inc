@@ -25,12 +25,20 @@
 #define IPA_TX_BUF_COUNT        16u
 #define IPA_TX_BUF_CAP          (IPA_FRAME_MAX + QMAP_HDR_LEN + 4u)
 #define IPA_TX_BUF_STRIDE       0x840u
-/* OnePlus 12 (waffle) 512 KiB GSI arena: 64 RX + 128 TX DMA buffers to absorb 5G/HTTPS bursts. */
+/* OnePlus 12 (waffle) 512 KiB GSI arena (512-slot event ring + 128 TX + fallback 64 RX) +
+ * dedicated 768 KiB lowdma RX pool (92 x 8448 B buffers for 8 KiB QMAP DL aggregates + headroom). */
 #define IPA_WAFFLE_GSI_RING_MEM_SIZE 0x00080000u
+#define IPA_WAFFLE_GSI_EVT_RING_LEN  0x00002000u /* 512 completion events (>= 92 RX + 128 TX) */
 #define IPA_WAFFLE_RX_POOL_OFF  0x10000u
 #define IPA_WAFFLE_RX_BUF_COUNT 64u
 #define IPA_WAFFLE_TX_POOL_OFF  0x38000u
 #define IPA_WAFFLE_TX_BUF_COUNT 128u
+#define IPA_WAFFLE_WDA_DL_MAX   8192u            /* WDA TLV 0x16 dl_max_size advertised to MPSS */
+#define IPA_WAFFLE_RX_FRAME_MAX 8384u            /* 8 KiB QMAP DL aggregate + 192 B header/pad headroom */
+#define IPA_WAFFLE_RX_BUF_CAP   (IPA_WAFFLE_RX_FRAME_MAX + IPA_WAN_STATUS_55_LEN)
+#define IPA_WAFFLE_RX_BUF_STRIDE 0x2100u         /* 8448 B: 64-byte aligned, >= IPA_WAFFLE_RX_BUF_CAP */
+#define IPA_WAFFLE_RX_POOL_MEM_SIZE 0x000c0000u  /* 768 KiB dedicated <4 GiB lowdma RX pool */
+#define IPA_WAFFLE_RX_BIG_BUF_COUNT 92u          /* 92 * 8448 = 777,216 B <= 786,432 B */
 /* Temporary APPS_CMD_PROD ring and table-image scratch inside the unused 0xd200..0xffff gap. */
 #define IPA_GSI_CMD_RING_OFF    0xd400u
 #define IPA_GSI_CMD_RING_LEN    0x0100u
@@ -50,9 +58,12 @@ _Static_assert(IPA_GSI_EVT_RING_OFF + IPA_GSI_EVT_RING_LEN <= IPA_GSI_RX_POOL_OF
 _Static_assert(IPA_GSI_RX_POOL_OFF + IPA_RX_BUF_COUNT * IPA_RX_BUF_STRIDE <= IPA_GSI_CMD_RING_OFF, "RX overlaps CMD");
 _Static_assert(IPA_GSI_CMD_IMG_OFF + IPA_GSI_CMD_IMG_CAP <= IPA_GSI_TX_POOL_OFF, "CMD scratch overlaps TX");
 _Static_assert(IPA_GSI_TX_POOL_OFF + IPA_TX_BUF_COUNT * IPA_TX_BUF_STRIDE <= IPA_GSI_RING_MEM_SIZE, "TX exceeds allocation");
+_Static_assert(IPA_GSI_EVT_RING_OFF + IPA_WAFFLE_GSI_EVT_RING_LEN <= IPA_GSI_CMD_RING_OFF, "waffle event ring overlaps CMD");
 _Static_assert(IPA_GSI_CMD_IMG_OFF + IPA_GSI_CMD_IMG_CAP <= IPA_WAFFLE_RX_POOL_OFF, "waffle CMD overlaps RX");
 _Static_assert(IPA_WAFFLE_RX_POOL_OFF + IPA_WAFFLE_RX_BUF_COUNT * IPA_RX_BUF_STRIDE <= IPA_WAFFLE_TX_POOL_OFF, "waffle RX overlaps TX");
 _Static_assert(IPA_WAFFLE_TX_POOL_OFF + IPA_WAFFLE_TX_BUF_COUNT * IPA_TX_BUF_STRIDE <= IPA_WAFFLE_GSI_RING_MEM_SIZE, "waffle TX exceeds allocation");
+_Static_assert(IPA_WAFFLE_RX_BIG_BUF_COUNT * IPA_WAFFLE_RX_BUF_STRIDE + IPA_WAFFLE_RX_FRAME_MAX <= IPA_WAFFLE_RX_POOL_MEM_SIZE, "waffle big RX + reasm exceeds pool");
+_Static_assert(IPA_WAFFLE_RX_BIG_BUF_COUNT >= IPA_WAFFLE_RX_BUF_COUNT, "waffle big RX count < fallback");
 
 extern lck_mtx_t annibale_smem_alloc_lock;
 extern void annibale_qrtr_fresh(void);
@@ -75,21 +86,22 @@ static LCK_MTX_DECLARE(ipa_evt_lock, &ipa_lck_grp);
 static struct ipa_bringup ipa_bringup_state;
 static struct ipa_sram_info ipa_sram_cfg;
 static bool ipa_data_requested, ipa_hold_active, ipa_pas15_authed, ipa_gsi_ring_from_lowdma;
+static bool ipa_gsi_rx_pool_from_lowdma;
 static bool ipa_diag_requested, ipa_diag_opened;
 static bool ipa_data_is_ready;
 static uint32_t ipa_ssr_generation, ipa_per_stats_smem_pa, ipa_gsi_hw_info;
 static unsigned ipa_smmu_last_slot, ipa_smmu_last_bank, ipa_smmu_uc_slot, ipa_smmu_uc_bank;
-static vm_offset_t ipa_reg_vbase, ipa_gsi_ring_va, ipa_smem_vbase, ipa_tcsr_mutex3_vbase;
+static vm_offset_t ipa_reg_vbase, ipa_gsi_ring_va, ipa_gsi_rx_pool_va, ipa_smem_vbase, ipa_tcsr_mutex3_vbase;
 static struct annibale_qrtr_port *ipa_diag_port;
-static uint64_t ipa_gsi_ring_pa;
-static uint32_t ipa_gsi_ring_size;
+static uint64_t ipa_gsi_ring_pa, ipa_gsi_rx_pool_pa;
+static uint32_t ipa_gsi_ring_size, ipa_gsi_rx_pool_size;
 static uint64_t ipa_last_activity_abs;
 /* WAN receive framing state and the GSI receive/transmit rings (storage lives in the contiguous region). */
 static struct ipa_wan_rx ipa_wan_rx;
 static uint8_t ipa_wan_rx_frame[IPA_FRAME_MAX];
 static struct ipa_rx_ring ipa_rx_ring;
 static uint16_t ipa_rx_slot_buf[IPA_GSI_XFER_RING_LEN / IPA_RX_ELEM];
-static bool ipa_rx_buf_busy[IPA_WAFFLE_RX_BUF_COUNT];
+static bool ipa_rx_buf_busy[IPA_WAFFLE_RX_BIG_BUF_COUNT];
 static struct ipa_tx_ring ipa_tx_ring;
 static uint16_t ipa_tx_slot_buf[IPA_GSI_XFER_RING_LEN / IPA_TX_ELEM];
 static bool ipa_tx_buf_busy[IPA_WAFFLE_TX_BUF_COUNT];
@@ -435,6 +447,14 @@ annibale_ipa_data_ready(void)
 {
 	return __atomic_load_n(&ipa_data_is_ready, __ATOMIC_ACQUIRE);
 }
+
+uint32_t annibale_ipa_rx_dl_max_size(void);
+
+uint32_t
+annibale_ipa_rx_dl_max_size(void)
+{
+	return ipa_wan_rx.capacity >= IPA_WAFFLE_WDA_DL_MAX ? IPA_WAFFLE_WDA_DL_MAX : IPA_FRAME_MAX;
+}
 /* WAN receive framing: a completed RX buffer is fed to the IPA 5.5 status + QMAP parser. */
 static uint64_t ipa_tx_cmpl_cnt, ipa_rx_evt_cnt, ipa_rx_err_cnt;
 static int
@@ -701,6 +721,20 @@ ipa_data_gsi_teardown(bool free_ring_if_stopped)
 			ml_io_unmap(va, rsz);
 		} else {
 			kmem_free(kernel_map, va, rsz);
+		}
+	}
+	if (free_ring_if_stopped && ipa_gsi_rx_pool_va != 0) {
+		vm_offset_t rva = ipa_gsi_rx_pool_va;
+		uint32_t rpsz = ipa_gsi_rx_pool_size;
+		bool rp_lowdma = ipa_gsi_rx_pool_from_lowdma;
+		ipa_gsi_rx_pool_va = 0;
+		ipa_gsi_rx_pool_pa = 0;
+		ipa_gsi_rx_pool_size = 0;
+		ipa_gsi_rx_pool_from_lowdma = false;
+		if (rp_lowdma) {
+			ml_io_unmap(rva, rpsz);
+		} else {
+			kmem_free(kernel_map, rva, rpsz);
 		}
 	}
 }

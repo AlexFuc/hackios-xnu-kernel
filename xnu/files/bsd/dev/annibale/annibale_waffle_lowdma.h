@@ -31,11 +31,15 @@
 #define WAFFLE_LOWDMA_RMTFS_BASE        0xc4c00000ULL
 #define WAFFLE_LOWDMA_RMTFS_SIZE        0x00400000ULL /* 4 MiB */
 
+/* 3b. IPA dedicated 8 KiB QMAP DL RX buffer pool (768 KiB: 92 x 8448 B, strictly below AudioReach) */
+#define WAFFLE_LOWDMA_IPA_RX_POOL_BASE  0xc5000000ULL
+#define WAFFLE_LOWDMA_IPA_RX_POOL_SIZE  0x000c0000ULL
+
 /* 4. AudioReach shared buffer (64 KiB) */
 #define WAFFLE_LOWDMA_AUDIOREACH_BASE   0xc50d1000ULL
 #define WAFFLE_LOWDMA_AUDIOREACH_SIZE   0x00010000ULL
 
-/* 5. IPA GSI DMA arena (512 KiB: 64 RX + 128 TX bufs) & TZ header slots (192 KiB) */
+/* 5. IPA GSI DMA arena (512 KiB: rings + 128 TX bufs + fallback RX) & TZ header slots (192 KiB) */
 #define WAFFLE_LOWDMA_IPA_GSI_BASE      0xc5100000ULL
 #define WAFFLE_LOWDMA_IPA_GSI_SIZE      0x00080000ULL
 #define WAFFLE_LOWDMA_IPA_TZ_HDR_BASE   0xc51a1000ULL
@@ -50,8 +54,10 @@ _Static_assert(WAFFLE_LOWDMA_ADSP_END <= WAFFLE_LOWDMA_MEMSHARE_BASE,
     "waffle lowdma: ADSP FastRPC overlaps Modem MEMSHARE");
 _Static_assert(WAFFLE_LOWDMA_MEMSHARE_BASE + WAFFLE_LOWDMA_MEMSHARE_SIZE <= WAFFLE_LOWDMA_RMTFS_BASE,
     "waffle lowdma: Modem MEMSHARE overlaps RMTFS");
-_Static_assert(WAFFLE_LOWDMA_RMTFS_BASE + WAFFLE_LOWDMA_RMTFS_SIZE <= WAFFLE_LOWDMA_AUDIOREACH_BASE,
-    "waffle lowdma: Modem RMTFS overlaps AudioReach");
+_Static_assert(WAFFLE_LOWDMA_RMTFS_BASE + WAFFLE_LOWDMA_RMTFS_SIZE <= WAFFLE_LOWDMA_IPA_RX_POOL_BASE,
+    "waffle lowdma: Modem RMTFS overlaps IPA RX pool");
+_Static_assert(WAFFLE_LOWDMA_IPA_RX_POOL_BASE + WAFFLE_LOWDMA_IPA_RX_POOL_SIZE <= WAFFLE_LOWDMA_AUDIOREACH_BASE,
+    "waffle lowdma: IPA RX pool overlaps AudioReach");
 _Static_assert(WAFFLE_LOWDMA_AUDIOREACH_BASE + WAFFLE_LOWDMA_AUDIOREACH_SIZE <= WAFFLE_LOWDMA_IPA_GSI_BASE,
     "waffle lowdma: AudioReach overlaps IPA GSI DMA");
 _Static_assert(WAFFLE_LOWDMA_IPA_GSI_BASE + WAFFLE_LOWDMA_IPA_GSI_SIZE <= WAFFLE_LOWDMA_IPA_TZ_HDR_BASE,

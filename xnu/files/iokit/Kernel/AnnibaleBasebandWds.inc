@@ -155,6 +155,16 @@ bb_wds_encode_set_format(uint8_t *out, uint32_t room, uint32_t txn)
 	return BBQ_SDU_HDR + tl;
 }
 
+static uint32_t
+bb_wds_encode_set_format_dl(uint8_t *out, uint32_t room, uint32_t txn, uint32_t dl_max_size)
+{
+	uint32_t n = bb_wds_encode_set_format(out, room, txn);
+	if (n != 0u && dl_max_size >= 2048u) {
+		bbq_wr32(out + BBQ_SDU_HDR + 31u, dl_max_size);
+	}
+	return n;
+}
+
 static struct annibale_qrtr_port *bb_wds_format_port;
 static uint32_t bb_wds_seq_dpm_node, bb_wds_seq_dpm_server_port, bb_wds_seq_wda_node, bb_wds_seq_wda_server_port;
 static unsigned bb_wds_format_tries;
@@ -162,6 +172,7 @@ static int bb_wds_seq_phase;
 static bool bb_wds_format_want, bb_wds_format_ok;
 
 extern "C" bool annibale_ipa_data_ready(void);
+extern "C" uint32_t annibale_ipa_rx_dl_max_size(void);
 
 /* Called with bb_lock held. A failed negotiation must not stall all other QMUX traffic. */
 static int
@@ -342,11 +353,13 @@ bb_wds_seq_send(int phase)
 		IOLog("annibale-bb: WDA GET %s ep=%u:%u -> %u:%u\n", phase == BB_WDS_SEQ_GET ? "query" : "verify",
 		    BBQ_WDA_EP_EMBEDDED, BBQ_WDA_IFACE_EMBEDDED, node, server_port);
 		break;
-	case BB_WDS_SEQ_SET:
-		sdu_len = bb_wds_encode_set_format(sdu, sizeof(sdu), phase);
-		IOLog("annibale-bb: WDA SET_DATA_FORMAT (seq) query agg=5 dl_max=2048 ep=%u:%u -> %u:%u\n",
-		    BBQ_WDA_EP_EMBEDDED, BBQ_WDA_IFACE_EMBEDDED, node, server_port);
+	case BB_WDS_SEQ_SET: {
+		uint32_t dl_max = annibale_ipa_rx_dl_max_size();
+		sdu_len = bb_wds_encode_set_format_dl(sdu, sizeof(sdu), phase, dl_max);
+		IOLog("annibale-bb: WDA SET_DATA_FORMAT (seq) query agg=5 dl_max=%u ep=%u:%u -> %u:%u\n",
+		    dl_max, BBQ_WDA_EP_EMBEDDED, BBQ_WDA_IFACE_EMBEDDED, node, server_port);
 		break;
+	}
 	default:
 		return;
 	}

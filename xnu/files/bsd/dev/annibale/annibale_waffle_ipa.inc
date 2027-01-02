@@ -44,6 +44,8 @@
 #define WAFFLE_IPA_IRQ_STORM_LIMIT      32u
 #define WAFFLE_IPA_IRQ_STORM_WINDOW_MS  100u
 #define WAFFLE_IPA_IRQ_WAIT_MS          250u
+#define WAFFLE_IPA_IRQ_DEFAULT_MODT     4u      /* 4 x 31.25 us = 125 us max IRQ coalescing */
+#define WAFFLE_IPA_IRQ_DEFAULT_MODC     16u     /* wake on 16 completions or 125 us */
 
 #define WAFFLE_IPA_SMMU_AP_SID          0x4a0u
 #define WAFFLE_IPA_SMMU_WLAN_SID        0x4a1u
@@ -338,8 +340,8 @@ extern void thread_set_thread_name(thread_t thread, const char *name);
 
 static struct {
 	bool     cfg_enabled;         /* boot-arg waffle_ipa_irq (default 1 on waffle) */
-	uint16_t modt;                /* boot-arg waffle_ipa_modt (default 0) */
-	uint8_t  modc;                /* boot-arg waffle_ipa_modc (default 1) */
+	uint16_t modt;                /* boot-arg waffle_ipa_modt (default WAFFLE_IPA_IRQ_DEFAULT_MODT) */
+	uint8_t  modc;                /* boot-arg waffle_ipa_modc (default WAFFLE_IPA_IRQ_DEFAULT_MODC) */
 	bool     enabled;             /* IRQ mode enabled for current active session */
 	bool     hw_enabled;          /* GSI IEOB masks active on clocked hardware */
 	bool     attached;            /* SPI 464 attached in GICv3 */
@@ -361,8 +363,8 @@ static struct {
 	uint32_t spurious_streak;     /* empty IRQs inside current 100ms window */
 } waffle_ipa_irq = {
 	.cfg_enabled = true,
-	.modt = 0u,
-	.modc = 1u,
+	.modt = WAFFLE_IPA_IRQ_DEFAULT_MODT,
+	.modc = WAFFLE_IPA_IRQ_DEFAULT_MODC,
 };
 static uint32_t waffle_ipa_irq_event;
 /* Serializes start / stop / storm-fallback attach+detach (strictly outside ipa_evt_lock). */
@@ -1083,7 +1085,7 @@ static void
 waffle_ipa_init(void)
 {
 	uint32_t raw_mode = 0, ipa_hold_arg = 0, ipa_stage_arg = 0, mpss_diag = 0, warm_ret = 1u;
-	uint32_t irq_arg = 1u, modt_arg = 0u, modc_arg = 1u;
+	uint32_t irq_arg = 1u, modt_arg = WAFFLE_IPA_IRQ_DEFAULT_MODT, modc_arg = WAFFLE_IPA_IRQ_DEFAULT_MODC;
 	bool has_arg = PE_parse_boot_argn("waffle_ipa", &raw_mode, sizeof(raw_mode));
 	enum waffle_ipa_mode mode = waffle_ipa_parse_mode(has_arg, raw_mode);
 
@@ -1094,10 +1096,10 @@ waffle_ipa_init(void)
 	    !(PE_parse_boot_argn("waffle_ipa_irq", &irq_arg, sizeof(irq_arg)) && irq_arg == 0u);
 	waffle_ipa_irq.modt =
 	    PE_parse_boot_argn("waffle_ipa_modt", &modt_arg, sizeof(modt_arg)) ?
-	    (uint16_t)(modt_arg > 0xffffu ? 0xffffu : modt_arg) : 0u;
+	    (uint16_t)(modt_arg > 0xffffu ? 0xffffu : modt_arg) : WAFFLE_IPA_IRQ_DEFAULT_MODT;
 	waffle_ipa_irq.modc =
 	    PE_parse_boot_argn("waffle_ipa_modc", &modc_arg, sizeof(modc_arg)) ?
-	    (uint8_t)(modc_arg > 0xffu ? 0xffu : modc_arg) : 1u;
+	    (uint8_t)(modc_arg > 0xffu ? 0xffu : modc_arg) : WAFFLE_IPA_IRQ_DEFAULT_MODC;
 	if (mode == WAFFLE_IPA_MODE_OFF) {
 		printf("annibale-ipa: waffle SM8650 IPA disabled (pass waffle_ipa=1 probe or waffle_ipa=2 full)\n");
 		return;

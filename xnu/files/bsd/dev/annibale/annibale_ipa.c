@@ -163,6 +163,7 @@ void annibale_ipa_modem_step(void);
 void annibale_ipa_modem_stop(void);
 bool annibale_ipa_return_safe(void);
 bool annibale_ipa_data_ready(void);
+uint32_t annibale_ipa_rx_dl_max_size(void);
 bool annibale_ipa_busy(void);
 int annibale_ipa_set_wan_format(uint8_t ul_hdr_len, uint8_t dl_hdr_len,
     bool ul_deaggr, uint8_t dl_agg_byte_kb, uint8_t dl_agg_pkt_limit);
@@ -373,6 +374,7 @@ ipa_rx_batch_flush(struct ipa_rx_batch *batch)
 	}
 	for (unsigned i = 0; i < IPA_PDP_COUNT; i++) {
 		mbuf_t m = batch->head[i];
+		mbuf_t tail = batch->tail[i];
 		batch->head[i] = NULL;
 		batch->tail[i] = NULL;
 		if (m == NULL) {
@@ -380,25 +382,51 @@ ipa_rx_batch_flush(struct ipa_rx_batch *batch)
 		}
 		struct ipa_pdp_ctx *ctx = &ipa_pdp[i];
 		ifnet_t ifp = ctx->ifp;
+		if (ifp == NULL || ipa_pdp_is_blocked(ctx)) {
+			while (m != NULL) {
+				mbuf_t next = mbuf_nextpkt(m);
+				mbuf_setnextpkt(m, NULL);
+				mbuf_freem(m);
+				__atomic_fetch_add(&ipa_state.rx_drops, 1u, __ATOMIC_RELAXED);
+				m = next;
+			}
+			continue;
+		}
+#if defined(KERNEL_PRIVATE) && !defined(IPA_GSI_HOST_TEST)
+		(void)tail;
+		uint32_t pkts = 0;
+		uint32_t bytes = 0;
+		mbuf_t last = m;
+		for (mbuf_t cur = m; cur != NULL; cur = mbuf_nextpkt(cur)) {
+			bpf_tap_in(ifp, DLT_RAW, cur, NULL, 0);
+			pkts++;
+			bytes += (uint32_t)mbuf_pkthdr_len(cur);
+			last = cur;
+		}
+		__atomic_fetch_add(&ipa_state.rx_pkts, pkts, __ATOMIC_RELAXED);
+		__atomic_fetch_add(&ipa_state.rx_bytes, bytes, __ATOMIC_RELAXED);
+		struct ifnet_stat_increment_param stats = {
+			.packets_in = pkts,
+			.bytes_in = bytes,
+		};
+		ifnet_input_extended(ifp, m, last, &stats);
+#else
+		(void)tail;
 		while (m != NULL) {
 			mbuf_t next = mbuf_nextpkt(m);
 			mbuf_setnextpkt(m, NULL);
-			if (ifp == NULL || ipa_pdp_is_blocked(ctx)) {
-				mbuf_freem(m);
-				__atomic_fetch_add(&ipa_state.rx_drops, 1u, __ATOMIC_RELAXED);
-			} else {
-				size_t ip_len = mbuf_pkthdr_len(m);
-				struct ifnet_stat_increment_param stats = {
-					.packets_in = 1,
-					.bytes_in = (uint32_t)ip_len,
-				};
-				bpf_tap_in(ifp, DLT_RAW, m, NULL, 0);
-				__atomic_fetch_add(&ipa_state.rx_pkts, 1u, __ATOMIC_RELAXED);
-				__atomic_fetch_add(&ipa_state.rx_bytes, ip_len, __ATOMIC_RELAXED);
-				ifnet_input(ifp, m, &stats);
-			}
+			size_t ip_len = mbuf_pkthdr_len(m);
+			struct ifnet_stat_increment_param stats = {
+				.packets_in = 1,
+				.bytes_in = (uint32_t)ip_len,
+			};
+			bpf_tap_in(ifp, DLT_RAW, m, NULL, 0);
+			__atomic_fetch_add(&ipa_state.rx_pkts, 1u, __ATOMIC_RELAXED);
+			__atomic_fetch_add(&ipa_state.rx_bytes, ip_len, __ATOMIC_RELAXED);
+			ifnet_input(ifp, m, &stats);
 			m = next;
 		}
+#endif
 	}
 }
 

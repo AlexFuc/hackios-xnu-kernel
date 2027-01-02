@@ -200,6 +200,7 @@ struct bbq_bridge {
 	void *context;
 	uint64_t next_generation;
 	uint32_t dropped, ctl_accepted, private_requests, last_ctl;
+	uint32_t wda_dl_max_size;               /* 0 -> 2048 B default; 8192 B on waffle big RX pool */
 	uint8_t no_wds;
 };
 
@@ -785,10 +786,11 @@ bbq_host(struct bbq_bridge *b, uint32_t channel, const uint8_t *f, uint32_t n, u
 		uint32_t tlen = bbq_rd16(s + 5), removed = 0, vlen = 0;
 		const uint8_t *v;
 
-		static const struct {
+		const uint32_t dl_max = b->wda_dl_max_size >= 2048u ? b->wda_dl_max_size : 2048u;
+		const struct {
 			uint8_t type;
 			uint32_t value;
-		} norm[] = { { 0x11, 2u }, { 0x12, 5u }, { 0x13, 5u }, { 0x15, 32u }, { 0x16, 2048u }, { 0x1b, 1u }, { 0x1c, 2048u } };
+		} norm[] = { { 0x11, 2u }, { 0x12, 5u }, { 0x13, 5u }, { 0x15, 32u }, { 0x16, dl_max }, { 0x1b, 1u }, { 0x1c, 2048u } };
 		for (unsigned k = 0; k < sizeof(norm) / sizeof(norm[0]); k++) {
 			v = bbq_tlv(s + BBQ_SDU_HDR, tlen, norm[k].type, &vlen);
 			if (v != BBQ_NULL && vlen >= 4u) {

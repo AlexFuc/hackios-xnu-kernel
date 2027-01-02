@@ -50,6 +50,7 @@ int annibale_bb_waffle_ims_status(char *text, unsigned size);
 int annibale_bb_wms_binding_status(char *text, unsigned size);
 bool annibale_bb_pdp_is_blocked(uint32_t pdp_idx);
 bool annibale_ipa_data_ready(void);
+uint32_t annibale_ipa_rx_dl_max_size(void);
 }
 
 #include "../../bsd/dev/annibale/annibale_bb_board.h"
@@ -1138,6 +1139,9 @@ bb_host_qmux(uint32_t channel, const uint8_t *data, uint32_t len, void *owner = 
 		    (bb_mux_port[1] != NULL && bb_qmux.mux[1].reopen == 0u))) {
 			waffle_sync_active = true;
 		}
+	}
+	if (annibale_ipa_data_ready()) {
+		bb_qmux.wda_dl_max_size = annibale_ipa_rx_dl_max_size();
 	}
 	r = bbq_host(&bb_qmux, qmux, data, len, bb_out, sizeof(bb_out));
 

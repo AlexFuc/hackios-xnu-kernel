@@ -17,7 +17,9 @@ HARNESS = r'''
 #include <string.h>
 
 #define IPA_GSI_HOST_TEST 1
+#ifndef __unused
 #define __unused __attribute__((unused))
+#endif
 #define __builtin_arm_dsb(x) __atomic_thread_fence(__ATOMIC_SEQ_CST)
 #define bzero(p, n) memset((p), 0, (n))
 
@@ -847,6 +849,12 @@ static void test_teardown_ssr_and_return_quiesce(void)
 
 static void test_boot_args_and_sysctls(void)
 {
+    /* Default moderation on waffle when boot-args are absent: modt=4 (125 us), modc=16. */
+    reset_all();
+    boot_arg_waffle_ipa_set = true; boot_arg_waffle_ipa_val = 0u;
+    waffle_ipa_init();
+    assert(waffle_ipa_irq.cfg_enabled && waffle_ipa_irq.modt == 4u && waffle_ipa_irq.modc == 16u);
+
     reset_all();
     boot_arg_waffle_ipa_set = true; boot_arg_waffle_ipa_val = 0u;
     boot_arg_irq_set = true; boot_arg_irq_val = 0u;

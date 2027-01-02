@@ -50,6 +50,36 @@ ipa_gsi_lowdma_pick(uint64_t low, uint64_t mb, uint64_t *pa_out)
 	return ipa_gsi_lowdma_pick_sz(low, mb, IPA_GSI_RING_MEM_SIZE, pa_out);
 }
 
+/*
+ * Carve a dedicated <4 GiB RX DMA buffer pool (e.g. 768 KiB on waffle for 94 x 8 KiB QMAP DL
+ * aggregate buffers) at arena_top (strictly above Modem RMTFS) and strictly below AudioReach
+ * (aud_alt = low + (mb - 1) MiB) and K90 audio (0xcf66f000..0xcf67f000).
+ */
+static inline __attribute__((unused)) bool
+ipa_gsi_lowdma_pick_rx_pool(uint64_t low, uint64_t mb, uint32_t pool_sz, uint64_t *pa_out)
+{
+	if (pa_out == NULL || low < 0x80000000ULL || mb < 64ULL || mb > 1024ULL ||
+	    pool_sz == 0u || (pool_sz & 0xfffu) != 0u) {
+		return false;
+	}
+	uint64_t low_end = low + (mb << 20);
+	if (low_end > 0x100000000ULL || low_end < low + 0x0752c000ULL) {
+		return false;
+	}
+	uint64_t arena_top = (low_end - 0x0012c000ULL) & ~0xfffffULL;
+	uint64_t aud_alt = low + ((mb - 1ULL) << 20);
+	if (aud_alt < arena_top || aud_alt - arena_top < (uint64_t)pool_sz) {
+		return false;
+	}
+	uint64_t pa = arena_top;
+	uint64_t end = pa + (uint64_t)pool_sz;
+	if ((pa < 0xcf67f000ULL && end > 0xcf66f000ULL) || end > 0x100000000ULL) {
+		return false;
+	}
+	*pa_out = pa;
+	return true;
+}
+
 static inline void
 ipa_gsi_cache_flush_inv(uintptr_t start, size_t len)
 {
@@ -489,6 +519,8 @@ ipa_data_gsi_prep(void)
 		ipa_gsi_ring_from_lowdma = from_lowdma;
 	}
 	uint32_t ring_sz = ipa_gsi_ring_size != 0 ? ipa_gsi_ring_size : IPA_GSI_RING_MEM_SIZE;
+	uint32_t evt_ring_len = (is_waffle && ring_sz >= IPA_WAFFLE_GSI_RING_MEM_SIZE) ?
+	    IPA_WAFFLE_GSI_EVT_RING_LEN : IPA_GSI_EVT_RING_LEN;
 	if (ring_sz < IPA_WAFFLE_GSI_RING_MEM_SIZE) {
 		rx_pool_off = IPA_GSI_RX_POOL_OFF;
 		rx_buf_count = IPA_RX_BUF_COUNT;
@@ -496,25 +528,62 @@ ipa_data_gsi_prep(void)
 	bzero((void *)ipa_gsi_ring_va, ring_sz);
 	ipa_gsi_cache_flush_inv((uintptr_t)ipa_gsi_ring_va, ring_sz);
 
+	uint8_t *rx_pool_va = (uint8_t *)ipa_gsi_ring_va + rx_pool_off;
+	uint64_t rx_pool_pa = ipa_gsi_ring_pa + rx_pool_off;
+	uint8_t *rx_frame_va = ipa_wan_rx_frame;
+	uint32_t rx_buf_stride = IPA_RX_BUF_STRIDE;
+	uint32_t rx_buf_cap = IPA_RX_BUF_CAP;
+	size_t rx_frame_cap = IPA_FRAME_MAX;
+
+	if (is_waffle && ring_sz >= IPA_WAFFLE_GSI_RING_MEM_SIZE) {
+		if (ipa_gsi_rx_pool_va == 0 &&
+		    PE_parse_boot_argn("lowdma", &low, sizeof(low)) &&
+		    PE_parse_boot_argn("lowdma_mb", &mb, sizeof(mb))) {
+			uint64_t rpa = 0;
+			if (ipa_gsi_lowdma_pick_rx_pool(low, mb, IPA_WAFFLE_RX_POOL_MEM_SIZE, &rpa)) {
+				vm_offset_t rva = ml_io_map_unmappable((vm_offset_t)rpa,
+				    IPA_WAFFLE_RX_POOL_MEM_SIZE, VM_WIMG_DEFAULT);
+				if (rva != 0) {
+					ipa_gsi_rx_pool_va = rva;
+					ipa_gsi_rx_pool_pa = rpa;
+					ipa_gsi_rx_pool_size = IPA_WAFFLE_RX_POOL_MEM_SIZE;
+					ipa_gsi_rx_pool_from_lowdma = true;
+				}
+			}
+		}
+		if (ipa_gsi_rx_pool_va != 0 && ipa_gsi_rx_pool_size >= IPA_WAFFLE_RX_POOL_MEM_SIZE) {
+			bzero((void *)ipa_gsi_rx_pool_va, ipa_gsi_rx_pool_size);
+			ipa_gsi_cache_flush_inv((uintptr_t)ipa_gsi_rx_pool_va, ipa_gsi_rx_pool_size);
+			rx_pool_va = (uint8_t *)ipa_gsi_rx_pool_va;
+			rx_pool_pa = ipa_gsi_rx_pool_pa;
+			rx_frame_va = (uint8_t *)ipa_gsi_rx_pool_va +
+			    (size_t)IPA_WAFFLE_RX_BIG_BUF_COUNT * IPA_WAFFLE_RX_BUF_STRIDE;
+			rx_buf_stride = IPA_WAFFLE_RX_BUF_STRIDE;
+			rx_buf_cap = IPA_WAFFLE_RX_BUF_CAP;
+			rx_buf_count = IPA_WAFFLE_RX_BIG_BUF_COUNT;
+			rx_frame_cap = IPA_WAFFLE_RX_FRAME_MAX;
+		}
+	}
+
 	__atomic_store_n(&ipa_gsi_dma_active, true, __ATOMIC_RELEASE);
 	if (annibale_gsi_evt_ring_alloc(IPA_GSI_WAN_EVT_RING,
-	    ipa_gsi_ring_pa + IPA_GSI_EVT_RING_OFF, IPA_GSI_EVT_RING_LEN) != 0) {
+	    ipa_gsi_ring_pa + IPA_GSI_EVT_RING_OFF, evt_ring_len) != 0) {
 		goto fail;
 	}
-	if (ipa_wan_rx_init(&ipa_wan_rx, IPA_WAN_RX_STATUS_55_QMAP, ipa_wan_rx_frame,
-	    sizeof(ipa_wan_rx_frame), IPA_DPM_WAN_RX_EP, 36u) != 0) {
+	if (ipa_wan_rx_init(&ipa_wan_rx, IPA_WAN_RX_STATUS_55_QMAP, rx_frame_va,
+	    rx_frame_cap, IPA_DPM_WAN_RX_EP, 36u) != 0) {
 		goto fail;
 	}
 	ipa_rx_ring = (struct ipa_rx_ring){
 		.evt_va = (uint8_t *)ipa_gsi_ring_va + IPA_GSI_EVT_RING_OFF,
 		.evt_pa = ipa_gsi_ring_pa + IPA_GSI_EVT_RING_OFF,
-		.evt_len = IPA_GSI_EVT_RING_LEN, .evt_id = IPA_GSI_WAN_EVT_RING,
+		.evt_len = evt_ring_len, .evt_id = IPA_GSI_WAN_EVT_RING,
 		.xfer_va = (uint8_t *)ipa_gsi_ring_va + IPA_GSI_RX_RING_OFF,
 		.xfer_pa = ipa_gsi_ring_pa + IPA_GSI_RX_RING_OFF,
 		.xfer_len = IPA_GSI_XFER_RING_LEN, .ch_id = IPA_GSI_WAN_RX_CH,
-		.pool_va = (uint8_t *)ipa_gsi_ring_va + rx_pool_off,
-		.pool_pa = ipa_gsi_ring_pa + rx_pool_off,
-		.buf_stride = IPA_RX_BUF_STRIDE, .buf_cap = IPA_RX_BUF_CAP,
+		.pool_va = rx_pool_va,
+		.pool_pa = rx_pool_pa,
+		.buf_stride = rx_buf_stride, .buf_cap = rx_buf_cap,
 		.buf_count = rx_buf_count,
 		.slot_buf = ipa_rx_slot_buf, .buf_busy = ipa_rx_buf_busy,
 	};
@@ -528,9 +597,10 @@ ipa_data_gsi_prep(void)
 			goto fail;
 		}
 	}
-	printf("annibale-ipa: step GSI prep ok (%s ring_pa=%#llx sz=%#x rx_bufs=%u)\n",
+	printf("annibale-ipa: step GSI prep ok (%s ring_pa=%#llx sz=%#x ev=%#x rx_pa=%#llx rx_bufs=%u cap=%u)\n",
 	    ipa_gsi_ring_from_lowdma ? "lowdma" : "kmem",
-	    (unsigned long long)ipa_gsi_ring_pa, ring_sz, rx_buf_count);
+	    (unsigned long long)ipa_gsi_ring_pa, ring_sz, evt_ring_len,
+	    (unsigned long long)rx_pool_pa, rx_buf_count, rx_buf_cap);
 	return 0;
 
 fail:
