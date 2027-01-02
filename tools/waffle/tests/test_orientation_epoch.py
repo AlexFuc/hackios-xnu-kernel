@@ -2,6 +2,7 @@
 from pathlib import Path
 import subprocess
 import os
+import sys
 import tempfile
 
 SRC=Path(os.environ.get("WAFFLE_ORIENTATION_TEST_SOURCE", str(Path(__file__).resolve().parents[1]/"userland/src")))
@@ -251,8 +252,9 @@ int main(void){
 """
 with tempfile.TemporaryDirectory() as tmp:
     exe=Path(tmp)/"orientation"
+    non_pie=["-fno-pie","-no-pie"] if sys.platform.startswith("linux") else []
     subprocess.run(["cc"]+(["-DNEW_API"] if new_api else [])+["-std=c11","-Wall","-Wextra","-Werror","-fsanitize=address,undefined",
-                    "-fno-pie","-no-pie","-I",str(SRC),"-x","c","-","-o",str(exe)],
+                    *non_pie,"-I",str(SRC),"-x","c","-","-o",str(exe)],
                    input=code,text=True,check=True)
     subprocess.run([str(exe)],check=True)
 
