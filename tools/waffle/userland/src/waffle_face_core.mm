@@ -625,6 +625,30 @@ bad:
 		}
 	}
 	if (dev == nil) {
+#if TARGET_OS_IPHONE
+		NSArray<AVCaptureDeviceType> *anyTypes = @[
+			AVCaptureDeviceTypeBuiltInWideAngleCamera,
+			AVCaptureDeviceTypeBuiltInUltraWideCamera,
+			AVCaptureDeviceTypeBuiltInTelephotoCamera,
+		];
+#else
+		NSArray<AVCaptureDeviceType> *anyTypes = @[
+			AVCaptureDeviceTypeBuiltInWideAngleCamera,
+		];
+#endif
+		AVCaptureDeviceDiscoverySession *anyDs = [AVCaptureDeviceDiscoverySession
+		    discoverySessionWithDeviceTypes:anyTypes
+		    mediaType:AVMediaTypeVideo position:AVCaptureDevicePositionUnspecified];
+		wf_log("camera discovery any count=%lu", (unsigned long)anyDs.devices.count);
+		for (AVCaptureDevice *cand in anyDs.devices) {
+			wf_log("camera any pos=%ld id=%s", (long)cand.position,
+			    cand.uniqueID ? cand.uniqueID.UTF8String : "?");
+			if (cand.position == AVCaptureDevicePositionFront && dev == nil) {
+				dev = cand;
+			}
+		}
+	}
+	if (dev == nil) {
 		wf_log("no front camera device");
 		if (errOut) {
 			*errOut = [NSError errorWithDomain:@"waffle_faced" code:11 userInfo:@{
@@ -642,6 +666,13 @@ bad:
 		return NO;
 	}
 	AVCaptureSession *session = [[AVCaptureSession alloc] init];
+#if TARGET_OS_IPHONE
+	if ([session respondsToSelector:@selector(isMultitaskingCameraAccessSupported)] &&
+	    session.isMultitaskingCameraAccessSupported) {
+		session.multitaskingCameraAccessEnabled = YES;
+		wf_log("camera multitasking access enabled");
+	}
+#endif
 	if ([session canSetSessionPreset:AVCaptureSessionPreset1280x720]) {
 		session.sessionPreset = AVCaptureSessionPreset1280x720;
 	} else {
@@ -675,9 +706,31 @@ bad:
 	}
 	[session commitConfiguration];
 	[output setSampleBufferDelegate:self queue:_queue];
+	NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+	_errObs = [nc addObserverForName:AVCaptureSessionRuntimeErrorNotification
+	    object:session queue:nil usingBlock:^(NSNotification *n) {
+		NSError *se = n.userInfo[AVCaptureSessionErrorKey];
+		wf_log("camera session runtime error: %s",
+		    se ? se.description.UTF8String : "unknown");
+	}];
+#if TARGET_OS_IPHONE
+	_intObs = [nc addObserverForName:AVCaptureSessionWasInterruptedNotification
+	    object:session queue:nil usingBlock:^(NSNotification *n) {
+		NSNumber *r = n.userInfo[AVCaptureSessionInterruptionReasonKey];
+		wf_log("camera session interrupted reason=%ld", r ? (long)r.integerValue : -1L);
+	}];
+	_intEndObs = [nc addObserverForName:AVCaptureSessionInterruptionEndedNotification
+	    object:session queue:nil usingBlock:^(NSNotification *n) {
+		(void)n;
+		wf_log("camera session interruption ended");
+	}];
+#endif
 	[session startRunning];
 	if (!session.isRunning) {
 		wf_log("front camera session did not start");
+		if (_errObs) { [nc removeObserver:_errObs]; _errObs = nil; }
+		if (_intObs) { [nc removeObserver:_intObs]; _intObs = nil; }
+		if (_intEndObs) { [nc removeObserver:_intEndObs]; _intEndObs = nil; }
 		[output setSampleBufferDelegate:nil queue:NULL];
 		if (errOut) {
 			*errOut = [NSError errorWithDomain:@"waffle_faced" code:12 userInfo:@{
@@ -688,7 +741,8 @@ bad:
 	_session = session;
 	_output = output;
 	pthread_mutex_lock(&_mu);
-	_lastSeq = _seq;
+	_seq = 0;
+	_lastSeq = 0;
 	_running = YES;
 	pthread_mutex_unlock(&_mu);
 	return YES;
@@ -700,9 +754,17 @@ bad:
 		return;
 	}
 	pthread_mutex_lock(&_mu);
+	uint64_t gotFrames = _seq;
 	_running = NO;
 	pthread_cond_broadcast(&_cv);
 	pthread_mutex_unlock(&_mu);
+	if (gotFrames == 0) {
+		wf_log("camera stop: 0 frames received while running");
+	}
+	NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+	if (_errObs) { [nc removeObserver:_errObs]; _errObs = nil; }
+	if (_intObs) { [nc removeObserver:_intObs]; _intObs = nil; }
+	if (_intEndObs) { [nc removeObserver:_intEndObs]; _intEndObs = nil; }
 	[_session stopRunning];
 	[_output setSampleBufferDelegate:nil queue:NULL];
 	_session = nil;
@@ -720,6 +782,14 @@ bad:
 - (BOOL)isRunning
 {
 	return _running;
+}
+
+- (uint64_t)framesReceived
+{
+	pthread_mutex_lock(&_mu);
+	uint64_t n = _seq;
+	pthread_mutex_unlock(&_mu);
+	return n;
 }
 
 - (void)captureOutput:(AVCaptureOutput *)output

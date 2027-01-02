@@ -849,22 +849,26 @@ wpearl_query_aks_flags(bool *out_ok)
 
 	dispatch_async(_hwQueue, ^{
 		@autoreleasepool {
+		wklog("enroll start uid=%u seq=%llu", uid, (unsigned long long)seq);
 		WFFaceCamera *cam = [[WFFaceCamera alloc] init];
 		NSError *err = nil;
 		if (![cam start:&err]) {
-			wf_log("bkdm.pearl: enroll camera start failed: %s",
-			    err ? err.localizedDescription.UTF8String : "unknown");
+			const char *reason = err ? err.localizedDescription.UTF8String : "unknown";
+			wf_log("bkdm.pearl: enroll camera start failed: %s", reason);
+			wklog("enroll camera start failed: %s", reason);
 			dispatch_async(cmdQ, ^{
 				if (atomic_load(&self->_activeSeq) == seq) {
 					if (self->_currentOp == op) {
 						self->_currentOp = nil;
 					}
-					[client enrollResult:nil details:nil];
+					/* Never send enrollResult:nil; BiometricKitUI asserts enrolledIdentity != nil. */
+					[self sendStatusMessage:WPEARL_STATUS_ENROLL_FAILED toClient:client];
 					[self switchToNextBioOperation:YES];
 				}
 			});
 			return;
 		}
+		wklog("enroll camera started");
 		NSMutableArray<VNFeaturePrintObservation *> *prints = [NSMutableArray array];
 		const NSUInteger want = WPEARL_ENROLL_SAMPLES;
 		int64_t deadline = wf_now_ms() + WPEARL_ENROLL_TIMEOUT_MS;
@@ -891,6 +895,8 @@ wpearl_query_aks_flags(bool *out_ok)
 			if (progress < 12u) progress = 12u;
 			if (progress > 245u) progress = 245u;
 			uint32_t msg = WPEARL_STATUS_ENROLL_PROGRESS + progress;
+			wklog("enroll sample=%u/%u progress=%u", (unsigned)prints.count,
+			    (unsigned)want, progress);
 			dispatch_async(cmdQ, ^{
 				if (atomic_load(&self->_activeSeq) == seq) {
 					[self sendStatusMessage:msg toClient:client];
@@ -898,8 +904,11 @@ wpearl_query_aks_flags(bool *out_ok)
 			});
 			}
 		}
+		uint64_t framesSeen = [cam framesReceived];
 		[cam stop];
 		if (atomic_load(&_activeSeq) != seq) {
+			wklog("enroll canceled seq=%llu frames=%llu",
+			    (unsigned long long)seq, (unsigned long long)framesSeen);
 			return;
 		}
 		BOOL saved = NO;
@@ -917,6 +926,8 @@ wpearl_query_aks_flags(bool *out_ok)
 			}
 			wf_log("bkdm.pearl: enroll samples=%u worst=%.3f",
 			    (unsigned)prints.count, worst);
+			wklog("enroll consistency samples=%u frames=%llu worst=%.3f",
+			    (unsigned)prints.count, (unsigned long long)framesSeen, worst);
 			if (worst <= WFFACE_DEFAULT_THRESHOLD) {
 				NSError *serr = nil;
 				saved = wf_save_templates(uid, prints, WFFACE_DEFAULT_THRESHOLD, &serr);
@@ -927,14 +938,22 @@ wpearl_query_aks_flags(bool *out_ok)
 			}
 		}
 		if (!saved) {
-			wf_log("bkdm.pearl: enroll failed samples=%u/%u",
-			    (unsigned)prints.count, (unsigned)want);
+			BOOL timedOut = (wf_now_ms() >= deadline);
+			uint32_t failStatus = timedOut ? WPEARL_STATUS_ENROLL_TIMEOUT :
+			    WPEARL_STATUS_ENROLL_FAILED;
+			wf_log("bkdm.pearl: enroll failed samples=%u/%u frames=%llu status=%u",
+			    (unsigned)prints.count, (unsigned)want,
+			    (unsigned long long)framesSeen, failStatus);
+			wklog("enroll failed samples=%u/%u frames=%llu status=%u",
+			    (unsigned)prints.count, (unsigned)want,
+			    (unsigned long long)framesSeen, failStatus);
 			dispatch_async(cmdQ, ^{
 				if (atomic_load(&self->_activeSeq) == seq) {
 					if (self->_currentOp == op) {
 						self->_currentOp = nil;
 					}
-					[client enrollResult:nil details:nil];
+					/* Never send enrollResult:nil; fail via BKEnrollOperation statusMessage. */
+					[self sendStatusMessage:failStatus toClient:client];
 					[self switchToNextBioOperation:YES];
 				}
 			});

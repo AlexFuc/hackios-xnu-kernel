@@ -181,8 +181,10 @@ def test_header_parity():
     hdr = FACE_H.read_text()
     assert '#define ANNIBALE_FACE_DAEMON_PATH       "/annibale/bin/waffle_faced"' in hdr
     assert '#define ANNIBALE_FACE_BIOMETRICKITD_PATH "/usr/libexec/biometrickitd"' in hdr
+    assert '#define ANNIBALE_FACE_PEARLD_PATH       "/annibale/bin/waffle_pearld"' in hdr
     c = FACE_C.read_text()
     assert "ANNIBALE_FACE_BIOMETRICKITD_PATH" in c
+    assert "ANNIBALE_FACE_PEARLD_PATH" in c
     assert "face_trusted_paths[]" in c
     assert "vnode_lookup(face_trusted_paths[i], VNODE_LOOKUP_NOFOLLOW_ANY" in c
 
@@ -254,6 +256,10 @@ def test_plugin_static():
     # Credential set passes the ACM context through to the kernel gate.
     assert "acmData.length <= WFFACE_MAX_ACM_CTX" in s
     assert "wf_face_drop()" in s
+    # Never send enrollResult:nil; BiometricKitUI BKUILegacyOperationsHandler asserts non-nil.
+    assert "[client enrollResult:nil" not in s
+    assert "WPEARL_STATUS_ENROLL_FAILED" in s
+    assert "WPEARL_STATUS_ENROLL_TIMEOUT" in s
     # The plugin must not bypass the kernel gate by touching AKS directly for unlock.
     assert "MiniAppleKeyStoreArmBioUnlock" not in s
     # No embedded private headers beyond the declared Biometric stubs.
@@ -291,15 +297,26 @@ def test_build_script():
         "-framework AVFoundation",
         "-framework IOKit",
         '"$SRC/waffle_face_core.mm" "$SRC/waffle_bkdm_pearl.mm"',
+        '"$SRC/waffle_face_core.mm" "$SRC/waffle_bkdm_pearl.mm" "$SRC/waffle_pearld_main.mm"',
+        "waffle_pearld.entitlements",
         "-Wl,-adhoc_codesign",
         "codesign --verify --strict",
         "nm -gU \"$OUT/libBKDM1.dylib\" | grep -q '_BKDMInitialize'",
         "nm -gU \"$OUT/libBKDM1.dylib\" | grep -q '_BKDMTerminate'",
         "/dev/annibale-face",
         "com.apple.pearld",
+        "com.apple.BiometricKit.serverStarted",
+        "shasum -a 256 \"$OUT/waffle_pearld\"",
         "shasum -a 256 \"$OUT/libBKDM1.dylib\"",
     ):
         assert tok in s, tok
+    ent = (SRC / "waffle_pearld.entitlements").read_text()
+    assert "kTCCServiceCamera" in ent
+    assert "com.apple.camera.iokit-user-access" not in ent
+    assert "nonstandard-client" not in ent
+    main_mm = (SRC / "waffle_pearld_main.mm").read_text()
+    assert "BKDMInitialize()" in main_mm
+    assert "com.apple.BiometricKit.serverStarted" in main_mm
     for f in (SRC / "stubs/BiometricKit.framework/BiometricKit.tbd",
               SRC / "stubs/BiometricSupport.framework/BiometricSupport.tbd"):
         assert f.is_file(), f
@@ -323,13 +340,14 @@ def load_waffle_root():
 
 def test_root_wiring():
     wr = load_waffle_root()
+    assert wr.PEARL_DAEMON_ARTIFACT == "waffle_pearld"
     assert wr.BKDM_PLUGIN_ARTIFACT == "libBKDM1.dylib"
     assert wr.INIT_ARTIFACT == "init"
     assert wr.PEARL_LAUNCH_DAEMON_KEY == (
         "/System/Library/LaunchDaemons/com.apple.biometrickitd.pearl.plist")
     d = wr.PEARL_LAUNCH_DAEMON
     assert d["Label"] == "com.apple.biometrickitd.pearl"
-    assert d["Program"] == "/usr/libexec/biometrickitd"
+    assert d["Program"] == "/annibale/bin/waffle_pearld"
     assert d["MachServices"] == {"com.apple.pearld": True, "com.apple.biometrickitd": True}
     assert "_LimitLoadToDeviceTree" not in d
     assert d["LaunchEvents"]["com.apple.notifyd.matching"][
@@ -338,6 +356,7 @@ def test_root_wiring():
     assert d["RunAtLoad"] is True
     src = WAFFLE_ROOT.read_text()
     for tok in (
+        "pearld_artifact = artifacts / PEARL_DAEMON_ARTIFACT",
         "bdm_artifact = artifacts / BKDM_PLUGIN_ARTIFACT",
         "lib_dir.children[bdm_artifact.name] = mkapfs.Node(",
         "init_artifact = artifacts / INIT_ARTIFACT",
@@ -354,8 +373,7 @@ def test_init_patch():
     assert "diff --git a/userland/src/boot/init_mount.inc b/userland/src/boot/init_mount.inc" in p
     assert '+		{ "/lib/libBKDM1.dylib", "/flash/usr/lib/libBKDM1.dylib",' in p
     assert '+		  "our Face ID BKDM plugin at /usr/lib/libBKDM1.dylib" },' in p
-    assert '+		{ "/lib/biometrickitd", "/flash/usr/libexec/biometrickitd",' in p
-    assert '+		  "our Face ID biometrickitd at /usr/libexec/biometrickitd" },' in p
+    assert "DIAG bundle" not in p
 
 
 def test_ci_wiring():

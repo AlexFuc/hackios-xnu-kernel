@@ -27,6 +27,30 @@ IOS_MIN_VER="${IOS_MIN_VER:-26.0}"
 SRC="$DIR/userland/src"
 mkdir -p "$OUT"
 
+echo "==> Compiling waffle_pearld (arm64e standalone Face ID daemon, ios${IOS_MIN_VER})..."
+xcrun --sdk iphoneos clang++ \
+  -arch arm64e -miphoneos-version-min="${IOS_MIN_VER}" -isysroot "$SDK" \
+  -std=c++17 -O2 -fobjc-arc -fblocks -Wall -Wextra -Werror \
+  -I"$SRC" -F"$SRC/stubs" \
+  -framework Foundation -framework IOKit -framework CoreFoundation \
+  -framework CoreMedia -framework CoreVideo -framework CoreGraphics \
+  -framework ImageIO -framework AVFoundation -framework Vision \
+  -framework BiometricSupport -framework BiometricKit \
+  "$SRC/waffle_face_core.mm" "$SRC/waffle_bkdm_pearl.mm" "$SRC/waffle_pearld_main.mm" \
+  -o "$OUT/waffle_pearld"
+codesign --force --sign - --entitlements "$SRC/waffle_pearld.entitlements" "$OUT/waffle_pearld"
+codesign --verify --strict "$OUT/waffle_pearld"
+otool -hv "$OUT/waffle_pearld"
+otool -L "$OUT/waffle_pearld"
+otool -L "$OUT/waffle_pearld" | grep -q 'BiometricSupport.framework/BiometricSupport'
+otool -L "$OUT/waffle_pearld" | grep -q 'BiometricKit.framework/BiometricKit'
+! otool -L "$OUT/waffle_pearld" | grep 'PrivateFrameworks' | grep -v -E 'Biometric(Support|Kit)\.framework' | grep -q .
+strings "$OUT/waffle_pearld" | grep -q '/dev/annibale-face'
+strings "$OUT/waffle_pearld" | grep -q '/private/var/waffle_anisetted'
+strings "$OUT/waffle_pearld" | grep -q 'com.apple.pearld'
+strings "$OUT/waffle_pearld" | grep -q 'com.apple.BiometricKit.serverStarted'
+shasum -a 256 "$OUT/waffle_pearld" | tee "$OUT/waffle_pearld.sha256"
+
 echo "==> Compiling libBKDM1.dylib (arm64e, ios${IOS_MIN_VER})..."
 xcrun --sdk iphoneos clang++ \
   -arch arm64e -miphoneos-version-min="${IOS_MIN_VER}" -isysroot "$SDK" \
@@ -52,4 +76,4 @@ strings "$OUT/libBKDM1.dylib" | grep -q '/private/var/waffle_anisetted'
 strings "$OUT/libBKDM1.dylib" | grep -q 'com.apple.pearld'
 shasum -a 256 "$OUT/libBKDM1.dylib" | tee "$OUT/libBKDM1.dylib.sha256"
 
-echo "Built libBKDM1.dylib in $OUT"
+echo "Built waffle_pearld + libBKDM1.dylib in $OUT"

@@ -168,17 +168,17 @@ JPEGD_LAUNCH_DAEMON = {
 }
 
 
-# Face ID (Pearl) bootstrap: libBKDM1.dylib is loaded by /usr/libexec/biometrickitd
-# and the init flash_root bundle table grafts /annibale/lib/libBKDM1.dylib onto
-# /usr/lib/libBKDM1.dylib.  The stock pearl LaunchDaemon is recreated without
-# _LimitLoadToDeviceTree (waffle has no pearl-sep device-tree node) and with
-# com.apple.biometrickitd as an extra Mach service (23G90 BiometricSupport).
+# Face ID (Pearl) bootstrap: standalone clean-room /annibale/bin/waffle_pearld
+# hosts BiometricKitXPCServer directly on com.apple.pearld + com.apple.biometrickitd
+# without extracting Apple's /usr/libexec/biometrickitd or patching /sbin/init.
+# Optional libBKDM1.dylib + rebuilt init are still supported for legacy plugin mode.
+PEARL_DAEMON_ARTIFACT = "waffle_pearld"
 BKDM_PLUGIN_ARTIFACT = "libBKDM1.dylib"
 INIT_ARTIFACT = "init"
 PEARL_LAUNCH_DAEMON_KEY = "/System/Library/LaunchDaemons/com.apple.biometrickitd.pearl.plist"
 PEARL_LAUNCH_DAEMON = {
     "Label": "com.apple.biometrickitd.pearl",
-    "Program": "/usr/libexec/annibale/biometrickitd",
+    "Program": "/annibale/bin/waffle_pearld",
     "MachServices": {
         "com.apple.pearld": True,
         "com.apple.biometrickitd": True,
@@ -341,9 +341,26 @@ def install_input26(root, artifacts, scratch, *, graphics_profile=None):
     lib_dir = root.children.get('lib')
     etc_dir = root.children.get('etc')
 
-    # Optional Face ID BKDM plugin libBKDM1.dylib (dlopened by biometrickitd as
-    # /usr/lib/libBKDM1.dylib through the init flash_root bundle graft).
+    # Optional standalone Face ID (Pearl) daemon waffle_pearld -> /bin/waffle_pearld
+    # (preferred: zero init patch, zero extracted stock binary, standard AVFoundation client)
+    # and legacy BKDM plugin libBKDM1.dylib -> /lib/libBKDM1.dylib.
     pearl_installed = False
+    bin_dir_pearl = root.children.get('bin')
+    pearld_artifact = artifacts / PEARL_DAEMON_ARTIFACT
+    if pearld_artifact.exists():
+        data = pearld_artifact.read_bytes()
+        side = pearld_artifact.with_name(pearld_artifact.name + '.sha256')
+        fields = side.read_text(encoding='ascii').split() if side.is_file() else []
+        if not data or not fields or hashlib.sha256(data).hexdigest() != fields[0].lower():
+            raise ValueError(f"invalid input26 artifact digest: {pearld_artifact}")
+        if bin_dir_pearl is None or not stat.S_ISDIR(bin_dir_pearl.mode):
+            raise ValueError("base ramdisk is missing /bin")
+        staged = scratch / ('input26-' + pearld_artifact.name)
+        staged.write_bytes(data)
+        bin_dir_pearl.children[pearld_artifact.name] = mkapfs.Node(
+            pearld_artifact.name, stat.S_IFREG | 0o755, source=staged)
+        pearl_installed = True
+
     bdm_artifact = artifacts / BKDM_PLUGIN_ARTIFACT
     if bdm_artifact.exists():
         data = bdm_artifact.read_bytes()

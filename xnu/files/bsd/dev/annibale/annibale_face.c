@@ -51,6 +51,7 @@ static int32_t face_last_errno;
 static const char *const face_trusted_paths[] = {
 	ANNIBALE_FACE_DAEMON_PATH,
 	ANNIBALE_FACE_BIOMETRICKITD_PATH,
+	ANNIBALE_FACE_PEARLD_PATH,
 };
 
 static bool
@@ -204,6 +205,7 @@ annibale_face_init(void)
 		return;
 	}
 	face_registered = true;
-	printf("annibale-face: registered %s (mode 0600, trust %s and %s)\n",
-	    ANNIBALE_FACE_DEVICE, ANNIBALE_FACE_DAEMON_PATH, ANNIBALE_FACE_BIOMETRICKITD_PATH);
+	printf("annibale-face: registered %s (mode 0600, trust %s, %s, %s)\n",
+	    ANNIBALE_FACE_DEVICE, ANNIBALE_FACE_DAEMON_PATH,
+	    ANNIBALE_FACE_BIOMETRICKITD_PATH, ANNIBALE_FACE_PEARLD_PATH);
 }

@@ -23,6 +23,7 @@
 #define ANNIBALE_FACE_ABI_VERSION       1u
 #define ANNIBALE_FACE_DAEMON_PATH       "/annibale/bin/waffle_faced"
 #define ANNIBALE_FACE_BIOMETRICKITD_PATH "/usr/libexec/biometrickitd"
+#define ANNIBALE_FACE_PEARLD_PATH       "/annibale/bin/waffle_pearld"
 #define ANNIBALE_FACE_BIO_UNLOCK_TTL    30u
 #define ANNIBALE_FACE_MAX_ACM_CTX       64u
 #define ANNIBALE_FACE_ANY_UID           0xffffffffu

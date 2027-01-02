@@ -76,11 +76,15 @@ void wf_post_unlock_notify(void);
 	uint64_t _seq;
 	uint64_t _lastSeq;
 	BOOL _running;
+	id _errObs;
+	id _intObs;
+	id _intEndObs;
 }
 - (BOOL)start:(NSError **)errOut;
 - (void)stop;
 - (BOOL)grabPixelBuffer:(CVPixelBufferRef *)out timeoutMs:(int)timeoutMs;
 - (BOOL)isRunning;
+- (uint64_t)framesReceived;
 @end
 
 #endif /* WAFFLE_FACE_CORE_H */
