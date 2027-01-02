@@ -61,7 +61,7 @@ def build_host(build: Path, state_dir: Path) -> Path:
         "-framework", "Foundation", "-framework", "AVFoundation",
         "-framework", "Vision", "-framework", "CoreMedia",
         "-framework", "CoreVideo", "-framework", "CoreGraphics",
-        "-framework", "ImageIO",
+        "-framework", "CoreImage", "-framework", "ImageIO",
         "-o", str(exe),
     ]
     subprocess.run(cmd, check=True)

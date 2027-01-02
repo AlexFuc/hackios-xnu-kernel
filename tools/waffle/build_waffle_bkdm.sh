@@ -34,7 +34,7 @@ xcrun --sdk iphoneos clang++ \
   -I"$SRC" -F"$SRC/stubs" \
   -framework Foundation -framework IOKit -framework CoreFoundation \
   -framework CoreMedia -framework CoreVideo -framework CoreGraphics \
-  -framework ImageIO -framework AVFoundation -framework Vision \
+  -framework CoreImage -framework ImageIO -framework AVFoundation -framework Vision \
   -framework BiometricSupport -framework BiometricKit \
   "$SRC/waffle_face_core.mm" "$SRC/waffle_bkdm_pearl.mm" "$SRC/waffle_pearld_main.mm" \
   -o "$OUT/waffle_pearld"
@@ -59,7 +59,7 @@ xcrun --sdk iphoneos clang++ \
   -I"$SRC" -F"$SRC/stubs" \
   -framework Foundation -framework IOKit -framework CoreFoundation \
   -framework CoreMedia -framework CoreVideo -framework CoreGraphics \
-  -framework ImageIO -framework AVFoundation -framework Vision \
+  -framework CoreImage -framework ImageIO -framework AVFoundation -framework Vision \
   -framework BiometricSupport -framework BiometricKit \
   "$SRC/waffle_face_core.mm" "$SRC/waffle_bkdm_pearl.mm" \
   -Wl,-adhoc_codesign -o "$OUT/libBKDM1.dylib"

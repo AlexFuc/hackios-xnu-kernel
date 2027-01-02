@@ -850,6 +850,7 @@ wpearl_query_aks_flags(bool *out_ok)
 
 - (int)enrollContinue
 {
+	wklog("enrollContinue");
 	return 0;
 }
 
@@ -926,7 +927,7 @@ wpearl_query_aks_flags(bool *out_ok)
 					continue;
 				}
 				float nearest = INFINITY;
-				BOOL steadyFallback = (lastSampleMs != 0 && (now - lastSampleMs) >= 650);
+				BOOL steadyFallback = (lastSampleMs != 0 && (now - lastSampleMs) >= 400);
 				if (!steadyFallback && wf_best_distance(fp, prints, &nearest) &&
 				    nearest < 0.03f) {
 					continue; /* wait briefly for head motion or steady fallback */
@@ -1306,7 +1307,8 @@ wpearl_query_aks_flags(bool *out_ok)
 
 - (int)performCancelCommand
 {
-	atomic_fetch_add(&_activeSeq, 1);
+	uint64_t nextSeq = atomic_fetch_add(&_activeSeq, 1) + 1;
+	wklog("performCancelCommand nextSeq=%llu", (unsigned long long)nextSeq);
 	BiometricOperation *op = _currentOp;
 	if (op != nil && op.status == 4) {
 		dispatch_queue_t cmdQ = [self cmdDispatchQueue] ?: dispatch_get_main_queue();

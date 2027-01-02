@@ -8,6 +8,7 @@
 // (waffle_bkdm_pearl.m / libBKDM1.dylib).
 
 #import <AVFoundation/AVFoundation.h>
+#import <CoreImage/CoreImage.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
@@ -265,7 +266,158 @@ wf_read_secure(int dirfd, const char *name, size_t *out_len, size_t max_len)
 	return buf;
 }
 
-#pragma mark - Vision feature prints
+#pragma mark - Vision feature prints (pure CPU; never stall AnnibaleMetal GPU)
+
+static CIContext *
+wf_cpu_ci_context(void)
+{
+	static CIContext *ctx = nil;
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		ctx = [CIContext contextWithOptions:@{
+			kCIContextUseSoftwareRenderer: @YES,
+		}];
+	});
+	return ctx;
+}
+
+static CIDetector *
+wf_cpu_face_detector(void)
+{
+	static CIDetector *det = nil;
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		CIContext *ctx = wf_cpu_ci_context();
+		det = [CIDetector detectorOfType:CIDetectorTypeFace
+		    context:ctx options:@{
+			CIDetectorAccuracy: CIDetectorAccuracyLow,
+			CIDetectorMinFeatureSize: @0.08,
+		}];
+	});
+	return det;
+}
+
+static NSDictionary<VNImageOption, id> *
+wf_vision_handler_options(void)
+{
+	CIContext *ctx = wf_cpu_ci_context();
+	if (ctx != nil) {
+		return @{ VNImageOptionCIContext: ctx };
+	}
+	return @{};
+}
+
+/* Pin every Vision request to MLCPUComputeDevice + usesCPUOnly so inference
+ * runs natively on the ARM64 CPU (~40-100 ms) instead of saturating
+ * AnnibaleMetal GPU with 2.6 s paced MPS commits. */
+static void
+wf_configure_cpu_request(VNRequest *req)
+{
+	if (req == nil) {
+		return;
+	}
+	static uint32_t g_logged_cpu = 0u;
+	unsigned boundStages = 0u;
+	unsigned totalStages = 0u;
+	if ([req respondsToSelector:@selector(supportedComputeStageDevicesAndReturnError:)] &&
+	    [req respondsToSelector:@selector(setComputeDevice:forComputeStage:)]) {
+		NSError *err = nil;
+		NSDictionary *stages = [req supportedComputeStageDevicesAndReturnError:&err];
+		Class cpuCls = NSClassFromString(@"MLCPUComputeDevice");
+		if (stages != nil) {
+			totalStages = (unsigned)stages.count;
+			for (id stage in stages) {
+				NSArray *devs = stages[stage];
+				for (id dev in devs) {
+					if ((cpuCls != Nil && [dev isKindOfClass:cpuCls]) ||
+					    [[dev description] containsString:@"CPU"]) {
+						[req setComputeDevice:dev forComputeStage:stage];
+						boundStages++;
+						break;
+					}
+				}
+			}
+		}
+	}
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+	req.usesCPUOnly = YES;
+#pragma clang diagnostic pop
+	if (__atomic_exchange_n(&g_logged_cpu, 1u, __ATOMIC_RELAXED) == 0u) {
+		wf_log("vision: configured CPU compute device (bound=%u/%u usesCPUOnly=1 ciSoftware=%d)",
+		    boundStages, totalStages, wf_cpu_ci_context() != nil ? 1 : 0);
+	}
+}
+
+static uint32_t
+wf_bgra_mean_luma(CVPixelBufferRef pb)
+{
+	if (pb == NULL || CVPixelBufferGetPixelFormatType(pb) != kCVPixelFormatType_32BGRA) {
+		return 128u;
+	}
+	size_t w = CVPixelBufferGetWidth(pb);
+	size_t h = CVPixelBufferGetHeight(pb);
+	if (w < 16u || h < 16u) {
+		return 128u;
+	}
+	if (CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
+		return 128u;
+	}
+	const uint8_t *base = (const uint8_t *)CVPixelBufferGetBaseAddress(pb);
+	size_t bpr = CVPixelBufferGetBytesPerRow(pb);
+	uint64_t sum = 0;
+	uint32_t cnt = 0;
+	if (base != NULL && bpr >= w * 4u) {
+		for (uint32_t sy = 0; sy < 12u; sy++) {
+			size_t y = (size_t)(((uint64_t)(sy * 2u + 1u) * h) / 24u);
+			const uint8_t *row = base + y * bpr;
+			for (uint32_t sx = 0; sx < 16u; sx++) {
+				size_t x = (size_t)(((uint64_t)(sx * 2u + 1u) * w) / 32u);
+				const uint8_t *p = row + x * 4u;
+				uint32_t luma = ((uint32_t)p[2] * 77u + (uint32_t)p[1] * 150u +
+				    (uint32_t)p[0] * 29u) >> 8;
+				sum += luma;
+				cnt++;
+			}
+		}
+	}
+	CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+	return cnt ? (uint32_t)(sum / cnt) : 128u;
+}
+
+/* Convert a CIFaceFeature pixel rect (unoriented bottom-left coords on w x h)
+ * into Vision's oriented normalized [0,1]x[0,1] bottom-left coordinate space. */
+static CGRect
+wf_ci_rect_to_vision_bbox(CGRect r, size_t w, size_t h, CGImagePropertyOrientation orient)
+{
+	if (w == 0u || h == 0u || r.size.width <= 1.0 || r.size.height <= 1.0) {
+		return CGRectZero;
+	}
+	double fw = (double)w;
+	double fh = (double)h;
+	double x = r.origin.x, y = r.origin.y, bw = r.size.width, bh = r.size.height;
+	CGRect out;
+	switch (orient) {
+	case kCGImagePropertyOrientationDown:
+		out = CGRectMake((fw - x - bw) / fw, (fh - y - bh) / fh, bw / fw, bh / fh);
+		break;
+	case kCGImagePropertyOrientationRight:
+		out = CGRectMake(y / fh, (fw - x - bw) / fw, bh / fh, bw / fw);
+		break;
+	case kCGImagePropertyOrientationLeft:
+		out = CGRectMake((fh - y - bh) / fh, x / fw, bh / fh, bw / fw);
+		break;
+	case kCGImagePropertyOrientationUp:
+	default:
+		out = CGRectMake(x / fw, y / fh, bw / fw, bh / fh);
+		break;
+	}
+	if (out.origin.x < 0.0) out.origin.x = 0.0;
+	if (out.origin.y < 0.0) out.origin.y = 0.0;
+	if (CGRectGetMaxX(out) > 1.0) out.size.width = 1.0 - out.origin.x;
+	if (CGRectGetMaxY(out) > 1.0) out.size.height = 1.0 - out.origin.y;
+	return out;
+}
 
 static CGRect
 wf_expand_roi(CGRect roi)
@@ -293,22 +445,28 @@ wf_expand_roi(CGRect roi)
 	return out;
 }
 
-/* Runs face detection and the feature print request on already-built
- * handlers.  The feature print is retained for the caller across the pool. */
+/* Runs CPU-only face detection and feature print extraction on already-built
+ * handlers.  If Vision's face detector returns no hit but software CIDetector
+ * already localized a single face (fallbackBox non-empty), extract the feature
+ * print on that ROI so slightly angled/low-light frames still enroll cleanly. */
 static VNFeaturePrintObservation *
-wf_face_print_from_handlers(VNImageRequestHandler *detHandler, VNImageRequestHandler *fpHandler,
-    wf_face_info *info)
+wf_face_print_from_handlers_ex(VNImageRequestHandler *detHandler, VNImageRequestHandler *fpHandler,
+    CGRect fallbackBox, bool fallbackMulti, wf_face_info *info)
 {
 	VNFeaturePrintObservation *result = nil;
 	memset(info, 0, sizeof(*info));
 	@autoreleasepool {
 		VNDetectFaceRectanglesRequest *det = [[VNDetectFaceRectanglesRequest alloc] init];
+		wf_configure_cpu_request(det);
 		NSError *err = nil;
+		bool haveFace = false;
+		CGRect faceBox = CGRectZero;
+		CGFloat bestArea = 0.0;
+		bool multi = false;
 		if (![detHandler performRequests:@[det] error:&err]) {
 			wf_log("face detection failed: %s", err ? err.localizedDescription.UTF8String : "unknown");
 		} else {
 			VNFaceObservation *best = nil;
-			CGFloat bestArea = 0.0;
 			int usableCount = 0;
 			for (VNFaceObservation *f in det.results) {
 				CGRect bb = f.boundingBox;
@@ -322,31 +480,46 @@ wf_face_print_from_handlers(VNImageRequestHandler *detHandler, VNImageRequestHan
 				}
 			}
 			if (best != nil) {
-				info->ok = true;
-				info->multiple_faces = usableCount > 1;
-				info->area_frac = (float)bestArea;
-				info->bbox = best.boundingBox;
-				CGFloat cx = best.boundingBox.origin.x + best.boundingBox.size.width / 2.0;
-				CGFloat cy = best.boundingBox.origin.y + best.boundingBox.size.height / 2.0;
-				info->usable = !info->multiple_faces &&
-				    bestArea >= (CGFloat)WFFACE_MIN_FACE_AREA_FRAC && cx > 0.08 && cx < 0.92 &&
-				    cy > 0.04 && cy < 0.99;
+				haveFace = true;
+				faceBox = best.boundingBox;
+				multi = usableCount > 1;
+			}
+		}
+		if (!haveFace && fallbackBox.size.width > 0.02 && fallbackBox.size.height > 0.02) {
+			CGFloat fbArea = fallbackBox.size.width * fallbackBox.size.height;
+			if (fbArea >= (CGFloat)WFFACE_MIN_FACE_AREA_FRAC) {
+				haveFace = true;
+				faceBox = fallbackBox;
+				bestArea = fbArea;
+				multi = fallbackMulti;
+			}
+		}
+		if (haveFace) {
+			info->ok = true;
+			info->multiple_faces = multi;
+			info->area_frac = (float)bestArea;
+			info->bbox = faceBox;
+			CGFloat cx = faceBox.origin.x + faceBox.size.width / 2.0;
+			CGFloat cy = faceBox.origin.y + faceBox.size.height / 2.0;
+			info->usable = !info->multiple_faces &&
+			    bestArea >= (CGFloat)WFFACE_MIN_FACE_AREA_FRAC && cx > 0.08 && cx < 0.92 &&
+			    cy > 0.04 && cy < 0.99;
 
-				VNGenerateImageFeaturePrintRequest *fpReq =
-				    [[VNGenerateImageFeaturePrintRequest alloc] init];
-				fpReq.imageCropAndScaleOption = VNImageCropAndScaleOptionScaleFill;
-				fpReq.regionOfInterest = wf_expand_roi(best.boundingBox);
-				err = nil;
-				if (![fpHandler performRequests:@[fpReq] error:&err]) {
-					wf_log("feature print failed: %s",
-					    err ? err.localizedDescription.UTF8String : "unknown");
+			VNGenerateImageFeaturePrintRequest *fpReq =
+			    [[VNGenerateImageFeaturePrintRequest alloc] init];
+			wf_configure_cpu_request(fpReq);
+			fpReq.imageCropAndScaleOption = VNImageCropAndScaleOptionScaleFill;
+			fpReq.regionOfInterest = wf_expand_roi(faceBox);
+			err = nil;
+			if (![fpHandler performRequests:@[fpReq] error:&err]) {
+				wf_log("feature print failed: %s",
+				    err ? err.localizedDescription.UTF8String : "unknown");
+			} else {
+				VNFeaturePrintObservation *fp = fpReq.results.firstObject;
+				if (fp == nil || fp.data.length == 0 || fp.elementCount == 0) {
+					wf_log("feature print returned no data");
 				} else {
-					VNFeaturePrintObservation *fp = fpReq.results.firstObject;
-					if (fp == nil || fp.data.length == 0 || fp.elementCount == 0) {
-						wf_log("feature print returned no data");
-					} else {
-						result = fp;
-					}
+					result = fp;
 				}
 			}
 		}
@@ -354,23 +527,38 @@ wf_face_print_from_handlers(VNImageRequestHandler *detHandler, VNImageRequestHan
 	return result;
 }
 
+static VNFeaturePrintObservation *
+wf_face_print_from_handlers(VNImageRequestHandler *detHandler, VNImageRequestHandler *fpHandler,
+    wf_face_info *info)
+{
+	return wf_face_print_from_handlers_ex(detHandler, fpHandler, CGRectZero, false, info);
+}
+
 /* Detects the largest face in a pixel buffer and computes its feature print.
- * Sensor-native IMX615 frames arrive landscape (320x240) rotated 90 deg from
- * portrait, whereas AVFoundation or portrait fixtures arrive upright.  Try the
- * likely orientation first and fall back across the 4 cardinal EXIF orientations
- * so both Path A (cameracaptured preview tap) and Path B (direct IMX615 RAW10)
- * extract feature prints in the exact same upright coordinate frame. */
+ * Uses pure-CPU software CIDetector (~15 ms) to pinpoint sensor orientation
+ * across the 4 cardinal EXIF orientations before running CPU-pinned Vision
+ * detection + feature print extraction (~60-120 ms, zero AnnibaleMetal GPU). */
 VNFeaturePrintObservation *
 wf_face_print_from_pixel_buffer(CVPixelBufferRef pb, wf_face_info *info)
 {
 	static uint32_t g_last_orient = (uint32_t)kCGImagePropertyOrientationRight;
 	static uint32_t g_logged_orient = 0u;
+	static uint32_t g_eval_count = 0u;
 	memset(info, 0, sizeof(*info));
 	if (pb == NULL) {
 		return nil;
 	}
+	int64_t t0 = wf_now_ms();
+	uint32_t evalNo = __atomic_fetch_add(&g_eval_count, 1u, __ATOMIC_RELAXED) + 1u;
 	size_t w = CVPixelBufferGetWidth(pb);
 	size_t h = CVPixelBufferGetHeight(pb);
+	uint32_t luma = wf_bgra_mean_luma(pb);
+	if (luma < 3u) {
+		if (evalNo <= 6u || (evalNo % 25u) == 0u) {
+			wf_log("vision: eval#%u skipped dark frame luma=%u (%zux%zu)", evalNo, luma, w, h);
+		}
+		return nil;
+	}
 
 	CGImagePropertyOrientation cands[4];
 	unsigned ncand = 0u;
@@ -396,28 +584,79 @@ wf_face_print_from_pixel_buffer(CVPixelBufferRef pb, wf_face_info *info)
 		}
 	}
 
-	for (unsigned i = 0u; i < ncand; i++) {
-		CGImagePropertyOrientation orient = cands[i];
-		VNImageRequestHandler *detHandler = [[VNImageRequestHandler alloc]
-		    initWithCVPixelBuffer:pb orientation:orient options:@{}];
-		VNImageRequestHandler *fpHandler = [[VNImageRequestHandler alloc]
-		    initWithCVPixelBuffer:pb orientation:orient options:@{}];
-		wf_face_info candInfo;
-		VNFeaturePrintObservation *fp = wf_face_print_from_handlers(detHandler, fpHandler, &candInfo);
-		if (candInfo.ok) {
-			*info = candInfo;
-			if (w >= h) {
-				__atomic_store_n(&g_last_orient, (uint32_t)orient, __ATOMIC_RELAXED);
+	/* Stage 1: pure-CPU software CIDetector finds the winning EXIF orientation fast. */
+	CGImagePropertyOrientation ciHitOrient = (CGImagePropertyOrientation)0;
+	CGRect ciFallbackBox = CGRectZero;
+	bool ciMulti = false;
+	CIDetector *ciDet = wf_cpu_face_detector();
+	if (ciDet != nil) {
+		@autoreleasepool {
+			CIImage *ciImg = [CIImage imageWithCVPixelBuffer:pb];
+			if (ciImg != nil) {
+				for (unsigned i = 0u; i < ncand; i++) {
+					NSArray<CIFeature *> *fs = [ciDet featuresInImage:ciImg
+					    options:@{ CIDetectorImageOrientation: @((int)cands[i]) }];
+					if (fs.count == 0u) {
+						continue;
+					}
+					CGRect bestRaw = CGRectZero;
+					double bestPxArea = 0.0;
+					unsigned validCnt = 0u;
+					double frameArea = (double)w * (double)h;
+					for (CIFeature *feat in fs) {
+						CGRect b = feat.bounds;
+						double a = b.size.width * b.size.height;
+						if (frameArea > 0.0 && (a / frameArea) >= (double)WFFACE_MIN_FACE_AREA_FRAC) {
+							validCnt++;
+							if (a > bestPxArea) {
+								bestPxArea = a;
+								bestRaw = b;
+							}
+						}
+					}
+					if (validCnt > 0u) {
+						ciHitOrient = cands[i];
+						ciFallbackBox = wf_ci_rect_to_vision_bbox(bestRaw, w, h, ciHitOrient);
+						ciMulti = validCnt > 1u;
+						break;
+					}
+				}
 			}
-			uint32_t prev = __atomic_exchange_n(&g_logged_orient, (uint32_t)orient,
-			    __ATOMIC_RELAXED);
-			if (prev != (uint32_t)orient) {
-				wf_log("vision: face orient=%u usable=%d area=%.3f (%zux%zu)",
-				    (unsigned)orient, candInfo.usable ? 1 : 0,
-				    (double)candInfo.area_frac, w, h);
-			}
-			return fp;
 		}
+	}
+
+	/* Stage 2: run CPU-pinned Vision once on the CIDetector orientation (or probe
+	 * a single round-robin orientation per frame when CIDetector saw no face). */
+	CGImagePropertyOrientation probeOrient = ciHitOrient ? ciHitOrient : cands[(evalNo - 1u) % ncand];
+	NSDictionary<VNImageOption, id> *hopts = wf_vision_handler_options();
+	VNImageRequestHandler *detHandler = [[VNImageRequestHandler alloc]
+	    initWithCVPixelBuffer:pb orientation:probeOrient options:hopts];
+	VNImageRequestHandler *fpHandler = [[VNImageRequestHandler alloc]
+	    initWithCVPixelBuffer:pb orientation:probeOrient options:hopts];
+	wf_face_info candInfo;
+	VNFeaturePrintObservation *fp = wf_face_print_from_handlers_ex(detHandler, fpHandler,
+	    ciFallbackBox, ciMulti, &candInfo);
+	int64_t elapsedMs = wf_now_ms() - t0;
+
+	if (candInfo.ok) {
+		*info = candInfo;
+		if (w >= h) {
+			__atomic_store_n(&g_last_orient, (uint32_t)probeOrient, __ATOMIC_RELAXED);
+		}
+		uint32_t prev = __atomic_exchange_n(&g_logged_orient, (uint32_t)probeOrient,
+		    __ATOMIC_RELAXED);
+		if (prev != (uint32_t)probeOrient || evalNo <= 6u) {
+			wf_log("vision: eval#%u ms=%lld luma=%u ci=%u orient=%u usable=%d area=%.3f (%zux%zu)",
+			    evalNo, (long long)elapsedMs, luma, (unsigned)ciHitOrient,
+			    (unsigned)probeOrient, candInfo.usable ? 1 : 0,
+			    (double)candInfo.area_frac, w, h);
+		}
+		return fp;
+	}
+	if (evalNo <= 6u || (evalNo % 20u) == 0u) {
+		wf_log("vision: eval#%u ms=%lld luma=%u ci=%u probe=%u no-face (%zux%zu)",
+		    evalNo, (long long)elapsedMs, luma, (unsigned)ciHitOrient,
+		    (unsigned)probeOrient, w, h);
 	}
 	return nil;
 }
@@ -439,8 +678,9 @@ wf_face_print_from_image(NSString *path, wf_face_info *info)
 		wf_log("cannot decode image %s", path.UTF8String);
 		return nil;
 	}
-	VNImageRequestHandler *detHandler = [[VNImageRequestHandler alloc] initWithCGImage:img options:@{}];
-	VNImageRequestHandler *fpHandler = [[VNImageRequestHandler alloc] initWithCGImage:img options:@{}];
+	NSDictionary<VNImageOption, id> *hopts = wf_vision_handler_options();
+	VNImageRequestHandler *detHandler = [[VNImageRequestHandler alloc] initWithCGImage:img options:hopts];
+	VNImageRequestHandler *fpHandler = [[VNImageRequestHandler alloc] initWithCGImage:img options:hopts];
 	VNFeaturePrintObservation *result = wf_face_print_from_handlers(detHandler, fpHandler, info);
 	CGImageRelease(img);
 	return result;
@@ -910,6 +1150,12 @@ wf_touch_tap_request(void)
 			if (!wftap_raw10_to_bgra(rawPixels, f->stride, f->width, f->height,
 			    f->bayer, f->black, bgraBuf, dw, dh, &meanG, &brightG)) {
 				continue;
+			}
+			if (directFrames == 1u || directFrames == 2u || directFrames == 5u ||
+			    directFrames == 15u) {
+				wf_log("camera: direct frame=%u meanG=%.1f brightG=%.1f exp=%u gain=%u/%u black=%u",
+				    directFrames, (double)meanG, (double)brightG,
+				    f->exposure_lines, f->gain, f->gain_unity, f->black);
 			}
 			if (aeWait > 0u) {
 				aeWait--;

@@ -403,6 +403,7 @@ def test_build_script():
         '-F"$SRC/stubs"',
         "-framework BiometricSupport -framework BiometricKit",
         "-framework Vision",
+        "-framework CoreImage",
         "-framework AVFoundation",
         "-framework IOKit",
         '"$SRC/waffle_face_core.mm" "$SRC/waffle_bkdm_pearl.mm"',
@@ -492,6 +493,10 @@ def test_init_patch():
     assert "wf_cam_open_direct" in core
     assert "tryReadTapFrame:" in core
     assert "wftap_raw10_to_bgra" in core
+    assert "wf_configure_cpu_request" in core
+    assert "MLCPUComputeDevice" in core
+    assert "kCIContextUseSoftwareRenderer" in core
+    assert "VNImageOptionCIContext" in core
 
 
 def test_ci_wiring():
