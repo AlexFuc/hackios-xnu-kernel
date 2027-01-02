@@ -52,7 +52,7 @@ extern os_log_t __osLog;
 extern os_log_t __osLogTrace;
 
 #define WPEARL_IDENTITY_FILE        "bkdm-identity.bin"
-#define WPEARL_ENROLL_SAMPLES       8u
+#define WPEARL_ENROLL_SAMPLES       6u
 #define WPEARL_ENROLL_TIMEOUT_MS    45000
 #define WPEARL_MATCH_TIMEOUT_MS     20000
 #define WPEARL_EXTEND_TIMEOUT_MS    30000
@@ -147,6 +147,9 @@ wpearl_query_aks_flags(bool *out_ok)
 	int _faceFd;
 	dispatch_queue_t _hwQueue;
 	_Atomic uint64_t _activeSeq;
+	_Atomic uint64_t _completeRequestedSeq;
+	_Atomic uint64_t _continueRequestedSeq;
+	dispatch_semaphore_t _enrollEventSem;
 	__weak BiometricOperation *_currentOp;
 	__weak BiometricMatchOperation *_extendEnrollOp;
 	uint32_t _bioFailCount;
@@ -216,6 +219,9 @@ wpearl_query_aks_flags(bool *out_ok)
 	_faceFd = fd;
 	_hwQueue = dispatch_queue_create("com.waffle.bkdm.pearl.hw", DISPATCH_QUEUE_SERIAL);
 	_activeSeq = 0;
+	_completeRequestedSeq = 0;
+	_continueRequestedSeq = 0;
+	_enrollEventSem = dispatch_semaphore_create(0);
 	_bioFailCount = 0;
 	_bioLockedOut = NO;
 	_lockNotifyToken = -1;
@@ -249,6 +255,9 @@ wpearl_query_aks_flags(bool *out_ok)
 - (void)shutdown
 {
 	atomic_fetch_add(&_activeSeq, 1);
+	if (_enrollEventSem != nil) {
+		dispatch_semaphore_signal(_enrollEventSem);
+	}
 	_currentOp = nil;
 	_extendEnrollOp = nil;
 	if (_lockNotifyToken != -1) {
@@ -851,15 +860,34 @@ wpearl_query_aks_flags(bool *out_ok)
 
 - (int)enrollContinue
 {
-	wklog("enrollContinue");
+	uint64_t cur = atomic_load(&_activeSeq);
+	atomic_store(&_continueRequestedSeq, cur);
+	wklog("enrollContinue seq=%llu", (unsigned long long)cur);
+	if (_enrollEventSem != nil) {
+		dispatch_semaphore_signal(_enrollEventSem);
+	}
 	return 0;
 }
 
 - (int)completeEnrollmentWithClient:(id)client
 {
 	(void)client;
-	wklog("completeEnrollmentWithClient");
+	uint64_t cur = atomic_load(&_activeSeq);
+	atomic_store(&_completeRequestedSeq, cur);
+	wklog("completeEnrollmentWithClient seq=%llu", (unsigned long long)cur);
+	if (_enrollEventSem != nil) {
+		dispatch_semaphore_signal(_enrollEventSem);
+	}
 	return 0;
+}
+
+static float
+wpearl_clampf(float v, float lo, float hi)
+{
+	if (!isfinite(v)) return 0.0f;
+	if (v < lo) return lo;
+	if (v > hi) return hi;
+	return v;
 }
 
 - (int)performEnrollCommand:(BiometricEnrollOperation *)op
@@ -868,14 +896,22 @@ wpearl_query_aks_flags(bool *out_ok)
 		return EINVAL;
 	}
 	uint64_t seq = atomic_fetch_add(&_activeSeq, 1) + 1;
+	atomic_store(&_completeRequestedSeq, 0);
+	atomic_store(&_continueRequestedSeq, 0);
+	while (_enrollEventSem != nil &&
+	    dispatch_semaphore_wait(_enrollEventSem, DISPATCH_TIME_NOW) == 0) {
+	}
 	uint32_t uid = op.userID;
 	BiometricKitXPCExportedClientObject *client = op.client;
 	dispatch_queue_t cmdQ = [self cmdDispatchQueue] ?: dispatch_get_main_queue();
+	BOOL clientHasEnrollUpdate = [client respondsToSelector:@selector(enrollUpdate:)];
 	[self activateDeviceOperation:op];
 
 	dispatch_async(_hwQueue, ^{
 		@autoreleasepool {
-		wklog("enroll start uid=%u seq=%llu", uid, (unsigned long long)seq);
+		wklog("enroll start uid=%u seq=%llu hasEnrollUpdate=%d existing=%d",
+		    uid, (unsigned long long)seq, clientHasEnrollUpdate ? 1 : 0,
+		    self->_hasIdentity ? 1 : 0);
 		WFFaceCamera *cam = [[WFFaceCamera alloc] init];
 		NSError *err = nil;
 		if (![cam startPreferTap:YES error:&err]) {
@@ -895,6 +931,25 @@ wpearl_query_aks_flags(bool *out_ok)
 			return;
 		}
 		wklog("enroll camera started");
+
+		__block uint32_t wireFrame = 0u;
+		void (^emitEnrollUpdate)(uint16_t, bool, bool, float, float, float, bool, uint8_t) =
+		    ^(uint16_t pct, bool facePresent, bool multi, float pitchDeg,
+		      float yawDeg, float rollDeg, bool centerDone, uint8_t secMask) {
+			if (!clientHasEnrollUpdate || atomic_load(&self->_activeSeq) != seq) {
+				return;
+			}
+			struct wpearl_enroll_node_info node;
+			wpearl_enroll_node_init(&node, pct, facePresent, multi,
+			    pitchDeg, yawDeg, rollDeg, ++wireFrame, centerDone, secMask);
+			NSData *pkt = [NSData dataWithBytes:&node length:sizeof(node)];
+			dispatch_async(cmdQ, ^{
+				if (atomic_load(&self->_activeSeq) == seq) {
+					[client enrollUpdate:pkt];
+				}
+			});
+		};
+
 		NSMutableArray<WFFacePrint *> *prints = [NSMutableArray array];
 		const NSUInteger want = WPEARL_ENROLL_SAMPLES;
 		int64_t deadline = wf_now_ms() + WPEARL_ENROLL_TIMEOUT_MS;
@@ -904,24 +959,135 @@ wpearl_query_aks_flags(bool *out_ok)
 		wpearl_enroll_thresholds_for_kind(WPEARL_PRINT_KIND_ANFR, &ethr);
 		WFFacePrintKind activeKind = WFFacePrintKindAppleFace;
 		BOOL haveKind = NO;
-		uint8_t sectorMask = 0u;
+		__block uint8_t sectorMask = 0u;
+		__block uint32_t pillMask = 0u;
+		__block uint32_t sweepIdx = 0u;
+		BOOL centerSent = NO;
+		BOOL ringWarmupDone = NO;
+		BOOL completedByClient = NO;
 		unsigned faceSeenCount = 0;
 		unsigned usableSeenCount = 0;
 		unsigned outlierRejects = 0;
-		while (prints.count < want && atomic_load(&_activeSeq) == seq &&
-		    wf_now_ms() < deadline) {
+		const float kRadToDeg = 57.2957795f;
+		const float kSweepRadiusDeg = 16.0f;
+		const double kTwoPi = 6.283185307179586;
+
+		void (^emitSweepBins)(unsigned, uint16_t) = ^(unsigned count, uint16_t pct) {
+			for (unsigned k = 0; k < count && atomic_load(&self->_activeSeq) == seq; k++) {
+				if (atomic_load(&self->_completeRequestedSeq) == seq) {
+					break;
+				}
+				unsigned bin = sweepIdx % WPEARL_RING_BINS;
+				/* Prefer the next uncovered bin if any remain. */
+				if (pillMask != 0xffffffffu) {
+					for (unsigned probe = 0; probe < WPEARL_RING_BINS; probe++) {
+						unsigned cand = (sweepIdx + probe) % WPEARL_RING_BINS;
+						if ((pillMask & (1u << cand)) == 0u) {
+							bin = cand;
+							break;
+						}
+					}
+				}
+				sweepIdx = (bin + 1u) % WPEARL_RING_BINS;
+				pillMask |= (1u << bin);
+				uint8_t sm = sectorMask | (uint8_t)(1u << ((bin * 8u) / WPEARL_RING_BINS));
+				double ang = ((double)bin + 0.5) * (kTwoPi / (double)WPEARL_RING_BINS);
+				float pDeg = WPEARL_NEUTRAL_PITCH_DEG;
+				float yDeg = 0.0f;
+				wpearl_ring_angle_to_pitch_yaw(ang, kSweepRadiusDeg, &pDeg, &yDeg);
+				emitEnrollUpdate(pct, true, false, pDeg, yDeg, 0.0f, true, sm);
+				wf_sleep_ms(30);
+			}
+		};
+
+		/* Main capture + interactive/guided Pearl ring loop. */
+		while (atomic_load(&_activeSeq) == seq && wf_now_ms() < deadline) {
+			if (atomic_load(&_completeRequestedSeq) == seq && prints.count >= 2u) {
+				completedByClient = YES;
+				break;
+			}
+			/* Legacy 2-phase handler: enrollContinue starts a fresh second ring pass. */
+			if (atomic_load(&_continueRequestedSeq) == seq) {
+				atomic_store(&_continueRequestedSeq, 0);
+				wklog("enroll continuing into second scan pass prints=%u", (unsigned)prints.count);
+				pillMask = 0u;
+				sweepIdx = 0u;
+				centerSent = NO;
+				ringWarmupDone = NO;
+				deadline = wf_now_ms() + WPEARL_ENROLL_TIMEOUT_MS;
+			}
 			@autoreleasepool {
 			CVPixelBufferRef pb = NULL;
-			if (![cam grabPixelBuffer:&pb timeoutMs:500]) {
+			if (![cam grabPixelBuffer:&pb timeoutMs:350]) {
+				if (centerSent && prints.count >= want) {
+					emitSweepBins(2u, 100u);
+				}
 				continue;
 			}
 			wf_face_info info;
 			WFFacePrint *fp = wf_face_print_from_pixel_buffer(pb, &info);
 			CVPixelBufferRelease(pb);
-			if (info.ok) {
-				faceSeenCount++;
+			if (!info.ok) {
+				emitEnrollUpdate(0u, false, false,
+				    WPEARL_NEUTRAL_PITCH_DEG, 0.0f, 0.0f, centerSent, sectorMask);
+				continue;
 			}
-			if (fp == nil || !info.ok || !info.usable) {
+			faceSeenCount++;
+			if (info.multiple_faces) {
+				emitEnrollUpdate(0u, true, true,
+				    WPEARL_NEUTRAL_PITCH_DEG, 0.0f, 0.0f, centerSent, sectorMask);
+				continue;
+			}
+
+			float liveYawDeg = info.has_pose
+			    ? wpearl_clampf(info.yaw_rad * kRadToDeg * 1.8f, -26.0f, 26.0f) : 0.0f;
+			float livePitchRel = info.has_pose
+			    ? wpearl_clampf(info.pitch_rad * kRadToDeg * 1.8f, -24.0f, 24.0f) : 0.0f;
+			float livePitchDeg = WPEARL_NEUTRAL_PITCH_DEG + livePitchRel;
+			float liveRollDeg = info.has_pose
+			    ? wpearl_clampf(info.roll_rad * kRadToDeg, -30.0f, 30.0f) : 0.0f;
+
+			/* Calibrate BKUIPearlEnrollView _pitchCorrection on -20 deg and
+			 * transition State 4 (Positioning) -> State 5/7 (Scan) via center=3. */
+			if (!centerSent && info.usable) {
+				for (int c = 0; c < 6 && atomic_load(&_activeSeq) == seq; c++) {
+					emitEnrollUpdate(10u, true, false,
+					    WPEARL_NEUTRAL_PITCH_DEG, 0.0f, 0.0f, false, 0u);
+					wf_sleep_ms(20);
+				}
+				emitEnrollUpdate(100u, true, false,
+				    WPEARL_NEUTRAL_PITCH_DEG, 0.0f, 0.0f, true, 0u);
+				centerSent = YES;
+				wklog("enroll center locked -> scan state (area=%.3f)", (double)info.area_frac);
+				wf_sleep_ms(220);
+			}
+
+			/* Once in Scan state, prime the >10 frame fill threshold with live pose. */
+			if (centerSent && !ringWarmupDone) {
+				ringWarmupDone = YES;
+				for (int w = 0; w < 11 && atomic_load(&_activeSeq) == seq; w++) {
+					double ang = ((double)w / 11.0) * (kTwoPi / 8.0);
+					float pDeg = livePitchDeg;
+					float yDeg = liveYawDeg;
+					if (wpearl_ring_bin_from_pitch_yaw(pDeg, yDeg) < 0) {
+						wpearl_ring_angle_to_pitch_yaw(ang, kSweepRadiusDeg, &pDeg, &yDeg);
+					}
+					emitEnrollUpdate(100u, true, false, pDeg, yDeg, liveRollDeg, true, sectorMask);
+					wf_sleep_ms(18);
+				}
+			}
+
+			if (centerSent) {
+				int liveBin = wpearl_ring_bin_from_pitch_yaw(livePitchDeg, liveYawDeg);
+				if (liveBin >= 0) {
+					pillMask |= (1u << (unsigned)liveBin);
+					sectorMask |= (uint8_t)(1u << (((unsigned)liveBin * 8u) / WPEARL_RING_BINS));
+					emitEnrollUpdate(100u, true, false,
+					    livePitchDeg, liveYawDeg, liveRollDeg, true, sectorMask);
+				}
+			}
+
+			if (fp == nil || !info.usable) {
 				continue;
 			}
 			usableSeenCount++;
@@ -930,64 +1096,127 @@ wpearl_query_aks_flags(bool *out_ok)
 				wpearl_enroll_thresholds_for_kind((int)activeKind, &ethr);
 				haveKind = YES;
 			} else if (fp.kind != activeKind) {
-				/* Keep all enrollment samples on one backend kind. */
 				continue;
 			}
-			int64_t now = wf_now_ms();
-			int sec = info.has_pose
-			    ? wpearl_pose_sector_from_angles(info.yaw_rad, info.pitch_rad) : -1;
-			bool isNewSector = (sec >= 0 && (sectorMask & (uint8_t)(1u << sec)) == 0u);
-			float distAnchor = 0.0f;
-			float nearest = 0.0f;
-			if (prints.count > 0) {
-				NSError *de = nil;
-				if (![fp computeDistance:&distAnchor toFeaturePrintObservation:prints[0]
-				    error:&de]) {
-					distAnchor = INFINITY;
+
+			if (prints.count < want) {
+				int64_t now = wf_now_ms();
+				int sec = info.has_pose
+				    ? wpearl_pose_sector_from_angles(info.yaw_rad, info.pitch_rad) : -1;
+				bool isNewSector = (sec >= 0 && (sectorMask & (uint8_t)(1u << sec)) == 0u);
+				float distAnchor = 0.0f;
+				float nearest = 0.0f;
+				if (prints.count > 0) {
+					NSError *de = nil;
+					if (![fp computeDistance:&distAnchor toFeaturePrintObservation:prints[0]
+					    error:&de]) {
+						distAnchor = INFINITY;
+					}
+					nearest = INFINITY;
+					(void)wf_best_distance(fp, prints, &nearest);
 				}
-				nearest = INFINITY;
-				(void)wf_best_distance(fp, prints, &nearest);
-			}
-			wpearl_enroll_decision dec = wpearl_enroll_cluster_step(
-			    &cstate, &ethr, (uint32_t)prints.count, distAnchor, nearest,
-			    isNewSector, now);
-			if (dec == WPEARL_ENROLL_SKIP_DUP) {
-				continue;
-			}
-			if (dec == WPEARL_ENROLL_REJECT_OUTLIER) {
-				outlierRejects++;
-				if (outlierRejects <= 8u || (outlierRejects % 10u) == 0u) {
-					wklog("enroll reject outlier kind=%d cnt=%u d0=%.3f dmin=%.3f max=%.3f/%.3f",
-					    (int)activeKind, (unsigned)prints.count, distAnchor, nearest,
-					    ethr.anchor_max, ethr.nearest_max);
+				wpearl_enroll_decision dec = wpearl_enroll_cluster_step(
+				    &cstate, &ethr, (uint32_t)prints.count, distAnchor, nearest,
+				    isNewSector, now);
+				if (dec == WPEARL_ENROLL_REJECT_OUTLIER) {
+					outlierRejects++;
+					if (outlierRejects <= 8u || (outlierRejects % 10u) == 0u) {
+						wklog("enroll reject outlier kind=%d cnt=%u d0=%.3f dmin=%.3f max=%.3f/%.3f",
+						    (int)activeKind, (unsigned)prints.count, distAnchor, nearest,
+						    ethr.anchor_max, ethr.nearest_max);
+					}
+					continue;
 				}
-				continue;
-			}
-			if (dec == WPEARL_ENROLL_REPLACE_ANCHOR) {
-				wklog("enroll slide unconfirmed anchor kind=%d d0=%.3f",
-				    (int)activeKind, distAnchor);
-				[prints removeAllObjects];
-				[prints addObject:fp];
-				sectorMask = (sec >= 0) ? (uint8_t)(1u << sec) : 0u;
-				continue;
-			}
-			[prints addObject:fp];
-			if (sec >= 0) {
-				sectorMask |= (uint8_t)(1u << sec);
-			}
-			uint32_t progress = (uint32_t)((prints.count * 240u) / (want ? want : 1u));
-			if (progress < 12u) progress = 12u;
-			if (progress > 245u) progress = 245u;
-			uint32_t msg = WPEARL_STATUS_ENROLL_PROGRESS + progress;
-			wklog("enroll sample=%u/%u kind=%d progress=%u area=%.3f sec=%d mask=0x%02x yaw=%.2f pitch=%.2f d0=%.3f",
-			    (unsigned)prints.count, (unsigned)want, (int)activeKind, progress,
-			    (double)info.area_frac, sec, (unsigned)sectorMask,
-			    (double)info.yaw_rad, (double)info.pitch_rad, (double)distAnchor);
-			dispatch_async(cmdQ, ^{
-				if (atomic_load(&self->_activeSeq) == seq) {
-					[self sendStatusMessage:msg toClient:client];
+				if (dec == WPEARL_ENROLL_REPLACE_ANCHOR) {
+					wklog("enroll slide unconfirmed anchor kind=%d d0=%.3f",
+					    (int)activeKind, distAnchor);
+					[prints removeAllObjects];
+					[prints addObject:fp];
+					sectorMask = (sec >= 0) ? (uint8_t)(1u << sec) : 0u;
+					continue;
 				}
-			});
+				if (dec == WPEARL_ENROLL_ACCEPT) {
+					[prints addObject:fp];
+					if (sec >= 0) {
+						sectorMask |= (uint8_t)(1u << sec);
+					}
+					uint32_t progress = (uint32_t)((prints.count * 255u) / (want ? want : 1u));
+					if (progress < 16u) progress = 16u;
+					if (progress > 255u) progress = 255u;
+					uint32_t msg = WPEARL_STATUS_ENROLL_PROGRESS + progress;
+					wklog("enroll sample=%u/%u kind=%d progress=%u area=%.3f sec=%d mask=0x%02x pills=0x%08x yaw=%.2f pitch=%.2f d0=%.3f",
+					    (unsigned)prints.count, (unsigned)want, (int)activeKind, progress,
+					    (double)info.area_frac, sec, (unsigned)sectorMask, (unsigned)pillMask,
+					    (double)info.yaw_rad, (double)info.pitch_rad, (double)distAnchor);
+					dispatch_async(cmdQ, ^{
+						if (atomic_load(&self->_activeSeq) == seq) {
+							[self sendStatusMessage:msg toClient:client];
+						}
+					});
+					/* Advance circular pills proportionally with each captured sample. */
+					if (centerSent) {
+						emitSweepBins(5u, 100u);
+					}
+				}
+			}
+
+			/* Once we have all required biometric samples, finish sweeping all 32 ring bins
+			 * and wait briefly for BiometricKitUI's completeEnrollmentWithClient: (or enrollContinue). */
+			if (prints.count >= want && centerSent) {
+				if (pillMask != 0xffffffffu) {
+					unsigned rem = 0u;
+					for (unsigned b = 0; b < WPEARL_RING_BINS; b++) {
+						if ((pillMask & (1u << b)) == 0u) rem++;
+					}
+					emitSweepBins(rem, 100u);
+				}
+				/* Extra full 16-point assurance pass so every pill in BKUIPearlPillContainerView hits 1.0. */
+				for (unsigned p = 0; p < 16u && atomic_load(&_activeSeq) == seq &&
+				    atomic_load(&_completeRequestedSeq) != seq; p++) {
+					double ang = ((double)p / 16.0) * kTwoPi;
+					float pDeg = WPEARL_NEUTRAL_PITCH_DEG;
+					float yDeg = 0.0f;
+					wpearl_ring_angle_to_pitch_yaw(ang, kSweepRadiusDeg, &pDeg, &yDeg);
+					emitEnrollUpdate(100u, true, false, pDeg, yDeg, 0.0f, true, 0xffu);
+					wf_sleep_ms(35);
+				}
+				dispatch_async(cmdQ, ^{
+					if (atomic_load(&self->_activeSeq) == seq) {
+						[self sendStatusMessage:(WPEARL_STATUS_ENROLL_PROGRESS + 255u) toClient:client];
+					}
+				});
+				wklog("enroll ring complete prints=%u wireFrames=%u waiting client complete",
+				    (unsigned)prints.count, wireFrame);
+				int64_t waitEnd = wf_now_ms() + 3500;
+				while (atomic_load(&_activeSeq) == seq && wf_now_ms() < waitEnd) {
+					if (atomic_load(&_completeRequestedSeq) == seq) {
+						completedByClient = YES;
+						break;
+					}
+					if (atomic_load(&_continueRequestedSeq) == seq) {
+						break;
+					}
+					if (self->_enrollEventSem != nil) {
+						(void)dispatch_semaphore_wait(self->_enrollEventSem,
+						    dispatch_time(DISPATCH_TIME_NOW, 120 * NSEC_PER_MSEC));
+					} else {
+						wf_sleep_ms(100);
+					}
+					if (atomic_load(&_completeRequestedSeq) == seq) {
+						completedByClient = YES;
+						break;
+					}
+					if (atomic_load(&_continueRequestedSeq) == seq) {
+						break;
+					}
+					/* Keep nudging ring gently while waiting for UI advanceEnrollmentState. */
+					emitSweepBins(2u, 100u);
+				}
+				if (atomic_load(&_continueRequestedSeq) == seq) {
+					continue;
+				}
+				break;
+			}
 			}
 		}
 		uint64_t framesSeen = [cam framesReceived];
@@ -999,7 +1228,7 @@ wpearl_query_aks_flags(bool *out_ok)
 			return;
 		}
 		BOOL saved = NO;
-		if (prints.count >= want && prints.count >= 2u) {
+		if (prints.count >= 2u && (prints.count >= want || completedByClient)) {
 			float worst = 0.0f;
 			for (NSUInteger i = 0; i < prints.count; i++) {
 				for (NSUInteger j = i + 1; j < prints.count; j++) {
@@ -1011,20 +1240,43 @@ wpearl_query_aks_flags(bool *out_ok)
 					}
 				}
 			}
-			wf_log("bkdm.pearl: enroll samples=%u kind=%d worst=%.3f limit=%.3f sectors=0x%02x",
+			wf_log("bkdm.pearl: enroll samples=%u kind=%d worst=%.3f limit=%.3f sectors=0x%02x clientComplete=%d",
 			    (unsigned)prints.count, (int)activeKind, worst, ethr.pair_max,
-			    (unsigned)sectorMask);
-			wklog("enroll consistency samples=%u kind=%d frames=%llu faces=%u worst=%.3f limit=%.3f sectors=0x%02x",
+			    (unsigned)sectorMask, completedByClient ? 1 : 0);
+			wklog("enroll consistency samples=%u kind=%d frames=%llu faces=%u worst=%.3f limit=%.3f sectors=0x%02x clientComplete=%d",
 			    (unsigned)prints.count, (int)activeKind, (unsigned long long)framesSeen,
-			    faceSeenCount, worst, ethr.pair_max, (unsigned)sectorMask);
+			    faceSeenCount, worst, ethr.pair_max, (unsigned)sectorMask,
+			    completedByClient ? 1 : 0);
 			if (worst <= ethr.pair_max) {
-				float saveThr = wf_default_threshold_for_prints(prints);
+				NSMutableArray<WFFacePrint *> *toSave = [NSMutableArray arrayWithArray:prints];
+				/* If augmenting an existing enrollment (Scan 2), merge compatible Scan 1 prints. */
+				if (self->_hasIdentity) {
+					NSArray<WFFacePrint *> *prev = wf_templates_for(uid, NAN, NULL);
+					if (prev != nil) {
+						for (WFFacePrint *pp in prev) {
+							if (toSave.count >= WFFACE_TEMPLATE_MAX) {
+								break;
+							}
+							if (pp.kind != activeKind) {
+								continue;
+							}
+							float dmin = INFINITY;
+							if (wf_best_distance(pp, prints, &dmin) && dmin <= ethr.pair_max) {
+								[toSave addObject:pp];
+							}
+						}
+					}
+				}
+				float saveThr = wf_default_threshold_for_prints(toSave);
 				NSError *serr = nil;
-				saved = wf_save_templates(uid, prints, saveThr, &serr);
+				saved = wf_save_templates(uid, toSave, saveThr, &serr);
 				if (!saved) {
 					wf_log("bkdm.pearl: enroll save failed: %s",
 					    serr ? serr.localizedDescription.UTF8String : "unknown");
 					wklog("enroll save failed");
+				} else {
+					wklog("enroll saved total=%u (new=%u) thr=%.3f",
+					    (unsigned)toSave.count, (unsigned)prints.count, (double)saveThr);
 				}
 			}
 		}
@@ -1061,8 +1313,8 @@ wpearl_query_aks_flags(bool *out_ok)
 			(void)[self persistIdentityUUID:uuidBox.b forUid:uid];
 		}
 		BiometricKitIdentity *ident = [self makeIdentityWithUUID:uuidBox.b];
-		wklog("enroll complete uid=%u frames=%llu sending enrollResult",
-		    uid, (unsigned long long)framesSeen);
+		wklog("enroll complete uid=%u frames=%llu wireFrames=%u clientComplete=%d sending enrollResult",
+		    uid, (unsigned long long)framesSeen, wireFrame, completedByClient ? 1 : 0);
 		dispatch_sync(cmdQ, ^{
 			if (atomic_load(&self->_activeSeq) != seq) {
 				return;
@@ -1352,6 +1604,9 @@ wpearl_query_aks_flags(bool *out_ok)
 - (int)performCancelCommand
 {
 	uint64_t nextSeq = atomic_fetch_add(&_activeSeq, 1) + 1;
+	if (_enrollEventSem != nil) {
+		dispatch_semaphore_signal(_enrollEventSem);
+	}
 	wklog("performCancelCommand nextSeq=%llu", (unsigned long long)nextSeq);
 	BiometricOperation *op = _currentOp;
 	if (op != nil && op.status == 4) {

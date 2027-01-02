@@ -51,6 +51,15 @@ static void check_structs(void)
     assert(sizeof(struct wpearl_daemon_info) == 23u);
     assert(sizeof(struct wpearl_catacomb_state) == 8u);
     assert(sizeof(struct wpearl_ident) == 20u);
+    assert(sizeof(struct wpearl_presence_state) == 42u);
+    assert(sizeof(struct wpearl_enroll_node_info) == 59u);
+    assert(offsetof(struct wpearl_enroll_node_info, ps) == 4u);
+    assert(offsetof(struct wpearl_enroll_node_info, rows) == 46u);
+    assert(offsetof(struct wpearl_enroll_node_info, cols) == 48u);
+    assert(offsetof(struct wpearl_enroll_node_info, poses) == 50u);
+    assert(offsetof(struct wpearl_presence_state, pitch) == 13u);
+    assert(offsetof(struct wpearl_presence_state, yaw) == 17u);
+    assert(offsetof(struct wpearl_presence_state, roll) == 21u);
     assert(WPEARL_IDENTITY_TYPE_FACE == 2);
     assert(WPEARL_MAX_IDENTITIES == 1u);
     assert(WPEARL_ACCOUNT_UID == 501u);
@@ -424,6 +433,28 @@ static void check_anfr_codec_and_enroll_cluster(void)
     assert(wpearl_pose_sector_from_angles(0.0f, 0.25f) == 2);
     assert(wpearl_pose_sector_from_angles(-0.25f, 0.0f) == 4);
     assert(wpearl_pose_sector_from_angles(0.0f, -0.25f) == 6);
+
+    /* 23G90 Pearl enrollUpdate: 59-byte packet & pill-ring angle roundtrip */
+    struct wpearl_enroll_node_info node;
+    wpearl_enroll_node_init(&node, 100u, true, false, -20.0f, 0.0f, 0.0f, 7u, true, 0x05u);
+    assert(node.rows == 3u && node.cols == 3u);
+    assert(node.percentage_completed == 100u);
+    assert((node.ps.status_bits & WPEARL_PS_NO_FACE) == 0u);
+    assert(node.ps.distance_mm == 350u && node.ps.frame_number == 7u);
+    assert(node.poses[WPEARL_POSE_CENTER_IDX] == WPEARL_POSE_BIN_COMPLETE);
+    assert(node.poses[5] == WPEARL_POSE_BIN_COMPLETE && node.poses[1] == WPEARL_POSE_BIN_COMPLETE);
+    assert(node.poses[0] == 0u);
+    wpearl_enroll_node_init(&node, 0u, false, false, -20.0f, 0.0f, 0.0f, 8u, false, 0u);
+    assert((node.ps.status_bits & WPEARL_PS_NO_FACE) != 0u);
+    assert(node.poses[WPEARL_POSE_CENTER_IDX] == 0u);
+
+    assert(wpearl_ring_bin_from_pitch_yaw(WPEARL_NEUTRAL_PITCH_DEG, 0.0f) == -1);
+    for (unsigned b = 0; b < WPEARL_RING_BINS; b++) {
+        double ang = ((double)b + 0.5) * (6.283185307179586 / (double)WPEARL_RING_BINS);
+        float pDeg = 0.0f, yDeg = 0.0f;
+        wpearl_ring_angle_to_pitch_yaw(ang, 16.0f, &pDeg, &yDeg);
+        assert(wpearl_ring_bin_from_pitch_yaw(pDeg, yDeg) == (int)b);
+    }
 }
 
 int main(void)
@@ -524,6 +555,10 @@ def test_plugin_static():
         "wpearl_selection_allows(",
         "wpearl_sks_lockout_state(",
         "WPEARL_STATUS_ENROLL_PROGRESS",
+        "wpearl_enroll_node_init(",
+        "wpearl_ring_angle_to_pitch_yaw(",
+        "wpearl_ring_bin_from_pitch_yaw(",
+        "enrollUpdate:",
         "WPEARL_IDENTITY_FILE",
         "wpearl_identity_blob_decode",
         "wpearl_identity_blob_encode",

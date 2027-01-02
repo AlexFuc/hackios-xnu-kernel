@@ -385,6 +385,131 @@ wpearl_pose_sector_from_angles(float yaw_rad, float pitch_rad)
 	return sec;
 }
 
+/* ---- 23G90 BiometricKit / BiometricKitUI Pearl enrollUpdate: wire ABI ---- */
+enum {
+	WPEARL_PS_NO_FACE            = 0x0004u, /* bit 2: clear => faceDetected=YES */
+	WPEARL_PS_MULTIPLE_FACES     = 0x0008u, /* bit 3 */
+	WPEARL_PS_TOO_CLOSE          = 0x0020u, /* bit 5 */
+	WPEARL_PS_TOO_FAR            = 0x0040u, /* bit 6 */
+	WPEARL_PS_OCCLUSION          = 0x0200u, /* bit 9 */
+	WPEARL_PS_UNSUPPORTED_GLASS  = 0x1000u, /* bit 12 */
+	WPEARL_PS_GLASSES_MISMATCH   = 0x2000u, /* bit 13 */
+};
+
+#define WPEARL_POSE_ROWS             3u
+#define WPEARL_POSE_COLS             3u
+#define WPEARL_POSE_CENTER_IDX       4u  /* poses[1][1] -> _poseStatus[8] */
+#define WPEARL_POSE_BIN_COMPLETE     3u  /* center==3 transitions Positioning -> Scan */
+#define WPEARL_NEUTRAL_PITCH_DEG    (-20.0f) /* midpoint of BKUIPearlEnrollView [-30, -10] */
+#define WPEARL_RING_BINS             32u
+
+struct wpearl_presence_state {
+	uint8_t  flags0;                 /* +0x00 */
+	uint16_t status_bits;            /* +0x01 */
+	uint16_t distance_mm;            /* +0x03 */
+	uint16_t reserved1;              /* +0x05 */
+	uint16_t reserved2;              /* +0x07 */
+	uint32_t reserved3;              /* +0x09 */
+	float    pitch;                  /* +0x0d (degrees, neutral ~ -20.0) */
+	float    yaw;                    /* +0x11 (degrees, neutral 0.0) */
+	float    roll;                   /* +0x15 (degrees) */
+	uint32_t frame_number;           /* +0x19 */
+	float    attention_score;        /* +0x1d */
+	float    face_detection_score;   /* +0x21 */
+	uint8_t  camera_obstructed;      /* +0x25 */
+	float    camera_obstruct_score;  /* +0x26 */
+} __attribute__((packed)); /* 42 bytes (0x2a) */
+
+struct wpearl_enroll_node_info {
+	uint16_t header;                 /* +0x00 */
+	uint16_t percentage_completed;   /* +0x02 (0..100) */
+	struct wpearl_presence_state ps; /* +0x04..+0x2d (42 bytes) */
+	uint16_t rows;                   /* +0x2e (must be 3) */
+	uint16_t cols;                   /* +0x30 (must be 3) */
+	uint8_t  poses[9];               /* +0x32..+0x3a (3x3 row-major pose bins) */
+} __attribute__((packed)); /* 59 bytes (0x3b) */
+
+static inline void
+wpearl_enroll_node_init(struct wpearl_enroll_node_info *node,
+    uint16_t percentage_completed, bool face_present, bool multiple_faces,
+    float pitch_deg, float yaw_deg, float roll_deg, uint32_t frame_number,
+    bool center_complete, uint8_t sector_mask)
+{
+	if (node == NULL) {
+		return;
+	}
+	memset(node, 0, sizeof(*node));
+	node->header = 0u;
+	node->percentage_completed = percentage_completed > 100u ? 100u : percentage_completed;
+	uint16_t bits = 0u;
+	if (!face_present) {
+		bits |= WPEARL_PS_NO_FACE;
+	}
+	if (multiple_faces) {
+		bits |= WPEARL_PS_MULTIPLE_FACES;
+	}
+	node->ps.status_bits = bits;
+	node->ps.distance_mm = face_present ? 350u : 0u;
+	node->ps.pitch = pitch_deg;
+	node->ps.yaw = yaw_deg;
+	node->ps.roll = roll_deg;
+	node->ps.frame_number = frame_number;
+	node->ps.attention_score = face_present ? 1.0f : 0.0f;
+	node->ps.face_detection_score = face_present ? 1.0f : 0.0f;
+	node->ps.camera_obstructed = 0u;
+	node->ps.camera_obstruct_score = 0.0f;
+	node->rows = WPEARL_POSE_ROWS;
+	node->cols = WPEARL_POSE_COLS;
+	/* Perimeter mapping matches BKUIFaceIDEnrollOperationsHandler flattening order:
+	 * 0:[1][2], 1:[0][2], 2:[0][1], 3:[0][0], 4:[1][0], 5:[2][0], 6:[2][1], 7:[2][2]. */
+	static const uint8_t perim_idx[8] = { 5u, 2u, 1u, 0u, 3u, 6u, 7u, 8u };
+	for (unsigned i = 0; i < 8u; i++) {
+		if ((sector_mask & (uint8_t)(1u << i)) != 0u) {
+			node->poses[perim_idx[i]] = WPEARL_POSE_BIN_COMPLETE;
+		}
+	}
+	node->poses[WPEARL_POSE_CENTER_IDX] = center_complete
+	    ? WPEARL_POSE_BIN_COMPLETE : (face_present ? 1u : 0u);
+}
+
+/* Convert a target pill-ring angle [0, 2*pi) and radius (degrees, > 6.0) to
+ * (pitch_deg, yaw_deg) matching BKUIPearlEnrollView::setPitch:yaw:
+ *   angle = atan2(-(pitch - pitchCorrection), -yaw) wrapped to [0, 2*pi). */
+static inline void
+wpearl_ring_angle_to_pitch_yaw(double angle_rad, float radius_deg,
+    float *out_pitch_deg, float *out_yaw_deg)
+{
+	float p = WPEARL_NEUTRAL_PITCH_DEG - radius_deg * (float)sin(angle_rad);
+	float y = -radius_deg * (float)cos(angle_rad);
+	if (out_pitch_deg != NULL) {
+		*out_pitch_deg = p;
+	}
+	if (out_yaw_deg != NULL) {
+		*out_yaw_deg = y;
+	}
+}
+
+/* Inverse mapping: classify (pitch_deg, yaw_deg) into [0..WPEARL_RING_BINS-1]
+ * if radius exceeds the BKUIPearlEnrollView 6-degree deadzone, else -1. */
+static inline int
+wpearl_ring_bin_from_pitch_yaw(float pitch_deg, float yaw_deg)
+{
+	double cp = (double)pitch_deg - (double)WPEARL_NEUTRAL_PITCH_DEG;
+	double y = (double)yaw_deg;
+	double r = sqrt(cp * cp + y * y);
+	if (r < 6.5) {
+		return -1;
+	}
+	double ang = atan2(-cp, -y);
+	if (ang < 0.0) {
+		ang += 6.283185307179586;
+	}
+	int bin = (int)(ang / (6.283185307179586 / (double)WPEARL_RING_BINS));
+	if (bin < 0) bin = 0;
+	if (bin >= (int)WPEARL_RING_BINS) bin = (int)WPEARL_RING_BINS - 1;
+	return bin;
+}
+
 #ifdef __cplusplus
 }
 #endif

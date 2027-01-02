@@ -47,6 +47,8 @@ extern os_log_t gWafflePearlLog;
 @interface BiometricKitXPCExportedClientObject : NSObject
 - (void)enrollResult:(BiometricKitIdentity *)identity details:(NSDictionary *)details;
 - (void)matchResult:(BiometricKitIdentity *)identity details:(NSDictionary *)details;
+- (void)enrollUpdate:(NSData *)data;
+- (void)enrollFeedback:(NSData *)data;
 @end
 
 @interface BiometricOperation : NSObject
