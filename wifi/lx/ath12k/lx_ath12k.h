@@ -65,6 +65,9 @@ pskb_put(struct sk_buff *skb, struct sk_buff *tail, int length)
 	return (skb_put(tail, length));
 }
 
+int lx_pskb_expand_head(struct sk_buff *skb, int nhead, int ntail, gfp_t gfp);
+#define pskb_expand_head(skb, nhead, ntail, gfp) lx_pskb_expand_head(skb, nhead, ntail, gfp)
+
 /* --- 802.11 */
 #define KHZ_TO_MHZ(frequency)			((frequency) / 1000)
 

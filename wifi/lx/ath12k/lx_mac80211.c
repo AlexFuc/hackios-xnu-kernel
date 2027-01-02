@@ -112,16 +112,39 @@ ieee80211_queue_stopped(struct ieee80211_hw *hw, int queue)
 	return (false);
 }
 
-/* Legacy rates are in 100 kbit/s. HT and VHT encode bits per OFDM symbol. */
+/* Legacy rates are in 100 kbit/s. HT/VHT/HE/EHT encode bits per OFDM symbol. */
 static unsigned
 tx_rate_mbps(const struct rate_info *rate)
 {
-	static const uint8_t bits_per_tone_x6[] = { 3, 6, 9, 12, 18, 24, 27, 30, 36, 40 };
+	static const uint8_t bits_per_tone_x6[] = { 3, 6, 9, 12, 18, 24, 27, 30, 36, 40, 45, 50, 54, 60 };
 	unsigned encoding = rate->flags & ~RATE_INFO_FLAGS_SHORT_GI;
-	unsigned streams = rate->nss, mcs = rate->mcs, tones;
+	unsigned streams = rate->nss, mcs = rate->mcs, tones, sym_tenths;
 
 	if (encoding == 0) {
 		return (rate->legacy + 5u) / 10u;
+	}
+	if (encoding == RATE_INFO_FLAGS_HE_MCS || encoding == RATE_INFO_FLAGS_EHT_MCS) {
+		unsigned max_mcs = encoding == RATE_INFO_FLAGS_EHT_MCS ? 13u : 11u;
+		uint8_t gi = encoding == RATE_INFO_FLAGS_EHT_MCS ? rate->eht_gi : rate->he_gi;
+
+		if (mcs > max_mcs || streams == 0 || streams > 8) return 0;
+		switch (rate->bw) {
+		case RATE_INFO_BW_20: tones = 234; break;
+		case RATE_INFO_BW_40: tones = 468; break;
+		case RATE_INFO_BW_80: tones = 980; break;
+		case RATE_INFO_BW_160: tones = 1960; break;
+		default: return 0;
+		}
+		/* 12.8 us DFT + 0.8 / 1.6 / 3.2 us GI = 13.6 / 14.4 / 16.0 us (in tenths of us). */
+		if (encoding == RATE_INFO_FLAGS_EHT_MCS) {
+			sym_tenths = gi == NL80211_RATE_INFO_EHT_GI_3_2 ? 160u :
+			    gi == NL80211_RATE_INFO_EHT_GI_1_6 ? 144u : 136u;
+		} else {
+			sym_tenths = gi == NL80211_RATE_INFO_HE_GI_3_2 ? 160u :
+			    gi == NL80211_RATE_INFO_HE_GI_1_6 ? 144u : 136u;
+		}
+		unsigned divisor = 6u * sym_tenths;
+		return (tones * bits_per_tone_x6[mcs] * streams * 10u + divisor / 2) / divisor;
 	}
 	if (encoding == RATE_INFO_FLAGS_MCS) {
 		if (mcs >= 32 || (rate->bw != RATE_INFO_BW_20 && rate->bw != RATE_INFO_BW_40)) return 0;

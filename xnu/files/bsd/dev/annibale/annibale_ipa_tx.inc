@@ -117,9 +117,9 @@ ipa_tx_abort_buf(struct ipa_tx_ring *t, unsigned buf)
 	}
 }
 
-/* Commit a reserved, already cache-cleaned DMA buffer into the next TRE slot and ring doorbell. */
+/* Commit a reserved, already cache-cleaned DMA buffer into the next TRE slot without ringing doorbell. */
 static int
-ipa_tx_commit_buf(struct ipa_tx_ring *t, unsigned buf, size_t len)
+ipa_tx_commit_buf_nodbell(struct ipa_tx_ring *t, unsigned buf, size_t len)
 {
 	if (t->stopped) {
 		return EPIPE;
@@ -151,8 +151,26 @@ ipa_tx_commit_buf(struct ipa_tx_ring *t, unsigned buf, size_t len)
 	if (t->xfer_wp == t->xfer_pa + t->xfer_len) {
 		t->xfer_wp = t->xfer_pa;
 	}
-	annibale_gsi_ch_doorbell(t->ch_id, t->xfer_wp);
 	return 0;
+}
+
+static inline void
+ipa_tx_ring_doorbell(struct ipa_tx_ring *t)
+{
+	if (!t->stopped && t->xfer_va != NULL) {
+		annibale_gsi_ch_doorbell(t->ch_id, t->xfer_wp);
+	}
+}
+
+/* Commit a reserved, already cache-cleaned DMA buffer into the next TRE slot and ring doorbell. */
+static int
+ipa_tx_commit_buf(struct ipa_tx_ring *t, unsigned buf, size_t len)
+{
+	int rc = ipa_tx_commit_buf_nodbell(t, buf, len);
+	if (rc == 0) {
+		ipa_tx_ring_doorbell(t);
+	}
+	return rc;
 }
 
 /*

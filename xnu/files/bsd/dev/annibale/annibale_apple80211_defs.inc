@@ -45,10 +45,13 @@ type_name(int32_t type)
 /* ---- the layouts ------------------------------------------------------------------------------------------ */
 
 #define CHANNEL_20MHZ           0x2u
+#define CHANNEL_40MHZ           0x4u
 #define CHANNEL_2GHZ            0x8u
 #define CHANNEL_5GHZ            0x10u
 #define CHANNEL_ACTIVE          0x80u           /* the radio may send there */
 #define CHANNEL_DFS             0x100u
+#define CHANNEL_80MHZ           0x400u
+#define CHANNEL_160MHZ          0x800u
 
 struct apple80211_channel {
 	uint32_t version, channel, flags;
@@ -274,4 +277,31 @@ join_apply_sae(const struct apple80211_assoc *asked, struct annibale_sta_join *w
 	    what->security == ANNIBALE_STA_WPA2_PSK && what->passphrase_length != 0) {
 		what->security = ANNIBALE_STA_WPA3_SAE;
 	}
+}
+
+static inline uint32_t
+channel_width_flag_from_ies(unsigned frequency, const uint8_t *elements, unsigned len)
+{
+	const uint8_t *ht = NULL, *vht = NULL;
+
+	for (unsigned at = 0; at + 2 <= len && at + 2 + elements[at + 1] <= len; at += 2 + elements[at + 1]) {
+		if (elements[at] == 61 && elements[at + 1] >= 22) {
+			ht = elements + at;
+		} else if (elements[at] == 192 && elements[at + 1] >= 5) {
+			vht = elements + at;
+		}
+	}
+	if (frequency >= 5000u && vht != NULL) {
+		if (vht[2] == 2u || (vht[2] == 1u && vht[4] != 0u &&
+		    (vht[3] + 8u == vht[4] || vht[4] + 8u == vht[3]))) {
+			return CHANNEL_160MHZ;
+		}
+		if (vht[2] == 1u || vht[2] == 3u) {
+			return CHANNEL_80MHZ;
+		}
+	}
+	if (ht != NULL && (ht[3] & 4u) != 0u && ((ht[3] & 3u) == 1u || (ht[3] & 3u) == 3u)) {
+		return CHANNEL_40MHZ;
+	}
+	return CHANNEL_20MHZ;
 }

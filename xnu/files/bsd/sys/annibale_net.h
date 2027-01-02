@@ -51,6 +51,10 @@ struct annibale_net_link {
 bool annibale_net_attach(const struct annibale_net_link *link);
 /* A frame has arrived. Copied; the buffer is the caller's again on return. */
 void annibale_net_input(const uint8_t *frame, size_t length);
+void annibale_net_input_csum(const uint8_t *frame, size_t length, bool hw_csum_ok);
+/* Optional RX batching around a link's receive poll loop (en0). */
+void annibale_net_rx_begin(void);
+void annibale_net_rx_flush(void);
 /* Frames can pass now / can no longer pass. */
 void annibale_net_link_state(bool up);
 

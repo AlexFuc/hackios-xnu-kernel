@@ -12,9 +12,12 @@ fixture = r"""
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-enum { RATE_INFO_FLAGS_MCS=1, RATE_INFO_FLAGS_VHT_MCS=2, RATE_INFO_FLAGS_SHORT_GI=4 };
+enum { RATE_INFO_FLAGS_MCS=1, RATE_INFO_FLAGS_VHT_MCS=2, RATE_INFO_FLAGS_SHORT_GI=4,
+       RATE_INFO_FLAGS_HE_MCS=16, RATE_INFO_FLAGS_EHT_MCS=128 };
 enum { RATE_INFO_BW_20=0, RATE_INFO_BW_40=3, RATE_INFO_BW_80, RATE_INFO_BW_160 };
-struct rate_info { unsigned flags, bw, legacy, mcs, nss; };
+enum { NL80211_RATE_INFO_HE_GI_0_8=0, NL80211_RATE_INFO_HE_GI_1_6=1, NL80211_RATE_INFO_HE_GI_3_2=2 };
+enum { NL80211_RATE_INFO_EHT_GI_0_8=0, NL80211_RATE_INFO_EHT_GI_1_6=1, NL80211_RATE_INFO_EHT_GI_3_2=2 };
+struct rate_info { unsigned flags, bw, legacy, mcs, nss; uint8_t he_gi, eht_gi; };
 struct ieee80211_channel { int frequency; };
 struct ieee80211_hw { void *wiphy; };
 struct ath12k_dp_link_peer { void *sta; struct rate_info txrate; };
@@ -53,7 +56,15 @@ int main(void) {
         {{.flags=6,.mcs=9,.nss=2,.bw=RATE_INFO_BW_160},1733},
         {{.flags=1,.mcs=32},0}, {{.flags=1,.mcs=6,.bw=RATE_INFO_BW_80},0},
         {{.flags=2,.mcs=10,.nss=1},0}, {{.flags=2,.mcs=8,.nss=0},0},
-        {{.flags=2,.mcs=8,.nss=9},0}, {{.flags=16,.mcs=8,.nss=1},0}
+        {{.flags=2,.mcs=8,.nss=9},0},
+        {{.flags=RATE_INFO_FLAGS_HE_MCS,.mcs=11,.nss=2,.bw=RATE_INFO_BW_20,.he_gi=NL80211_RATE_INFO_HE_GI_0_8},287},
+        {{.flags=RATE_INFO_FLAGS_HE_MCS,.mcs=11,.nss=2,.bw=RATE_INFO_BW_40,.he_gi=NL80211_RATE_INFO_HE_GI_0_8},574},
+        {{.flags=RATE_INFO_FLAGS_HE_MCS,.mcs=11,.nss=2,.bw=RATE_INFO_BW_80,.he_gi=NL80211_RATE_INFO_HE_GI_0_8},1201},
+        {{.flags=RATE_INFO_FLAGS_HE_MCS,.mcs=11,.nss=2,.bw=RATE_INFO_BW_160,.he_gi=NL80211_RATE_INFO_HE_GI_0_8},2402},
+        {{.flags=RATE_INFO_FLAGS_HE_MCS,.mcs=0,.nss=1,.bw=RATE_INFO_BW_80,.he_gi=NL80211_RATE_INFO_HE_GI_3_2},31},
+        {{.flags=RATE_INFO_FLAGS_HE_MCS,.mcs=12,.nss=1,.bw=RATE_INFO_BW_80},0},
+        {{.flags=RATE_INFO_FLAGS_EHT_MCS,.mcs=13,.nss=2,.bw=RATE_INFO_BW_160,.eht_gi=NL80211_RATE_INFO_EHT_GI_0_8},2882},
+        {{.flags=32,.mcs=8,.nss=1},0}
     };
     peer.sta = &hw;
     for (unsigned i=0; i<sizeof(cases)/sizeof(cases[0]); i++) {

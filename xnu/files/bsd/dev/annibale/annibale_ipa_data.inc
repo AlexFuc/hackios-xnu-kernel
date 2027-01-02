@@ -540,9 +540,17 @@ ipa_gsi_tx_reclaim_inline(void)
 }
 
 /* Direct-into-DMA mbuf TX fast path (waffle): single copy from mbuf into GSI TX buffer, zero kalloc. */
+static inline void
+ipa_gsi_tx_flush_db(void)
+{
+	lck_mtx_lock(&ipa_lock);
+	ipa_tx_ring_doorbell(&ipa_tx_ring);
+	lck_mtx_unlock(&ipa_lock);
+}
+
 static int
-ipa_gsi_tx_submit_mbuf(mbuf_t packet, size_t ip_len, uint8_t mux_id,
-    uint8_t dad_out[16], bool *dad_valid_out)
+ipa_gsi_tx_submit_mbuf_opt(mbuf_t packet, size_t ip_len, uint8_t mux_id,
+    bool defer_db, uint8_t dad_out[16], bool *dad_valid_out)
 {
 	if (dad_valid_out != NULL) {
 		*dad_valid_out = false;
@@ -595,7 +603,8 @@ ipa_gsi_tx_submit_mbuf(mbuf_t packet, size_t ip_len, uint8_t mux_id,
 	ipa_tx_clean((uintptr_t)dst, qmap_total);
 
 	lck_mtx_lock(&ipa_lock);
-	rc = ipa_tx_commit_buf(&ipa_tx_ring, buf, qmap_total);
+	rc = defer_db ? ipa_tx_commit_buf_nodbell(&ipa_tx_ring, buf, qmap_total) :
+	    ipa_tx_commit_buf(&ipa_tx_ring, buf, qmap_total);
 	if (rc != 0) {
 		ipa_tx_abort_buf(&ipa_tx_ring, buf);
 	}
@@ -604,6 +613,13 @@ ipa_gsi_tx_submit_mbuf(mbuf_t packet, size_t ip_len, uint8_t mux_id,
 		ipa_note_activity();
 	}
 	return rc;
+}
+
+static inline int
+ipa_gsi_tx_submit_mbuf(mbuf_t packet, size_t ip_len, uint8_t mux_id,
+    uint8_t dad_out[16], bool *dad_valid_out)
+{
+	return ipa_gsi_tx_submit_mbuf_opt(packet, ip_len, mux_id, false, dad_out, dad_valid_out);
 }
 #endif
 
@@ -1183,7 +1199,11 @@ annibale_ipa_modem_step(void)
 		annibale_ipa_set_tx_handler(ipa_gsi_tx_submit, 0);
 #ifdef KERNEL
 		if (annibale_platform_is_waffle()) {
+#ifdef IPA_TX_BATCH_SUPPORTED
+			annibale_ipa_set_tx_batch_handler(ipa_gsi_tx_submit_mbuf_opt, ipa_gsi_tx_flush_db);
+#else
 			annibale_ipa_set_tx_mbuf_handler(ipa_gsi_tx_submit_mbuf);
+#endif
 		}
 #endif
 		__atomic_store_n(&ipa_data_is_ready, true, __ATOMIC_RELEASE);
@@ -1326,7 +1346,7 @@ ipa_attach_pdp_ifnets(void)
 			.add_proto = ipa_add_proto, .del_proto = ipa_del_proto,
 			.framer_extended = ipa_framer, .ioctl = ipa_ioctl,
 			.output_sched_model = IFNET_SCHED_MODEL_NORMAL,
-			.sndq_maxlen = 256,
+			.sndq_maxlen = 512,
 		};
 		ifnet_t ifp = NULL;
 		errno_t error;

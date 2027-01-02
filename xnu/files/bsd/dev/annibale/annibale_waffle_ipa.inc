@@ -1131,16 +1131,25 @@ waffle_ipa_init(void)
 	}
 
 	struct ipa_bringup_preflight p;
+	uint32_t dl_agg_kb = 6u;
+	if (PE_parse_boot_argn("waffle_ipa_dl_agg_kb", &dl_agg_kb, sizeof(dl_agg_kb))) {
+		if (dl_agg_kb > 6u) {
+			dl_agg_kb = 6u;
+		}
+	}
+	ipa_wan_dl_agg_kb = (uint8_t)dl_agg_kb;
+	ipa_wan_dl_agg_pkts = 0u;
 	annibale_ipa_ep_register_default();
 	ipa_data_preflight(&p);
 	printf("annibale-ipa: waffle stage-2 armed (sram_end=%#x fnr=52 q6_smem=%#x hold=%u cap=%u "
-	    "ip0=%u smmu=%u ep=%u irq=%u mod=%u/%u; driven by waffle_modem=2)\n",
+	    "ip0=%u smmu=%u ep=%u irq=%u mod=%u/%u dl_agg=%uKB; driven by waffle_modem=2)\n",
 	    ipa_mem_part_waffle.end_ofst, ipa_mem_part_waffle.q6_smem_size,
 	    ipa_hold_active ? 1u : 0u, ipa_bringup_state.max_stage,
 	    p.ip0_quantize_ok ? 1u : 0u, p.smmu_sid_owned ? 1u : 0u,
 	    ipa_data_ep_validate() == 0 ? 1u : 0u,
 	    waffle_ipa_irq.cfg_enabled ? 1u : 0u,
-	    (unsigned)waffle_ipa_irq.modt, (unsigned)waffle_ipa_irq.modc);
+	    (unsigned)waffle_ipa_irq.modt, (unsigned)waffle_ipa_irq.modc,
+	    (unsigned)ipa_wan_dl_agg_kb);
 }
 
 #endif /* KERNEL */

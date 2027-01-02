@@ -21,6 +21,11 @@
 #define HEARD_MOST	128
 #define ELEMENTS_MOST	ANNIBALE_STA_ELEMENTS_MOST
 
+#ifndef lx_net_deliver_skb
+#define lx_net_deliver_skb(skb) \
+	lx_os_net_input_csum((skb)->data, (skb)->len, (skb)->ip_summed == CHECKSUM_UNNECESSARY)
+#endif
+
 int lx_ath12k_noise_dbm(struct ieee80211_hw *hw, unsigned int frequency);
 void lx_wiphy_work_shutdown(struct wiphy *wiphy);
 
@@ -163,8 +168,10 @@ static inline bool lx_band_supported(unsigned band) { return (band == NL80211_BA
 unsigned lx_channel_of(unsigned frequency);		/* the channel's number, of its frequency in MHz */
 /* an element of a frame's elements by its number (and a vendor's by the bytes it begins with); NULL if it is not there */
 const uint8_t *lx_element(const uint8_t *elements, unsigned length, unsigned number);
+const uint8_t *lx_ext_element(const uint8_t *elements, unsigned length, unsigned ext_id);
 const uint8_t *lx_vendor_element(const uint8_t *elements, unsigned length, const uint8_t *begins);
 /* frames to send: a buffer, a management frame's header in it, the buffer to the driver; an Ethernet frame to the network */
+struct sk_buff *lx_frame_new_aligned(struct lx_radio *radio, unsigned length, unsigned align_off, uint8_t **bytes);
 struct sk_buff *lx_frame_new(struct lx_radio *radio, unsigned length, uint8_t **bytes);
 uint8_t *lx_management(struct lx_radio *radio, uint8_t *frame, unsigned kind);
 void lx_frame_send(struct lx_radio *radio, struct sk_buff *skb);
@@ -178,5 +185,6 @@ int lx_scan(struct lx_radio *radio, const uint8_t *name, unsigned name_length, b
 int lx_radio_state_mode(void);
 int lx_awdl_listen(unsigned frequency);
 void lx_pci_wake_rings(void);
+bool lx_pci_lpi_trusted(void);
 
 #endif

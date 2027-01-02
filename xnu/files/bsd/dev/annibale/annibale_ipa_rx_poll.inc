@@ -112,9 +112,9 @@ ipa_rx_ring_reset(struct ipa_rx_ring *r)
 	return 0;
 }
 
-/* Post one pool buffer as a data TRE at the current write pointer; caller rings the doorbell. */
+/* Post one pool buffer as a data TRE at the current write pointer without cache clean. */
 static int
-ipa_rx_post(struct ipa_rx_ring *r, unsigned buf_idx)
+ipa_rx_post_noclean(struct ipa_rx_ring *r, unsigned buf_idx)
 {
 	if (buf_idx >= r->buf_count || r->buf_busy[buf_idx] || r->posted >= r->buf_count) {
 		return EBUSY;
@@ -133,7 +133,6 @@ ipa_rx_post(struct ipa_rx_ring *r, unsigned buf_idx)
 	memcpy(tre + 8, &cap, 2);
 	memcpy(tre + 12, &flags, 2);
 	tre[14] = IPA_GSI_RE_XFER;
-	ipa_rx_clean((uintptr_t)tre, IPA_RX_ELEM);
 	r->slot_buf[slot] = (uint16_t)buf_idx;
 	r->buf_busy[buf_idx] = true;
 	r->posted++;
@@ -144,18 +143,49 @@ ipa_rx_post(struct ipa_rx_ring *r, unsigned buf_idx)
 	return 0;
 }
 
+/* Post one pool buffer as a data TRE at the current write pointer; caller rings the doorbell. */
+static inline int
+ipa_rx_post(struct ipa_rx_ring *r, unsigned buf_idx)
+{
+	uint32_t slot = (uint32_t)((r->xfer_wp - r->xfer_pa) / IPA_RX_ELEM);
+	int rc = ipa_rx_post_noclean(r, buf_idx);
+
+	if (rc == 0) {
+		ipa_rx_clean((uintptr_t)(r->xfer_va + (size_t)slot * IPA_RX_ELEM), IPA_RX_ELEM);
+	}
+	return rc;
+}
+
+static __attribute__((noinline)) void
+ipa_rx_clean_ring_span(struct ipa_rx_ring *r, uint64_t start_wp, uint64_t end_wp)
+{
+	size_t start_off = (size_t)(start_wp - r->xfer_pa);
+	size_t end_off = (size_t)(end_wp - r->xfer_pa);
+
+	if (end_off > start_off) {
+		ipa_rx_clean((uintptr_t)(r->xfer_va + start_off), end_off - start_off);
+	} else {
+		ipa_rx_clean((uintptr_t)(r->xfer_va + start_off), r->xfer_len - start_off);
+		if (end_off > 0u) {
+			ipa_rx_clean((uintptr_t)r->xfer_va, end_off);
+		}
+	}
+}
+
 /* Supply the pipe with every free buffer, then ring the channel doorbell once. */
 static unsigned
 ipa_rx_post_initial(struct ipa_rx_ring *r)
 {
+	uint64_t start_wp = r->xfer_wp;
 	unsigned n = 0;
 
 	for (unsigned i = 0; i < r->buf_count; i++) {
-		if (ipa_rx_post(r, i) == 0) {
+		if (ipa_rx_post_noclean(r, i) == 0) {
 			n++;
 		}
 	}
 	if (n != 0) {
+		ipa_rx_clean_ring_span(r, start_wp, r->xfer_wp);
 		annibale_gsi_ch_doorbell(r->ch_id, r->xfer_wp);
 	}
 	return n;
@@ -186,19 +216,27 @@ ipa_gsi_evt_poll_mode(struct ipa_rx_ring *r, int (*feed)(const uint8_t *, size_t
 	    ((uint64_t)ipa_gsi_rd(GSI_REG_EV_CNTXT_5(r->evt_id)) << 32);
 	unsigned consumed = 0;
 	bool recycled = false, reposted = false;
+	uint64_t repost_start_wp = r->xfer_wp;
+	uintptr_t last_evt_line = ~(uintptr_t)0;
 
 	if (boundary < r->evt_pa || boundary >= r->evt_pa + r->evt_len ||
 	    (boundary & 15u) != 0) {
 		return 0;
 	}
+	if (r->evt_rp != boundary) {
+		ipa_rx_dma_rmb();
+	}
 	while (r->evt_rp != boundary && consumed < IPA_RX_POLL_MAX) {
 		uint8_t *evt = r->evt_va + (size_t)(r->evt_rp - r->evt_pa);
+		uintptr_t evt_line = (uintptr_t)evt & ~(uintptr_t)63u;
 		uint64_t xfer_ptr;
 		uint16_t len;
 		uint8_t code, type, chid;
 
-		ipa_rx_dma_rmb();
-		ipa_rx_invalidate((uintptr_t)evt, IPA_RX_ELEM);
+		if (evt_line != last_evt_line) {
+			ipa_rx_invalidate(evt_line, 64u);
+			last_evt_line = evt_line;
+		}
 		memcpy(&xfer_ptr, evt + 0, 8);
 		memcpy(&len, evt + 8, 2);
 		code = evt[11];
@@ -251,11 +289,12 @@ ipa_gsi_evt_poll_mode(struct ipa_rx_ring *r, int (*feed)(const uint8_t *, size_t
 		r->buf_busy[buf_idx] = false;
 		r->posted--;
 		consumed++;
-		if (replenish_rx && ipa_rx_post(r, buf_idx) == 0) {
+		if (replenish_rx && ipa_rx_post_noclean(r, buf_idx) == 0) {
 			reposted = true;
 		}
 	}
 	if (reposted) {
+		ipa_rx_clean_ring_span(r, repost_start_wp, r->xfer_wp);
 		annibale_gsi_ch_doorbell(r->ch_id, r->xfer_wp);
 	}
 	if (recycled) {

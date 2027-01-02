@@ -395,7 +395,7 @@ lx_os_network(__unused unsigned char *name, __unused unsigned *name_length, __un
  * a record of every thread that enters it: so frames are put in a queue here, and one thread of
  * ours takes them to the driver. A queue that is full drops what comes (TCP sends it again).
  */
-#define LX_QUEUE        256
+#define LX_QUEUE        1024
 
 struct lx_frame {
 	uint16_t length;
@@ -412,10 +412,10 @@ static bool lx_sending, lx_draining;
 static void
 lx_queue_runs(__unused void *parameter, __unused wait_result_t result)
 {
+	lck_mtx_lock(&lx_queue_lock);
 	for (;;) {
 		struct lx_frame *frame;
 
-		lck_mtx_lock(&lx_queue_lock);
 		while (lx_draining || lx_queue_in == lx_queue_out) {
 			lck_mtx_sleep(&lx_queue_lock, LCK_SLEEP_DEFAULT, (event_t)&lx_queue_in, THREAD_UNINT);
 		}
@@ -429,7 +429,6 @@ lx_queue_runs(__unused void *parameter, __unused wait_result_t result)
 		if (lx_draining) {
 			thread_wakeup((event_t)&lx_sending);
 		}
-		lck_mtx_unlock(&lx_queue_lock);
 	}
 }
 
@@ -437,6 +436,7 @@ static bool
 lx_link_transmit(mbuf_t packet, size_t length)
 {
 	struct lx_frame *frame;
+	bool was_empty;
 
 	lck_mtx_lock(&lx_queue_lock);
 	if (length > ANNIBALE_NET_FRAME_MAX || lx_queue_in - lx_queue_out == LX_QUEUE) {
@@ -449,10 +449,13 @@ lx_link_transmit(mbuf_t packet, size_t length)
 		lck_mtx_unlock(&lx_queue_lock);
 		return false;
 	}
+	was_empty = (lx_queue_in == lx_queue_out);
 	frame->length = (uint16_t)length;
 	lx_queue_in++;
 	lck_mtx_unlock(&lx_queue_lock);
-	thread_wakeup((event_t)&lx_queue_in);
+	if (was_empty) {
+		thread_wakeup((event_t)&lx_queue_in);
+	}
 	return true;
 }
 
@@ -520,10 +523,32 @@ lx_os_net_link(int up)
 }
 
 void
-lx_os_net_input(const unsigned char *frame, unsigned long length)
+lx_os_net_input_csum(const unsigned char *frame, unsigned long length, int csum_ok)
 {
 	if (lx_link_attached && length <= ANNIBALE_NET_FRAME_MAX) {
-		annibale_net_input(frame, length);
+		annibale_net_input_csum(frame, length, csum_ok != 0);
+	}
+}
+
+void
+lx_os_net_input(const unsigned char *frame, unsigned long length)
+{
+	lx_os_net_input_csum(frame, length, 0);
+}
+
+void
+lx_os_net_rx_begin(void)
+{
+	if (lx_link_attached) {
+		annibale_net_rx_begin();
+	}
+}
+
+void
+lx_os_net_rx_flush(void)
+{
+	if (lx_link_attached) {
+		annibale_net_rx_flush();
 	}
 }
 
@@ -591,21 +616,31 @@ lx_os_irq_open(unsigned vectors, const void *sleeper, unsigned long long *addres
 		annibale_wifi_tell("lx: wifi_lpi: the GIC's ITS is up; none of the radio's vectors is mapped\n");
 		return 0;
 	}
-	(void)PE_parse_boot_argn("wifi_lpi_cpu", &cpu, sizeof(cpu));
+	bool explicit_cpu = PE_parse_boot_argn("wifi_lpi_cpu", &cpu, sizeof(cpu));
+	if (!explicit_cpu && annibale_platform_is_waffle()) {
+		cpu = 2u;
+	}
 	lx_irq_sleeper = sleeper;
-	os_atomic_store(&lx_irq_fired, 0, release);
-	kr = gic_v3_its_device_map(LX_ITS_DEVICE, vectors, LX_LPI_FIRST, (int)cpu, lx_irq_arrived, NULL);
-	if (kr == KERN_SUCCESS) {
-		/* One vector raised by command first: the way from the ITS to here, without the card. */
-		kr = gic_v3_its_raise(LX_ITS_DEVICE, first);
-		for (unsigned ms = 0; kr == KERN_SUCCESS && ms < LX_RAISE_MS &&
-		    (os_atomic_load(&lx_irq_fired, acquire) & 1u << first) == 0; ms++) {
-			delay_for_interval(1, NSEC_PER_MSEC);
+	for (;;) {
+		os_atomic_store(&lx_irq_fired, 0, release);
+		kr = gic_v3_its_device_map(LX_ITS_DEVICE, vectors, LX_LPI_FIRST, (int)cpu, lx_irq_arrived, NULL);
+		if (kr == KERN_SUCCESS) {
+			/* One vector raised by command first: the way from the ITS to here, without the card. */
+			kr = gic_v3_its_raise(LX_ITS_DEVICE, first);
+			for (unsigned ms = 0; kr == KERN_SUCCESS && ms < LX_RAISE_MS &&
+			    (os_atomic_load(&lx_irq_fired, acquire) & 1u << first) == 0; ms++) {
+				delay_for_interval(1, NSEC_PER_MSEC);
+			}
+			if (kr != KERN_SUCCESS || (os_atomic_load(&lx_irq_fired, acquire) & 1u << first) == 0) {
+				gic_v3_its_device_unmap(LX_ITS_DEVICE);
+				kr = KERN_FAILURE;
+			}
 		}
-		if (kr != KERN_SUCCESS || (os_atomic_load(&lx_irq_fired, acquire) & 1u << first) == 0) {
-			gic_v3_its_device_unmap(LX_ITS_DEVICE);
-			kr = KERN_FAILURE;
+		if (kr == KERN_SUCCESS || explicit_cpu || cpu == 0u) {
+			break;
 		}
+		annibale_wifi_tell("lx: wifi_lpi: CPU %u ITS self-test failed (%d); falling back to CPU 0\n", cpu, kr);
+		cpu = 0u;
 	}
 	if (kr != KERN_SUCCESS) {
 		lx_irq_sleeper = NULL;

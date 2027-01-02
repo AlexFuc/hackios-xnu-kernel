@@ -77,6 +77,7 @@ static struct {
 	volatile bool looks;			/* ... and runs */
 	volatile bool data;			/* ... and looks at the data path's groups as well */
 	volatile bool in_pass;			/* ... and is in the middle of a look */
+	volatile bool lpi_fast;			/* wifi_lpi=3 vectors trusted: TX skips ring_wake() */
 	unsigned long long msi_address;	/* where the radio writes its vectors; 0: none is configured */
 	unsigned msi_data;
 	unsigned lpi;				/* LPI_OFF, or how far wifi_lpi goes */
@@ -423,6 +424,12 @@ lx_pci_wake_rings(void)
 	ring_wake(RING_SIGNAL);
 }
 
+bool
+lx_pci_lpi_trusted(void)
+{
+	return (__atomic_load_n(&bus.lpi_fast, __ATOMIC_RELAXED));
+}
+
 /*
  * After a look: FIRED are the vectors taken before it, WORK what the data path's groups had, REASON why the
  * thread looked. With DRIVE (wifi_lpi=3) the vectors are trusted once a copy engine's has fired and, when the
@@ -501,13 +508,20 @@ bus_looks(void *argument)
 		bus.in_pass = true;
 		lx_clock_read();
 		wmi_rx_wrap(ab);
-		for (unsigned i = 0; i < ab->hw_params->ce_count && i < nitems(ce_locks); i++) {
+		/* On a DP-only LPI wakeup with trusted hardware vectors, CE rings have
+		 * dedicated vectors (3..7) and did not fire, so skip idle CE polling. */
+		bool skip_ce = bus.lpi == LPI_DRIVE && view.trusted && !view.failed && bus.data &&
+		    reason == RING_IRQ && (fired & CE_VECTORS) == 0 && (fired & DP_VECTORS) != 0;
+		for (unsigned i = 0; !skip_ce && i < ab->hw_params->ce_count && i < nitems(ce_locks); i++) {
 			spin_lock_bh(&ce_locks[i]);
 			ath12k_ce_per_engine_service(ab, i);
 			spin_unlock_bh(&ce_locks[i]);
 		}
 		if (bus.data && watch.said < TX_SAID_MOST) {
 			tx_watch(ab);
+		}
+		if (bus.data) {
+			lx_os_net_rx_begin();
 		}
 		for (unsigned i = 0; bus.data && i < ATH12K_EXT_IRQ_GRP_NUM_MAX; i++) {
 			spin_lock_bh(&srng_locks[i]);
@@ -518,6 +532,9 @@ bus_looks(void *argument)
 			}
 			more |= (serviced >= LX_DATA_BUDGET);
 			spin_unlock_bh(&srng_locks[i]);
+		}
+		if (bus.data) {
+			lx_os_net_rx_flush();
 		}
 		/* WCN7850 has no host2rxdma interrupt. Retry after the completion handlers
 		 * have returned buffers, even if no more RX packets can arrive. */
@@ -547,6 +564,9 @@ bus_looks(void *argument)
 
 		lx_os_lock();
 		bus.view = view;
+		__atomic_store_n(&bus.lpi_fast,
+		    bus.lpi == LPI_DRIVE && view.trusted && !view.failed && bus.data,
+		    __ATOMIC_RELAXED);
 		bus.wake_stats[reason].scans++;
 		bus.wake_stats[reason].work += work;
 		if (bus.wake_pending) {
@@ -583,6 +603,7 @@ static void
 bus_data_off(void)
 {
 	bus.data = false;
+	__atomic_store_n(&bus.lpi_fast, false, __ATOMIC_RELAXED);
 	lx_pci_wake_rings();
 	while (bus.looks && bus.in_pass) {
 		lx_pause_ms(1);
@@ -595,6 +616,7 @@ bus_quiet(void)
 {
 	bus.data = false;
 	bus.looking = false;
+	__atomic_store_n(&bus.lpi_fast, false, __ATOMIC_RELAXED);
 	lx_pci_wake_rings();
 	while (bus.looks) {
 		lx_pause_ms(1);

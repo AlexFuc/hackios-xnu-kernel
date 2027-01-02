@@ -28,8 +28,18 @@ enum { NUM_NL80211_BANDS = 2, NL80211_BAND_5GHZ = 1,
        IEEE80211_HT_CAP_SUP_WIDTH_20_40 = 2, IEEE80211_HT_CAP_SGI_40 = 64,
        IEEE80211_HT_CAP_SM_PS = 12, IEEE80211_HT_CAP_SM_PS_SHIFT = 2, WLAN_HT_CAP_SM_PS_DISABLED = 3,
        IEEE80211_VHT_CAP_SUPP_CHAN_WIDTH_MASK = 12, IEEE80211_VHT_CAP_SUPP_CHAN_WIDTH_160MHZ = 4,
-       IEEE80211_VHT_CAP_SUPP_CHAN_WIDTH_160_80PLUS80MHZ = 8, IEEE80211_VHT_CAP_SHORT_GI_160 = 64 };
+       IEEE80211_VHT_CAP_SUPP_CHAN_WIDTH_160_80PLUS80MHZ = 8, IEEE80211_VHT_CAP_SHORT_GI_160 = 64,
+       NL80211_IFTYPE_STATION = 2,
+       IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_IN_2G = 2,
+       IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_40MHZ_80MHZ_IN_5G = 4,
+       IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_160MHZ_IN_5G = 8,
+       IEEE80211_HE_PHY_CAP0_CHANNEL_WIDTH_SET_80PLUS80_MHZ_IN_5G = 16,
+       IEEE80211_HE_PHY_CAP6_PPE_THRESHOLD_PRESENT = 0x80,
+       IEEE80211_HE_CAP_PPE_THRES_MAX = 25 };
 #define IEEE80211_VHT_CAP_EXT_NSS_BW_MASK (3u << 30)
+struct ieee80211_he_cap_elem { uint8_t mac_cap_info[6], phy_cap_info[11]; };
+struct ieee80211_he_mcs_nss_supp { uint16_t rx_mcs_80, tx_mcs_80, rx_mcs_160, tx_mcs_160, rx_mcs_80p80, tx_mcs_80p80; };
+struct ieee80211_sta_he_cap { bool has_he; struct ieee80211_he_cap_elem he_cap_elem; struct ieee80211_he_mcs_nss_supp he_mcs_nss_supp; uint8_t ppe_thres[25]; };
 struct linuxkpi_ieee80211_channel { unsigned center_freq, band, flags, max_power; };
 struct ieee80211_supported_band {
     int n_channels, n_bitrates;
@@ -37,7 +47,12 @@ struct ieee80211_supported_band {
     struct linuxkpi_ieee80211_channel channels[8];
     struct { bool ht_supported; unsigned cap, ampdu_factor, ampdu_density; uint8_t mcs[16]; } ht_cap;
     struct { bool vht_supported; unsigned cap; uint8_t vht_mcs[8]; } vht_cap;
+    struct ieee80211_sta_he_cap he_cap;
 };
+static inline const struct ieee80211_sta_he_cap *ieee80211_get_he_iftype_cap(const struct ieee80211_supported_band *b, int iftype) {
+    (void)iftype; return b->he_cap.has_he ? &b->he_cap : NULL;
+}
+static inline unsigned lx_os_option(const char *name) { (void)name; return 0; }
 struct wiphy { struct ieee80211_supported_band *bands[2]; };
 struct cfg80211_chan_def { struct linuxkpi_ieee80211_channel *chan; unsigned width, center_freq1; };
 struct lx_target { uint8_t elements[48]; unsigned elements_length, capability; };
@@ -59,9 +74,9 @@ static unsigned lx_rsn_build(uint8_t *out, unsigned cap, const struct lx_rsn_pol
 static unsigned lx_channel_of(unsigned f) { return (f - 5000) / 5; }
 static const uint8_t wmm[] = {0, 0x50, 0xf2, 2};
 '''
-for name in ['lx_element', 'lx_vendor_element', 'linuxkpi_ieee80211_get_channel']:
+for name in ['lx_element', 'lx_ext_element', 'lx_vendor_element', 'linuxkpi_ieee80211_get_channel']:
     code += function(mac, name)
-for name in ['request_elements', 'vht_channel_allowed', 'station_width']:
+for name in ['he_ppe_len', 'he_request_element', 'request_elements', 'vht_channel_allowed', 'station_width']:
     code += function(join, name)
 code += r'''
 static struct ieee80211_supported_band band;

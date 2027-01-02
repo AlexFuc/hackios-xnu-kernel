@@ -157,6 +157,14 @@ channel_fill(struct apple80211_channel *channel, unsigned frequency, unsigned fl
 	    0 : CHANNEL_ACTIVE) | (flags & ANNIBALE_STA_CHANNEL_RADAR ? CHANNEL_DFS : 0);
 }
 
+static void
+channel_fill_bss(struct apple80211_channel *channel, const struct annibale_sta_bss *bss)
+{
+	channel_fill(channel, bss->frequency, 0);
+	channel->flags = (channel->flags & ~CHANNEL_20MHZ) |
+	    channel_width_flag_from_ies(bss->frequency, bss->elements, bss->elements_length);
+}
+
 /* ---- what the caller is given back ------------------------------------------------------------------- */
 
 /* At most as many bytes as it has room for. */
@@ -258,7 +266,7 @@ give_network(const struct apple80211req *request, const struct annibale_sta_bss 
 	}
 	bzero(result, sizeof(*result));
 	result->version = 1;
-	channel_fill(&result->channel, bss->frequency, 0);
+	channel_fill_bss(&result->channel, bss);
 	int16_t noise = bss->noise != 0 ? bss->noise : NOISE_FLOOR;
 	result->noise_known = 1;
 	result->noise = noise;
@@ -536,7 +544,7 @@ get(struct apple80211req *request)
 		if (state->phase != ANNIBALE_STA_JOINED) {
 			error = ENXIO;
 		} else {
-			channel_fill(&answer.channel, state->bss.frequency, 0);
+			channel_fill_bss(&answer.channel, &state->bss);
 			error = give(request, &answer, sizeof(answer));
 		}
 		break;
@@ -934,7 +942,9 @@ set(const struct apple80211req *request, char *said, size_t said_size)
 		}
 		return 0;
 	}
-	case 25: case 51: case 87: case 365: case 383: case 389: case 422: case 450: case 470: case 471: case 473: case 479:
+	case 25:
+		return request->req_val != 0 ? EOPNOTSUPP : 0;
+	case 51: case 87: case 365: case 383: case 389: case 422: case 450: case 470: case 471: case 473: case 479:
 	case 480: case 481: case 482: case 483: case 485: case 489: case 510: case 511: case 512: case 531: case 539:
 	case 540: case 542: case 543: case 544: case 545: case 547: case 548: case 566: case 571: case 572: case 582:
 		return 0;

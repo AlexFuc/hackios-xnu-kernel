@@ -780,6 +780,7 @@ def test_8021x_runtime(cc: str, td: Path) -> None:
         pos = src.index(sig)
         return src[pos : src.index("\n}", pos) + 2] + "\n"
 
+    eth_frame_rx_fn = extract_fn(lx_80211_text, "static void\nethernet_frame_received(")
     eth_rx_fn = extract_fn(lx_80211_text, "static void\nethernet_received(")
     sta_send_fn = extract_fn(lx_join_text, "int\nlx_station_send(")
 
@@ -812,9 +813,10 @@ enum ieee80211_sta_state {
     IEEE80211_STA_AUTHORIZED = 4,
 };
 
+#define CHECKSUM_UNNECESSARY 1
 struct work_struct { int queued; };
 struct workqueue_struct { int id; };
-struct sk_buff { uint8_t *data; unsigned len; };
+struct sk_buff { uint8_t *data; unsigned len; int ip_summed; };
 struct ieee80211_key_conf {
     uint32_t cipher;
     uint8_t keyidx, keylen;
@@ -880,6 +882,10 @@ static void lx_os_net_input(const unsigned char *frame, unsigned long len) {
     last_net_in_len = (unsigned)(len < sizeof(last_net_in) ? len : sizeof(last_net_in));
     memcpy(last_net_in, frame, last_net_in_len);
 }
+static void lx_os_net_input_csum(const unsigned char *frame, unsigned long len, int csum_ok) {
+    (void)csum_ok;
+    lx_os_net_input(frame, len);
+}
 static bool lx_ethernet_send(struct lx_radio *r, const uint8_t *frame, unsigned len) {
     (void)r; (void)frame; (void)len;
     eth_tx_calls++;
@@ -927,7 +933,7 @@ static int station_state(struct lx_radio *r, enum ieee80211_sta_state from, enum
 static void station_power_save(struct lx_radio *r, bool on) { (void)r; ps_enabled = on; }
 
 #include "lx_join_8021x.inc"
-""" + eth_rx_fn + sta_send_fn + r"""
+""" + eth_frame_rx_fn + eth_rx_fn + sta_send_fn + r"""
 static void reset_sim(void) {
     key_drop(&g_radio, &g_radio.pairwise_key, false);
     key_drop(&g_radio, &g_radio.group_key, false);
@@ -965,15 +971,15 @@ int main(void) {
     /* Unauthorized port blocks non-0x888e TX & RX, passes EAP-Packet TX & RX */
     assert(lx_station_send(ipv4_frame, sizeof(ipv4_frame)) == EACCES && eth_tx_calls == 0);
     assert(lx_station_send(eap_pkt, sizeof(eap_pkt)) == 0 && eth_tx_calls == 1);
-    struct sk_buff skb_ip = { ipv4_frame, sizeof(ipv4_frame) };
+    struct sk_buff skb_ip = { ipv4_frame, sizeof(ipv4_frame), 0 };
     ethernet_received(&g_radio, &skb_ip);
     assert(net_in_calls == 0);
-    struct sk_buff skb_eap = { eap_pkt, sizeof(eap_pkt) };
+    struct sk_buff skb_eap = { eap_pkt, sizeof(eap_pkt), 0 };
     ethernet_received(&g_radio, &skb_eap);
     assert(net_in_calls == 1);
 
     /* EAPOL-Key M1 arriving before PMK is buffered AND delivered to eapolclient */
-    struct sk_buff skb_m1 = { eapol_m1, sizeof(eapol_m1) };
+    struct sk_buff skb_m1 = { eapol_m1, sizeof(eapol_m1), 0 };
     ethernet_received(&g_radio, &skb_m1);
     assert(net_in_calls == 2 && g_radio.pending_eapol_len == sizeof(eapol_m1) && hs_calls == 0);
 

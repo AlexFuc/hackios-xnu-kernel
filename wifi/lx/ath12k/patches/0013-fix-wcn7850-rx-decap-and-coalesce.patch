@@ -1,0 +1,180 @@
+--- a/dp_rx.c
++++ b/dp_rx.c
+@@ -981,6 +981,8 @@
+ 
+ 	if (rx_info->mesh_ctrl_present)
+ 		qos_ctl |= IEEE80211_QOS_CTL_MESH_CONTROL_PRESENT;
++	if (rx_info->is_amsdu && rx_info->is_first_msdu && rx_info->is_last_msdu)
++		qos_ctl |= IEEE80211_QOS_CTL_A_MSDU_PRESENT;
+ 
+ 	/* TODO: Add other QoS ctl fields when required */
+ 
+@@ -1149,6 +1151,28 @@
+ 		ath12k_dp_rx_h_undecap_raw(dp_pdev, msdu, enctype, rx_info->rx_status,
+ 					   decrypted);
+ 		break;
++	case DP_RX_DECAP_TYPE_8023: {
++		static const u8 rfc1042_hdr[ETH_ALEN] = {
++			0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00
++		};
++		const u8 *llc;
++		u16 proto;
++
++		if (msdu->len < 14 + 8 ||
++		    ether_addr_equal(msdu->data, rfc1042_hdr))
++			break;
++		llc = msdu->data + 14;
++		proto = ((u16)llc[6] << 8) | llc[7];
++		if (llc[0] != 0xaa || llc[1] != 0xaa || llc[2] != 0x03 ||
++		    llc[3] != 0x00 || llc[4] != 0x00 || proto < 0x0600 ||
++		    !(llc[5] == 0xf8 ||
++		      (llc[5] == 0x00 && proto != 0x80f3 && proto != 0x8137)))
++			break;
++		memmove(msdu->data + 8, msdu->data, 2 * ETH_ALEN);
++		skb_pull(msdu, 8);
++		rx_info->decap_type = DP_RX_DECAP_TYPE_ETHERNET2_DIX;
++		fallthrough;
++	}
+ 	case DP_RX_DECAP_TYPE_ETHERNET2_DIX:
+ 		ehdr = (struct ethhdr *)msdu->data;
+ 
+@@ -1165,9 +1189,6 @@
+ 		if (ATH12K_SKB_RXCB(msdu)->is_mcbc && decrypted)
+ 			ath12k_dp_rx_h_undecap_eth(dp_pdev, msdu, enctype, rx_info);
+ 		break;
+-	case DP_RX_DECAP_TYPE_8023:
+-		/* TODO: Handle undecap for these formats */
+-		break;
+ 	}
+ }
+ EXPORT_SYMBOL(ath12k_dp_rx_h_undecap);
+--- a/hal.h
++++ b/hal.h
+@@ -738,7 +738,8 @@
+ 	    addr2_present:1,
+ 	    is_mcbc:1,
+ 	    seq_ctl_valid:1,
+-	    fc_valid:1;
++	    fc_valid:1,
++	    is_amsdu:1;
+ 	u16 msdu_len;
+ 	u16 peer_id;
+ 	u16 seq_no;
+--- a/mac.c
++++ b/mac.c
+@@ -5731,6 +5731,14 @@
+ 	ath12k_wmi_start_scan_init(ar, arg);
+ 	arg->vdev_id = arvif->vdev_id;
+ 	arg->scan_id = ATH12K_SCAN_ID;
++	if (vif->type == NL80211_IFTYPE_STATION && vif->cfg.assoc)
++		arg->idle_time = 25;
++	if (req->duration) {
++		u32 dwell = min_t(u32, max_t(u32, req->duration, 15), 150);
++
++		arg->dwell_time_active = dwell;
++		arg->dwell_time_passive = max_t(u32, dwell, 110);
++	}
+ 
+ 	if (req->ie_len) {
+ 		arg->extraie.ptr = kmemdup(req->ie, req->ie_len, GFP_KERNEL);
+--- a/wifi7/dp_rx.c
++++ b/wifi7/dp_rx.c
+@@ -319,7 +319,8 @@
+ static void ath12k_wifi7_dp_rx_h_csum_offload(struct sk_buff *msdu,
+ 					      struct hal_rx_desc_data *rx_info)
+ {
+-	msdu->ip_summed = (rx_info->ip_csum_fail || rx_info->l4_csum_fail) ?
++	msdu->ip_summed = (rx_info->decap_type == DP_RX_DECAP_TYPE_RAW ||
++			   rx_info->ip_csum_fail || rx_info->l4_csum_fail) ?
+ 			   CHECKSUM_NONE : CHECKSUM_UNNECESSARY;
+ }
+ 
+@@ -394,7 +395,8 @@
+ 	if (!is_decrypted || rx_info->is_mcbc)
+ 		return;
+ 
+-	if (rx_info->decap_type != DP_RX_DECAP_TYPE_ETHERNET2_DIX) {
++	if (rx_info->decap_type == DP_RX_DECAP_TYPE_NATIVE_WIFI ||
++	    rx_info->decap_type == DP_RX_DECAP_TYPE_RAW) {
+ 		hdr = (void *)msdu->data;
+ 		hdr->frame_control &= ~__cpu_to_le16(IEEE80211_FCTL_PROTECTED);
+ 	}
+@@ -547,6 +549,9 @@
+ 				    "failed to coalesce msdu rx buffer%d\n", ret);
+ 			goto free_out;
+ 		}
++		rx_desc = (struct hal_rx_desc *)(msdu->data -
++						 (hal_rx_desc_sz + l3_pad_bytes));
++		rxcb->rx_desc = rx_desc;
+ 	}
+ 
+ 	if (unlikely(!ath12k_dp_rx_check_nwifi_hdr_len_valid(dp, rx_desc, msdu,
+--- a/wifi7/hal_wcn7850.c
++++ b/wifi7/hal_wcn7850.c
+@@ -586,34 +586,53 @@
+ 					     struct hal_rx_desc *rx_desc,
+ 					     struct hal_rx_desc *ldesc)
+ {
++	u32 info11 = __le32_to_cpu(ldesc->u.wcn7850.msdu_end.info11);
++	u32 info13 = __le32_to_cpu(ldesc->u.wcn7850.msdu_end.info13);
++	bool csum_parsed;
++
+ 	rx_desc_data->is_first_msdu = ath12k_hal_rx_desc_get_first_msdu_wcn7850(ldesc);
+ 	rx_desc_data->is_last_msdu = ath12k_hal_rx_desc_get_last_msdu_wcn7850(ldesc);
+ 	rx_desc_data->l3_pad_bytes = ath12k_hal_rx_desc_get_l3_pad_bytes_wcn7850(ldesc);
+ 	rx_desc_data->enctype = ath12k_hal_rx_desc_get_encrypt_type_wcn7850(rx_desc);
+-	rx_desc_data->decap_type = ath12k_hal_rx_desc_get_decap_type_wcn7850(rx_desc);
++	rx_desc_data->decap_type = ath12k_hal_rx_desc_get_decap_type_wcn7850(ldesc);
+ 	rx_desc_data->mesh_ctrl_present =
+-		ath12k_hal_rx_desc_get_mesh_ctl_wcn7850(rx_desc);
++		ath12k_hal_rx_desc_get_mesh_ctl_wcn7850(ldesc);
+ 	rx_desc_data->seq_ctl_valid =
+ 		ath12k_hal_rx_desc_get_mpdu_seq_ctl_vld_wcn7850(rx_desc);
+ 	rx_desc_data->fc_valid = ath12k_hal_rx_desc_get_mpdu_fc_valid_wcn7850(rx_desc);
++	rx_desc_data->is_amsdu =
++		!!(__le32_to_cpu(rx_desc->u.wcn7850.mpdu_start.info6) &
++		   RX_MPDU_START_INFO6_AMSDU_PRESENT);
+ 	rx_desc_data->seq_no = ath12k_hal_rx_desc_get_mpdu_start_seq_no_wcn7850(rx_desc);
+ 	rx_desc_data->msdu_len = ath12k_hal_rx_desc_get_msdu_len_wcn7850(ldesc);
+-	rx_desc_data->sgi = ath12k_hal_rx_desc_get_msdu_sgi_wcn7850(rx_desc);
+-	rx_desc_data->rate_mcs = ath12k_hal_rx_desc_get_msdu_rate_mcs_wcn7850(rx_desc);
+-	rx_desc_data->bw = ath12k_hal_rx_desc_get_msdu_rx_bw_wcn7850(rx_desc);
+-	rx_desc_data->phy_meta_data = ath12k_hal_rx_desc_get_msdu_freq_wcn7850(rx_desc);
+-	rx_desc_data->pkt_type = ath12k_hal_rx_desc_get_msdu_pkt_type_wcn7850(rx_desc);
+-	rx_desc_data->nss = hweight8(ath12k_hal_rx_desc_get_msdu_nss_wcn7850(rx_desc));
++	rx_desc_data->sgi = ath12k_hal_rx_desc_get_msdu_sgi_wcn7850(ldesc);
++	rx_desc_data->rate_mcs = ath12k_hal_rx_desc_get_msdu_rate_mcs_wcn7850(ldesc);
++	rx_desc_data->bw = ath12k_hal_rx_desc_get_msdu_rx_bw_wcn7850(ldesc);
++	rx_desc_data->phy_meta_data = ath12k_hal_rx_desc_get_msdu_freq_wcn7850(ldesc);
++	rx_desc_data->pkt_type = ath12k_hal_rx_desc_get_msdu_pkt_type_wcn7850(ldesc);
++	rx_desc_data->nss = hweight8(ath12k_hal_rx_desc_get_msdu_nss_wcn7850(ldesc));
+ 	rx_desc_data->tid = ath12k_hal_rx_desc_get_mpdu_tid_wcn7850(rx_desc);
+ 	rx_desc_data->peer_id = ath12k_hal_rx_desc_get_mpdu_peer_id_wcn7850(rx_desc);
+ 	rx_desc_data->addr2_present = ath12k_hal_rx_desc_mac_addr2_valid_wcn7850(rx_desc);
+ 	rx_desc_data->addr2 = ath12k_hal_rx_desc_mpdu_start_addr2_wcn7850(rx_desc);
+-	rx_desc_data->is_mcbc = ath12k_hal_rx_desc_is_da_mcbc_wcn7850(rx_desc);
++	rx_desc_data->is_mcbc = ath12k_hal_rx_desc_is_da_mcbc_wcn7850(ldesc);
+ 	rx_desc_data->msdu_done = ath12k_hal_rx_h_msdu_done_wcn7850(ldesc);
+-	rx_desc_data->l4_csum_fail = ath12k_hal_rx_h_l4_cksum_fail_wcn7850(rx_desc);
+-	rx_desc_data->ip_csum_fail = ath12k_hal_rx_h_ip_cksum_fail_wcn7850(rx_desc);
+-	rx_desc_data->is_decrypted = ath12k_hal_rx_h_is_decrypted_wcn7850(rx_desc);
+-	rx_desc_data->err_bitmap = ath12k_hal_rx_h_mpdu_err_wcn7850(rx_desc);
++	csum_parsed = rx_desc_data->decap_type != 0 &&
++		      (info11 & (RX_MSDU_END_INFO11_IPV4 | RX_MSDU_END_INFO11_IPV6)) &&
++		      (info11 & (RX_MSDU_END_INFO11_TCP | RX_MSDU_END_INFO11_UDP)) &&
++		      (info11 & (RX_MSDU_END_INFO11_IP_FIXED_HDR_VALID |
++				 RX_MSDU_END_INFO11_IP_TCP_UDP_HDR_VALID)) ==
++		      (RX_MSDU_END_INFO11_IP_FIXED_HDR_VALID |
++		       RX_MSDU_END_INFO11_IP_TCP_UDP_HDR_VALID) &&
++		      !(info11 & (RX_MSDU_END_INFO11_IP_FRAG |
++				  RX_MSDU_END_INFO11_IP_EXTN_HDR_VALID)) &&
++		      !(info13 & RX_MSDU_END_INFO13_WIFI_PARSER_ERR);
++	rx_desc_data->l4_csum_fail = !csum_parsed ||
++				     ath12k_hal_rx_h_l4_cksum_fail_wcn7850(ldesc);
++	rx_desc_data->ip_csum_fail = !csum_parsed ||
++				     ath12k_hal_rx_h_ip_cksum_fail_wcn7850(ldesc);
++	rx_desc_data->is_decrypted = ath12k_hal_rx_h_is_decrypted_wcn7850(ldesc);
++	rx_desc_data->err_bitmap = ath12k_hal_rx_h_mpdu_err_wcn7850(ldesc);
+ }
+ 
+ int ath12k_hal_srng_create_config_wcn7850(struct ath12k_hal *hal)

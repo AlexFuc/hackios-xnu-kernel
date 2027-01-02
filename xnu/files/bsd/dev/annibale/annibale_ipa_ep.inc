@@ -408,7 +408,8 @@ ipa_ep_build_wan_cfgs(struct ipa_ep_cfg out[2], uint8_t ul_hdr_len, uint8_t dl_h
 			.aggr_type = dl_aggr ? IPA_EP_AGGR_TYPE_GENERIC : 0u,
 			.byte_limit = dl_agg_byte_kb,
 			.pkt_limit = dl_agg_pkt_limit,
-			.time_limit = 0u,
+			/* Pulse gen 0 = 100 us (TIMERS_PULSE_GRAN_CFG_V55); 5 ticks = 500 us max hold. */
+			.time_limit = dl_aggr ? 5u : 0u,
 			.sw_eof_active = dl_aggr,
 		},
 		.cs_offload_en = dl_csum ? IPA_EP_CS_OFFLOAD_DL_QMAP : IPA_EP_CS_OFFLOAD_NONE,

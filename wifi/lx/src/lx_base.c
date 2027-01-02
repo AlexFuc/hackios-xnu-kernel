@@ -253,30 +253,72 @@ linux_synchronize_rcu(unsigned type)
  * LinuxKPI makes a Linux mutex of FreeBSD's "sx" and a spinlock of FreeBSD's "mtx". Both are a
  * word here that holds who has the lock; whoever finds it taken sleeps until it is given back.
  * (A spinlock that sleeps is no harm where nothing runs in an interrupt.)
+ *
+ * Uncontended lock/unlock uses a lock-free atomic CAS on *word, avoiding the global lx_lock
+ * mutex and unconditional thread_wakeup() when there are no waiters. Bit 0 marks waiters.
  */
-static void
-word_lock(volatile uintptr_t *word)
+#define LX_WORD_WAITERS ((uintptr_t)1u)
+
+static inline uintptr_t
+word_owner_tag(void)
 {
 	uintptr_t self = (uintptr_t)lx_os_thread_self();
 
+	if (self == 0u || (self & LX_WORD_WAITERS) != 0u) {
+		self = (self << 1) | (uintptr_t)2u;
+	}
+	return (self);
+}
+
+static __attribute__((__noinline__)) void
+word_lock(volatile uintptr_t *word)
+{
+	uintptr_t self = word_owner_tag();
+	uintptr_t expected = 0u;
+
+	if (__atomic_compare_exchange_n(word, &expected, self, false,
+	    __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+		return;
+	}
 	lx_os_lock();
-	while (*word != 0) {
-		if (*word == self) {
+	for (;;) {
+		uintptr_t cur = __atomic_load_n(word, __ATOMIC_ACQUIRE);
+
+		if (cur == 0u) {
+			if (__atomic_compare_exchange_n(word, &cur, self, false,
+			    __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+				lx_os_unlock();
+				return;
+			}
+			continue;
+		}
+		if ((cur & ~LX_WORD_WAITERS) == self) {
 			lx_os_unlock();
 			lx_os_panic("lx: a lock taken twice by the thread that has it");
 		}
-		lx_os_sleep(word, SLICE_NS);
+		if ((cur & LX_WORD_WAITERS) == 0u) {
+			if (!__atomic_compare_exchange_n(word, &cur, cur | LX_WORD_WAITERS, false,
+			    __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+				continue;
+			}
+		}
+		lx_os_sleep((const void *)word, SLICE_NS);
 	}
-	*word = self;
-	lx_os_unlock();
 }
 
-static void
+static __attribute__((__noinline__)) void
 word_unlock(volatile uintptr_t *word)
 {
+	uintptr_t self = word_owner_tag();
+	uintptr_t expected = self;
+
+	if (__atomic_compare_exchange_n(word, &expected, 0u, false,
+	    __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+		return;
+	}
 	lx_os_lock();
-	*word = 0;
-	lx_os_wakeup(word);
+	__atomic_store_n(word, 0u, __ATOMIC_RELEASE);
+	lx_os_wakeup((const void *)word);
 	lx_os_unlock();
 }
 
@@ -937,8 +979,71 @@ linuxkpi_kfree_skb(struct sk_buff *skb)
 		lx_os_lock();
 		pool_release_locked((uint32_t)((skb->head - (pool.memory + POOL_RINGS)) / POOL_SLOT));
 		lx_os_unlock();
+	} else if (skb->head != NULL) {
+		lkpi_kfree(skb->head);
 	}
 	lkpi_kfree(skb->m);
+}
+
+/*
+ * Expand linear skb headroom/tailroom for multi-buffer RX MSDU coalescing and
+ * 802.11 fragment reassembly. Stays in-place inside the SMMU-mapped POOL_SLOT
+ * whenever nhead == 0 and total capacity fits in 4096 B (required for REO
+ * defrag reinjection); larger post-DMA coalesced MSDUs move to lkpi_kmalloc().
+ */
+#define LX_SKB_EXPAND_MAX	16384u
+
+int
+lx_pskb_expand_head(struct sk_buff *skb, int nhead, int ntail, gfp_t gfp)
+{
+	size_t head_off, tail_off, old_cap, new_cap;
+	uint8_t *old_head, *buf;
+
+	if (skb == NULL || nhead < 0 || ntail < 0) {
+		return (-EINVAL);
+	}
+	old_head = skb->head;
+	head_off = (size_t)(skb->data - old_head);
+	tail_off = (size_t)(skb->tail - old_head);
+	old_cap = (size_t)(skb->end - old_head);
+	if ((size_t)nhead > LX_SKB_EXPAND_MAX || (size_t)ntail > LX_SKB_EXPAND_MAX ||
+	    old_cap + (size_t)nhead + (size_t)ntail > LX_SKB_EXPAND_MAX) {
+		return (-ENOMEM);
+	}
+	new_cap = old_cap + (size_t)nhead + (size_t)ntail;
+	if (nhead == 0 && in_pool(old_head, 1) && old_head >= pool.memory + POOL_RINGS &&
+	    new_cap <= POOL_SLOT) {
+		skb->end = old_head + new_cap;
+		skb->truesize += (uint32_t)ntail;
+		return (0);
+	}
+	buf = lkpi_kmalloc(new_cap, gfp);
+	if (buf == NULL) {
+		return (-ENOMEM);
+	}
+	memcpy(buf + nhead, old_head, tail_off);
+	skb->head = buf;
+	skb->data = buf + nhead + head_off;
+	skb->tail = buf + nhead + tail_off;
+	skb->end = buf + new_cap;
+	skb->truesize = (uint32_t)new_cap;
+	if (skb->mac_header != 0) {
+		skb->mac_header += (uint16_t)nhead;
+	}
+	if (skb->l3hdroff != 0) {
+		skb->l3hdroff += (uint16_t)nhead;
+	}
+	if (skb->l4hdroff != 0) {
+		skb->l4hdroff += (uint16_t)nhead;
+	}
+	if (in_pool(old_head, 1) && old_head >= pool.memory + POOL_RINGS) {
+		lx_os_lock();
+		pool_release_locked((uint32_t)((old_head - (pool.memory + POOL_RINGS)) / POOL_SLOT));
+		lx_os_unlock();
+	} else if (old_head != NULL) {
+		lkpi_kfree(old_head);
+	}
+	return (0);
 }
 
 /* A copy of a buffer: its data and its control block, in a slot of its own. */

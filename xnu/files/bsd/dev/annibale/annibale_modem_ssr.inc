@@ -177,7 +177,8 @@ modem_ssr_handle_crash(void)
 	}
 	mpss_offline = !restart;
 #if defined(KERNEL) || defined(ANNIBALE_MODEM_WAFFLE_TEST)
-	if (modem_is_waffle() && released) {
+	/* Do not strip VMID_MSS_MSA Stage-2 / XPU ownership from DSM pools while IPA DMA is still active. */
+	if (modem_is_waffle() && released && annibale_ipa_return_safe()) {
 		waffle_modem_ssr_post_release(restart);
 	}
 #endif

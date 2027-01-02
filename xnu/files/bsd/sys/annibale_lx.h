@@ -79,6 +79,9 @@ int	 lx_os_network(unsigned char *name, unsigned *name_length, unsigned char *pa
 void	 lx_os_net_attach(const unsigned char *address);	/* there is a radio, and this is its address */
 void	 lx_os_net_link(int up);				/* frames can pass now (a network is joined) / no longer */
 void	 lx_os_net_input(const unsigned char *frame, unsigned long length);	/* an Ethernet frame has arrived */
+void	 lx_os_net_input_csum(const unsigned char *frame, unsigned long length, int csum_ok);
+void	 lx_os_net_rx_begin(void);
+void	 lx_os_net_rx_flush(void);
 const unsigned char *lx_os_awdl_address(void);
 unsigned lx_os_awdl_services(unsigned char *buffer, unsigned capacity);
 void     lx_os_awdl_hostname(char *label, unsigned capacity);

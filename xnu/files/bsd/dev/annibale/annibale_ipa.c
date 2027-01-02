@@ -101,9 +101,14 @@ struct ipa_pdp_ctx {
  */
 typedef int (*ipa_tx_mbuf_fn_t)(mbuf_t packet, size_t ip_len, uint8_t mux_id,
     uint8_t dad_out[16], bool *dad_valid_out);
+typedef int (*ipa_tx_mbuf_batch_fn_t)(mbuf_t packet, size_t ip_len, uint8_t mux_id,
+    bool defer_db, uint8_t dad_out[16], bool *dad_valid_out);
+typedef void (*ipa_tx_flush_fn_t)(void);
 static struct ipa_pdp_ctx ipa_pdp[IPA_PDP_COUNT];
 static int (*ipa_modem_tx_fn)(const uint8_t *qmap_frame, size_t len);
 static ipa_tx_mbuf_fn_t ipa_modem_tx_mbuf_fn;
+static ipa_tx_mbuf_batch_fn_t ipa_modem_tx_mbuf_batch_fn;
+static ipa_tx_flush_fn_t ipa_modem_tx_flush_fn;
 static unsigned ipa_tx_inflight;
 static bool ipa_tx_changing;
 static bool
@@ -617,9 +622,10 @@ ipa_extract_ipv6_dad(const uint8_t *ip_ptr, size_t ip_len, uint8_t dad_out[16])
 	return true;
 }
 
-/* Encapsulate an outgoing raw IPv4/IPv6 packet into QMAP and transmit via MPSS/IPA. */
-static void
-ipa_send_mbuf(ifnet_t ifp, mbuf_t packet)
+/* Encapsulate an outgoing raw IPv4/IPv6 packet into QMAP and transmit via MPSS/IPA.
+ * Returns 1 if deferred doorbell is pending, 0 if doorbell was rung, -1 if dropped. */
+static int
+ipa_send_mbuf_opt(ifnet_t ifp, mbuf_t packet, bool defer_db)
 {
 	size_t ip_len = mbuf_pkthdr_len(packet);
 	uint8_t *buf = NULL;
@@ -627,36 +633,47 @@ ipa_send_mbuf(ifnet_t ifp, mbuf_t packet)
 	size_t pad, qmap_total;
 	int (*tx_fn)(const uint8_t *, size_t) = NULL;
 	ipa_tx_mbuf_fn_t tx_mbuf_fn = NULL;
+	ipa_tx_mbuf_batch_fn_t tx_batch_fn = NULL;
 	uint8_t mux = 0;
-	bool sent = false;
+	bool sent = false, used_defer = false;
 	struct ipa_pdp_ctx *ctx = ipa_pdp_from_ifp(ifp);
 	if (ctx == NULL || ip_len < 20u || ip_len > IPA_FRAME_MAX || ipa_pdp_is_blocked(ctx)) {
 		__atomic_fetch_add(&ipa_state.tx_drops, 1u, __ATOMIC_RELAXED);
 		ifnet_stat_increment_out(ifp, 0, 0, 1);
 		mbuf_freem(packet);
-		return;
+		return -1;
 	}
 	bpf_tap_out(ifp, DLT_RAW, packet, NULL, 0);
 
 	lck_mtx_lock(&ipa_lock);
 	mux = ctx->mux_id;
 	if (ipa_pdp_ready(ctx) && (ctx != &ipa_pdp[0] || ipa_link_up)) {
-		tx_mbuf_fn = ipa_modem_tx_mbuf_fn;
-		if (tx_mbuf_fn != NULL) {
+		tx_batch_fn = ipa_modem_tx_mbuf_batch_fn;
+		if (tx_batch_fn != NULL) {
 			ipa_tx_inflight++;
 		} else {
-			tx_fn = ipa_modem_tx_fn;
-			if (tx_fn != NULL) {
+			tx_mbuf_fn = ipa_modem_tx_mbuf_fn;
+			if (tx_mbuf_fn != NULL) {
 				ipa_tx_inflight++;
+			} else {
+				tx_fn = ipa_modem_tx_fn;
+				if (tx_fn != NULL) {
+					ipa_tx_inflight++;
+				}
 			}
 		}
 	}
 	lck_mtx_unlock(&ipa_lock);
 
-	if (tx_mbuf_fn != NULL) {
+	if (tx_batch_fn != NULL || tx_mbuf_fn != NULL) {
 		uint8_t dad_target[16] = { 0 };
 		bool dad_valid = false;
-		sent = tx_mbuf_fn(packet, ip_len, mux, dad_target, &dad_valid) == 0;
+		if (tx_batch_fn != NULL) {
+			sent = tx_batch_fn(packet, ip_len, mux, defer_db, dad_target, &dad_valid) == 0;
+			used_defer = sent && defer_db;
+		} else {
+			sent = tx_mbuf_fn(packet, ip_len, mux, dad_target, &dad_valid) == 0;
+		}
 		mbuf_freem(packet);
 		lck_mtx_lock(&ipa_lock);
 		if (--ipa_tx_inflight == 0 && ipa_tx_changing) {
@@ -712,18 +729,72 @@ ipa_send_mbuf(ifnet_t ifp, mbuf_t packet)
 		__atomic_fetch_add(&ipa_state.tx_pkts, 1u, __ATOMIC_RELAXED);
 		__atomic_fetch_add(&ipa_state.tx_bytes, ip_len, __ATOMIC_RELAXED);
 		ifnet_stat_increment_out(ifp, 1, (uint32_t)ip_len, 0);
-	} else {
-		__atomic_fetch_add(&ipa_state.tx_drops, 1u, __ATOMIC_RELAXED);
-		ifnet_stat_increment_out(ifp, 0, 0, 1);
+		return used_defer ? 1 : 0;
+	}
+	__atomic_fetch_add(&ipa_state.tx_drops, 1u, __ATOMIC_RELAXED);
+	ifnet_stat_increment_out(ifp, 0, 0, 1);
+	return -1;
+}
+
+static inline void
+ipa_send_mbuf(ifnet_t ifp, mbuf_t packet)
+{
+	(void)ipa_send_mbuf_opt(ifp, packet, false);
+}
+
+#define IPA_TX_BATCH_MAX 16u
+
+static void
+ipa_tx_flush_pending_db(void)
+{
+	ipa_tx_flush_fn_t flush_fn = NULL;
+
+	lck_mtx_lock(&ipa_lock);
+	flush_fn = ipa_modem_tx_flush_fn;
+	if (flush_fn != NULL) {
+		ipa_tx_inflight++;
+	}
+	lck_mtx_unlock(&ipa_lock);
+	if (flush_fn != NULL) {
+		flush_fn();
+		lck_mtx_lock(&ipa_lock);
+		if (--ipa_tx_inflight == 0 && ipa_tx_changing) {
+			thread_wakeup((event_t)&ipa_tx_inflight);
+		}
+		lck_mtx_unlock(&ipa_lock);
 	}
 }
 
 static void
 ipa_start(ifnet_t ifp)
 {
-	mbuf_t packet = NULL;
-	while (ifnet_dequeue(ifp, &packet) == 0 && packet != NULL) {
-		ipa_send_mbuf(ifp, packet);
+	mbuf_t batch[IPA_TX_BATCH_MAX];
+
+	for (;;) {
+		unsigned count = 0u;
+		while (count < IPA_TX_BATCH_MAX) {
+			mbuf_t packet = NULL;
+			if (ifnet_dequeue(ifp, &packet) != 0 || packet == NULL) {
+				break;
+			}
+			batch[count++] = packet;
+		}
+		if (count == 0u) {
+			break;
+		}
+		bool pending_db = false;
+		for (unsigned i = 0u; i < count; i++) {
+			bool defer_db = (i + 1u < count);
+			int res = ipa_send_mbuf_opt(ifp, batch[i], defer_db);
+			if (res > 0) {
+				pending_db = true;
+			} else if (res == 0) {
+				pending_db = false;
+			}
+		}
+		if (pending_db) {
+			ipa_tx_flush_pending_db();
+		}
 	}
 }
 /* Caller holds ipa_lock. Complete each notification before publishing another. */
@@ -838,6 +909,8 @@ annibale_ipa_set_tx_handler(int (*tx_fn)(const uint8_t *qmap_frame, size_t len),
 	ipa_tx_changing = true;
 	ipa_modem_tx_fn = NULL;
 	ipa_modem_tx_mbuf_fn = NULL;
+	ipa_modem_tx_mbuf_batch_fn = NULL;
+	ipa_modem_tx_flush_fn = NULL;
 	while (ipa_tx_inflight != 0) {
 		lck_mtx_sleep(&ipa_lock, LCK_SLEEP_DEFAULT, (event_t)&ipa_tx_inflight, THREAD_UNINT);
 	}
@@ -863,10 +936,34 @@ annibale_ipa_set_tx_mbuf_handler(ipa_tx_mbuf_fn_t mbuf_fn)
 	}
 	ipa_tx_changing = true;
 	ipa_modem_tx_mbuf_fn = NULL;
+	ipa_modem_tx_mbuf_batch_fn = NULL;
+	ipa_modem_tx_flush_fn = NULL;
 	while (ipa_tx_inflight != 0) {
 		lck_mtx_sleep(&ipa_lock, LCK_SLEEP_DEFAULT, (event_t)&ipa_tx_inflight, THREAD_UNINT);
 	}
 	ipa_modem_tx_mbuf_fn = mbuf_fn;
+	ipa_tx_changing = false;
+	thread_wakeup((event_t)&ipa_tx_changing);
+	lck_mtx_unlock(&ipa_lock);
+}
+
+#define IPA_TX_BATCH_SUPPORTED 1
+
+static inline __attribute__((unused)) void
+annibale_ipa_set_tx_batch_handler(ipa_tx_mbuf_batch_fn_t batch_fn, ipa_tx_flush_fn_t flush_fn)
+{
+	lck_mtx_lock(&ipa_lock);
+	while (ipa_tx_changing) {
+		lck_mtx_sleep(&ipa_lock, LCK_SLEEP_DEFAULT, (event_t)&ipa_tx_changing, THREAD_UNINT);
+	}
+	ipa_tx_changing = true;
+	ipa_modem_tx_mbuf_batch_fn = NULL;
+	ipa_modem_tx_flush_fn = NULL;
+	while (ipa_tx_inflight != 0) {
+		lck_mtx_sleep(&ipa_lock, LCK_SLEEP_DEFAULT, (event_t)&ipa_tx_inflight, THREAD_UNINT);
+	}
+	ipa_modem_tx_mbuf_batch_fn = batch_fn;
+	ipa_modem_tx_flush_fn = flush_fn;
 	ipa_tx_changing = false;
 	thread_wakeup((event_t)&ipa_tx_changing);
 	lck_mtx_unlock(&ipa_lock);

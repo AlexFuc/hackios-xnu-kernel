@@ -42,6 +42,7 @@
 #include <sys/sockio.h>
 #include <sys/systm.h>
 #include "annibale_awdl_services.h"
+#include "annibale_net_csum.h"
 
 extern void AnnibaleWLANStart(const char *interface, const uint8_t *address);  /* iokit/Kernel/AnnibaleWLAN.cpp */
 
@@ -521,12 +522,62 @@ net_output(ifnet_t ifp, mbuf_t packet)
 	return error;
 }
 
+#ifdef KERNEL_PRIVATE
+static thread_t net_rx_batch_owner;
+static mbuf_t net_rx_batch_head, net_rx_batch_tail;
+static uint32_t net_rx_batch_pkts, net_rx_batch_bytes;
+
+static void
+net_rx_batch_flush_now(void)
+{
+	mbuf_t head = net_rx_batch_head;
+	mbuf_t tail = net_rx_batch_tail;
+	uint32_t pkts = net_rx_batch_pkts;
+	uint32_t bytes = net_rx_batch_bytes;
+
+	net_rx_batch_head = NULL;
+	net_rx_batch_tail = NULL;
+	net_rx_batch_pkts = 0;
+	net_rx_batch_bytes = 0;
+	if (head == NULL || net_ifp == NULL) {
+		return;
+	}
+	struct ifnet_stat_increment_param stats = {
+		.packets_in = pkts,
+		.bytes_in = bytes,
+	};
+	if (ifnet_input_extended(net_ifp, head, tail, &stats) != 0) {
+		net_count.dropped_in += pkts;
+	}
+}
+#endif
+
+void
+annibale_net_rx_begin(void)
+{
+#ifdef KERNEL_PRIVATE
+	__atomic_store_n(&net_rx_batch_owner, current_thread(), __ATOMIC_RELEASE);
+#endif
+}
+
+void
+annibale_net_rx_flush(void)
+{
+#ifdef KERNEL_PRIVATE
+	if (__atomic_load_n(&net_rx_batch_owner, __ATOMIC_ACQUIRE) == current_thread()) {
+		net_rx_batch_flush_now();
+		__atomic_store_n(&net_rx_batch_owner, THREAD_NULL, __ATOMIC_RELEASE);
+	}
+#endif
+}
+
 /* A frame has arrived. */
 static bool
-net_input(ifnet_t ifp, const uint8_t *frame, size_t length)
+net_input(ifnet_t ifp, const uint8_t *frame, size_t length, bool hw_csum_ok)
 {
 	struct ifnet_stat_increment_param stats = { .packets_in = 1, .bytes_in = (uint32_t)length };
 	unsigned int chunks = 1;
+	uint32_t csum_flags, csum_val = 0;
 	mbuf_t packet = NULL;
 	char *header;
 
@@ -538,6 +589,12 @@ net_input(ifnet_t ifp, const uint8_t *frame, size_t length)
 		mbuf_freem(packet);
 		return false;
 	}
+	if (ifp == net_ifp) {
+		csum_flags = annibale_net_rx_csum_flags(frame, length, hw_csum_ok, &csum_val);
+		if (csum_flags != 0) {
+			mbuf_set_csum_performed(packet, csum_flags, csum_val);
+		}
+	}
 	/* as every Ethernet driver hands a frame up: the header noted and stepped over */
 	header = mbuf_data(packet);
 	mbuf_pkthdr_setrcvif(packet, ifp);
@@ -545,6 +602,24 @@ net_input(ifnet_t ifp, const uint8_t *frame, size_t length)
 	mbuf_pkthdr_adjustlen(packet, -ETHER_HDR_LEN);
 	mbuf_setdata(packet, header + ETHER_HDR_LEN, length - ETHER_HDR_LEN);
 	bpf_tap_in(ifp, DLT_EN10MB, packet, header, ETHER_HDR_LEN);
+#ifdef KERNEL_PRIVATE
+	if (ifp == net_ifp &&
+	    __atomic_load_n(&net_rx_batch_owner, __ATOMIC_ACQUIRE) == current_thread()) {
+		mbuf_setnextpkt(packet, NULL);
+		if (net_rx_batch_tail != NULL) {
+			mbuf_setnextpkt(net_rx_batch_tail, packet);
+		} else {
+			net_rx_batch_head = packet;
+		}
+		net_rx_batch_tail = packet;
+		net_rx_batch_pkts++;
+		net_rx_batch_bytes += (uint32_t)length;
+		if (net_rx_batch_pkts >= 64u) {
+			net_rx_batch_flush_now();
+		}
+		return true;
+	}
+#endif
 	return ifnet_input(ifp, packet, &stats) == 0;
 }
 
@@ -554,20 +629,26 @@ lx_os_awdl_input(const unsigned char *frame, unsigned long length)
 	if (awdl_ifp && (ifnet_flags(awdl_ifp) & IFF_RUNNING) && length >= ETHER_HDR_LEN &&
 	    frame[12] == 0x86 && frame[13] == 0xdd &&
 	    ((frame[0] & 1) || !memcmp(frame, awdl_address, ETHER_ADDR_LEN))) {
-		net_input(awdl_ifp, frame, length);
+		net_input(awdl_ifp, frame, length, false);
 	}
 }
 
 void
-annibale_net_input(const uint8_t *frame, size_t length)
+annibale_net_input_csum(const uint8_t *frame, size_t length, bool hw_csum_ok)
 {
 	trace_frame("in ", frame, length, length);
-	if (!net_input(net_ifp, frame, length)) {
+	if (!net_input(net_ifp, frame, length, hw_csum_ok)) {
 		net_count.dropped_in++;
 		return;
 	}
 	net_count.received++;
 	net_count.received_bytes += length;
+}
+
+void
+annibale_net_input(const uint8_t *frame, size_t length)
+{
+	annibale_net_input_csum(frame, length, false);
 }
 
 static unsigned net_ioctls_said;

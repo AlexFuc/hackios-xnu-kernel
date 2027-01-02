@@ -105,6 +105,7 @@ station_abilities(struct lx_radio *radio, const uint8_t *elements, unsigned leng
 			sta->deflink.rx_nss = vht_nss;
 		}
 	}
+	he_station_abilities(radio, elements, length);
 	lx_os_lock();
 	radio->rx_nss = sta->deflink.rx_nss;
 	lx_os_unlock();
@@ -194,60 +195,12 @@ request_elements(struct lx_radio *radio, uint8_t *out, unsigned group_cipher)
 		memcpy(at + 4, &band->vht_cap.vht_mcs, sizeof(band->vht_cap.vht_mcs));
 		at += 12;
 	}
+	at += he_request_element(radio, at);
 	if (lx_vendor_element(target->elements, target->elements_length, wmm) != NULL) {
 		memcpy(at, "\xdd\x07\x00\x50\xf2\x02\x00\x01\x00", 9);
 		at += 9;
 	}
 	return ((unsigned)(at - out));
-}
-
-static struct linuxkpi_ieee80211_channel *
-target_channel(struct wiphy *wiphy, uint16_t frequency, const uint8_t *elements, unsigned elements_length)
-{
-	struct linuxkpi_ieee80211_channel *ch = linuxkpi_ieee80211_get_channel(wiphy, frequency), *ds;
-	const uint8_t *e = lx_element(elements, elements_length, 3);
-
-	if (e != NULL && e[1] == 1 && ch != NULL &&
-	    (ds = linuxkpi_ieee80211_get_channel(wiphy, linuxkpi_ieee80211_channel_to_frequency(e[2], ch->band))) != NULL)
-		ch = ds;
-	return (ch);
-}
-
-/* Prefer a joinable BSSID matching the requested security (Open / WPA2-PSK / WPA3-SAE). */
-static bool
-select_heard_target(struct lx_radio *radio, const struct annibale_sta_join *what, bool allow_fallback, bool *fallback_used)
-{
-	const struct lx_heard *best_exact = NULL, *best_join = NULL, *best_any = NULL;
-	bool want_bssid = !is_zero_ether_addr(what->bssid);
-	struct lx_rsn_policy pol;
-
-	*fallback_used = false;
-	for (unsigned i = 0; i < radio->heard_count; i++) {
-		const struct lx_heard *n = &radio->heard[i];
-		if (n->name_length != what->ssid_length || memcmp(n->name, what->ssid, what->ssid_length) != 0 || !n->elements_length)
-			continue;
-		bool match = !want_bssid || memcmp(what->bssid, n->sender, ETH_ALEN) == 0;
-		struct linuxkpi_ieee80211_channel *ch = target_channel(radio->hw.wiphy, n->frequency, n->elements, n->elements_length);
-		bool ok = ch != NULL && !(ch->flags & IEEE80211_CHAN_DISABLED) &&
-		    lx_rsn_select(n->elements, n->elements_length, n->capability, what->security, &pol) == NULL;
-		if (match && ok && (best_exact == NULL || n->signal > best_exact->signal)) best_exact = n;
-		if (ok && (best_join == NULL || n->signal > best_join->signal)) best_join = n;
-		if (match && (best_any == NULL || n->signal > best_any->signal)) best_any = n;
-	}
-	bool use_fallback = want_bssid && best_exact == NULL && best_join != NULL && (allow_fallback || best_any != NULL);
-	const struct lx_heard *pick = best_exact != NULL ? best_exact : use_fallback ? best_join : best_any;
-	if (pick == NULL)
-		return (false);
-	*fallback_used = use_fallback;
-	radio->target.found = true;
-	memcpy(radio->target.address, pick->sender, ETH_ALEN);
-	radio->target.frequency = pick->frequency;
-	radio->target.interval = pick->interval;
-	radio->target.capability = pick->capability;
-	radio->target.signal = pick->signal;
-	radio->target.elements_length = pick->elements_length;
-	memcpy(radio->target.elements, pick->elements, pick->elements_length);
-	return (best_exact != NULL || use_fallback);
 }
 
 #ifndef WLAN_CIPHER_SUITE_TKIP
@@ -481,6 +434,8 @@ station_leave(struct lx_radio *radio)
 		radio->channel = NULL;
 	}
 	if (vif != NULL) {
+		vif->bss_conf.he_support = false;
+		vif->bss_conf.he_oper.params = 0;
 		vif->bss_conf.bssid = no_network;
 		bss_changed(radio, BSS_CHANGED_BSSID);
 	}
@@ -631,10 +586,11 @@ station_join(struct lx_radio *radio, const struct annibale_sta_join *what)
 	channel = target_channel(hw->wiphy, target->frequency, target->elements, target->elements_length);
 	obstacle = lx_rsn_select(target->elements, target->elements_length, target->capability, what->security, &radio->rsn_policy);
 	group_cipher = radio->rsn_policy.group_cipher;
-	lx_tell("lx: target ch %u (%u MHz) %d dBm cap %#x HT=%u VHT=%u WMM=%u akm=%u pmf=%u h2e=%u: %s%s\n",
+	lx_tell("lx: target ch %u (%u MHz) %d dBm cap %#x HT=%u VHT=%u HE=%u WMM=%u akm=%u pmf=%u h2e=%u: %s%s\n",
 	    channel != NULL ? lx_channel_of(channel->center_freq) : 0, channel != NULL ? channel->center_freq : 0,
 	    target->signal, target->capability, lx_element(target->elements, target->elements_length, 45) != NULL,
 	    lx_element(target->elements, target->elements_length, 191) != NULL,
+	    lx_ext_element(target->elements, target->elements_length, 35) != NULL,
 	    lx_vendor_element(target->elements, target->elements_length, wmm) != NULL,
 	    radio->rsn_policy.akm, radio->rsn_policy.use_pmf, radio->rsn_policy.use_h2e,
 	    obstacle != NULL ? "CANNOT JOIN: " : "joinable", obstacle == NULL ? "" : obstacle);
@@ -756,7 +712,7 @@ station_join(struct lx_radio *radio, const struct annibale_sta_join *what)
 	answer = ANSWER_NONE;
 	for (unsigned attempt = 0; attempt < 3 && answer == ANSWER_NONE; attempt++) {
 		radio->answer = ANSWER_NONE;
-		if ((skb = lx_frame_new(radio, 28 + 300, &frame)) == NULL) break;
+		if ((skb = lx_frame_new(radio, 28 + 512, &frame)) == NULL) break;
 		frame = lx_management(radio, frame, 0x00);
 		/* capabilities: an infrastructure network, protected, and of the access point's own what a station repeats */
 		frame[0] = (uint8_t)(0x01 | (open ? 0 : 0x10) | (target->capability & 0x20));
@@ -792,9 +748,10 @@ station_join(struct lx_radio *radio, const struct annibale_sta_join *what)
 		}
 		mutex_unlock(&hw->wiphy->mtx);
 	}
-	printf("lx: the driver is told of the association (rates %#x, HT %s, VHT %s, %u streams)\n",
+	printf("lx: the driver is told of the association (rates %#x, HT %s, VHT %s, HE %s, %u streams)\n",
 	    radio->sta->deflink.supp_rates[channel->band], radio->sta->deflink.ht_cap.ht_supported ? "yes" : "no",
-	    radio->sta->deflink.vht_cap.vht_supported ? "yes" : "no", radio->sta->deflink.rx_nss);
+	    radio->sta->deflink.vht_cap.vht_supported ? "yes" : "no",
+	    radio->sta->deflink.he_cap.has_he ? "yes" : "no", radio->sta->deflink.rx_nss);
 	if (open) goto authorized;
 	if (eap) {
 		lx_os_lock();

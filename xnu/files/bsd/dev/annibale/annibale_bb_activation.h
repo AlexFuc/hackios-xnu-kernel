@@ -373,15 +373,41 @@ bba_uim_read_content(const uint8_t *sdu, uint32_t n, uint8_t *out, uint32_t room
 	return len - 2u;
 }
 
-/* EF_ICCID keeps each digit pair low nibble first: swapped into reading order. */
+/*
+ * EF_ICCID keeps each digit pair low nibble first: swapped into reading order.
+ * ITU-T E.118 telecom ICCIDs begin with MII 0x89 followed by decimal BCD country/issuer
+ * digits in bytes 1..2; bytes 3..9 allow hexadecimal nibbles (e.g. China Mobile) and F
+ * padding while rejecting blank all-0x00 or all-0xff tails from uninitialized card reads.
+ */
 static inline int
 bba_iccid_from_ef(const uint8_t *ef, uint32_t n, uint8_t out[BBA_ICCID_BYTES])
 {
+	uint8_t swapped[BBA_ICCID_BYTES];
+	uint32_t non_zero = 0, non_ff = 0;
+
 	if (n != BBA_ICCID_BYTES) {
 		return 0;
 	}
 	for (uint32_t i = 0; i < BBA_ICCID_BYTES; i++) {
-		out[i] = (uint8_t)(ef[i] << 4 | ef[i] >> 4);
+		swapped[i] = (uint8_t)(ef[i] << 4 | ef[i] >> 4);
+	}
+	if (swapped[0] != 0x89u) {
+		return 0;
+	}
+	for (uint32_t i = 1u; i <= 2u; i++) {
+		if ((swapped[i] >> 4) > 9u || (swapped[i] & 0xfu) > 9u) {
+			return 0;
+		}
+	}
+	for (uint32_t i = 3u; i < BBA_ICCID_BYTES; i++) {
+		non_zero |= swapped[i] != 0x00u;
+		non_ff |= swapped[i] != 0xffu;
+	}
+	if (!non_zero || !non_ff) {
+		return 0;
+	}
+	for (uint32_t i = 0; i < BBA_ICCID_BYTES; i++) {
+		out[i] = swapped[i];
 	}
 	return 1;
 }
