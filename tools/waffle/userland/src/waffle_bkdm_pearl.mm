@@ -58,6 +58,35 @@ extern os_log_t __osLogTrace;
 #define WPEARL_PRESENCE_TIMEOUT_MS  15000
 #define WPEARL_MAX_BIO_FAILS        5u
 
+#include <stdarg.h>
+#include <time.h>
+
+/* Append a diagnostic line to /private/var/tmp/waffle_bkdm.log (0600 root). */
+static void
+wklog(const char *fmt, ...)
+{
+	char buf[512];
+	va_list ap;
+	va_start(ap, fmt);
+	int n = vsnprintf(buf, sizeof(buf), fmt, ap);
+	va_end(ap);
+	if (n <= 0) {
+		return;
+	}
+	if ((size_t)n >= sizeof(buf)) {
+		n = (int)sizeof(buf) - 1;
+	}
+	int fd = open("/private/var/tmp/waffle_bkdm.log", O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+	if (fd < 0) {
+		return;
+	}
+	(void)write(fd, buf, (size_t)n);
+	if (n == 0 || buf[n - 1] != '\n') {
+		(void)write(fd, "\n", 1);
+	}
+	close(fd);
+}
+
 struct wpearl_device_state {
 	uint32_t flags;
 	uint32_t lockState;
@@ -139,6 +168,7 @@ wpearl_query_aks_flags(bool *out_ok)
 	struct wpearl_last_match _lastMatch;
 }
 - (instancetype)initWithFaceFD:(int)fd;
+- (BOOL)listener:(NSXPCListener *)listener shouldAcceptNewConnection:(NSXPCConnection *)newConnection;
 - (void)shutdown;
 - (int)performGetIdentitiesListCommand:(uint32_t)uid outBuffer:(NSMutableData *)buf;
 - (void)registerKeybagNotifications;
@@ -164,8 +194,24 @@ wpearl_query_aks_flags(bool *out_ok)
 
 @implementation WafflePearlXPCServer
 
+- (BOOL)listener:(NSXPCListener *)listener shouldAcceptNewConnection:(NSXPCConnection *)newConnection
+{
+	wklog("connection pid=%d uid=%d euid=%d", (int)newConnection.processIdentifier,
+	    (int)newConnection.effectiveUserIdentifier, (int)newConnection.effectiveGroupIdentifier);
+	struct objc_super sup = { self, [BiometricKitXPCServer class] };
+	SEL sel = @selector(listener:shouldAcceptNewConnection:);
+	if (class_getInstanceMethod([BiometricKitXPCServer class], sel) == NULL) {
+		wklog("BiometricKitXPCServer has no listener delegate method");
+		return NO;
+	}
+	typedef BOOL (*SuperDelegateFn)(struct objc_super *, SEL, id, id);
+	SuperDelegateFn fn = (SuperDelegateFn)(void *)objc_msgSendSuper;
+	return fn(&sup, sel, listener, newConnection);
+}
+
 - (instancetype)initWithFaceFD:(int)fd
 {
+	wklog("server init fd=%d", fd);
 	_faceFd = fd;
 	_hwQueue = dispatch_queue_create("com.waffle.bkdm.pearl.hw", DISPATCH_QUEUE_SERIAL);
 	_activeSeq = 0;
@@ -1222,8 +1268,10 @@ BKDMInitialize(void)
 		}
 		log = gWafflePearlLog ?: OS_LOG_DEFAULT;
 
+		wklog("BKDMInitialize enter uid=%d euid=%d", (int)getuid(), (int)geteuid());
 		int fd = open(WFFACE_KDEV_PATH, O_RDWR | O_CLOEXEC);
 		if (fd < 0) {
+			wklog("open %s failed errno=%d", WFFACE_KDEV_PATH, errno);
 			os_log_info(log, "WafflePearl: %s unavailable (errno=%d), skipping Face ID module",
 			    WFFACE_KDEV_PATH, errno);
 			/* 19 (ENODEV): biometrickitd treats the module as absent hardware without aborting. */
@@ -1231,6 +1279,7 @@ BKDMInitialize(void)
 		}
 		gPearlServer = [[WafflePearlXPCServer alloc] initWithFaceFD:fd];
 		if (gPearlServer == nil) {
+			wklog("server alloc returned nil");
 			close(fd);
 			return EINVAL;
 		}
@@ -1242,9 +1291,11 @@ BKDMInitialize(void)
 			NSXPCListener *l = initMach([NSXPCListener alloc],
 			    sel_registerName("initWithMachServiceName:"), name);
 			if (l == nil) {
+				wklog("listener %s init returned nil", name.UTF8String);
 				os_log_error(log, "WafflePearl: listener %{public}@ unavailable", name);
 				continue;
 			}
+			wklog("listener %s ptr=%p", name.UTF8String, (__bridge void *)l);
 			l.delegate = gPearlServer;
 			if ([l respondsToSelector:@selector(_setQueue:)] && gPearlListenerQueue != nil) {
 				[l _setQueue:gPearlListenerQueue];
@@ -1257,10 +1308,12 @@ BKDMInitialize(void)
 			}
 		}
 		if (gPearlListener == nil && gPearlCompatListener == nil) {
+			wklog("no listener could be created; failing init");
 			[gPearlServer shutdown];
 			gPearlServer = nil;
 			return EINVAL;
 		}
+		wklog("BKDMInitialize ok listener=%p compat=%p", (__bridge void *)gPearlListener, (__bridge void *)gPearlCompatListener);
 		os_log_info(log, "WafflePearl: Face ID XPC listener active on com.apple.pearld");
 		return 0;
 	}
