@@ -11837,6 +11837,14 @@ waffle_store26_init(void)
 		g_is_cdpd = true;
 	} else if (strcmp(prog, "WebSheet") == 0 ||
 	    strcmp(prog, "com.apple.WebKit.Networking") == 0) {
+		/* When libannibale-authcompat.dylib is installed on-device, do not
+		 * hijack Safari / SafariViewService / WebSheet WebKit traffic through
+		 * the legacy waffle_anisetted gsa_proxy (breaks icloud.com/idmsa web
+		 * sign-in and Settings HTTP 409 Terms/SafariViewService sheets). */
+		if (access("/private/var/waffle_auth/lib/libannibale-authcompat.dylib", R_OK) == 0 ||
+		    access("/annibale/lib/libannibale-authcompat.dylib", R_OK) == 0) {
+			return;
+		}
 		g_is_webkit_auth_proc = true;
 	} else if (strcmp(prog, "itunescloudd") == 0 ||
 	    strcmp(prog, "absd") == 0) {

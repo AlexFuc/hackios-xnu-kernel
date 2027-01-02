@@ -2066,19 +2066,37 @@ static id hook_aa_resp_init_media(__attribute__((ns_consumed)) id self, SEL _cmd
     NSString* part = [hr valueForHTTPHeaderField:@"x-apple-user-partition"] ?: @"none";
     NSString* rct = [hr valueForHTTPHeaderField:@"Content-Type"] ?: @"none";
     NSString* bkeys = @"none";
+    NSString* errDetail = @"";
     if ([data isKindOfClass:[NSData class]] && [(NSData*)data length] > 0 && [(NSData*)data length] < 131072) {
       id pl = [NSPropertyListSerialization propertyListWithData:(NSData*)data options:0 format:NULL error:nil];
       if (![pl isKindOfClass:[NSDictionary class]]) {
         pl = [NSJSONSerialization JSONObjectWithData:(NSData*)data options:0 error:nil];
       }
-      if ([pl isKindOfClass:[NSDictionary class]]) bkeys = join_key_names((NSDictionary*)pl);
+      if ([pl isKindOfClass:[NSDictionary class]]) {
+        NSDictionary* pd = (NSDictionary*)pl;
+        bkeys = join_key_names(pd);
+        if (httpSt >= 400) {
+          auto field_str = [&](NSString* k) -> NSString* {
+            id v = pd[k];
+            if ([v isKindOfClass:[NSString class]]) {
+              NSString* s = [(NSString*)v stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
+              return s.length > 120 ? [s substringToIndex:120] : s;
+            }
+            if ([v isKindOfClass:[NSNumber class]]) return [(NSNumber*)v stringValue];
+            return @"none";
+          };
+          errDetail = [NSString stringWithFormat:@" errId=%@ dlgType=%@ locErr=%@ hdr=%@",
+                       field_str(@"ErrorID"), field_str(@"DialogType"),
+                       field_str(@"localizedError"), field_str(@"Header")];
+        }
+      }
     }
-    logf("AAResponse host=%s path=%s http=%ld status=%ld bytes=%lu ct=%s reasonCode=%s part=%s mmeErr=%s rhkeys=[%s] bkeys=[%s]",
+    logf("AAResponse host=%s path=%s http=%ld status=%ld bytes=%lu ct=%s reasonCode=%s part=%s mmeErr=%s rhkeys=[%s] bkeys=[%s]%s",
          host.UTF8String ?: "?", path.UTF8String ?: "/", httpSt, plistSt,
          [data isKindOfClass:[NSData class]] ? (unsigned long)[(NSData*)data length] : 0UL,
          rct.UTF8String ?: "none", reasonCode.UTF8String ?: "none", part.UTF8String ?: "none",
          mmeErr.UTF8String ?: "none", rhkeys.UTF8String ?: "none",
-         bkeys.UTF8String ?: "none");
+         bkeys.UTF8String ?: "none", errDetail.UTF8String ?: "");
   }
   return ret;
 }
@@ -3115,7 +3133,19 @@ static void explain_unsupported_device(UIAlertController* alert) {
 
 static void (*orig_present_vc)(id, SEL, id, BOOL, id) = nullptr;
 static void hook_present_vc(id self, SEL _cmd, id presented, BOOL animated, id completion) {
-  if ([presented isKindOfClass:objc_getClass("UIAlertController")]) explain_unsupported_device(presented);
+  if ([presented isKindOfClass:objc_getClass("UIAlertController")]) {
+    UIAlertController* ac = (UIAlertController*)presented;
+    logf("presentVC UIAlertController title=%.80s msg=%.120s",
+         ac.title.UTF8String ?: "nil", ac.message.UTF8String ?: "nil");
+    explain_unsupported_device(ac);
+  } else if (presented) {
+    const char* cls = object_getClassName(presented);
+    if (cls && (strstr(cls, "Safari") || strstr(cls, "RemoteUI") || strstr(cls, "RUI") ||
+                strstr(cls, "Terms") || strstr(cls, "SignIn") || strstr(cls, "Auth") ||
+                strstr(cls, "Alert") || strstr(cls, "CDP"))) {
+      logf("presentVC %s", cls);
+    }
+  }
   orig_present_vc(self, _cmd, presented, animated, completion);
 }
 
