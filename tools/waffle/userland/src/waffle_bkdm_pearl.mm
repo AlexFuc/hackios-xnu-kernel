@@ -52,6 +52,7 @@ extern os_log_t __osLog;
 extern os_log_t __osLogTrace;
 
 #define WPEARL_IDENTITY_FILE        "bkdm-identity.bin"
+#define WPEARL_PROTECTED_CFG_PLIST  "/private/var/waffle_anisetted/face/protected_config.plist"
 #define WPEARL_ENROLL_SAMPLES       6u
 #define WPEARL_ENROLL_TIMEOUT_MS    45000
 #define WPEARL_MATCH_TIMEOUT_MS     20000
@@ -170,6 +171,11 @@ wpearl_query_aks_flags(bool *out_ok)
 	int _sysIdentEnabled;
 	int _sysLoginEnabled;
 	int _sysUnlockLifetime;
+	NSUUID *_catacombUUID;
+	BOOL _hasPersistedCatacombUUID;
+	uint8_t _persistedCatacombUUID[16];
+	uint32_t _userCatalogFlags;
+	BOOL _needsCatacombSync;
 	BOOL _templatePresent;
 	BOOL _hasIdentity;
 	uint8_t _identityUUID[16];
@@ -179,6 +185,15 @@ wpearl_query_aks_flags(bool *out_ok)
 - (BOOL)listener:(NSXPCListener *)listener shouldAcceptNewConnection:(NSXPCConnection *)newConnection;
 - (void)shutdown;
 - (int)performGetIdentitiesListCommand:(uint32_t)uid outBuffer:(NSMutableData *)buf;
+- (void)loadPersistedConfig;
+- (void)savePersistedConfig;
+- (void)syncPersistedCatacombUUIDIfNeeded;
+- (int)catalogFileStatus:(CatacombComponent *)component;
+- (int)verifyPearlCatalogAfterLoadIntoEmptyList:(BOOL)wasEmpty;
+- (int)verifyPearlCatalog;
+- (int)preparePearlCatalog;
+- (int)ensureCatacombSynced;
+- (int)publishEnrolledIdentity:(BiometricKitIdentity *)ident;
 - (void)registerKeybagNotifications;
 - (void)loadEnrolledIdentity;
 - (BOOL)templatePresentForUid:(uint32_t)uid;
@@ -235,6 +250,30 @@ wpearl_query_aks_flags(bool *out_ok)
 	_lockNotifyToken = -1;
 	_passcodeNotifyToken = -1;
 	_displayOn = YES;
+	_userCatalogFlags = 0u;
+	_needsCatacombSync = NO;
+	_templatePresent = NO;
+	_hasIdentity = NO;
+	memset(_identityUUID, 0, sizeof(_identityUUID));
+	memset(&_lastMatch, 0, sizeof(_lastMatch));
+	[self loadPersistedConfig];
+
+	self = [super init];
+	if (self != nil) {
+		[self loadEnrolledIdentity];
+		int catRc = [self preparePearlCatalog];
+		wklog("catalog.boot enrolled=%d rc=%#x identities=%llu flags=%#x syncNeed=%d",
+		    _hasIdentity ? 1 : 0, catRc, (unsigned long long)[self identitiesCount],
+		    _userCatalogFlags, _needsCatacombSync ? 1 : 0);
+		[self registerKeybagNotifications];
+		os_log_info(gWafflePearlLog ?: OS_LOG_DEFAULT,
+		    "WafflePearl: ready enrolled=%d catRc=%#x", _hasIdentity ? 1 : 0, catRc);
+	}
+	return self;
+}
+
+- (void)loadPersistedConfig
+{
 	_userUnlockEnabled = 1;
 	_userIdentEnabled = 1;
 	_userLoginEnabled = 1;
@@ -244,20 +283,217 @@ wpearl_query_aks_flags(bool *out_ok)
 	_sysIdentEnabled = 1;
 	_sysLoginEnabled = 1;
 	_sysUnlockLifetime = 30;
-	_templatePresent = NO;
-	_hasIdentity = NO;
-	memset(_identityUUID, 0, sizeof(_identityUUID));
-	memset(&_lastMatch, 0, sizeof(_lastMatch));
+	_catacombUUID = [NSUUID UUID];
+	_hasPersistedCatacombUUID = NO;
+	memset(_persistedCatacombUUID, 0, sizeof(_persistedCatacombUUID));
 
-	self = [super init];
-	if (self != nil) {
-		[self registerKeybagNotifications];
-		[self loadEnrolledIdentity];
-		[super setTemplatesAtBoot:_hasIdentity];
-		os_log_info(gWafflePearlLog ?: OS_LOG_DEFAULT,
-		    "WafflePearl: ready enrolled=%d", _hasIdentity ? 1 : 0);
+	NSDictionary *dict = [NSDictionary dictionaryWithContentsOfFile:@WPEARL_PROTECTED_CFG_PLIST];
+	if (![dict isKindOfClass:[NSDictionary class]]) {
+		return;
 	}
-	return self;
+	NSNumber *v;
+	if ((v = dict[@"userUnlock"]) != nil) _userUnlockEnabled = v.intValue;
+	if ((v = dict[@"userIdent"]) != nil) _userIdentEnabled = v.intValue;
+	if ((v = dict[@"userLogin"]) != nil) _userLoginEnabled = v.intValue;
+	if ((v = dict[@"userPay"]) != nil) _userApplePayEnabled = v.intValue;
+	if ((v = dict[@"sysBio"]) != nil) _sysBiometryEnabled = v.intValue;
+	if ((v = dict[@"sysUnlock"]) != nil) _sysUnlockEnabled = v.intValue;
+	if ((v = dict[@"sysIdent"]) != nil) _sysIdentEnabled = v.intValue;
+	if ((v = dict[@"sysLogin"]) != nil) _sysLoginEnabled = v.intValue;
+	if ((v = dict[@"sysLifetime"]) != nil) _sysUnlockLifetime = v.intValue;
+	NSString *uuidStr = dict[@"catacombUUID"];
+	if ([uuidStr isKindOfClass:[NSString class]]) {
+		NSUUID *u = [[NSUUID alloc] initWithUUIDString:uuidStr];
+		if (u != nil) {
+			_catacombUUID = u;
+			[_catacombUUID getUUIDBytes:_persistedCatacombUUID];
+			_hasPersistedCatacombUUID = YES;
+		}
+	}
+}
+
+- (void)savePersistedConfig
+{
+	int dirfd = wf_open_face_dir();
+	if (dirfd >= 0) {
+		close(dirfd);
+	}
+	NSDictionary *dict = @{
+		@"userUnlock": @(_userUnlockEnabled),
+		@"userIdent": @(_userIdentEnabled),
+		@"userLogin": @(_userLoginEnabled),
+		@"userPay": @(_userApplePayEnabled),
+		@"sysBio": @(_sysBiometryEnabled),
+		@"sysUnlock": @(_sysUnlockEnabled),
+		@"sysIdent": @(_sysIdentEnabled),
+		@"sysLogin": @(_sysLoginEnabled),
+		@"sysLifetime": @(_sysUnlockLifetime),
+		@"catacombUUID": _catacombUUID.UUIDString ?: @"",
+	};
+	if ([dict writeToFile:@WPEARL_PROTECTED_CFG_PLIST atomically:YES]) {
+		chmod(WPEARL_PROTECTED_CFG_PLIST, 0600);
+		if (_catacombUUID != nil) {
+			[_catacombUUID getUUIDBytes:_persistedCatacombUUID];
+			_hasPersistedCatacombUUID = YES;
+		}
+	}
+}
+
+- (void)syncPersistedCatacombUUIDIfNeeded
+{
+	if (_catacombUUID == nil) {
+		return;
+	}
+	uint8_t cur[16] = { 0 };
+	[_catacombUUID getUUIDBytes:cur];
+	if (wpearl_catacomb_uuid_needs_persist(_hasPersistedCatacombUUID,
+	    _persistedCatacombUUID, cur)) {
+		[self savePersistedConfig];
+	}
+}
+
+- (int)catalogFileStatus:(CatacombComponent *)component
+{
+	if (component == nil) {
+		return EINVAL;
+	}
+	NSString *dir = [self catacomb].catacombDir;
+	NSString *name = [self catacombFileNameForComponent:component];
+	if (dir.length == 0 || name.length == 0) {
+		return EINVAL;
+	}
+	NSString *path = [dir stringByAppendingPathComponent:name];
+	struct stat st;
+	if (lstat(path.fileSystemRepresentation, &st) != 0) {
+		return errno;
+	}
+	return S_ISREG(st.st_mode) && st.st_size > 0 ? 0 : EIO;
+}
+
+- (int)verifyPearlCatalogAfterLoadIntoEmptyList:(BOOL)wasEmpty
+{
+	NSRecursiveLock *lock = [self catacombLock];
+	[lock lock];
+	uint64_t count = [super identitiesCount];
+	uint32_t expected = (_hasIdentity && _templatePresent) ? 1u : 0u;
+	if (wasEmpty && expected == 0u && count > 0u) {
+		wklog("catalog.unbound archived=%llu local=0", (unsigned long long)count);
+		[super clearTemplateListForUser:[self currentAccountUserID]];
+		count = [super identitiesCount];
+	}
+	int rc = 0;
+	if (count != expected) {
+		rc = ESTALE;
+	} else if (expected == 1u) {
+		NSUUID *uuid = [[NSUUID alloc] initWithUUIDBytes:_identityUUID];
+		if ([super getIdentityObjectByUserID:WPEARL_ACCOUNT_UID UUID:uuid] == nil) {
+			rc = ESTALE;
+		}
+	}
+	[lock unlock];
+	return rc;
+}
+
+- (int)verifyPearlCatalog
+{
+	return [self verifyPearlCatalogAfterLoadIntoEmptyList:NO];
+}
+
+- (int)ensureCatacombSynced
+{
+	NSRecursiveLock *lock = [self catacombLock];
+	[lock lock];
+	if (!_hasIdentity || !_templatePresent) {
+		_needsCatacombSync = NO;
+		[lock unlock];
+		return 0;
+	}
+	[self registerIdentityWithBase];
+	NSUUID *uuid = [[NSUUID alloc] initWithUUIDBytes:_identityUUID];
+	BiometricKitIdentity *ident = [super getIdentityObjectByUserID:WPEARL_ACCOUNT_UID UUID:uuid];
+	if (ident == nil) {
+		[lock unlock];
+		return ENOENT;
+	}
+	(void)[self updatePropertiesOfIdentities];
+	int rc = [self saveCatacombForIdentity:ident];
+	if (rc == 0) {
+		_userCatalogFlags = WPEARL_CATALOG_LOADED;
+		_needsCatacombSync = NO;
+		(void)[self readCatacombState];
+		[self syncPersistedCatacombUUIDIfNeeded];
+	} else {
+		_needsCatacombSync = YES;
+	}
+	wklog("catalog.sync.save rc=%#x flags=%#x identities=%llu", rc, _userCatalogFlags,
+	    (unsigned long long)[super identitiesCount]);
+	[lock unlock];
+	return rc;
+}
+
+- (int)preparePearlCatalog
+{
+	int rc = [self cacheAccessories];
+	if (rc != 0) {
+		wklog("catalog.accessories rc=%#x", rc);
+	}
+	uint32_t uid = [self currentAccountUserID];
+	CatacombComponent *userComp = [CatacombComponent componentForUserID:uid];
+	CatacombComponent *masterComp = [CatacombComponent masterComponent];
+	int userFile = [self catalogFileStatus:userComp];
+	int masterFile = [self catalogFileStatus:masterComp];
+	wklog("catalog.boot files user=%d master=%d hasIdent=%d", userFile, masterFile,
+	    (_hasIdentity && _templatePresent) ? 1 : 0);
+	rc = 0;
+	if (userFile == 0 && masterFile == 0) {
+		rc = [self readCatacombState];
+		if (rc == 0) {
+			rc = [self checkCatacombForUser:uid];
+		}
+		if (rc == 0) {
+			rc = [self verifyPearlCatalog];
+		}
+	}
+	if (_hasIdentity && _templatePresent) {
+		if (userFile != 0 || masterFile != 0 || rc != 0 || [self identitiesCount] == 0) {
+			/* Repair/migrate missing Catacomb for an enrolled local Face ID template
+			 * so loadCatacombAfterFirstUnlock never wipes _cachedIdentities. */
+			[self registerIdentityWithBase];
+			(void)[self updatePropertiesOfIdentities];
+			rc = [self ensureCatacombSynced];
+		} else {
+			(void)[self updatePropertiesOfIdentities];
+		}
+	}
+	[self setTemplatesAtBoot:(_hasIdentity && _templatePresent) || ([self identitiesCount] != 0)];
+	return rc;
+}
+
+- (int)publishEnrolledIdentity:(BiometricKitIdentity *)ident
+{
+	if (ident == nil || ident.uuid == nil || ident.userID != WPEARL_ACCOUNT_UID) {
+		return EINVAL;
+	}
+	NSRecursiveLock *lock = [self catacombLock];
+	[lock lock];
+	if ([super getIdentityObjectByUserID:ident.userID UUID:ident.uuid] == nil) {
+		[self addIdentityObject:ident];
+	}
+	(void)[self updatePropertiesOfIdentities];
+	int rc = [self saveCatacombForIdentity:ident];
+	if (rc == 0) {
+		_userCatalogFlags = WPEARL_CATALOG_LOADED;
+		_needsCatacombSync = NO;
+		(void)[self readCatacombState];
+	} else {
+		_needsCatacombSync = YES;
+	}
+	wklog("enroll.publish rc=%#x identities=%llu flags=%#x", rc,
+	    (unsigned long long)[super identitiesCount], _userCatalogFlags);
+	[lock unlock];
+	[self syncPersistedCatacombUUIDIfNeeded];
+	[self updateEnrollmentChangedNotification:YES];
+	return rc;
 }
 
 - (void)shutdown
@@ -327,6 +563,9 @@ wpearl_query_aks_flags(bool *out_ok)
 			if (s->_bioLockedOut) {
 				s->_bioLockedOut = NO;
 				[s postGeneralLockoutStateNotification];
+			}
+			if (s->_needsCatacombSync && s->_hasIdentity && s->_templatePresent) {
+				(void)[s ensureCatacombSynced];
 			}
 		}
 	});
@@ -440,7 +679,6 @@ wpearl_query_aks_flags(bool *out_ok)
 	}
 	memcpy(_identityUUID, uuid, sizeof(_identityUUID));
 	_hasIdentity = YES;
-	[self registerIdentityWithBase];
 }
 
 - (int)removeEnrolledIdentityForUid:(uint32_t)uid
@@ -719,10 +957,218 @@ wpearl_query_aks_flags(bool *out_ok)
 	return [NSData data];
 }
 
+- (uint64_t)identitiesCount
+{
+	NSRecursiveLock *lock = [self catacombLock];
+	[lock lock];
+	uint64_t count = [super identitiesCount];
+	[lock unlock];
+	return count;
+}
+
+- (NSArray *)identitiesOfUser:(uint32_t)uid
+{
+	NSRecursiveLock *lock = [self catacombLock];
+	[lock lock];
+	NSArray *identities = [super identitiesOfUser:uid];
+	if (uid == WPEARL_ACCOUNT_UID && _hasIdentity && _templatePresent &&
+	    (identities == nil || identities.count == 0)) {
+		[self registerIdentityWithBase];
+		identities = [super identitiesOfUser:uid];
+	}
+	[lock unlock];
+	return identities;
+}
+
+- (int)syncTemplateListForUser:(uint32_t)uid
+{
+	NSRecursiveLock *lock = [self catacombLock];
+	[lock lock];
+	int rc = [self verifyPearlCatalog];
+	if (rc != 0 && _hasIdentity && _templatePresent) {
+		[self registerIdentityWithBase];
+		rc = [self verifyPearlCatalog];
+	}
+	if (rc == 0) {
+		rc = [super syncTemplateListForUser:uid];
+	}
+	[lock unlock];
+	return rc;
+}
+
+- (int)loadCatacombForUser:(uint32_t)uid
+{
+	NSRecursiveLock *lock = [self catacombLock];
+	[lock lock];
+	if (_userCatalogFlags & WPEARL_CATALOG_DIRTY) {
+		[lock unlock];
+		return EBUSY;
+	}
+	BOOL wasEmpty = [super identitiesCount] == 0;
+	int rc = [super loadCatacombForUser:uid];
+	if (uid == WPEARL_ACCOUNT_UID) {
+		_userCatalogFlags &= ~WPEARL_CATALOG_LOADED;
+		if (_hasIdentity && _templatePresent) {
+			if (rc != 0 || [self verifyPearlCatalogAfterLoadIntoEmptyList:wasEmpty] != 0) {
+				[self registerIdentityWithBase];
+				(void)[self updatePropertiesOfIdentities];
+				int src = [self ensureCatacombSynced];
+				rc = (src == 0) ? 0 : 0;
+			} else {
+				_userCatalogFlags |= WPEARL_CATALOG_LOADED;
+				(void)[self readCatacombState];
+			}
+		} else {
+			if ([super identitiesCount] > 0) {
+				[super clearTemplateListForUser:uid];
+			}
+			rc = 0;
+		}
+	}
+	wklog("catalog.load uid=%u rc=%#x flags=%#x identities=%llu", uid, rc,
+	    _userCatalogFlags, (unsigned long long)[super identitiesCount]);
+	[lock unlock];
+	return rc;
+}
+
+- (void)clearTemplateList
+{
+	NSRecursiveLock *lock = [self catacombLock];
+	[lock lock];
+	[super clearTemplateList];
+	_userCatalogFlags = wpearl_catalog_flags_on_clear(_userCatalogFlags);
+	[lock unlock];
+}
+
+- (void)clearTemplateListForUser:(uint32_t)uid
+{
+	NSRecursiveLock *lock = [self catacombLock];
+	[lock lock];
+	[super clearTemplateListForUser:uid];
+	if (uid == WPEARL_ACCOUNT_UID) {
+		_userCatalogFlags = wpearl_catalog_flags_on_clear(_userCatalogFlags);
+	}
+	[lock unlock];
+}
+
+- (void)removeIdentityObject:(BiometricKitIdentity *)identity
+{
+	NSRecursiveLock *lock = [self catacombLock];
+	[lock lock];
+	uint64_t before = [super identitiesCount];
+	[super removeIdentityObject:identity];
+	if (identity.userID == WPEARL_ACCOUNT_UID && [super identitiesCount] < before) {
+		_userCatalogFlags |= WPEARL_CATALOG_DIRTY;
+	}
+	[lock unlock];
+}
+
+- (int)saveCatacombForComponents:(NSArray<CatacombComponent *> *)components
+{
+	NSRecursiveLock *lock = [self catacombLock];
+	[lock lock];
+	CatacombComponent *user = [CatacombComponent componentForUserID:WPEARL_ACCOUNT_UID];
+	BOOL savingUser = components ? [components containsObject:user] :
+	    (_userCatalogFlags & WPEARL_CATALOG_DIRTY) != 0;
+	int rc = [super saveCatacombForComponents:components];
+	if (savingUser && rc == 0) {
+		rc = [self catalogFileStatus:user];
+		if (rc == 0) {
+			_userCatalogFlags = WPEARL_CATALOG_LOADED;
+			(void)[self readCatacombState];
+		} else {
+			_userCatalogFlags = WPEARL_CATALOG_DIRTY;
+		}
+	}
+	[lock unlock];
+	return rc;
+}
+
 - (int)performGetCatacombStateCommand:(NSMutableData *)buf
+{
+	if (buf == nil) {
+		return EINVAL;
+	}
+	[buf setLength:0];
+	CatacombComponent *master = [CatacombComponent masterComponent];
+	CatacombComponent *user = [CatacombComponent componentForUserID:WPEARL_ACCOUNT_UID];
+	if (master == nil || user == nil) {
+		return EIO;
+	}
+	for (CatacombComponent *component in @[master, user]) {
+		int rc = [self catalogFileStatus:component];
+		if (rc == ENOENT) {
+			continue;
+		}
+		if (rc != 0) {
+			[buf setLength:0];
+			return rc;
+		}
+		struct wpearl_catacomb_state st = {
+			.uid = component.userID,
+			.state = WPEARL_CATALOG_PRESENT,
+		};
+		if (component == user) {
+			NSRecursiveLock *lock = [self catacombLock];
+			[lock lock];
+			st.state |= _userCatalogFlags;
+			[lock unlock];
+		}
+		[buf appendBytes:&st length:sizeof(st)];
+	}
+	return 0;
+}
+
+- (int)performGetCatacombGroupStateCommand:(NSMutableData *)buf
 {
 	if (buf != nil) {
 		[buf setLength:0];
+	}
+	return 0;
+}
+
+- (int)performPrepareSaveCatacombCommand:(CatacombComponent *)comp outDataSize:(uint32_t *)outSize
+{
+	(void)comp;
+	if (outSize != NULL) {
+		*outSize = 16u;
+	}
+	return 0;
+}
+
+- (int)performCompleteSaveCatacombCommand:(CatacombComponent *)comp outBuffer:(NSMutableData *)buf
+{
+	(void)comp;
+	if (buf != nil) {
+		uint8_t uuidBytes[16] = { 0 };
+		[_catacombUUID getUUIDBytes:uuidBytes];
+		[buf setLength:0];
+		[buf appendBytes:uuidBytes length:sizeof(uuidBytes)];
+	}
+	return 0;
+}
+
+- (int)performConfirmSaveCatacombCommand:(CatacombComponent *)comp
+{
+	(void)comp;
+	return 0;
+}
+
+- (int)performNoCatacombCommand:(uint32_t)uid
+{
+	(void)uid;
+	return 0;
+}
+
+- (int)performLoadCatacombCommand:(CatacombComponent *)comp inData:(NSData *)data
+{
+	(void)comp;
+	if (data != nil && data.length == 16) {
+		NSUUID *u = [[NSUUID alloc] initWithUUIDBytes:(const unsigned char *)data.bytes];
+		if (u != nil) {
+			_catacombUUID = u;
+			[self syncPersistedCatacombUUIDIfNeeded];
+		}
 	}
 	return 0;
 }
@@ -731,8 +1177,7 @@ wpearl_query_aks_flags(bool *out_ok)
 {
 	(void)uid;
 	if (outUUID != NULL) {
-		uint8_t zero[16] = { 0 };
-		*outUUID = [[NSUUID alloc] initWithUUIDBytes:_hasIdentity ? _identityUUID : zero];
+		*outUUID = _catacombUUID;
 	}
 	return 0;
 }
@@ -811,6 +1256,7 @@ wpearl_query_aks_flags(bool *out_ok)
 		if (cfg.identificationEnabled >= 0) _userIdentEnabled = cfg.identificationEnabled ? 1 : 0;
 		if (cfg.loginEnabled >= 0) _userLoginEnabled = cfg.loginEnabled ? 1 : 0;
 		if (cfg.applePayEnabled >= 0) _userApplePayEnabled = cfg.applePayEnabled ? 1 : 0;
+		[self savePersistedConfig];
 	}
 	return 0;
 }
@@ -825,6 +1271,7 @@ wpearl_query_aks_flags(bool *out_ok)
 		if (cfg.identificationEnabled >= 0) _sysIdentEnabled = cfg.identificationEnabled ? 1 : 0;
 		if (cfg.loginEnabled >= 0) _sysLoginEnabled = cfg.loginEnabled ? 1 : 0;
 		if (cfg.unlockTokenMaxLifetime > 0) _sysUnlockLifetime = cfg.unlockTokenMaxLifetime;
+		[self savePersistedConfig];
 	}
 	return 0;
 }
@@ -863,6 +1310,9 @@ wpearl_query_aks_flags(bool *out_ok)
 	NSNumber *ctc = options[@"BKOptionEnrollClientToComplete"];
 	BOOL clientToComplete = [ctc isKindOfClass:[NSNumber class]] ? ctc.boolValue : NO;
 	atomic_store(&_enrollClientToComplete, clientToComplete);
+	/* Touch the preview tap marker before BiometricKitUI brings up IMX615 so
+	 * cameracaptured publishes frames from its very first preview frame. */
+	wf_touch_tap_request();
 	wklog("initEnrollOperation type=%d uid=%u clientToComplete=%d opts=%s",
 	    biometricType, userID, clientToComplete ? 1 : 0,
 	    options ? options.description.UTF8String : "nil");
@@ -1384,7 +1834,8 @@ wpearl_clampf(float v, float lo, float hi)
 				NSMutableArray<WFFacePrint *> *toSave = [NSMutableArray arrayWithArray:prints];
 				/* If augmenting an existing enrollment (Scan 2), merge compatible Scan 1 prints. */
 				if (self->_hasIdentity) {
-					NSArray<WFFacePrint *> *prev = wf_templates_for(uid, NAN, NULL);
+					float prevThr = 0.0f;
+					NSArray<WFFacePrint *> *prev = wf_templates_for(uid, NAN, &prevThr);
 					if (prev != nil) {
 						for (WFFacePrint *pp in prev) {
 							if (toSave.count >= WFFACE_TEMPLATE_MAX) {
@@ -1476,13 +1927,12 @@ wpearl_clampf(float v, float lo, float hi)
 			memcpy(self->_identityUUID, uuidBox.b, 16);
 			self->_hasIdentity = YES;
 			self->_templatePresent = YES;
-			[self registerIdentityWithBase];
+			(void)[self publishEnrolledIdentity:ident];
 			if (self->_currentOp == op) {
 				self->_currentOp = nil;
 			}
 			[self sendStatusMessage:(WPEARL_STATUS_ENROLL_PROGRESS + 255u) toClient:client];
 			[client enrollResult:ident details:enrollDetails];
-			[self updateEnrollmentChangedNotification:YES];
 			[self switchToNextBioOperation:YES];
 		});
 		}

@@ -101,10 +101,48 @@ struct wpearl_daemon_info {
 	uint8_t  flags[3];
 } __attribute__((packed));
 
+enum {
+	WPEARL_CATALOG_PRESENT = 1u,
+	WPEARL_CATALOG_LOADED  = 2u,
+	WPEARL_CATALOG_DIRTY   = 4u,
+};
+
 struct wpearl_catacomb_state {
 	uint32_t uid;
 	uint32_t state;
 } __attribute__((packed));
+
+static inline uint32_t
+wpearl_catalog_flags_on_clear(uint32_t current_flags)
+{
+	return current_flags & ~WPEARL_CATALOG_LOADED;
+}
+
+static inline bool
+wpearl_uuid_is_zero(const uint8_t uuid[16])
+{
+	if (uuid == NULL) {
+		return true;
+	}
+	uint8_t acc = 0u;
+	for (size_t i = 0; i < 16u; i++) {
+		acc |= uuid[i];
+	}
+	return acc == 0u;
+}
+
+static inline bool
+wpearl_catacomb_uuid_needs_persist(bool has_persisted_uuid,
+    const uint8_t persisted_uuid[16], const uint8_t current_uuid[16])
+{
+	if (current_uuid == NULL || wpearl_uuid_is_zero(current_uuid)) {
+		return false;
+	}
+	if (!has_persisted_uuid || persisted_uuid == NULL) {
+		return true;
+	}
+	return memcmp(persisted_uuid, current_uuid, 16u) != 0;
+}
 
 struct wpearl_selection {
 	struct wpearl_ident ident;
@@ -142,19 +180,6 @@ wpearl_get_le32(const uint8_t *p)
 {
 	return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
 	    ((uint32_t)p[3] << 24);
-}
-
-static inline bool
-wpearl_uuid_is_zero(const uint8_t uuid[16])
-{
-	if (uuid == NULL) {
-		return true;
-	}
-	uint8_t acc = 0u;
-	for (size_t i = 0; i < 16u; i++) {
-		acc |= uuid[i];
-	}
-	return acc == 0u;
 }
 
 static inline uint32_t

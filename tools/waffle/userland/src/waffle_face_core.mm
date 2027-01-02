@@ -1515,7 +1515,9 @@ wf_make_bgra_pixel_buffer(const uint8_t *bgra, uint32_t width, uint32_t height)
 	return pb;
 }
 
-static void
+static volatile int g_tap_req_users;
+
+void
 wf_touch_tap_request(void)
 {
 	int fd = open(WAFFLE_FACE_TAP_REQ_PATH, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
@@ -1524,6 +1526,13 @@ wf_touch_tap_request(void)
 		(void)write(fd, "1\n", 2);
 		close(fd);
 	}
+}
+#else
+static volatile int g_tap_req_users;
+
+void
+wf_touch_tap_request(void)
+{
 }
 #endif /* TARGET_OS_IPHONE && !WAFFLE_FACED_HOST_TEST */
 
@@ -1642,7 +1651,13 @@ wf_touch_tap_request(void)
 	uint8_t *tapBuf = NULL;
 	size_t tapCap = 0;
 	uint64_t lastTapSeq = 0;
-	int64_t tapWaitUntil = _preferTap ? (wf_now_ms() + 1200) : 0;
+	/* During Face ID enrollment (_preferTap), BiometricKitUI owns IMX615 via
+	 * cameracaptured and needs ~1.5-3.0 s to bring up the preview pipeline.
+	 * Wait up to 10 s for tap frames so we never steal /dev/annibale-camera
+	 * from cameracaptured and black out the viewfinder.  Lockscreen match
+	 * uses _preferTap=NO and opens direct IMX615 immediately (0 ms). */
+	int64_t tapWaitUntil = _preferTap ? (wf_now_ms() + 10000) : 0;
+	int64_t lastTapTouchMs = wf_now_ms();
 	int64_t directRetryAt = 0;
 	int64_t lastEmitMs = 0;
 	unsigned directFrames = 0;
@@ -1744,6 +1759,12 @@ wf_touch_tap_request(void)
 		}
 
 		/* Not holding /dev/annibale-camera: prefer preview tap while fresh. */
+		if (_preferTap && now - lastTapTouchMs >= 500) {
+			lastTapTouchMs = now;
+			if (access(WAFFLE_FACE_TAP_REQ_PATH, F_OK) != 0) {
+				wf_touch_tap_request();
+			}
+		}
 		if ([self tryReadTapFrame:&lastTapSeq tapBuf:&tapBuf tapCap:&tapCap]) {
 			if (!loggedTap) {
 				wf_log("camera: receiving front preview tap frames (seq=%llu)",
@@ -1813,6 +1834,7 @@ wf_touch_tap_request(void)
 	}
 #if TARGET_OS_IPHONE && !defined(WAFFLE_FACED_HOST_TEST)
 	if (access(WFTAP_CAM_DEVICE, F_OK) == 0) {
+		__atomic_add_fetch(&g_tap_req_users, 1, __ATOMIC_ACQ_REL);
 		wf_touch_tap_request();
 		pthread_mutex_lock(&_mu);
 		_seq = 0;
@@ -2011,7 +2033,10 @@ wf_touch_tap_request(void)
 		_running = NO;
 		pthread_cond_broadcast(&_cv);
 		pthread_mutex_unlock(&_mu);
-		(void)unlink(WAFFLE_FACE_TAP_REQ_PATH);
+		if (__atomic_sub_fetch(&g_tap_req_users, 1, __ATOMIC_ACQ_REL) <= 0) {
+			__atomic_store_n(&g_tap_req_users, 0, __ATOMIC_RELEASE);
+			(void)unlink(WAFFLE_FACE_TAP_REQ_PATH);
+		}
 		dispatch_sync(_queue, ^{
 			pthread_mutex_lock(&self->_mu);
 			if (self->_latest != NULL) {
@@ -2239,7 +2264,9 @@ wf_templates_for(uint32_t uid, float threshold_override, float *out_threshold)
 	}
 	float thr = wfface_threshold_valid(threshold_override) ? threshold_override :
 	    (wfface_threshold_valid(file_thr) ? file_thr : wf_default_threshold_for_prints(prints));
-	*out_threshold = thr;
+	if (out_threshold != NULL) {
+		*out_threshold = thr;
+	}
 	return prints;
 }
 

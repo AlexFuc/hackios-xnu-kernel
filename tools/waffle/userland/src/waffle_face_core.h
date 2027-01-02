@@ -101,6 +101,7 @@ int wf_face_match_ext(uint32_t uid, bool for_unlock, bool for_credential_set,
     const uint8_t *acm_context, uint32_t acm_len, struct wfface_match_req *out);
 int wf_face_drop(void);
 void wf_post_unlock_notify(void);
+void wf_touch_tap_request(void);
 
 #ifdef __cplusplus
 }

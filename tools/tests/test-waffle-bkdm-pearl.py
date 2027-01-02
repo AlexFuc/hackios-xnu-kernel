@@ -65,6 +65,18 @@ static void check_structs(void)
     assert(WPEARL_ENROLL_SCAN2_SAMPLES >= 2u);
     assert(WPEARL_MAX_IDENTITIES == 1u);
     assert(WPEARL_ACCOUNT_UID == 501u);
+    assert(wpearl_catalog_flags_on_clear(WPEARL_CATALOG_LOADED) == 0u);
+    assert(wpearl_catalog_flags_on_clear(WPEARL_CATALOG_LOADED | WPEARL_CATALOG_DIRTY) ==
+        WPEARL_CATALOG_DIRTY);
+    uint8_t zero16[16] = { 0 };
+    uint8_t u1[16] = { 1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16 };
+    uint8_t u2[16] = { 16,15,14,13,12,11,10,9,8,7,6,5,4,3,2,1 };
+    assert(wpearl_uuid_is_zero(zero16));
+    assert(!wpearl_uuid_is_zero(u1));
+    assert(!wpearl_catacomb_uuid_needs_persist(false, zero16, zero16));
+    assert(wpearl_catacomb_uuid_needs_persist(false, zero16, u1));
+    assert(!wpearl_catacomb_uuid_needs_persist(true, u1, u1));
+    assert(wpearl_catacomb_uuid_needs_persist(true, u1, u2));
 }
 
 static void check_sks(void)
@@ -594,6 +606,16 @@ def test_plugin_static():
         "@\"BKMatchDetailCredentialAdded\"",
         "@\"BKMatchDetailResultIgnored\"",
         "forCredentialSet",
+        "preparePearlCatalog",
+        "publishEnrolledIdentity:",
+        "loadCatacombForUser:",
+        "performPrepareSaveCatacombCommand:",
+        "performCompleteSaveCatacombCommand:",
+        "performConfirmSaveCatacombCommand:",
+        "performLoadCatacombCommand:",
+        "performNoCatacombCommand:",
+        "savePersistedConfig",
+        "wf_touch_tap_request()",
     ):
         assert tok in s, tok
     # Credential set passes the ACM context through to the kernel gate.

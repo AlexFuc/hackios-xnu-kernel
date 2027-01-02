@@ -95,6 +95,16 @@ extern os_log_t gWafflePearlLog;
 @property (nonatomic, assign) int periocularMatchEnabled;
 @end
 
+@interface BKCatacomb : NSObject
+@property (nonatomic, readonly) NSString *catacombDir;
+@end
+
+@interface CatacombComponent : NSObject
++ (instancetype)masterComponent;
++ (instancetype)componentForUserID:(uint32_t)uid;
+@property (nonatomic, readonly) uint32_t userID;
+@end
+
 @interface BiometricKitXPCServer : NSObject <NSXPCListenerDelegate>
 - (dispatch_queue_t)cmdDispatchQueue;
 - (NSArray<BiometricOperation *> *)activeBioOpsQueue;
@@ -116,6 +126,18 @@ extern os_log_t gWafflePearlLog;
 - (void)switchToNextBioOperation:(BOOL)stopCurrent;
 - (void)updateEnrollmentChangedNotification:(BOOL)enrolled;
 - (void)postGeneralLockoutStateNotification;
+- (BKCatacomb *)catacomb;
+- (NSRecursiveLock *)catacombLock;
+- (int)readCatacombState;
+- (int)checkCatacombForUser:(uint32_t)uid;
+- (int)syncTemplateListForUser:(uint32_t)uid;
+- (int)loadCatacombForUser:(uint32_t)uid;
+- (void)clearTemplateList;
+- (void)clearTemplateListForUser:(uint32_t)uid;
+- (int)saveCatacombForComponents:(NSArray<CatacombComponent *> *)components;
+- (int)saveCatacombForIdentity:(BiometricKitIdentity *)identity;
+- (int)cacheAccessories;
+- (NSString *)catacombFileNameForComponent:(CatacombComponent *)component;
 - (uint64_t)identitiesCount;
 - (NSArray *)identitiesOfUser:(uint32_t)uid;
 - (BiometricKitIdentity *)getIdentityObjectByUserID:(uint32_t)uid UUID:(NSUUID *)uuid;
@@ -123,7 +145,6 @@ extern os_log_t gWafflePearlLog;
 - (void)removeIdentityObject:(BiometricKitIdentity *)identity;
 - (int)updatePropertiesOfIdentities;
 - (void)setTemplatesAtBoot:(BOOL)val;
-- (int)readCatacombState;
 @end
 
 #endif /* __OBJC__ */
