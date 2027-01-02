@@ -39,7 +39,134 @@
 
 #include "waffle_faced_compat.h"
 #include "waffle_face_tap.h"
+#include "waffle_face_embed.h"
 #include "waffle_face_core.h"
+
+#pragma mark - WFFacePrint (Vision feature print + pure-C local embedding fallback)
+
+@implementation WFFacePrint
+
+@synthesize isLocalEmbed = _isLocalEmbed;
+
++ (BOOL)supportsSecureCoding
+{
+	return YES;
+}
+
++ (instancetype)printWithVisionObservation:(VNFeaturePrintObservation *)obs
+{
+	if (obs == nil || obs.data.length == 0 || obs.elementCount == 0) {
+		return nil;
+	}
+	WFFacePrint *p = [[WFFacePrint alloc] init];
+	if (p != nil) {
+		p->_visionPrint = obs;
+		p->_isLocalEmbed = NO;
+	}
+	return p;
+}
+
++ (instancetype)printWithLocalVector:(const float[WFFACE_EMBED_DIM])vec
+{
+	if (vec == NULL) {
+		return nil;
+	}
+	uint8_t raw[WFFACE_EMBED_BLOB_SIZE];
+	wfface_embed_blob_encode(vec, raw);
+	float decoded[WFFACE_EMBED_DIM];
+	if (!wfface_embed_blob_decode(raw, sizeof(raw), decoded)) {
+		return nil;
+	}
+	WFFacePrint *p = [[WFFacePrint alloc] init];
+	if (p != nil) {
+		p->_localBlob = [NSData dataWithBytes:raw length:sizeof(raw)];
+		memcpy(p->_localVec, decoded, sizeof(decoded));
+		p->_isLocalEmbed = YES;
+	}
+	return p;
+}
+
+- (void)encodeWithCoder:(NSCoder *)coder
+{
+	if (_isLocalEmbed && _localBlob != nil) {
+		[coder encodeObject:_localBlob forKey:@"wfLocalEmbed"];
+	} else if (_visionPrint != nil) {
+		[coder encodeObject:_visionPrint forKey:@"wfVisionPrint"];
+	}
+}
+
+- (instancetype)initWithCoder:(NSCoder *)coder
+{
+	self = [super init];
+	if (self == nil) {
+		return nil;
+	}
+	NSData *blob = [coder decodeObjectOfClass:[NSData class] forKey:@"wfLocalEmbed"];
+	if (blob != nil) {
+		if (!wfface_embed_blob_decode((const uint8_t *)blob.bytes, blob.length, _localVec)) {
+			return nil;
+		}
+		_localBlob = blob;
+		_isLocalEmbed = YES;
+		return self;
+	}
+	VNFeaturePrintObservation *vp = [coder decodeObjectOfClass:[VNFeaturePrintObservation class]
+	    forKey:@"wfVisionPrint"];
+	if (vp != nil && vp.data.length > 0 && vp.elementCount > 0) {
+		_visionPrint = vp;
+		_isLocalEmbed = NO;
+		return self;
+	}
+	return nil;
+}
+
+- (BOOL)computeDistance:(float *)outDist
+    toFeaturePrintObservation:(id)other
+                        error:(NSError **)errOut
+{
+	if (outDist == NULL || other == nil) {
+		if (errOut) {
+			*errOut = [NSError errorWithDomain:@"waffle_faced" code:20 userInfo:@{
+				NSLocalizedDescriptionKey: @"invalid distance arguments" }];
+		}
+		return NO;
+	}
+	if (_isLocalEmbed) {
+		if (![other isKindOfClass:[WFFacePrint class]] || !((WFFacePrint *)other)->_isLocalEmbed) {
+			if (errOut) {
+				*errOut = [NSError errorWithDomain:@"waffle_faced" code:21 userInfo:@{
+					NSLocalizedDescriptionKey: @"incompatible face print representation" }];
+			}
+			return NO;
+		}
+		*outDist = wfface_embed_distance(_localVec, ((WFFacePrint *)other)->_localVec);
+		return YES;
+	}
+	VNFeaturePrintObservation *otherVp = nil;
+	if ([other isKindOfClass:[WFFacePrint class]]) {
+		WFFacePrint *ow = (WFFacePrint *)other;
+		if (ow->_isLocalEmbed) {
+			if (errOut) {
+				*errOut = [NSError errorWithDomain:@"waffle_faced" code:21 userInfo:@{
+					NSLocalizedDescriptionKey: @"incompatible face print representation" }];
+			}
+			return NO;
+		}
+		otherVp = ow->_visionPrint;
+	} else if ([other isKindOfClass:[VNFeaturePrintObservation class]]) {
+		otherVp = (VNFeaturePrintObservation *)other;
+	}
+	if (_visionPrint == nil || otherVp == nil) {
+		if (errOut) {
+			*errOut = [NSError errorWithDomain:@"waffle_faced" code:22 userInfo:@{
+				NSLocalizedDescriptionKey: @"missing Vision feature print" }];
+		}
+		return NO;
+	}
+	return [_visionPrint computeDistance:outDist toFeaturePrintObservation:otherVp error:errOut];
+}
+
+@end
 
 #pragma mark - logging and time
 
@@ -445,28 +572,212 @@ wf_expand_roi(CGRect roi)
 	return out;
 }
 
-/* Runs CPU-only face detection and feature print extraction on already-built
- * handlers.  If Vision's face detector returns no hit but software CIDetector
- * already localized a single face (fallbackBox non-empty), extract the feature
- * print on that ROI so slightly angled/low-light frames still enroll cleanly. */
-static VNFeaturePrintObservation *
-wf_face_print_from_handlers_ex(VNImageRequestHandler *detHandler, VNImageRequestHandler *fpHandler,
-    CGRect fallbackBox, bool fallbackMulti, wf_face_info *info)
+static uint32_t g_vision_fp_broken = 0u;
+static uint32_t g_vision_lm_broken = 0u;
+
+static bool
+wf_force_local_embed_enabled(void)
 {
-	VNFeaturePrintObservation *result = nil;
+	static int cached = -1;
+	if (cached < 0) {
+		const char *v = getenv("WAFFLE_FACE_FORCE_LOCAL_EMBED");
+		cached = (v != NULL && v[0] != '\0' && strcmp(v, "0") != 0) ? 1 : 0;
+	}
+	return cached != 0;
+}
+
+/* Rotate cardinal EXIF orientation (1/6/3/8) by cwSteps * 90 deg clockwise. */
+static CGImagePropertyOrientation
+wf_exif_rotate_cw(CGImagePropertyOrientation ori, int cwSteps)
+{
+	static const CGImagePropertyOrientation ring[4] = {
+		kCGImagePropertyOrientationUp,
+		kCGImagePropertyOrientationRight,
+		kCGImagePropertyOrientationDown,
+		kCGImagePropertyOrientationLeft,
+	};
+	int idx = 0;
+	for (int i = 0; i < 4; i++) {
+		if (ring[i] == ori) {
+			idx = i;
+			break;
+		}
+	}
+	return ring[(idx + (cwSteps & 3)) & 3];
+}
+
+/* Given VNFaceObservation.roll (radians) in probeOrient space, return the
+ * cardinal EXIF orientation that makes the face upright (|roll| <= pi/4). */
+static CGImagePropertyOrientation
+wf_canon_orient_from_roll(CGImagePropertyOrientation probeOrient, double rollRad)
+{
+	const double q = 0.7853981633974483; /* pi/4 */
+	if (fabs(rollRad) <= q) {
+		return probeOrient;
+	}
+	if (fabs(rollRad) >= 3.0 * q) {
+		return wf_exif_rotate_cw(probeOrient, 2);
+	}
+	return wf_exif_rotate_cw(probeOrient, rollRad > 0.0 ? 1 : 3);
+}
+
+static void
+wf_region_center_norm(VNFaceLandmarkRegion2D *reg, CGRect bb,
+    float out[2], uint32_t *mask, uint32_t bit)
+{
+	if (reg == nil || reg.pointCount == 0u) {
+		return;
+	}
+	const CGPoint *pts = reg.normalizedPoints;
+	if (pts == NULL) {
+		return;
+	}
+	double sx = 0.0, sy = 0.0;
+	for (NSUInteger i = 0; i < reg.pointCount; i++) {
+		sx += pts[i].x;
+		sy += pts[i].y;
+	}
+	double lx = sx / (double)reg.pointCount;
+	double ly = sy / (double)reg.pointCount;
+	out[0] = (float)(bb.origin.x + lx * bb.size.width);
+	out[1] = (float)(1.0 - (bb.origin.y + ly * bb.size.height));
+	*mask |= bit;
+}
+
+/* Refine facial landmarks on an already-detected face using CPU-backed Rev 2
+ * (landmarkRefinerAndPupil_v2.bin on stock iOS 26 23G90). */
+static bool
+wf_extract_landmarks_rev2(VNImageRequestHandler *handler, VNFaceObservation *face,
+    struct wfface_landmarks_norm *outLm)
+{
+	memset(outLm, 0, sizeof(*outLm));
+	if (handler == nil || face == nil ||
+	    __atomic_load_n(&g_vision_lm_broken, __ATOMIC_RELAXED) != 0u) {
+		return false;
+	}
+	VNDetectFaceLandmarksRequest *lmReq = [[VNDetectFaceLandmarksRequest alloc] init];
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+	lmReq.revision = VNDetectFaceLandmarksRequestRevision2;
+#pragma clang diagnostic pop
+	lmReq.inputFaceObservations = @[face];
+	wf_configure_cpu_request(lmReq);
+	NSError *err = nil;
+	if (![handler performRequests:@[lmReq] error:&err]) {
+		if (__atomic_exchange_n(&g_vision_lm_broken, 1u, __ATOMIC_RELAXED) == 0u) {
+			wf_log("vision: landmarks rev2 failed (%s); using bbox-only local alignment",
+			    err ? err.localizedDescription.UTF8String : "unknown");
+		}
+		return false;
+	}
+	VNFaceObservation *lf = lmReq.results.firstObject;
+	VNFaceLandmarks2D *lms = lf.landmarks;
+	if (lms == nil) {
+		return false;
+	}
+	CGRect bb = lf.boundingBox;
+	wf_region_center_norm(lms.leftEye, bb, outLm->left_eye, &outLm->mask, WFFACE_LM_LEFT_EYE);
+	wf_region_center_norm(lms.rightEye, bb, outLm->right_eye, &outLm->mask, WFFACE_LM_RIGHT_EYE);
+	wf_region_center_norm(lms.nose, bb, outLm->nose, &outLm->mask, WFFACE_LM_NOSE);
+	wf_region_center_norm(lms.noseCrest, bb, outLm->nose_crest, &outLm->mask, WFFACE_LM_NOSE_CREST);
+	wf_region_center_norm(lms.outerLips, bb, outLm->outer_lips, &outLm->mask, WFFACE_LM_OUTER_LIPS);
+	wf_region_center_norm(lms.innerLips, bb, outLm->inner_lips, &outLm->mask, WFFACE_LM_INNER_LIPS);
+	wf_region_center_norm(lms.leftEyebrow, bb, outLm->left_brow, &outLm->mask, WFFACE_LM_LEFT_BROW);
+	wf_region_center_norm(lms.rightEyebrow, bb, outLm->right_brow, &outLm->mask, WFFACE_LM_RIGHT_BROW);
+	wf_region_center_norm(lms.faceContour, bb, outLm->contour, &outLm->mask, WFFACE_LM_CONTOUR);
+	return (outLm->mask & (WFFACE_LM_LEFT_EYE | WFFACE_LM_RIGHT_EYE)) ==
+	    (WFFACE_LM_LEFT_EYE | WFFACE_LM_RIGHT_EYE);
+}
+
+static WFFacePrint *
+wf_local_print_from_bgra(const uint8_t *base, size_t bpr, uint32_t w, uint32_t h,
+    CGImagePropertyOrientation orient, CGRect faceBox, const struct wfface_landmarks_norm *lm)
+{
+	float vec[WFFACE_EMBED_DIM];
+	if (!wfface_embed_from_bgra(base, bpr, w, h, (uint32_t)orient,
+	    (float)faceBox.origin.x, (float)faceBox.origin.y,
+	    (float)faceBox.size.width, (float)faceBox.size.height, lm, vec)) {
+		return nil;
+	}
+	return [WFFacePrint printWithLocalVector:vec];
+}
+
+static WFFacePrint *
+wf_local_print_from_pb(CVPixelBufferRef pb, CGImagePropertyOrientation orient,
+    CGRect faceBox, const struct wfface_landmarks_norm *lm)
+{
+	if (pb == NULL || CVPixelBufferGetPixelFormatType(pb) != kCVPixelFormatType_32BGRA) {
+		return nil;
+	}
+	if (CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
+		return nil;
+	}
+	const uint8_t *base = (const uint8_t *)CVPixelBufferGetBaseAddress(pb);
+	size_t bpr = CVPixelBufferGetBytesPerRow(pb);
+	uint32_t w = (uint32_t)CVPixelBufferGetWidth(pb);
+	uint32_t h = (uint32_t)CVPixelBufferGetHeight(pb);
+	WFFacePrint *fp = wf_local_print_from_bgra(base, bpr, w, h, orient, faceBox, lm);
+	CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+	return fp;
+}
+
+static WFFacePrint *
+wf_local_print_from_cgimage(CGImageRef img, CGRect faceBox, const struct wfface_landmarks_norm *lm)
+{
+	if (img == NULL) {
+		return nil;
+	}
+	uint32_t w = (uint32_t)CGImageGetWidth(img);
+	uint32_t h = (uint32_t)CGImageGetHeight(img);
+	if (w < 16u || h < 16u || w > 8192u || h > 8192u) {
+		return nil;
+	}
+	size_t bpr = (size_t)w * 4u;
+	uint8_t *buf = (uint8_t *)calloc((size_t)h, bpr);
+	if (buf == NULL) {
+		return nil;
+	}
+	CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+	CGContextRef ctx = CGBitmapContextCreate(buf, w, h, 8, bpr, cs,
+	    kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
+	CGColorSpaceRelease(cs);
+	WFFacePrint *fp = nil;
+	if (ctx != NULL) {
+		CGContextDrawImage(ctx, CGRectMake(0, 0, w, h), img);
+		CGContextRelease(ctx);
+		fp = wf_local_print_from_bgra(buf, bpr, w, h, kCGImagePropertyOrientationUp, faceBox, lm);
+	}
+	free(buf);
+	return fp;
+}
+
+/* Runs CPU-only face detection and feature print extraction on already-built
+ * handlers.  Falls back transparently to the pure-C landmark-aligned local
+ * embedding (waffle_face_embed.h) when VNGenerateImageFeaturePrintRequest's
+ * Espresso network is unavailable (stock iOS 26 23G90 H18-only .hwx). */
+static WFFacePrint *
+wf_face_print_from_handlers_ex(VNImageRequestHandler *detHandler, VNImageRequestHandler *fpHandler,
+    CVPixelBufferRef srcPb, CGImageRef srcImg, CGImagePropertyOrientation orient,
+    CGRect fallbackBox, bool fallbackMulti, wf_face_info *info,
+    double *outRollRad, bool *outHaveRoll, uint32_t *outLmMask)
+{
+	WFFacePrint *result = nil;
 	memset(info, 0, sizeof(*info));
+	if (outRollRad) *outRollRad = 0.0;
+	if (outHaveRoll) *outHaveRoll = false;
+	if (outLmMask) *outLmMask = 0u;
 	@autoreleasepool {
 		VNDetectFaceRectanglesRequest *det = [[VNDetectFaceRectanglesRequest alloc] init];
 		wf_configure_cpu_request(det);
 		NSError *err = nil;
 		bool haveFace = false;
+		VNFaceObservation *bestObs = nil;
 		CGRect faceBox = CGRectZero;
 		CGFloat bestArea = 0.0;
 		bool multi = false;
 		if (![detHandler performRequests:@[det] error:&err]) {
 			wf_log("face detection failed: %s", err ? err.localizedDescription.UTF8String : "unknown");
 		} else {
-			VNFaceObservation *best = nil;
 			int usableCount = 0;
 			for (VNFaceObservation *f in det.results) {
 				CGRect bb = f.boundingBox;
@@ -475,14 +786,18 @@ wf_face_print_from_handlers_ex(VNImageRequestHandler *detHandler, VNImageRequest
 					usableCount++;
 					if (area > bestArea) {
 						bestArea = area;
-						best = f;
+						bestObs = f;
 					}
 				}
 			}
-			if (best != nil) {
+			if (bestObs != nil) {
 				haveFace = true;
-				faceBox = best.boundingBox;
+				faceBox = bestObs.boundingBox;
 				multi = usableCount > 1;
+				if (bestObs.roll != nil) {
+					if (outRollRad) *outRollRad = bestObs.roll.doubleValue;
+					if (outHaveRoll) *outHaveRoll = true;
+				}
 			}
 		}
 		if (!haveFace && fallbackBox.size.width > 0.02 && fallbackBox.size.height > 0.02) {
@@ -505,21 +820,42 @@ wf_face_print_from_handlers_ex(VNImageRequestHandler *detHandler, VNImageRequest
 			    bestArea >= (CGFloat)WFFACE_MIN_FACE_AREA_FRAC && cx > 0.08 && cx < 0.92 &&
 			    cy > 0.04 && cy < 0.99;
 
-			VNGenerateImageFeaturePrintRequest *fpReq =
-			    [[VNGenerateImageFeaturePrintRequest alloc] init];
-			wf_configure_cpu_request(fpReq);
-			fpReq.imageCropAndScaleOption = VNImageCropAndScaleOptionScaleFill;
-			fpReq.regionOfInterest = wf_expand_roi(faceBox);
-			err = nil;
-			if (![fpHandler performRequests:@[fpReq] error:&err]) {
-				wf_log("feature print failed: %s",
-				    err ? err.localizedDescription.UTF8String : "unknown");
-			} else {
-				VNFeaturePrintObservation *fp = fpReq.results.firstObject;
-				if (fp == nil || fp.data.length == 0 || fp.elementCount == 0) {
-					wf_log("feature print returned no data");
+			/* If caller wants roll canonicalization before extracting a local
+			 * embedding, skip embedding work when the face is rotated > 45 deg. */
+			if (outHaveRoll != NULL && *outHaveRoll && fabs(*outRollRad) > 0.7853981633974483) {
+				return nil;
+			}
+
+			bool tryVisionFp = !wf_force_local_embed_enabled() &&
+			    __atomic_load_n(&g_vision_fp_broken, __ATOMIC_RELAXED) == 0u;
+			if (tryVisionFp) {
+				VNGenerateImageFeaturePrintRequest *fpReq =
+				    [[VNGenerateImageFeaturePrintRequest alloc] init];
+				wf_configure_cpu_request(fpReq);
+				fpReq.imageCropAndScaleOption = VNImageCropAndScaleOptionScaleFill;
+				fpReq.regionOfInterest = wf_expand_roi(faceBox);
+				err = nil;
+				if (![fpHandler performRequests:@[fpReq] error:&err]) {
+					if (__atomic_exchange_n(&g_vision_fp_broken, 1u, __ATOMIC_RELAXED) == 0u) {
+						wf_log("feature print unavailable (%s); switching to pure-C local face embedding",
+						    err ? err.localizedDescription.UTF8String : "unknown");
+					}
 				} else {
-					result = fp;
+					VNFeaturePrintObservation *fp = fpReq.results.firstObject;
+					if (fp != nil && fp.data.length > 0 && fp.elementCount > 0) {
+						result = [WFFacePrint printWithVisionObservation:fp];
+					}
+				}
+			}
+
+			if (result == nil) {
+				struct wfface_landmarks_norm lm;
+				bool haveLm = wf_extract_landmarks_rev2(detHandler, bestObs, &lm);
+				if (outLmMask) *outLmMask = lm.mask;
+				if (srcPb != NULL) {
+					result = wf_local_print_from_pb(srcPb, orient, faceBox, haveLm ? &lm : NULL);
+				} else if (srcImg != NULL) {
+					result = wf_local_print_from_cgimage(srcImg, faceBox, haveLm ? &lm : NULL);
 				}
 			}
 		}
@@ -527,18 +863,19 @@ wf_face_print_from_handlers_ex(VNImageRequestHandler *detHandler, VNImageRequest
 	return result;
 }
 
-static VNFeaturePrintObservation *
+static WFFacePrint *
 wf_face_print_from_handlers(VNImageRequestHandler *detHandler, VNImageRequestHandler *fpHandler,
-    wf_face_info *info)
+    CGImageRef srcImg, wf_face_info *info)
 {
-	return wf_face_print_from_handlers_ex(detHandler, fpHandler, CGRectZero, false, info);
+	return wf_face_print_from_handlers_ex(detHandler, fpHandler, NULL, srcImg,
+	    kCGImagePropertyOrientationUp, CGRectZero, false, info, NULL, NULL, NULL);
 }
 
-/* Detects the largest face in a pixel buffer and computes its feature print.
- * Uses pure-CPU software CIDetector (~15 ms) to pinpoint sensor orientation
- * across the 4 cardinal EXIF orientations before running CPU-pinned Vision
- * detection + feature print extraction (~60-120 ms, zero AnnibaleMetal GPU). */
-VNFeaturePrintObservation *
+/* Detects the largest face in a pixel buffer and computes its face print.
+ * Runs CPU-pinned Vision directly at the cached upright EXIF orientation
+ * (canonicalizing once via VNFaceObservation.roll when rotated > 45 deg),
+ * with pure-CPU software CIDetector as a fallback when no face is found. */
+WFFacePrint *
 wf_face_print_from_pixel_buffer(CVPixelBufferRef pb, wf_face_info *info)
 {
 	static uint32_t g_last_orient = (uint32_t)kCGImagePropertyOrientationRight;
@@ -560,96 +897,108 @@ wf_face_print_from_pixel_buffer(CVPixelBufferRef pb, wf_face_info *info)
 		return nil;
 	}
 
-	CGImagePropertyOrientation cands[4];
-	unsigned ncand = 0u;
-	if (w < h) {
-		cands[ncand++] = kCGImagePropertyOrientationUp;
-		cands[ncand++] = kCGImagePropertyOrientationDown;
-		cands[ncand++] = kCGImagePropertyOrientationRight;
-		cands[ncand++] = kCGImagePropertyOrientationLeft;
-	} else {
-		CGImagePropertyOrientation hint =
-		    (CGImagePropertyOrientation)__atomic_load_n(&g_last_orient, __ATOMIC_RELAXED);
-		static const CGImagePropertyOrientation all[4] = {
-			kCGImagePropertyOrientationRight,
-			kCGImagePropertyOrientationLeft,
-			kCGImagePropertyOrientationUp,
-			kCGImagePropertyOrientationDown,
-		};
-		cands[ncand++] = hint;
-		for (unsigned i = 0u; i < 4u; i++) {
-			if (all[i] != hint) {
-				cands[ncand++] = all[i];
-			}
-		}
+	CGImagePropertyOrientation probeOrient =
+	    (CGImagePropertyOrientation)__atomic_load_n(&g_last_orient, __ATOMIC_RELAXED);
+	if (probeOrient != kCGImagePropertyOrientationUp &&
+	    probeOrient != kCGImagePropertyOrientationDown &&
+	    probeOrient != kCGImagePropertyOrientationLeft &&
+	    probeOrient != kCGImagePropertyOrientationRight) {
+		probeOrient = kCGImagePropertyOrientationRight;
 	}
 
-	/* Stage 1: pure-CPU software CIDetector finds the winning EXIF orientation fast. */
-	CGImagePropertyOrientation ciHitOrient = (CGImagePropertyOrientation)0;
-	CGRect ciFallbackBox = CGRectZero;
-	bool ciMulti = false;
-	CIDetector *ciDet = wf_cpu_face_detector();
-	if (ciDet != nil) {
-		@autoreleasepool {
-			CIImage *ciImg = [CIImage imageWithCVPixelBuffer:pb];
-			if (ciImg != nil) {
-				for (unsigned i = 0u; i < ncand; i++) {
-					NSArray<CIFeature *> *fs = [ciDet featuresInImage:ciImg
-					    options:@{ CIDetectorImageOrientation: @((int)cands[i]) }];
-					if (fs.count == 0u) {
-						continue;
-					}
-					CGRect bestRaw = CGRectZero;
-					double bestPxArea = 0.0;
-					unsigned validCnt = 0u;
-					double frameArea = (double)w * (double)h;
-					for (CIFeature *feat in fs) {
-						CGRect b = feat.bounds;
-						double a = b.size.width * b.size.height;
-						if (frameArea > 0.0 && (a / frameArea) >= (double)WFFACE_MIN_FACE_AREA_FRAC) {
-							validCnt++;
-							if (a > bestPxArea) {
-								bestPxArea = a;
-								bestRaw = b;
-							}
-						}
-					}
-					if (validCnt > 0u) {
-						ciHitOrient = cands[i];
-						ciFallbackBox = wf_ci_rect_to_vision_bbox(bestRaw, w, h, ciHitOrient);
-						ciMulti = validCnt > 1u;
-						break;
-					}
-				}
-			}
-		}
-	}
-
-	/* Stage 2: run CPU-pinned Vision once on the CIDetector orientation (or probe
-	 * a single round-robin orientation per frame when CIDetector saw no face). */
-	CGImagePropertyOrientation probeOrient = ciHitOrient ? ciHitOrient : cands[(evalNo - 1u) % ncand];
 	NSDictionary<VNImageOption, id> *hopts = wf_vision_handler_options();
 	VNImageRequestHandler *detHandler = [[VNImageRequestHandler alloc]
 	    initWithCVPixelBuffer:pb orientation:probeOrient options:hopts];
 	VNImageRequestHandler *fpHandler = [[VNImageRequestHandler alloc]
 	    initWithCVPixelBuffer:pb orientation:probeOrient options:hopts];
 	wf_face_info candInfo;
-	VNFeaturePrintObservation *fp = wf_face_print_from_handlers_ex(detHandler, fpHandler,
-	    ciFallbackBox, ciMulti, &candInfo);
-	int64_t elapsedMs = wf_now_ms() - t0;
+	double rollRad = 0.0;
+	bool haveRoll = false;
+	uint32_t lmMask = 0u;
+	WFFacePrint *fp = wf_face_print_from_handlers_ex(detHandler, fpHandler, pb, NULL,
+	    probeOrient, CGRectZero, false, &candInfo, &rollRad, &haveRoll, &lmMask);
 
+	/* If Vision detected a face rotated > 45 deg, snap immediately to the
+	 * canonical upright EXIF orientation and cache it for all later frames. */
+	if (candInfo.ok && haveRoll && fabs(rollRad) > 0.7853981633974483) {
+		CGImagePropertyOrientation canon = wf_canon_orient_from_roll(probeOrient, rollRad);
+		if (canon != probeOrient) {
+			probeOrient = canon;
+			detHandler = [[VNImageRequestHandler alloc]
+			    initWithCVPixelBuffer:pb orientation:probeOrient options:hopts];
+			fpHandler = [[VNImageRequestHandler alloc]
+			    initWithCVPixelBuffer:pb orientation:probeOrient options:hopts];
+			fp = wf_face_print_from_handlers_ex(detHandler, fpHandler, pb, NULL,
+			    probeOrient, CGRectZero, false, &candInfo, NULL, NULL, &lmMask);
+		}
+	}
+
+	/* Fallback: if Vision saw no face, run software CIDetector across all 4
+	 * cardinal EXIF orientations in case of low-light / extreme angle. */
+	CGImagePropertyOrientation ciHitOrient = (CGImagePropertyOrientation)0;
+	if (!candInfo.ok) {
+		CIDetector *ciDet = wf_cpu_face_detector();
+		if (ciDet != nil) {
+			@autoreleasepool {
+				CIImage *ciImg = [CIImage imageWithCVPixelBuffer:pb];
+				if (ciImg != nil) {
+					static const CGImagePropertyOrientation all[4] = {
+						kCGImagePropertyOrientationRight,
+						kCGImagePropertyOrientationLeft,
+						kCGImagePropertyOrientationUp,
+						kCGImagePropertyOrientationDown,
+					};
+					for (unsigned i = 0u; i < 4u; i++) {
+						NSArray<CIFeature *> *fs = [ciDet featuresInImage:ciImg
+						    options:@{ CIDetectorImageOrientation: @((int)all[i]) }];
+						if (fs.count == 0u) {
+							continue;
+						}
+						CGRect bestRaw = CGRectZero;
+						double bestPxArea = 0.0;
+						unsigned validCnt = 0u;
+						double frameArea = (double)w * (double)h;
+						for (CIFeature *feat in fs) {
+							CGRect b = feat.bounds;
+							double a = b.size.width * b.size.height;
+							if (frameArea > 0.0 && (a / frameArea) >= (double)WFFACE_MIN_FACE_AREA_FRAC) {
+								validCnt++;
+								if (a > bestPxArea) {
+									bestPxArea = a;
+									bestRaw = b;
+								}
+							}
+						}
+						if (validCnt > 0u) {
+							ciHitOrient = all[i];
+							CGRect fbBox = wf_ci_rect_to_vision_bbox(bestRaw, w, h, ciHitOrient);
+							probeOrient = ciHitOrient;
+							detHandler = [[VNImageRequestHandler alloc]
+							    initWithCVPixelBuffer:pb orientation:probeOrient options:hopts];
+							fpHandler = [[VNImageRequestHandler alloc]
+							    initWithCVPixelBuffer:pb orientation:probeOrient options:hopts];
+							fp = wf_face_print_from_handlers_ex(detHandler, fpHandler, pb, NULL,
+							    probeOrient, fbBox, validCnt > 1u, &candInfo, NULL, NULL, &lmMask);
+							break;
+						}
+					}
+				}
+			}
+		}
+	}
+
+	int64_t elapsedMs = wf_now_ms() - t0;
 	if (candInfo.ok) {
 		*info = candInfo;
-		if (w >= h) {
-			__atomic_store_n(&g_last_orient, (uint32_t)probeOrient, __ATOMIC_RELAXED);
-		}
+		__atomic_store_n(&g_last_orient, (uint32_t)probeOrient, __ATOMIC_RELAXED);
 		uint32_t prev = __atomic_exchange_n(&g_logged_orient, (uint32_t)probeOrient,
 		    __ATOMIC_RELAXED);
 		if (prev != (uint32_t)probeOrient || evalNo <= 6u) {
-			wf_log("vision: eval#%u ms=%lld luma=%u ci=%u orient=%u usable=%d area=%.3f (%zux%zu)",
+			wf_log("vision: eval#%u ms=%lld luma=%u ci=%u orient=%u usable=%d area=%.3f local=%d lm=0x%x (%zux%zu)",
 			    evalNo, (long long)elapsedMs, luma, (unsigned)ciHitOrient,
 			    (unsigned)probeOrient, candInfo.usable ? 1 : 0,
-			    (double)candInfo.area_frac, w, h);
+			    (double)candInfo.area_frac, (fp != nil && fp.isLocalEmbed) ? 1 : 0,
+			    lmMask, w, h);
 		}
 		return fp;
 	}
@@ -663,7 +1012,7 @@ wf_face_print_from_pixel_buffer(CVPixelBufferRef pb, wf_face_info *info)
 
 /* Same pipeline on a still image file (offline enrollment and the automated
  * selftest); uses ImageIO + CGImage, no camera. */
-VNFeaturePrintObservation *
+WFFacePrint *
 wf_face_print_from_image(NSString *path, wf_face_info *info)
 {
 	memset(info, 0, sizeof(*info));
@@ -681,20 +1030,30 @@ wf_face_print_from_image(NSString *path, wf_face_info *info)
 	NSDictionary<VNImageOption, id> *hopts = wf_vision_handler_options();
 	VNImageRequestHandler *detHandler = [[VNImageRequestHandler alloc] initWithCGImage:img options:hopts];
 	VNImageRequestHandler *fpHandler = [[VNImageRequestHandler alloc] initWithCGImage:img options:hopts];
-	VNFeaturePrintObservation *result = wf_face_print_from_handlers(detHandler, fpHandler, info);
+	WFFacePrint *result = wf_face_print_from_handlers(detHandler, fpHandler, img, info);
 	CGImageRelease(img);
 	return result;
 }
 
+float
+wf_default_threshold_for_prints(NSArray<WFFacePrint *> *prints)
+{
+	WFFacePrint *first = prints.firstObject;
+	if (first != nil && first.isLocalEmbed) {
+		return WFFACE_EMBED_THRESHOLD;
+	}
+	return WFFACE_DEFAULT_THRESHOLD;
+}
+
 BOOL
-wf_best_distance(VNFeaturePrintObservation *fp, NSArray<VNFeaturePrintObservation *> *templates,
+wf_best_distance(WFFacePrint *fp, NSArray<WFFacePrint *> *templates,
     float *out_best)
 {
 	if (fp == nil || templates.count == 0 || out_best == NULL) {
 		return NO;
 	}
 	float best = INFINITY;
-	for (VNFeaturePrintObservation *t in templates) {
+	for (WFFacePrint *t in templates) {
 		float d = 0.0f;
 		NSError *err = nil;
 		if (![fp computeDistance:&d toFeaturePrintObservation:t error:&err]) {
@@ -712,7 +1071,7 @@ wf_best_distance(VNFeaturePrintObservation *fp, NSArray<VNFeaturePrintObservatio
 #pragma mark - template store (NSKeyedArchiver blobs)
 
 BOOL
-wf_save_templates(uint32_t uid, NSArray<VNFeaturePrintObservation *> *prints,
+wf_save_templates(uint32_t uid, NSArray<WFFacePrint *> *prints,
     float threshold, NSError **errOut)
 {
 	if (prints.count < WFFACE_TEMPLATE_MIN || prints.count > WFFACE_TEMPLATE_MAX) {
@@ -724,7 +1083,7 @@ wf_save_templates(uint32_t uid, NSArray<VNFeaturePrintObservation *> *prints,
 	}
 	NSMutableArray<NSData *> *blobs = [NSMutableArray arrayWithCapacity:prints.count];
 	size_t payload = 0;
-	for (VNFeaturePrintObservation *fp in prints) {
+	for (WFFacePrint *fp in prints) {
 		NSError *err = nil;
 		NSData *blob = [NSKeyedArchiver archivedDataWithRootObject:fp
 		    requiringSecureCoding:YES error:&err];
@@ -772,7 +1131,7 @@ wf_save_templates(uint32_t uid, NSArray<VNFeaturePrintObservation *> *prints,
 	return rc == 0;
 }
 
-NSArray<VNFeaturePrintObservation *> *
+NSArray<WFFacePrint *> *
 wf_load_templates(uint32_t uid, float *out_threshold, uint32_t *out_count, NSError **errOut)
 {
 	(void)errOut;
@@ -801,8 +1160,10 @@ wf_load_templates(uint32_t uid, float *out_threshold, uint32_t *out_count, NSErr
 		free(buf);
 		return nil;
 	}
-	NSMutableArray<VNFeaturePrintObservation *> *prints =
+	NSMutableArray<WFFacePrint *> *prints =
 	    [NSMutableArray arrayWithCapacity:hdr.count];
+	NSSet<Class> *allowedClasses = [NSSet setWithObjects:[WFFacePrint class],
+	    [VNFeaturePrintObservation class], [NSData class], nil];
 	size_t off = WFFACE_TEMPLATE_HEADER_SIZE;
 	for (uint32_t i = 0; i < hdr.count; i++) {
 		if (off + 4u > len) {
@@ -816,14 +1177,24 @@ wf_load_templates(uint32_t uid, float *out_threshold, uint32_t *out_count, NSErr
 		NSData *blob = [NSData dataWithBytes:buf + off length:blobLen];
 		off += blobLen;
 		NSError *err = nil;
-		id obj = [NSKeyedUnarchiver unarchivedObjectOfClass:[VNFeaturePrintObservation class]
+		id obj = [NSKeyedUnarchiver unarchivedObjectOfClasses:allowedClasses
 		    fromData:blob error:&err];
-		if (![obj isKindOfClass:[VNFeaturePrintObservation class]]) {
+		if (obj == nil) {
+			obj = [NSKeyedUnarchiver unarchivedObjectOfClass:[VNFeaturePrintObservation class]
+			    fromData:blob error:&err];
+		}
+		WFFacePrint *fp = nil;
+		if ([obj isKindOfClass:[WFFacePrint class]]) {
+			fp = (WFFacePrint *)obj;
+		} else if ([obj isKindOfClass:[VNFeaturePrintObservation class]]) {
+			fp = [WFFacePrint printWithVisionObservation:(VNFeaturePrintObservation *)obj];
+		}
+		if (fp == nil) {
 			wf_log("template %u unarchive failed: %s", i,
 			    err ? err.localizedDescription.UTF8String : "wrong class");
 			goto bad;
 		}
-		[prints addObject:(VNFeaturePrintObservation *)obj];
+		[prints addObject:fp];
 	}
 	free(buf);
 	if (off != len) {
@@ -1672,17 +2043,17 @@ wf_remove_templates(uint32_t uid)
 }
 
 /* Loads templates and honours an explicit threshold override. */
-NSArray<VNFeaturePrintObservation *> *
+NSArray<WFFacePrint *> *
 wf_templates_for(uint32_t uid, float threshold_override, float *out_threshold)
 {
 	float file_thr = 0.0f;
 	uint32_t count = 0;
-	NSArray<VNFeaturePrintObservation *> *prints = wf_load_templates(uid, &file_thr, &count, NULL);
+	NSArray<WFFacePrint *> *prints = wf_load_templates(uid, &file_thr, &count, NULL);
 	if (prints == nil) {
 		return nil;
 	}
 	float thr = wfface_threshold_valid(threshold_override) ? threshold_override :
-	    (wfface_threshold_valid(file_thr) ? file_thr : WFFACE_DEFAULT_THRESHOLD);
+	    (wfface_threshold_valid(file_thr) ? file_thr : wf_default_threshold_for_prints(prints));
 	*out_threshold = thr;
 	return prints;
 }
@@ -1690,10 +2061,10 @@ wf_templates_for(uint32_t uid, float threshold_override, float *out_threshold)
 /* Inspects one frame and returns the distance against the templates.
  * Returns NO only when no frame-level answer exists (camera or Vision error). */
 BOOL
-wf_inspect_frame(CVPixelBufferRef pb, NSArray<VNFeaturePrintObservation *> *templates,
+wf_inspect_frame(CVPixelBufferRef pb, NSArray<WFFacePrint *> *templates,
     wf_face_info *info, float *out_best)
 {
-	VNFeaturePrintObservation *fp = wf_face_print_from_pixel_buffer(pb, info);
+	WFFacePrint *fp = wf_face_print_from_pixel_buffer(pb, info);
 	if (fp == nil) {
 		return YES;
 	}

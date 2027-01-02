@@ -69,9 +69,10 @@ def build_host(build: Path, state_dir: Path) -> Path:
 
 
 class Runner:
-    def __init__(self, exe: Path, events: Path):
+    def __init__(self, exe: Path, events: Path, force_local: bool = False):
         self.exe = exe
         self.events = events
+        self.force_local = force_local
         self.events.write_text("", encoding="utf-8")
 
     def clear(self):
@@ -83,6 +84,10 @@ class Runner:
     def run(self, *args: str, arm: bool = True):
         env = dict(os.environ)
         env["WAFFLE_FACED_HOST_EVENTS"] = str(self.events)
+        if self.force_local:
+            env["WAFFLE_FACE_FORCE_LOCAL_EMBED"] = "1"
+        else:
+            env.pop("WAFFLE_FACE_FORCE_LOCAL_EMBED", None)
         if not arm:
             env["WAFFLE_FACED_HOST_ARM"] = "0"
         else:
@@ -228,6 +233,39 @@ def main() -> int:
         res = json.loads(out.strip().splitlines()[-1])
         expect(res["selftest"] == "PARTIAL" and res["positive_rc"] == 3,
                "selftest PARTIAL json", rc=rc, out=out, err=err)
+
+        # 15. Repeat end-to-end enroll/match/impostor/tamper/selftest under the
+        #     pure-C local face embedding fallback (exact iOS 26 23G90 path).
+        rl = Runner(exe, events, force_local=True)
+        rc, out, err = rl.run("enroll", "--input-image", str(fx / "faceA1.jpg"),
+                              "--input-image", str(fx / "faceA2.jpg"))
+        expect(rc == 0 and "saved 2 templates" in err and "threshold 0.440" in err,
+               "local embed enroll", rc=rc, out=out, err=err)
+        rl.clear()
+        rc, out, err = rl.run("match-once", "--input-image", str(fx / "faceA3.jpg"), "--notify")
+        expect(rc == 0 and "armed bio unlock" in err, "local embed positive match",
+               rc=rc, out=out, err=err)
+        expect("notify com.annibale.face.unlock" in rl.events_text(), "local embed notify")
+        rl.clear()
+        rc, out, err = rl.run("match-once", "--input-image", str(fx / "faceB1.jpg"))
+        expect(rc == 4 and "rejected" in err, "local embed impostor rejection",
+               rc=rc, out=out, err=err)
+        expect(rl.events_text().strip() == "", "local embed impostor must not reach gate")
+        # Tamper inside the local embedding payload -> CRC32 / unarchive rejection
+        ldata = bytearray(tmpl.read_bytes())
+        ldata[len(ldata) // 2] ^= 0xff
+        tmpl.write_bytes(ldata)
+        rc, out, err = rl.run("match-once", "--input-image", str(fx / "faceA3.jpg"))
+        expect(rc == 5 and "unarchive failed" in err, "local embed tamper",
+               rc=rc, out=out, err=err)
+        rc, out, err = rl.run("forget")
+        expect(rc == 0, "local embed forget", rc=rc, out=out, err=err)
+        rl.clear()
+        rc, out, err = rl.run("selftest", "--fixtures", str(fx), "--notify")
+        expect(rc == 0, "local embed selftest PASS", rc=rc, out=out, err=err)
+        res = json.loads(out.strip().splitlines()[-1])
+        expect(res["selftest"] == "PASS" and res["negative_rc"] == 4 and res["positive_rc"] == 0,
+               "local embed selftest json", rc=rc, out=out, err=err)
 
     print("waffle_faced vision host tests: PASS")
     return 0

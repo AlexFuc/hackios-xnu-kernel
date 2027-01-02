@@ -85,13 +85,15 @@ wf_on_signal(int sig)
 
 /* Pairwise consistency gate + save. */
 static int
-wf_finish_enrollment(uint32_t uid, NSArray<VNFeaturePrintObservation *> *prints, float threshold)
+wf_finish_enrollment(uint32_t uid, NSArray<WFFacePrint *> *prints, float threshold)
 {
 	if (prints.count < 2u || prints.count > WFFACE_TEMPLATE_MAX) {
 		wf_log("enroll: need 2..%u consistent samples (got %u)", WFFACE_TEMPLATE_MAX,
 		    (unsigned)prints.count);
 		return 1;
 	}
+	float effectiveThr = wfface_threshold_valid(threshold) ? threshold :
+	    wf_default_threshold_for_prints(prints);
 	float worst = 0.0f;
 	for (NSUInteger i = 0; i < prints.count; i++) {
 		for (NSUInteger j = i + 1; j < prints.count; j++) {
@@ -103,18 +105,18 @@ wf_finish_enrollment(uint32_t uid, NSArray<VNFeaturePrintObservation *> *prints,
 			}
 		}
 	}
-	wf_log("enroll: intra-template worst distance %.3f (threshold %.3f)", worst, threshold);
-	if (worst > threshold) {
+	wf_log("enroll: intra-template worst distance %.3f (threshold %.3f)", worst, effectiveThr);
+	if (worst > effectiveThr) {
 		wf_log("enroll: samples inconsistent with threshold; retry in steadier lighting");
 		return 1;
 	}
 	NSError *err = nil;
-	if (!wf_save_templates(uid, prints, threshold, &err)) {
+	if (!wf_save_templates(uid, prints, effectiveThr, &err)) {
 		wf_log("enroll: save failed: %s", err ? err.localizedDescription.UTF8String : "unknown");
 		return 1;
 	}
 	wf_log("enroll: saved %u templates for uid %u under %s (threshold %.3f)",
-	    (unsigned)prints.count, uid, WFFACE_FACE_DIR, threshold);
+	    (unsigned)prints.count, uid, WFFACE_FACE_DIR, effectiveThr);
 	return 0;
 }
 
@@ -122,11 +124,11 @@ wf_finish_enrollment(uint32_t uid, NSArray<VNFeaturePrintObservation *> *prints,
 static int
 wf_enroll_from_images(uint32_t uid, NSArray<NSString *> *images, float threshold)
 {
-	NSMutableArray<VNFeaturePrintObservation *> *prints = [NSMutableArray array];
+	NSMutableArray<WFFacePrint *> *prints = [NSMutableArray array];
 	for (NSString *path in images) {
 		@autoreleasepool {
 			wf_face_info info;
-			VNFeaturePrintObservation *fp = wf_face_print_from_image(path, &info);
+			WFFacePrint *fp = wf_face_print_from_image(path, &info);
 			if (fp == nil || !info.ok) {
 				wf_log("enroll: %s: no face detected", path.UTF8String);
 				return 1;
@@ -152,7 +154,7 @@ wf_cmd_enroll(uint32_t uid, uint32_t want, float threshold, int timeout_s,
 		wf_log("invalid uid %u", uid);
 		return 1;
 	}
-	if (!wfface_threshold_valid(threshold)) {
+	if (isfinite(threshold) && !wfface_threshold_valid(threshold)) {
 		wf_log("threshold %.3f out of range (%.2f..%.2f)", threshold,
 		    (double)WFFACE_MIN_THRESHOLD, (double)WFFACE_MAX_THRESHOLD);
 		return 1;
@@ -174,7 +176,7 @@ wf_cmd_enroll(uint32_t uid, uint32_t want, float threshold, int timeout_s,
 		wf_log("enroll: camera start failed: %s", err ? err.localizedDescription.UTF8String : "unknown");
 		return 1;
 	}
-	NSMutableArray<VNFeaturePrintObservation *> *prints = [NSMutableArray array];
+	NSMutableArray<WFFacePrint *> *prints = [NSMutableArray array];
 	int64_t deadline = wf_now_ms() + (int64_t)timeout_s * 1000;
 	int64_t nextLog = 0;
 	while (prints.count < want && wf_now_ms() < deadline && !g_stop_requested) {
@@ -184,7 +186,7 @@ wf_cmd_enroll(uint32_t uid, uint32_t want, float threshold, int timeout_s,
 			continue;
 		}
 		wf_face_info info;
-		VNFeaturePrintObservation *fp = wf_face_print_from_pixel_buffer(pb, &info);
+		WFFacePrint *fp = wf_face_print_from_pixel_buffer(pb, &info);
 		CVPixelBufferRelease(pb);
 		int64_t now = wf_now_ms();
 		if (fp == nil) {
@@ -266,7 +268,7 @@ static int
 wf_match_once_image(uint32_t uid, NSString *path, bool notify_unlock, float threshold)
 {
 	float thr = 0.0f;
-	NSArray<VNFeaturePrintObservation *> *templates = wf_templates_for(uid, threshold, &thr);
+	NSArray<WFFacePrint *> *templates = wf_templates_for(uid, threshold, &thr);
 	if (templates == nil) {
 		wf_log("match-once: no valid templates for uid %u", uid);
 		return 5;
@@ -278,7 +280,7 @@ wf_match_once_image(uint32_t uid, NSString *path, bool notify_unlock, float thre
 	wfface_sm sm;
 	wfface_sm_init(&sm);
 	wf_face_info info;
-	VNFeaturePrintObservation *fp = wf_face_print_from_image(path, &info);
+	WFFacePrint *fp = wf_face_print_from_image(path, &info);
 	if (fp == nil || !info.ok) {
 		wf_log("match-once: %s: no face detected", path.UTF8String);
 		return 4;
@@ -306,7 +308,7 @@ wf_cmd_match_once(uint32_t uid, bool notify_unlock, float threshold_override, in
 		return wf_match_once_image(uid, inputImage, notify_unlock, threshold_override);
 	}
 	float threshold = 0.0f;
-	NSArray<VNFeaturePrintObservation *> *templates = wf_templates_for(uid, threshold_override, &threshold);
+	NSArray<WFFacePrint *> *templates = wf_templates_for(uid, threshold_override, &threshold);
 	if (templates == nil) {
 		wf_log("match-once: no valid templates for uid %u", uid);
 		return 1;
@@ -374,10 +376,9 @@ wf_cmd_match_once(uint32_t uid, bool notify_unlock, float threshold_override, in
 static int
 wf_cmd_selftest(uint32_t uid, NSString *fixtureDir, bool notifyUnlock, float threshold_override)
 {
-	float threshold = wfface_threshold_valid(threshold_override) ? threshold_override :
-	    WFFACE_DEFAULT_THRESHOLD;
+	float threshold = wfface_threshold_valid(threshold_override) ? threshold_override : NAN;
 	wf_log("selftest: start uid=%u fixtures=%s threshold=%.3f notify=%d", uid,
-	    fixtureDir.UTF8String, threshold, notifyUnlock ? 1 : 0);
+	    fixtureDir.UTF8String, isfinite(threshold) ? threshold : 0.0f, notifyUnlock ? 1 : 0);
 
 	bool gate_ok = false;
 	struct wfface_status st;
@@ -403,7 +404,7 @@ wf_cmd_selftest(uint32_t uid, NSString *fixtureDir, bool notifyUnlock, float thr
 			CVPixelBufferRef pb = NULL;
 			if ([cam grabPixelBuffer:&pb timeoutMs:2000] && pb != NULL) {
 				wf_face_info ci;
-				VNFeaturePrintObservation *cfp = wf_face_print_from_pixel_buffer(pb, &ci);
+				WFFacePrint *cfp = wf_face_print_from_pixel_buffer(pb, &ci);
 				CVPixelBufferRelease(pb);
 				wf_log("selftest: camera probe frame ok face=%d usable=%d area=%.3f",
 				    ci.ok ? 1 : 0, ci.usable ? 1 : 0, ci.area_frac);
@@ -551,7 +552,7 @@ wf_cmd_selftest(uint32_t uid, NSString *fixtureDir, bool notifyUnlock, float thr
 
 	/* Load templates if they already exist; absence is not fatal (enroll later). */
 	float thr = 0.0f;
-	NSArray<VNFeaturePrintObservation *> *templates = wf_templates_for(_uid, NAN, &thr);
+	NSArray<WFFacePrint *> *templates = wf_templates_for(_uid, NAN, &thr);
 	if (templates == nil) {
 		wf_log("no templates for uid %u yet; waiting for 'waffle_faced enroll'", _uid);
 	} else {
@@ -566,7 +567,7 @@ wf_cmd_selftest(uint32_t uid, NSString *fixtureDir, bool notifyUnlock, float thr
 		if (now - lastTemplateCheck >= 5000) {
 			lastTemplateCheck = now;
 			float newThr = 0.0f;
-			NSArray<VNFeaturePrintObservation *> *fresh = wf_templates_for(_uid, NAN, &newThr);
+			NSArray<WFFacePrint *> *fresh = wf_templates_for(_uid, NAN, &newThr);
 			if (fresh != nil && (templates == nil || fresh.count != templates.count ||
 			    newThr != thr)) {
 				templates = fresh;
@@ -987,8 +988,7 @@ main(int argc, char **argv)
 			return wf_cmd_forget(uid);
 		}
 		if (strcmp(cmd, "enroll") == 0) {
-			float thr = isfinite(threshold) ? threshold : WFFACE_DEFAULT_THRESHOLD;
-			return wf_cmd_enroll(uid, samples, thr, timeoutS, imageArr);
+			return wf_cmd_enroll(uid, samples, threshold, timeoutS, imageArr);
 		}
 		if (strcmp(cmd, "match-once") == 0) {
 			if (imageArr.count > 1) {

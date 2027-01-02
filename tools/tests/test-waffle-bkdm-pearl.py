@@ -40,6 +40,7 @@ C_HARNESS = r"""
 #include <string.h>
 #include "waffle_bkdm_policy.h"
 #include "waffle_face_tap.h"
+#include "waffle_face_embed.h"
 #include "annibale_camera.h"
 
 static void check_structs(void)
@@ -256,6 +257,103 @@ static void check_face_tap_abi_and_codec(void)
         &nl, &ng, &nfl));
 }
 
+static void check_face_embed(void)
+{
+    assert(WFFACE_EMBED_DIM == 576u);
+    assert(WFFACE_EMBED_BLOB_SIZE == 16u + 576u * 4u + 4u);
+    assert(WFFACE_EMBED_THRESHOLD > 0.25f && WFFACE_EMBED_THRESHOLD < 0.65f);
+
+    /* EXIF 1/3/6/8 bilinear coordinate mapping exactness on 4x3 synthetic BGRA. */
+    uint8_t tiny[3u * 4u * 4u];
+    for (uint32_t y = 0; y < 3u; y++) {
+        for (uint32_t x = 0; x < 4u; x++) {
+            uint8_t *p = tiny + ((size_t)y * 4u + x) * 4u;
+            p[0] = (uint8_t)(x * 60u);
+            p[1] = (uint8_t)(y * 80u);
+            p[2] = (uint8_t)(10u + y * 40u + x * 10u);
+            p[3] = 255u;
+        }
+    }
+    float r = 0, g = 0, b = 0;
+    /* orient=1: (0,0) -> (0,0) */
+    wfemb_sample_oriented_bgra(tiny, 16u, 4u, 3u, 1u, 0.0f, 0.0f, &r, &g, &b);
+    assert(fabsf(b - 0.0f) < 1e-4f && fabsf(g - 0.0f) < 1e-4f);
+    /* orient=3: (0,0) -> (w-1, h-1) = (3,2) */
+    wfemb_sample_oriented_bgra(tiny, 16u, 4u, 3u, 3u, 0.0f, 0.0f, &r, &g, &b);
+    assert(fabsf(b * 255.0f - 180.0f) < 0.5f && fabsf(g * 255.0f - 160.0f) < 0.5f);
+    /* orient=6 (90 CW): (0,0) -> (0, h-1) = (0,2) */
+    wfemb_sample_oriented_bgra(tiny, 16u, 4u, 3u, 6u, 0.0f, 0.0f, &r, &g, &b);
+    assert(fabsf(b * 255.0f - 0.0f) < 0.5f && fabsf(g * 255.0f - 160.0f) < 0.5f);
+    /* orient=8 (90 CCW): (0,0) -> (w-1, 0) = (3,0) */
+    wfemb_sample_oriented_bgra(tiny, 16u, 4u, 3u, 8u, 0.0f, 0.0f, &r, &g, &b);
+    assert(fabsf(b * 255.0f - 180.0f) < 0.5f && fabsf(g * 255.0f - 0.0f) < 0.5f);
+
+    /* Synthetic textured BGRA buffers: illumination scaling stays close,
+     * structurally distinct face pattern separates cleanly. */
+    const uint32_t W = 128u, H = 128u;
+    uint8_t *imgA = (uint8_t *)calloc(W * H * 4u, 1u);
+    uint8_t *imgADark = (uint8_t *)calloc(W * H * 4u, 1u);
+    uint8_t *imgB = (uint8_t *)calloc(W * H * 4u, 1u);
+    assert(imgA && imgADark && imgB);
+    for (uint32_t y = 0; y < H; y++) {
+        for (uint32_t x = 0; x < W; x++) {
+            float fx = ((float)x - 64.0f) / 32.0f;
+            float fy = ((float)y - 64.0f) / 32.0f;
+            float patA = 0.5f + 0.25f * sinf(fx * 5.0f) * cosf(fy * 4.0f) + 0.15f * cosf((fx + fy) * 3.0f);
+            float patB = 0.5f + 0.25f * cosf(fx * 7.0f + 1.2f) * sinf(fy * 6.0f - 0.8f) - 0.15f * sinf((fx - fy) * 4.0f);
+            uint8_t va = (uint8_t)(patA * 220.0f + 20.0f);
+            uint8_t vaR = (uint8_t)(va > 20 ? va - 10 : va);
+            uint8_t vb = (uint8_t)(patB * 220.0f + 20.0f);
+            size_t off = ((size_t)y * W + x) * 4u;
+            imgA[off] = va; imgA[off + 1] = va; imgA[off + 2] = vaR; imgA[off + 3] = 255u;
+            imgADark[off] = (uint8_t)((va * 9u) / 20u);
+            imgADark[off + 1] = (uint8_t)((va * 9u) / 20u);
+            imgADark[off + 2] = (uint8_t)((vaR * 9u) / 20u);
+            imgADark[off + 3] = 255u;
+            imgB[off] = vb; imgB[off + 1] = (uint8_t)(vb > 20 ? vb - 15 : vb); imgB[off + 2] = vb; imgB[off + 3] = 255u;
+        }
+    }
+    struct wfface_landmarks_norm lm;
+    memset(&lm, 0, sizeof(lm));
+    lm.mask = WFFACE_LM_LEFT_EYE | WFFACE_LM_RIGHT_EYE | WFFACE_LM_NOSE | WFFACE_LM_OUTER_LIPS;
+    lm.left_eye[0] = 0.40f; lm.left_eye[1] = 0.44f;
+    lm.right_eye[0] = 0.60f; lm.right_eye[1] = 0.44f;
+    lm.nose[0] = 0.50f; lm.nose[1] = 0.54f;
+    lm.outer_lips[0] = 0.50f; lm.outer_lips[1] = 0.68f;
+
+    float vA[WFFACE_EMBED_DIM], vAD[WFFACE_EMBED_DIM], vB[WFFACE_EMBED_DIM];
+    assert(wfface_embed_from_bgra(imgA, W * 4u, W, H, 1u, 0.2f, 0.2f, 0.6f, 0.6f, &lm, vA));
+    assert(wfface_embed_from_bgra(imgADark, W * 4u, W, H, 1u, 0.2f, 0.2f, 0.6f, 0.6f, &lm, vAD));
+    assert(wfface_embed_from_bgra(imgB, W * 4u, W, H, 1u, 0.2f, 0.2f, 0.6f, 0.6f, &lm, vB));
+    float dSelf = wfface_embed_distance(vA, vA);
+    float dDark = wfface_embed_distance(vA, vAD);
+    float dDiff = wfface_embed_distance(vA, vB);
+    assert(dSelf < 1e-4f);
+    assert(dDark < 0.15f);
+    assert(dDiff > 0.70f);
+
+    /* Blob encode / decode / CRC tamper / NaN / zero-norm rejection */
+    uint8_t blob[WFFACE_EMBED_BLOB_SIZE];
+    float dec[WFFACE_EMBED_DIM];
+    wfface_embed_blob_encode(vA, blob);
+    assert(wfface_embed_blob_decode(blob, sizeof(blob), dec));
+    assert(wfface_embed_distance(vA, dec) < 1e-6f);
+    assert(!wfface_embed_blob_decode(blob, sizeof(blob) - 1u, dec));
+    blob[32] ^= 0x80u;
+    assert(!wfface_embed_blob_decode(blob, sizeof(blob), dec));
+    blob[32] ^= 0x80u;
+    assert(wfface_embed_blob_decode(blob, sizeof(blob), dec));
+
+    float zeros[WFFACE_EMBED_DIM];
+    memset(zeros, 0, sizeof(zeros));
+    wfface_embed_blob_encode(zeros, blob);
+    assert(!wfface_embed_blob_decode(blob, sizeof(blob), dec));
+
+    free(imgA);
+    free(imgADark);
+    free(imgB);
+}
+
 int main(void)
 {
     check_structs();
@@ -263,6 +361,7 @@ int main(void)
     check_selection();
     check_identity_blob();
     check_face_tap_abi_and_codec();
+    check_face_embed();
     return 0;
 }
 """
@@ -488,6 +587,8 @@ def test_init_patch():
     assert "camera_device_stream.inc" in tp
     assert "waffle_face_tap.h" in tp
     assert "waffle_face_tap_maybe_publish" in tp
+    assert "y_offset" in tp
+    assert "face-enroll-fit" in tp
     core = CORE_MM.read_text()
     assert "startPreferTap:" in core
     assert "wf_cam_open_direct" in core
@@ -497,6 +598,11 @@ def test_init_patch():
     assert "MLCPUComputeDevice" in core
     assert "kCIContextUseSoftwareRenderer" in core
     assert "VNImageOptionCIContext" in core
+    assert "@implementation WFFacePrint" in core
+    assert "VNDetectFaceLandmarksRequestRevision2" in core
+    assert "wfface_embed_from_bgra" in core
+    assert "wf_canon_orient_from_roll" in core
+    assert "wf_default_threshold_for_prints" in core
 
 
 def test_ci_wiring():

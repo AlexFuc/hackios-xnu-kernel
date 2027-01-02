@@ -17,6 +17,25 @@
 #include <stdint.h>
 
 #include "waffle_faced_compat.h"
+#include "waffle_face_embed.h"
+
+/* Unified face embedding wrapper: holds either an Apple Vision
+ * VNFeaturePrintObservation (when Espresso sceneprint CPU weights are present)
+ * or a pure-C 576-dim landmark-aligned local embedding (waffle_face_embed.h)
+ * on stock iOS 26 (23G90) where sceneprint ships only H18 ANE .hwx weights. */
+@interface WFFacePrint : NSObject <NSSecureCoding> {
+	VNFeaturePrintObservation *_visionPrint;
+	NSData *_localBlob;
+	float _localVec[WFFACE_EMBED_DIM];
+	BOOL _isLocalEmbed;
+}
+@property (nonatomic, readonly) BOOL isLocalEmbed;
++ (instancetype)printWithVisionObservation:(VNFeaturePrintObservation *)obs;
++ (instancetype)printWithLocalVector:(const float[WFFACE_EMBED_DIM])vec;
+- (BOOL)computeDistance:(float *)outDist
+    toFeaturePrintObservation:(id)other
+                        error:(NSError **)errOut;
+@end
 
 #ifdef __cplusplus
 extern "C" {
@@ -42,17 +61,18 @@ int wf_write_atomic_secure(int dirfd, const char *name, const uint8_t *data, siz
 uint8_t *wf_read_secure(int dirfd, const char *name, size_t *out_len, size_t max_len);
 int wf_remove_templates(uint32_t uid);
 
-VNFeaturePrintObservation *wf_face_print_from_pixel_buffer(CVPixelBufferRef pb, wf_face_info *info);
-VNFeaturePrintObservation *wf_face_print_from_image(NSString *path, wf_face_info *info);
-BOOL wf_best_distance(VNFeaturePrintObservation *fp,
-    NSArray<VNFeaturePrintObservation *> *templates, float *out_best);
-BOOL wf_save_templates(uint32_t uid, NSArray<VNFeaturePrintObservation *> *prints,
+WFFacePrint *wf_face_print_from_pixel_buffer(CVPixelBufferRef pb, wf_face_info *info);
+WFFacePrint *wf_face_print_from_image(NSString *path, wf_face_info *info);
+float wf_default_threshold_for_prints(NSArray<WFFacePrint *> *prints);
+BOOL wf_best_distance(WFFacePrint *fp,
+    NSArray<WFFacePrint *> *templates, float *out_best);
+BOOL wf_save_templates(uint32_t uid, NSArray<WFFacePrint *> *prints,
     float threshold, NSError **errOut);
-NSArray<VNFeaturePrintObservation *> *wf_load_templates(uint32_t uid, float *out_threshold,
+NSArray<WFFacePrint *> *wf_load_templates(uint32_t uid, float *out_threshold,
     uint32_t *out_count, NSError **errOut);
-NSArray<VNFeaturePrintObservation *> *wf_templates_for(uint32_t uid, float threshold_override,
+NSArray<WFFacePrint *> *wf_templates_for(uint32_t uid, float threshold_override,
     float *out_threshold);
-BOOL wf_inspect_frame(CVPixelBufferRef pb, NSArray<VNFeaturePrintObservation *> *templates,
+BOOL wf_inspect_frame(CVPixelBufferRef pb, NSArray<WFFacePrint *> *templates,
     wf_face_info *info, float *out_best);
 
 int wf_face_status(struct wfface_status *st);

@@ -329,7 +329,7 @@ wpearl_query_aks_flags(bool *out_ok)
 - (BOOL)templatePresentForUid:(uint32_t)uid
 {
 	float thr = 0.0f;
-	NSArray<VNFeaturePrintObservation *> *templates = wf_templates_for(uid, NAN, &thr);
+	NSArray<WFFacePrint *> *templates = wf_templates_for(uid, NAN, &thr);
 	return templates != nil && templates.count > 0u;
 }
 
@@ -894,7 +894,7 @@ wpearl_query_aks_flags(bool *out_ok)
 			return;
 		}
 		wklog("enroll camera started");
-		NSMutableArray<VNFeaturePrintObservation *> *prints = [NSMutableArray array];
+		NSMutableArray<WFFacePrint *> *prints = [NSMutableArray array];
 		const NSUInteger want = WPEARL_ENROLL_SAMPLES;
 		int64_t deadline = wf_now_ms() + WPEARL_ENROLL_TIMEOUT_MS;
 		int64_t lastSampleMs = 0;
@@ -908,7 +908,7 @@ wpearl_query_aks_flags(bool *out_ok)
 				continue;
 			}
 			wf_face_info info;
-			VNFeaturePrintObservation *fp = wf_face_print_from_pixel_buffer(pb, &info);
+			WFFacePrint *fp = wf_face_print_from_pixel_buffer(pb, &info);
 			CVPixelBufferRelease(pb);
 			if (info.ok) {
 				faceSeenCount++;
@@ -975,8 +975,9 @@ wpearl_query_aks_flags(bool *out_ok)
 			    (unsigned)prints.count, (unsigned long long)framesSeen,
 			    faceSeenCount, worst);
 			if (worst <= 0.65f) {
+				float saveThr = wf_default_threshold_for_prints(prints);
 				NSError *serr = nil;
-				saved = wf_save_templates(uid, prints, WFFACE_DEFAULT_THRESHOLD, &serr);
+				saved = wf_save_templates(uid, prints, saveThr, &serr);
 				if (!saved) {
 					wf_log("bkdm.pearl: enroll save failed: %s",
 					    serr ? serr.localizedDescription.UTF8String : "unknown");
@@ -1115,7 +1116,7 @@ wpearl_query_aks_flags(bool *out_ok)
 	dispatch_async(_hwQueue, ^{
 		@autoreleasepool {
 		float threshold = 0.0f;
-		NSArray<VNFeaturePrintObservation *> *templates = wf_templates_for(uid, NAN, &threshold);
+		NSArray<WFFacePrint *> *templates = wf_templates_for(uid, NAN, &threshold);
 		if (templates == nil || templates.count == 0u || !self->_hasIdentity) {
 			dispatch_async(cmdQ, ^{
 				if (atomic_load(&self->_activeSeq) == seq) {
@@ -1278,7 +1279,7 @@ wpearl_query_aks_flags(bool *out_ok)
 				continue;
 			}
 			wf_face_info info;
-			VNFeaturePrintObservation *fp = wf_face_print_from_pixel_buffer(pb, &info);
+			WFFacePrint *fp = wf_face_print_from_pixel_buffer(pb, &info);
 			CVPixelBufferRelease(pb);
 			if (fp == nil || !info.ok || !info.usable) {
 				continue;
