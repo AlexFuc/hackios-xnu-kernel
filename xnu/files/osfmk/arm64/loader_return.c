@@ -876,6 +876,8 @@ loader_return_with_intent(uint64_t intent)
 {
 	/* PSCI can transfer the rest of the return to an interrupt on the boot CPU. */
 	if (!loader_panicked && preemption_enabled()) {
+		extern void annibale_camera_orderly_stop(void);
+		annibale_camera_orderly_stop();
 		annibale_modem_stop();
 	}
 	loader_return_intent = LOADER_INTENT_MAGIC | intent;
@@ -943,7 +945,9 @@ void
 loader_prepare_orderly_return(void)
 {
 	extern void annibale_ipa_modem_return_stop(void);
+	extern void annibale_camera_orderly_stop(void);
 
+	annibale_camera_orderly_stop();  /* cleanly stop active MIPI camera stream before CPUs freeze */
 	annibale_var_save_on_return();   /* the data volume kept, while the system is still whole */
 	annibale_wifi_stop();            /* and the Wi-Fi DSP, if it runs, shut down */
 	annibale_modem_stop();

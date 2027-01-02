@@ -923,6 +923,17 @@ cam_return_lens_park(void)
 	cam_native_applied_focus = ANNIBALE_CAMERA_NO_FOCUS;
 }
 
+extern void annibale_waffle_camera_orderly_stop(void);
+void annibale_camera_orderly_stop(void);
+
+void
+annibale_camera_orderly_stop(void)
+{
+	if (annibale_platform_is_waffle()) {
+		annibale_waffle_camera_orderly_stop();
+	}
+}
+
 extern bool annibale_waffle_camera_return_quiesce(void);
 bool annibale_camera_return_quiesce(void);
 

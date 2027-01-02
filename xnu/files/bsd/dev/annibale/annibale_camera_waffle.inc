@@ -3937,6 +3937,7 @@ static lck_grp_t *wcam_dev_lck_grp;
 static lck_mtx_t *wcam_dev_lock;
 static bool wcam_dev_registered;
 static bool wcam_dev_open_flag;
+static volatile bool wcam_return_stopping;
 static const struct wcam_tab *wcam_dev_tab, *wcam_front_tab, *wcam_back_tab;
 static const struct wcam_tab *wcam_uw_tab, *wcam_tele_tab;
 static const struct wcam_reg *wcam_front_regs, *wcam_back_regs, *wcam_uw_regs, *wcam_tele_regs;
@@ -4115,7 +4116,9 @@ static int
 wcam_dev_open(dev_t dev __unused, int flags __unused, int devtype __unused, struct proc *p __unused)
 {
 	lck_mtx_lock(wcam_dev_lock);
-	if (__atomic_load_n(&wcam_boot_busy, __ATOMIC_ACQUIRE) || wcam_reset_failed || wcam_dev_open_flag || wcam_dev_held()) {
+	if (__atomic_load_n(&wcam_boot_busy, __ATOMIC_ACQUIRE) ||
+	    __atomic_load_n(&wcam_return_stopping, __ATOMIC_ACQUIRE) ||
+	    wcam_reset_failed || wcam_dev_open_flag || wcam_dev_held()) {
 		lck_mtx_unlock(wcam_dev_lock);
 		return EBUSY;
 	}
@@ -4516,7 +4519,9 @@ wcam_dev_close(dev_t dev __unused, int flags __unused, int devtype __unused, str
 			}
 		}
 	}
-	__atomic_store_n(&wcam_dev_abort, false, __ATOMIC_RELEASE);
+	if (!__atomic_load_n(&wcam_return_stopping, __ATOMIC_ACQUIRE)) {
+		__atomic_store_n(&wcam_dev_abort, false, __ATOMIC_RELEASE);
+	}
 	lck_mtx_unlock(wcam_dev_lock);
 	return 0;
 }
@@ -5142,6 +5147,55 @@ wcam_register_dev_bridge(void)
 	}
 }
 
+/* ---- Pre-return orderly camera stop (runs before psci_smp_stop_others()) --------------------------- */
+
+void annibale_waffle_camera_orderly_stop(void);
+
+void
+annibale_waffle_camera_orderly_stop(void)
+{
+	if (wcam_dev_lock == NULL) {
+		return;
+	}
+	__atomic_store_n(&wcam_return_stopping, true, __ATOMIC_RELEASE);
+	__atomic_store_n(&wcam_dev_abort, true, __ATOMIC_RELEASE);
+	bool locked = false;
+	for (int tries = 0; tries < 200; tries++) {
+		if (lck_mtx_try_lock(wcam_dev_lock)) {
+			locked = true;
+			break;
+		}
+		ms(5);
+	}
+	if (!locked) {
+		say("orderly stop: wcam_dev_lock busy after 1000ms; deferring to lockless quiesce\n");
+		return;
+	}
+	if (wcam_dev_open_flag && !wcam_dev_held()) {
+		const struct wcam_reg *off = (wcam_dev_tab != NULL && wcam_dev_regs != NULL) ?
+		    (wcam_dev_regs + wcam_dev_tab->init_count + wcam_dev_tab->mode_count +
+		    wcam_dev_tab->on_count) : NULL;
+		if (wcam_dev_cap.state == ANNIBALE_CAM_CAPTURE_STREAMING ||
+		    wcam_sensor_streaming || wcam_path_configured || wcam_submitted) {
+			bool ok = wcam_dev_stop(wcam_dev_tab, off, true);
+			say("orderly stop: active stream stopped ok=%d\n", ok ? 1 : 0);
+			if (!ok) {
+				wcam_dev_cap.state = ANNIBALE_CAM_CAPTURE_HELD;
+				wcam_dev_cap.error = EIO;
+			} else {
+				bzero(&wcam_dev_cap, sizeof(wcam_dev_cap));
+				wcam_dev_dma_verified = false;
+			}
+		}
+		wcam_dev_open_flag = false;
+		wcam_dev_prof_active = false;
+		wcam_dev_rear_hw_mode = 0u;
+		wcam_pd_ready_flags = 0u;
+		wcam_pd_frame_flags = 0u;
+	}
+	lck_mtx_unlock(wcam_dev_lock);
+}
+
 /* ---- Lockless loader-return quiesce hook (called by annibale_camera_return_quiesce on waffle) ------- */
 
 bool
@@ -5155,29 +5209,38 @@ annibale_waffle_camera_return_quiesce(void)
 		    (int)wcam_dev_cap.state, wcam_reset_failed ? 1 : 0, wcam_smmu_sync_failed ? 1 : 0);
 		return false;
 	}
-	/* Hold active sensors in reset and gate sensor MCLKs before resetting CSID/WM0 so in-flight
-	 * MIPI packets cannot stall the CSID reset or WM0 FIFO drain on a mid-stream return. */
-	uint8_t qslot = (wcam_rear_active_slot < sizeof(wcam_rear_sensors) / sizeof(wcam_rear_sensors[0])) ?
-	    wcam_rear_active_slot : WCAM_REAR_SLOT_MAIN_LYT808;
+	/* Hold all sensors in reset and gate sensor MCLKs before resetting CSID/WM0/WM1 so in-flight
+	 * MIPI packets cannot stall the CSID reset or WM FIFO drain on a mid-stream return. */
 	if (tlmm != 0) {
 		wr(GPIO_IO(PIN_RESET), 0u);
 		if (wcam_rear_pins) {
-			wr(GPIO_IO(wcam_rear_sensors[qslot].reset_pin), 0u);
+			for (size_t i = 0; i < sizeof(wcam_rear_sensors) / sizeof(wcam_rear_sensors[0]); i++) {
+				wr(GPIO_IO(wcam_rear_sensors[i].reset_pin), 0u);
+			}
 		}
 	}
 	if (camcc != 0 && gcc != 0 && (wcam_rd(gcc, GCC_CAMERA_AHB_CBCR) & (1u << 31)) == 0u) {
 		if (wcam_rear_pins) {
-			uint32_t mcbcr = wcam_rear_sensors[qslot].mclk_cbcr;
-			wcam_wr(camcc, mcbcr, wcam_rd(camcc, mcbcr) & ~1u);
+			for (size_t i = 0; i < sizeof(wcam_rear_sensors) / sizeof(wcam_rear_sensors[0]); i++) {
+				uint32_t mcbcr = wcam_rear_sensors[i].mclk_cbcr;
+				wcam_wr(camcc, mcbcr, wcam_rd(camcc, mcbcr) & ~1u);
+			}
 		}
 		wcam_wr(camcc, CAMCC_MCLK4_CBCR, wcam_rd(camcc, CAMCC_MCLK4_CBCR) & ~1u);
 	}
 	if (wcam_submitted || wcam_path_configured) {
-		wcam_spin_us(2000u);
+		wcam_spin_us(10000u);
 		if (wcam_csid == 0 || !wcam_csid_clks_on) {
 			say("return quiesce fail: csid_clks csid=%d clks_on=%d\n",
 			    wcam_csid != 0 ? 1 : 0, wcam_csid_clks_on ? 1 : 0);
 			return false;
+		}
+		/* Quiesce active WM0/WM1 paths before CSID reset so busmaster DMA cannot stall reset. */
+		wcam_wr(wcam_csid, WCAM_CSID_PATH_CFG0, 0u);
+		wcam_wr(wcam_csid, WCAM_WM0_CFG, 0u);
+		if (wcam_pd_configured) {
+			wcam_wr(wcam_csid, WCAM_CSID_RDI1_PATH_CFG0, 0u);
+			wcam_wr(wcam_csid, WCAM_WM1_CFG, 0u);
 		}
 		wcam_wr(wcam_csid, WCAM_CSID_TOP_CLEAR, 1u);
 		wcam_wr(wcam_csid, WCAM_CSID_IRQ_CMD, 1u);
