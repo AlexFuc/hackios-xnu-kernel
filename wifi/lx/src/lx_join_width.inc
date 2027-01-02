@@ -452,7 +452,7 @@ select_heard_target(struct lx_radio *radio, const struct annibale_sta_join *what
 		struct linuxkpi_ieee80211_channel *ch = target_channel(radio->hw.wiphy, n->frequency, n->elements, n->elements_length);
 		bool ok = ch != NULL && !(ch->flags & IEEE80211_CHAN_DISABLED) &&
 		    lx_rsn_select(n->elements, n->elements_length, n->capability, what->security, &pol) == NULL;
-		if (match && ok && (best_exact == NULL || n->signal > best_exact->signal)) best_exact = n;
+		if (want_bssid && match && ok && (best_exact == NULL || n->signal > best_exact->signal)) best_exact = n;
 		if (ok) {
 			int score = heard_target_score(n);
 			if (best_join == NULL || score > best_join_score ||
@@ -471,6 +471,9 @@ select_heard_target(struct lx_radio *radio, const struct annibale_sta_join *what
 		    best_exact->signal, best_join->frequency, best_join->signal);
 		best_exact = best_join;
 		steered_5g = true;
+	}
+	if (!want_bssid && best_join != NULL) {
+		best_exact = best_join;
 	}
 	bool use_fallback = want_bssid && !steered_5g && best_exact == NULL && best_join != NULL && (allow_fallback || best_any != NULL);
 	const struct lx_heard *pick = best_exact != NULL ? best_exact : use_fallback ? best_join : best_any;

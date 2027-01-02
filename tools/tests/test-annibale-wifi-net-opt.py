@@ -397,6 +397,23 @@ static void test_he_and_band_steering(void) {
     assert(select_heard_target(&radio, &want, false, &fb));
     assert(memcmp(radio.target.address, bssid2, 6) == 0);
 
+    /* SSID-only join (zero BSSID): 2.4 GHz -40 dBm vs 5 GHz HE -45 dBm MUST pick 5 GHz */
+    struct annibale_sta_join want_ssid = { .ssid = "Campus", .ssid_length = 6 };
+    h2->signal = -40; h5->signal = -45;
+    assert(select_heard_target(&radio, &want_ssid, false, &fb));
+    assert(memcmp(radio.target.address, bssid5, 6) == 0 && radio.target.frequency == 5180 && !fb);
+
+    /* SSID-only join with wifi_no_prefer_5g=1 reverts to raw strongest RSSI (2.4 GHz -40 dBm) */
+    g_opt_no_5g = 1;
+    assert(select_heard_target(&radio, &want_ssid, false, &fb));
+    assert(memcmp(radio.target.address, bssid2, 6) == 0 && radio.target.frequency == 2412);
+    g_opt_no_5g = 0;
+
+    /* SSID-only join with very weak 5 GHz (-78 dBm) picks strong 2.4 GHz (-40 dBm) */
+    h5->signal = -78;
+    assert(select_heard_target(&radio, &want_ssid, false, &fb));
+    assert(memcmp(radio.target.address, bssid2, 6) == 0 && radio.target.frequency == 2412);
+
     /* Apple80211 channel width decoding from HT/VHT Operation IEs */
     uint8_t w_ies[32];
     memset(w_ies, 0, sizeof(w_ies));
