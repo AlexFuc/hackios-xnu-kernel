@@ -75,10 +75,11 @@ build_archive() {
     fi
   done
   if [ -s "$list" ]; then
-    xargs -P "$JOBS" -I{} sh -c '
+    IPA_CXX="$CXX" IPA_CXXFLAGS="$IPA_CXXFLAGS" xargs -P "$JOBS" -n 1 sh -c '
       src="${1%|*}"; obj="${1#*|}"
-      '"$CXX"' '"$IPA_CXXFLAGS"' -c "$src" -o "$obj"
-    ' _ {} < "$list"
+      # shellcheck disable=SC2086
+      "$IPA_CXX" $IPA_CXXFLAGS -c "$src" -o "$obj"
+    ' _ < "$list"
   fi
   rm -f "$archive"
   objs=""

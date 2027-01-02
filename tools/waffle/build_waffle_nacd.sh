@@ -312,10 +312,11 @@ if [ ! -f "$BUILD/lib/libipa_nac_ios.a" ]; then
     fi
   done
   if [ -s "$ILIST" ]; then
-    xargs -P "$JOBS" -I{} sh -c '
+    IPA_CXX="$CXX" IPA_CXXFLAGS="$IPA_CXXFLAGS" xargs -P "$JOBS" -n 1 sh -c '
       src="${1%|*}"; obj="${1#*|}"
-      '"$CXX"' '"$IPA_CXXFLAGS"' -c "$src" -o "$obj"
-    ' _ {} < "$ILIST"
+      # shellcheck disable=SC2086
+      "$IPA_CXX" $IPA_CXXFLAGS -c "$src" -o "$obj"
+    ' _ < "$ILIST"
   fi
 
   rm -f "$BUILD/lib/libipa_nac_ios.a"

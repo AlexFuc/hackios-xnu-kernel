@@ -55,6 +55,53 @@ int main() {
   assert(waffle::is_local_client_request(none_sfs));
   std::string rebind = "GET /health HTTP/1.1\r\nHost: example.com\r\n\r\n";
   assert(!waffle::is_local_client_request(rebind));
+  /* #60 strict IPv6 [::1], port validation, duplicate/missing Host rejection */
+  std::string v6 = "GET /health HTTP/1.1\r\nHost: [::1]:19836\r\n\r\n";
+  assert(waffle::is_local_client_request(v6));
+  std::string v6np = "GET /health HTTP/1.1\r\nHost: [::1]\r\n\r\n";
+  assert(waffle::is_local_client_request(v6np));
+  std::string badport = "GET /health HTTP/1.1\r\nHost: 127.0.0.1:abc\r\n\r\n";
+  assert(!waffle::is_local_client_request(badport));
+  std::string zeroport = "GET /health HTTP/1.1\r\nHost: 127.0.0.1:0\r\n\r\n";
+  assert(!waffle::is_local_client_request(zeroport));
+  std::string bigport = "GET /health HTTP/1.1\r\nHost: 127.0.0.1:70000\r\n\r\n";
+  assert(!waffle::is_local_client_request(bigport));
+  std::string duphost = "GET /health HTTP/1.1\r\nHost: 127.0.0.1:19836\r\nHost: 127.0.0.1:19836\r\n\r\n";
+  assert(!waffle::is_local_client_request(duphost));
+  std::string nohost = "GET /health HTTP/1.1\r\nUser-Agent: test\r\n\r\n";
+  assert(waffle::is_local_client_request(nohost));
+  std::string emptyhost = "GET /health HTTP/1.1\r\nHost: \r\n\r\n";
+  assert(!waffle::is_local_client_request(emptyhost));
+
+  /* #68 ClientLimiter(16) + RAII ClientSlot */
+  waffle::ClientLimiter lim;
+  for (int i = 0; i < 16; ++i) assert(lim.try_acquire());
+  assert(!lim.try_acquire());
+  assert(lim.active() == 16);
+  {
+    waffle::ClientSlot slot(lim);
+    assert(lim.active() == 16);
+  }
+  assert(lim.active() == 15);
+  assert(lim.try_acquire());
+  for (int i = 0; i < 16; ++i) lim.release();
+  assert(lim.active() == 0);
+
+  /* #65 open_safe_log_fp refuses symlinks */
+  char td_tpl[] = "/tmp/waffle-log-test-XXXXXX";
+  char *td = mkdtemp(td_tpl);
+  assert(td != nullptr);
+  std::string reg = std::string(td) + "/ok.log";
+  std::string sym = std::string(td) + "/sym.log";
+  FILE *fp = waffle::open_safe_log_fp(reg.c_str());
+  assert(fp != nullptr);
+  fputs("ok\n", fp);
+  fclose(fp);
+  assert(symlink(reg.c_str(), sym.c_str()) == 0);
+  assert(waffle::open_safe_log_fp(sym.c_str()) == nullptr);
+  unlink(sym.c_str());
+  unlink(reg.c_str());
+  rmdir(td);
 
   /* OnePlus 12 fixed paths (shared with waffle_anisetted / libannibale-store26) */
   assert(std::string(WAFFLE_NACD_DIR) == "/private/var/waffle_anisetted");
@@ -91,7 +138,9 @@ def test_nacd_static():
     assert "setup.icloud.com/setup/qualify/cert" in s
     assert "setup.icloud.com/setup/qualify/session" in s
     for tok in ("/absinthe-sign", "/absinthe", "/health", "/absinthe-healthz",
-                "waffle::is_local_client_request(head)"):
+                "waffle::is_local_client_request(head)",
+                "waffle::ClientLimiter", "waffle::ClientSlot",
+                "waffle::reject_busy_client_json", "waffle::open_safe_log_fp"):
         assert tok in s, tok
     assert "handle_nac_frame" in s
     assert 'waffle_nac_sync_identity' in s and 'waffle_nac_ensure_signer_conf' in s
@@ -108,7 +157,7 @@ def test_nacd_static():
 def test_store26_bridge_matches():
     s = STORE.read_text()
     assert '#define WS_NAC_SIGNER_CONF_PATH          "/private/var/waffle_anisetted/nac_signer.conf"' in s
-    assert '#define WS_NAC_SIGNER_CONF_FALLBACK_PATH "/private/var/hakios_sapd/nac_signer.conf"' in s
+    assert '#define WS_NAC_SIGNER_CONF_FALLBACK_PATH "/private/var/waffle_nacd/nac_signer.conf"' in s
     assert '@"op": @"nac-sign"' in s
     assert '@"nonce": nonceStr' in s
     assert '@"request": @(req_id)' in s

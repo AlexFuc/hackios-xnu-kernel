@@ -93,7 +93,9 @@ def test_authcompat_static():
     for name in ("akd", "accountsd", "appleaccountd", "appstored", "AppStore", "installd"):
         assert ('"%s"' % name) in s, name
     # loopback daemon call sites
-    for tok in ('"/v1/anisette"', '"/reprovision"', '"/health"', '"/v1/fairplay/asset/'):
+    for tok in ('"/v1/anisette"', '"/reprovision"', '"/health"', '"/v1/fairplay/asset/',
+                'ak_addDeviceSerialNumberHeader', 'libannibale-mad', 'ActivationState',
+                'ECONNREFUSED', 'fmflocator', '_keychainLock_updateItem:', 'O_NOFOLLOW'):
         assert tok in s, tok
     assert "X-Idroid-GSA-Client-Info" in s and "X-Idroid-GSA-Device-Id" in s
 
@@ -106,18 +108,42 @@ def test_hooks_and_header():
     assert '#include "waffle_authcompat_hooks.h"' in h
     assert "install_function_hooks" in h
     assert "MSHookFunction" in h
+    assert "DYLD_INTERPOSE" in h or "__interpose" in h
+    assert "waffle_authcompat_active" in h
+    assert "is_fairplay_service_name" in h
     assert "waffle_jbpath(" in h and "idroid_jbpath" not in h
     hh = HOOKS_H.read_text()
     assert "install_function_hooks" in hh
+    assert "waffle_authcompat_active" in hh
 
 
 def test_anisette_compat():
     s = ANISETTED.read_text()
     assert 'path_is_endpoint(path, "/v1/anisette")' in s
+    assert 'path_is_endpoint(path, "/v1/kbsync")' in s
+    assert 'path_is_endpoint(path, "/v1/mescal-sign")' in s
+    assert 'path_is_endpoint(path, "/v1/configurator/acquire")' in s
+    assert 'path_is_endpoint(path, "/v1/configurator/auth")' in s
+    assert 'path_is_endpoint(path, "/v1/configurator/status")' in s
+    assert 'path_is_endpoint(path, "/v1/configurator/erase")' in s
+    assert '"com.apple.dt.Xcode"' in s and '"com.apple.gs.xcode.auth"' in s
+    assert "WF_ANI_GSA_HEADER_VER" in s
+    assert "identity.json" in s
+    assert "waffle::ClientLimiter" in s
     assert '@"X-Idroid-GSA-Client-Info": @WF_ANI_PROV_CLIENT_INFO' in s
     assert '@"X-Idroid-GSA-Device-Id": wf_safe_nsstr(device_id.c_str()' in s
     assert '\\"store_guid\\":\\"' in s
     assert "X-Waffle-GSA-Client-Info" in s
+
+    st = (SRC / "waffle_store26.m").read_text()
+    assert "waffle_authcompat_active" in st
+    assert "WS_SCOPE_PREFS_BATTERY" in st
+    assert "g_authcompat_active" in st
+
+    init_patch = (ROOT / "tools/waffle/userland/waffle-auth-init.patch").read_text()
+    for tok in ("WAFFLE_AUTH_INJECT_CONF", "waffle_validate_inject_conf",
+                "--exec-if-present", "--exec-prefer"):
+        assert tok in init_patch, tok
 
 
 def test_nacd_shared_identity():

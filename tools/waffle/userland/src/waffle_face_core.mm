@@ -42,15 +42,50 @@
 #include "waffle_face_embed.h"
 #include "waffle_face_core.h"
 
-#pragma mark - WFFacePrint (Vision feature print + pure-C local embedding fallback)
+#pragma mark - WFFacePrint (Apple ANFR faceprint + Vision SceneNet + pure-C fallback)
 
 @implementation WFFacePrint
 
-@synthesize isLocalEmbed = _isLocalEmbed;
+@synthesize kind = _kind;
+@synthesize anfrRevision = _anfrRevision;
 
 + (BOOL)supportsSecureCoding
 {
 	return YES;
+}
+
+- (BOOL)isLocalEmbed
+{
+	return _kind == WFFacePrintKindLocalEmbed;
+}
+
++ (instancetype)printWithAppleFaceVector:(const float *)vec
+                                     dim:(uint32_t)dim
+                                revision:(uint64_t)revision
+{
+	if (vec == NULL || dim < WFFACE_ANFR_MIN_DIM || dim > WFFACE_ANFR_MAX_DIM) {
+		return nil;
+	}
+	uint8_t raw[WFFACE_ANFR_BLOB_HEADER + WFFACE_ANFR_MAX_DIM * sizeof(float) + 4u];
+	size_t n = wfface_anfr_blob_encode(revision, vec, dim, raw, sizeof(raw));
+	if (n == 0u) {
+		return nil;
+	}
+	float decoded[WFFACE_ANFR_MAX_DIM];
+	uint64_t decRev = 0u;
+	uint32_t decDim = 0u;
+	if (!wfface_anfr_blob_decode(raw, n, &decRev, decoded, WFFACE_ANFR_MAX_DIM, &decDim)) {
+		return nil;
+	}
+	WFFacePrint *p = [[WFFacePrint alloc] init];
+	if (p != nil) {
+		p->_kind = WFFacePrintKindAppleFace;
+		p->_anfrBlob = [NSData dataWithBytes:raw length:n];
+		memcpy(p->_anfrVec, decoded, (size_t)decDim * sizeof(float));
+		p->_anfrDim = decDim;
+		p->_anfrRevision = decRev;
+	}
+	return p;
 }
 
 + (instancetype)printWithVisionObservation:(VNFeaturePrintObservation *)obs
@@ -60,8 +95,8 @@
 	}
 	WFFacePrint *p = [[WFFacePrint alloc] init];
 	if (p != nil) {
+		p->_kind = WFFacePrintKindVisionScene;
 		p->_visionPrint = obs;
-		p->_isLocalEmbed = NO;
 	}
 	return p;
 }
@@ -79,16 +114,18 @@
 	}
 	WFFacePrint *p = [[WFFacePrint alloc] init];
 	if (p != nil) {
+		p->_kind = WFFacePrintKindLocalEmbed;
 		p->_localBlob = [NSData dataWithBytes:raw length:sizeof(raw)];
 		memcpy(p->_localVec, decoded, sizeof(decoded));
-		p->_isLocalEmbed = YES;
 	}
 	return p;
 }
 
 - (void)encodeWithCoder:(NSCoder *)coder
 {
-	if (_isLocalEmbed && _localBlob != nil) {
+	if (_kind == WFFacePrintKindAppleFace && _anfrBlob != nil) {
+		[coder encodeObject:_anfrBlob forKey:@"wfAnfrPrint"];
+	} else if (_kind == WFFacePrintKindLocalEmbed && _localBlob != nil) {
 		[coder encodeObject:_localBlob forKey:@"wfLocalEmbed"];
 	} else if (_visionPrint != nil) {
 		[coder encodeObject:_visionPrint forKey:@"wfVisionPrint"];
@@ -101,20 +138,34 @@
 	if (self == nil) {
 		return nil;
 	}
+	NSData *anfrBlob = [coder decodeObjectOfClass:[NSData class] forKey:@"wfAnfrPrint"];
+	if (anfrBlob != nil) {
+		uint64_t rev = 0u;
+		uint32_t dim = 0u;
+		if (!wfface_anfr_blob_decode((const uint8_t *)anfrBlob.bytes, anfrBlob.length,
+		    &rev, _anfrVec, WFFACE_ANFR_MAX_DIM, &dim)) {
+			return nil;
+		}
+		_anfrBlob = anfrBlob;
+		_anfrDim = dim;
+		_anfrRevision = rev;
+		_kind = WFFacePrintKindAppleFace;
+		return self;
+	}
 	NSData *blob = [coder decodeObjectOfClass:[NSData class] forKey:@"wfLocalEmbed"];
 	if (blob != nil) {
 		if (!wfface_embed_blob_decode((const uint8_t *)blob.bytes, blob.length, _localVec)) {
 			return nil;
 		}
 		_localBlob = blob;
-		_isLocalEmbed = YES;
+		_kind = WFFacePrintKindLocalEmbed;
 		return self;
 	}
 	VNFeaturePrintObservation *vp = [coder decodeObjectOfClass:[VNFeaturePrintObservation class]
 	    forKey:@"wfVisionPrint"];
 	if (vp != nil && vp.data.length > 0 && vp.elementCount > 0) {
 		_visionPrint = vp;
-		_isLocalEmbed = NO;
+		_kind = WFFacePrintKindVisionScene;
 		return self;
 	}
 	return nil;
@@ -131,8 +182,29 @@
 		}
 		return NO;
 	}
-	if (_isLocalEmbed) {
-		if (![other isKindOfClass:[WFFacePrint class]] || !((WFFacePrint *)other)->_isLocalEmbed) {
+	if (_kind == WFFacePrintKindAppleFace) {
+		if (![other isKindOfClass:[WFFacePrint class]]) {
+			if (errOut) {
+				*errOut = [NSError errorWithDomain:@"waffle_faced" code:21 userInfo:@{
+					NSLocalizedDescriptionKey: @"incompatible face print representation" }];
+			}
+			return NO;
+		}
+		WFFacePrint *ow = (WFFacePrint *)other;
+		if (ow->_kind != WFFacePrintKindAppleFace || ow->_anfrDim != _anfrDim ||
+		    ow->_anfrRevision != _anfrRevision) {
+			if (errOut) {
+				*errOut = [NSError errorWithDomain:@"waffle_faced" code:21 userInfo:@{
+					NSLocalizedDescriptionKey: @"incompatible ANFR faceprint kind/revision" }];
+			}
+			return NO;
+		}
+		*outDist = wfface_anfr_distance(_anfrVec, ow->_anfrVec, _anfrDim);
+		return YES;
+	}
+	if (_kind == WFFacePrintKindLocalEmbed) {
+		if (![other isKindOfClass:[WFFacePrint class]] ||
+		    ((WFFacePrint *)other)->_kind != WFFacePrintKindLocalEmbed) {
 			if (errOut) {
 				*errOut = [NSError errorWithDomain:@"waffle_faced" code:21 userInfo:@{
 					NSLocalizedDescriptionKey: @"incompatible face print representation" }];
@@ -145,7 +217,7 @@
 	VNFeaturePrintObservation *otherVp = nil;
 	if ([other isKindOfClass:[WFFacePrint class]]) {
 		WFFacePrint *ow = (WFFacePrint *)other;
-		if (ow->_isLocalEmbed) {
+		if (ow->_kind != WFFacePrintKindVisionScene) {
 			if (errOut) {
 				*errOut = [NSError errorWithDomain:@"waffle_faced" code:21 userInfo:@{
 					NSLocalizedDescriptionKey: @"incompatible face print representation" }];
@@ -572,18 +644,111 @@ wf_expand_roi(CGRect roi)
 	return out;
 }
 
+static uint32_t g_vision_anfr_broken = 0u;
 static uint32_t g_vision_fp_broken = 0u;
 static uint32_t g_vision_lm_broken = 0u;
 
-static bool
-wf_force_local_embed_enabled(void)
+typedef enum {
+	WF_BACKEND_AUTO = 0,       /* Apple ANFR faceprint -> SceneNet -> local embed */
+	WF_BACKEND_SCENEPRINT = 1, /* SceneNet -> local embed */
+	WF_BACKEND_LOCAL = 2,      /* pure-C local embed only */
+} wf_backend_mode;
+
+static wf_backend_mode
+wf_selected_backend_mode(void)
 {
 	static int cached = -1;
 	if (cached < 0) {
-		const char *v = getenv("WAFFLE_FACE_FORCE_LOCAL_EMBED");
-		cached = (v != NULL && v[0] != '\0' && strcmp(v, "0") != 0) ? 1 : 0;
+		const char *b = getenv("WAFFLE_FACE_BACKEND");
+		if (b != NULL && b[0] != '\0') {
+			if (strcmp(b, "local") == 0) {
+				cached = (int)WF_BACKEND_LOCAL;
+			} else if (strcmp(b, "sceneprint") == 0 || strcmp(b, "scene") == 0) {
+				cached = (int)WF_BACKEND_SCENEPRINT;
+			} else {
+				cached = (int)WF_BACKEND_AUTO;
+			}
+		} else {
+			const char *v = getenv("WAFFLE_FACE_FORCE_LOCAL_EMBED");
+			cached = (v != NULL && v[0] != '\0' && strcmp(v, "0") != 0) ?
+			    (int)WF_BACKEND_LOCAL : (int)WF_BACKEND_AUTO;
+		}
 	}
-	return cached != 0;
+	return (wf_backend_mode)cached;
+}
+
+/* Try Apple's native CPU-pinned VNCreateFaceprintRequest (ANFRv4_MD2 / v3)
+ * backed by VisionCore/facerec_fp4.0_fa1.4_md2_2_fp16.espresso.weights_nonane
+ * (or Vision/facerec_fp3.1.3b_fa1.3.espresso.weights_nonane) when staged in
+ * /private/var/annibale-weights.  Uses NSClassFromString so no extra private
+ * framework linkage is needed. */
+static WFFacePrint *
+wf_try_apple_faceprint(VNImageRequestHandler *handler, VNFaceObservation *faceObs, CGRect roiBox)
+{
+	if (handler == nil || __atomic_load_n(&g_vision_anfr_broken, __ATOMIC_RELAXED) != 0u) {
+		return nil;
+	}
+	Class reqCls = NSClassFromString(@"VNCreateFaceprintRequest");
+	if (reqCls == Nil) {
+		__atomic_store_n(&g_vision_anfr_broken, 1u, __ATOMIC_RELAXED);
+		return nil;
+	}
+	static uint32_t g_anfr_logged = 0u;
+	/* Try default revision (ANFRv4_MD2 = 3737841669), then rev 3 (ANFRv3) if unavailable. */
+	const NSUInteger revs[2] = { 0u, 3u };
+	NSError *lastErr = nil;
+	for (unsigned i = 0u; i < 2u; i++) {
+		VNImageBasedRequest *req = [[reqCls alloc] init];
+		if (req == nil) {
+			break;
+		}
+		if (revs[i] != 0u) {
+			req.revision = revs[i];
+		}
+		wf_configure_cpu_request(req);
+		if (faceObs != nil && [req respondsToSelector:@selector(setInputFaceObservations:)]) {
+			((void (*)(id, SEL, id))objc_msgSend)(req, @selector(setInputFaceObservations:),
+			    @[faceObs]);
+		} else {
+			req.regionOfInterest = wf_expand_roi(roiBox);
+		}
+		NSError *err = nil;
+		if (![handler performRequests:@[req] error:&err]) {
+			lastErr = err;
+			continue;
+		}
+		VNFaceObservation *fobs = req.results.firstObject;
+		id fp = (fobs != nil && [fobs respondsToSelector:@selector(faceprint)]) ?
+		    [fobs valueForKey:@"faceprint"] : nil;
+		if (fp == nil) {
+			continue;
+		}
+		NSData *desc = [fp valueForKey:@"descriptorData"];
+		if (![desc isKindOfClass:[NSData class]] || desc.length < WFFACE_ANFR_MIN_DIM * sizeof(float) ||
+		    (desc.length % sizeof(float)) != 0u) {
+			continue;
+		}
+		uint32_t dim = (uint32_t)(desc.length / sizeof(float));
+		uint64_t rev = [fp respondsToSelector:@selector(requestRevision)] ?
+		    (uint64_t)((NSUInteger (*)(id, SEL))objc_msgSend)(fp, @selector(requestRevision)) :
+		    (uint64_t)req.revision;
+		WFFacePrint *res = [WFFacePrint printWithAppleFaceVector:(const float *)desc.bytes
+		    dim:dim revision:rev];
+		if (res != nil) {
+			if (__atomic_exchange_n(&g_anfr_logged, 1u, __ATOMIC_RELAXED) == 0u) {
+				wf_log("vision: Apple VNCreateFaceprintRequest active (rev=%llu dim=%u)",
+				    (unsigned long long)rev, dim);
+			}
+			return res;
+		}
+	}
+	if (lastErr != nil) {
+		if (__atomic_exchange_n(&g_vision_anfr_broken, 1u, __ATOMIC_RELAXED) == 0u) {
+			wf_log("vision: VNCreateFaceprintRequest unavailable (%s); falling back",
+			    lastErr.localizedDescription.UTF8String);
+		}
+	}
+	return nil;
 }
 
 /* Rotate cardinal EXIF orientation (1/6/3/8) by cwSteps * 90 deg clockwise. */
@@ -797,6 +962,15 @@ wf_face_print_from_handlers_ex(VNImageRequestHandler *detHandler, VNImageRequest
 				if (bestObs.roll != nil) {
 					if (outRollRad) *outRollRad = bestObs.roll.doubleValue;
 					if (outHaveRoll) *outHaveRoll = true;
+					info->roll_rad = (float)bestObs.roll.doubleValue;
+				}
+				if (bestObs.yaw != nil) {
+					info->yaw_rad = (float)bestObs.yaw.doubleValue;
+					info->has_pose = true;
+				}
+				if ([bestObs respondsToSelector:@selector(pitch)] && bestObs.pitch != nil) {
+					info->pitch_rad = (float)bestObs.pitch.doubleValue;
+					info->has_pose = true;
 				}
 			}
 		}
@@ -820,13 +994,18 @@ wf_face_print_from_handlers_ex(VNImageRequestHandler *detHandler, VNImageRequest
 			    bestArea >= (CGFloat)WFFACE_MIN_FACE_AREA_FRAC && cx > 0.08 && cx < 0.92 &&
 			    cy > 0.04 && cy < 0.99;
 
-			/* If caller wants roll canonicalization before extracting a local
-			 * embedding, skip embedding work when the face is rotated > 45 deg. */
+			/* If caller wants roll canonicalization before extracting an embedding,
+			 * skip embedding work when the face is rotated > 45 deg. */
 			if (outHaveRoll != NULL && *outHaveRoll && fabs(*outRollRad) > 0.7853981633974483) {
 				return nil;
 			}
 
-			bool tryVisionFp = !wf_force_local_embed_enabled() &&
+			wf_backend_mode mode = wf_selected_backend_mode();
+			if (mode == WF_BACKEND_AUTO) {
+				result = wf_try_apple_faceprint(fpHandler, bestObs, faceBox);
+			}
+
+			bool tryVisionFp = (result == nil) && (mode != WF_BACKEND_LOCAL) &&
 			    __atomic_load_n(&g_vision_fp_broken, __ATOMIC_RELAXED) == 0u;
 			if (tryVisionFp) {
 				VNGenerateImageFeaturePrintRequest *fpReq =
@@ -994,10 +1173,11 @@ wf_face_print_from_pixel_buffer(CVPixelBufferRef pb, wf_face_info *info)
 		uint32_t prev = __atomic_exchange_n(&g_logged_orient, (uint32_t)probeOrient,
 		    __ATOMIC_RELAXED);
 		if (prev != (uint32_t)probeOrient || evalNo <= 6u) {
-			wf_log("vision: eval#%u ms=%lld luma=%u ci=%u orient=%u usable=%d area=%.3f local=%d lm=0x%x (%zux%zu)",
+			wf_log("vision: eval#%u ms=%lld luma=%u ci=%u orient=%u usable=%d area=%.3f kind=%d yaw=%.2f pitch=%.2f lm=0x%x (%zux%zu)",
 			    evalNo, (long long)elapsedMs, luma, (unsigned)ciHitOrient,
 			    (unsigned)probeOrient, candInfo.usable ? 1 : 0,
-			    (double)candInfo.area_frac, (fp != nil && fp.isLocalEmbed) ? 1 : 0,
+			    (double)candInfo.area_frac, fp != nil ? (int)fp.kind : -1,
+			    (double)candInfo.yaw_rad, (double)candInfo.pitch_rad,
 			    lmMask, w, h);
 		}
 		return fp;
@@ -1039,8 +1219,13 @@ float
 wf_default_threshold_for_prints(NSArray<WFFacePrint *> *prints)
 {
 	WFFacePrint *first = prints.firstObject;
-	if (first != nil && first.isLocalEmbed) {
-		return WFFACE_EMBED_THRESHOLD;
+	if (first != nil) {
+		if (first.kind == WFFacePrintKindAppleFace) {
+			return WFFACE_ANFR_THRESHOLD;
+		}
+		if (first.kind == WFFacePrintKindLocalEmbed) {
+			return WFFACE_EMBED_THRESHOLD;
+		}
 	}
 	return WFFACE_DEFAULT_THRESHOLD;
 }

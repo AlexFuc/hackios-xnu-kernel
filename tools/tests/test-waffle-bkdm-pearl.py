@@ -354,6 +354,78 @@ static void check_face_embed(void)
     free(imgB);
 }
 
+static void check_anfr_codec_and_enroll_cluster(void)
+{
+    /* ANFR 128-dim vector encode/decode/distance/tamper */
+    float va[128], vb[128];
+    double na = 0.0, nb = 0.0;
+    for (int i = 0; i < 128; i++) {
+        va[i] = sinf((float)(i + 1) * 0.17f);
+        vb[i] = cosf((float)(i + 1) * 0.23f);
+        na += (double)va[i] * va[i];
+        nb += (double)vb[i] * vb[i];
+    }
+    for (int i = 0; i < 128; i++) {
+        va[i] /= (float)sqrt(na);
+        vb[i] /= (float)sqrt(nb);
+    }
+    uint8_t blob[WFFACE_ANFR_BLOB_HEADER + 128u * 4u + 4u];
+    size_t sz = wfface_anfr_blob_encode(3737841669ULL, va, 128u, blob, sizeof(blob));
+    assert(sz == sizeof(blob));
+    float dec[128];
+    uint64_t rev = 0;
+    uint32_t dim = 0;
+    assert(wfface_anfr_blob_decode(blob, sz, &rev, dec, 128u, &dim));
+    assert(rev == 3737841669ULL && dim == 128u);
+    assert(wfface_anfr_distance(va, dec, 128u) < 1e-6f);
+    assert(wfface_anfr_distance(va, vb, 128u) > 0.80f);
+    /* tamper CRC rejected */
+    blob[40] ^= 0x04u;
+    assert(!wfface_anfr_blob_decode(blob, sz, &rev, dec, 128u, &dim));
+    blob[40] ^= 0x04u;
+    assert(wfface_anfr_blob_decode(blob, sz, &rev, dec, 128u, &dim));
+    /* zero vector refused at encode */
+    float z[128];
+    memset(z, 0, sizeof(z));
+    assert(wfface_anfr_blob_encode(3u, z, 128u, blob, sizeof(blob)) == 0u);
+
+    /* Enrollment cluster anchor-slide policy:
+     * 1st blurred anchor -> 3 consecutive disagreements slide anchor cleanly;
+     * once confirmed (>= 2 samples), outliers are permanently rejected. */
+    struct wpearl_enroll_thresholds thr;
+    wpearl_enroll_thresholds_for_kind(WPEARL_PRINT_KIND_ANFR, &thr);
+    struct wpearl_enroll_cluster_state st;
+    wpearl_enroll_cluster_init(&st);
+    assert(wpearl_enroll_cluster_step(&st, &thr, 0u, 0.0f, 0.0f, false, 1000) ==
+        WPEARL_ENROLL_ACCEPT);
+    assert(wpearl_enroll_cluster_step(&st, &thr, 1u, 0.72f, 0.72f, false, 1200) ==
+        WPEARL_ENROLL_REJECT_OUTLIER);
+    assert(wpearl_enroll_cluster_step(&st, &thr, 1u, 0.75f, 0.75f, false, 1400) ==
+        WPEARL_ENROLL_REJECT_OUTLIER);
+    assert(wpearl_enroll_cluster_step(&st, &thr, 1u, 0.70f, 0.70f, false, 1600) ==
+        WPEARL_ENROLL_REPLACE_ANCHOR);
+    /* Near-duplicate right away skipped unless new pose sector or steady_ms elapsed */
+    assert(wpearl_enroll_cluster_step(&st, &thr, 1u, 0.01f, 0.01f, false, 1700) ==
+        WPEARL_ENROLL_SKIP_DUP);
+    assert(wpearl_enroll_cluster_step(&st, &thr, 1u, 0.01f, 0.01f, true, 1750) ==
+        WPEARL_ENROLL_ACCEPT);
+    /* Once count == 2 (confirmed), 4 consecutive impostor frames never replace anchor */
+    for (int k = 0; k < 4; k++) {
+        assert(wpearl_enroll_cluster_step(&st, &thr, 2u, 0.85f, 0.85f, false, 2000 + k * 200) ==
+            WPEARL_ENROLL_REJECT_OUTLIER);
+    }
+    /* Steady fallback accepts after steady_ms */
+    assert(wpearl_enroll_cluster_step(&st, &thr, 2u, 0.01f, 0.01f, false, 2500) ==
+        WPEARL_ENROLL_ACCEPT);
+
+    /* Pose sector ring coverage */
+    assert(wpearl_pose_sector_from_angles(0.0f, 0.0f) == -1);
+    assert(wpearl_pose_sector_from_angles(0.25f, 0.0f) == 0);
+    assert(wpearl_pose_sector_from_angles(0.0f, 0.25f) == 2);
+    assert(wpearl_pose_sector_from_angles(-0.25f, 0.0f) == 4);
+    assert(wpearl_pose_sector_from_angles(0.0f, -0.25f) == 6);
+}
+
 int main(void)
 {
     check_structs();
@@ -362,6 +434,7 @@ int main(void)
     check_identity_blob();
     check_face_tap_abi_and_codec();
     check_face_embed();
+    check_anfr_codec_and_enroll_cluster();
     return 0;
 }
 """
@@ -601,6 +674,9 @@ def test_init_patch():
     assert "@implementation WFFacePrint" in core
     assert "VNDetectFaceLandmarksRequestRevision2" in core
     assert "wfface_embed_from_bgra" in core
+    assert "wf_try_apple_faceprint" in core
+    assert "VNCreateFaceprintRequest" in core
+    assert "wfface_anfr_blob_encode" in core
     assert "wf_canon_orient_from_roll" in core
     assert "wf_default_threshold_for_prints" in core
 

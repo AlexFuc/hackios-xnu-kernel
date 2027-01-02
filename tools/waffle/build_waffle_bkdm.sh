@@ -30,7 +30,7 @@ mkdir -p "$OUT"
 echo "==> Compiling waffle_pearld (arm64e standalone Face ID daemon, ios${IOS_MIN_VER})..."
 xcrun --sdk iphoneos clang++ \
   -arch arm64e -miphoneos-version-min="${IOS_MIN_VER}" -isysroot "$SDK" \
-  -std=c++17 -O2 -fobjc-arc -fblocks -Wall -Wextra -Werror \
+  -std=c++17 -Os -fobjc-arc -fblocks -Wall -Wextra -Werror \
   -I"$SRC" -F"$SRC/stubs" \
   -framework Foundation -framework IOKit -framework CoreFoundation \
   -framework CoreMedia -framework CoreVideo -framework CoreGraphics \
@@ -54,7 +54,7 @@ shasum -a 256 "$OUT/waffle_pearld" | tee "$OUT/waffle_pearld.sha256"
 echo "==> Compiling libBKDM1.dylib (arm64e, ios${IOS_MIN_VER})..."
 xcrun --sdk iphoneos clang++ \
   -arch arm64e -miphoneos-version-min="${IOS_MIN_VER}" -isysroot "$SDK" \
-  -std=c++17 -O2 -fobjc-arc -fblocks -Wall -Wextra -Werror \
+  -std=c++17 -Os -fobjc-arc -fblocks -Wall -Wextra -Werror \
   -dynamiclib -install_name /usr/lib/libBKDM1.dylib \
   -I"$SRC" -F"$SRC/stubs" \
   -framework Foundation -framework IOKit -framework CoreFoundation \

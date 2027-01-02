@@ -19,17 +19,33 @@
 #include "waffle_faced_compat.h"
 #include "waffle_face_embed.h"
 
-/* Unified face embedding wrapper: holds either an Apple Vision
- * VNFeaturePrintObservation (when Espresso sceneprint CPU weights are present)
- * or a pure-C 576-dim landmark-aligned local embedding (waffle_face_embed.h)
- * on stock iOS 26 (23G90) where sceneprint ships only H18 ANE .hwx weights. */
+typedef NS_ENUM(NSInteger, WFFacePrintKind) {
+	WFFacePrintKindVisionScene = 0, /* VNFeaturePrintObservation (SceneNet_v5) */
+	WFFacePrintKindLocalEmbed  = 1, /* 576-dim pure-C fallback (waffle_face_embed.h) */
+	WFFacePrintKindAppleFace   = 2, /* Apple Vision VNCreateFaceprintRequest (ANFR) */
+};
+
+/* Unified face embedding wrapper supporting 3 mutually-isolated backends:
+ *   1. Apple native VNCreateFaceprintRequest (ANFRv4_MD2 / v3 128-dim CNN,
+ *      when non-ANE Espresso weights are staged in /private/var/annibale-weights)
+ *   2. Apple VNGenerateImageFeaturePrintRequest (SceneNet_v5.13.0)
+ *   3. Pure-C 576-dim landmark-aligned local embedding fallback (zero weights) */
 @interface WFFacePrint : NSObject <NSSecureCoding> {
+	WFFacePrintKind _kind;
 	VNFeaturePrintObservation *_visionPrint;
 	NSData *_localBlob;
 	float _localVec[WFFACE_EMBED_DIM];
-	BOOL _isLocalEmbed;
+	NSData *_anfrBlob;
+	float _anfrVec[WFFACE_ANFR_MAX_DIM];
+	uint32_t _anfrDim;
+	uint64_t _anfrRevision;
 }
+@property (nonatomic, readonly) WFFacePrintKind kind;
 @property (nonatomic, readonly) BOOL isLocalEmbed;
+@property (nonatomic, readonly) uint64_t anfrRevision;
++ (instancetype)printWithAppleFaceVector:(const float *)vec
+                                     dim:(uint32_t)dim
+                                revision:(uint64_t)revision;
 + (instancetype)printWithVisionObservation:(VNFeaturePrintObservation *)obs;
 + (instancetype)printWithLocalVector:(const float[WFFACE_EMBED_DIM])vec;
 - (BOOL)computeDistance:(float *)outDist
@@ -45,7 +61,11 @@ typedef struct {
 	bool ok;
 	bool usable;
 	bool multiple_faces;
+	bool has_pose;
 	float area_frac;
+	float yaw_rad;
+	float pitch_rad;
+	float roll_rad;
 	CGRect bbox;
 } wf_face_info;
 

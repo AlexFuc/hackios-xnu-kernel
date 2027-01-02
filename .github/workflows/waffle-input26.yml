@@ -429,7 +429,7 @@ jobs:
           xcrun -sdk iphoneos clang++ -arch arm64e -miphoneos-version-min=26.0 \
             -std=c++20 -Os -fobjc-arc -Wall -Wextra -Werror \
             -DAPPLE_AUTH_STATIC_DEFINE \
-            -I"$PREFIX/include" \
+            -I"$SRC" -I"$PREFIX/include" \
             "$SRC/waffle_anisetted.mm" \
             "$PREFIX/lib/libapple_auth.a" \
             "$WORK/build-mbedtls/library/libmbedx509.a" \

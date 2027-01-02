@@ -30,6 +30,7 @@
 #include <fcntl.h>
 #include <notify.h>
 #include <objc/message.h>
+#include <objc/runtime.h>
 #include <os/log.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -52,7 +53,7 @@ extern os_log_t __osLogTrace;
 
 #define WPEARL_IDENTITY_FILE        "bkdm-identity.bin"
 #define WPEARL_ENROLL_SAMPLES       8u
-#define WPEARL_ENROLL_TIMEOUT_MS    20000
+#define WPEARL_ENROLL_TIMEOUT_MS    45000
 #define WPEARL_MATCH_TIMEOUT_MS     20000
 #define WPEARL_EXTEND_TIMEOUT_MS    30000
 #define WPEARL_PRESENCE_TIMEOUT_MS  15000
@@ -897,9 +898,16 @@ wpearl_query_aks_flags(bool *out_ok)
 		NSMutableArray<WFFacePrint *> *prints = [NSMutableArray array];
 		const NSUInteger want = WPEARL_ENROLL_SAMPLES;
 		int64_t deadline = wf_now_ms() + WPEARL_ENROLL_TIMEOUT_MS;
-		int64_t lastSampleMs = 0;
+		struct wpearl_enroll_cluster_state cstate;
+		wpearl_enroll_cluster_init(&cstate);
+		struct wpearl_enroll_thresholds ethr;
+		wpearl_enroll_thresholds_for_kind(WPEARL_PRINT_KIND_ANFR, &ethr);
+		WFFacePrintKind activeKind = WFFacePrintKindAppleFace;
+		BOOL haveKind = NO;
+		uint8_t sectorMask = 0u;
 		unsigned faceSeenCount = 0;
 		unsigned usableSeenCount = 0;
+		unsigned outlierRejects = 0;
 		while (prints.count < want && atomic_load(&_activeSeq) == seq &&
 		    wf_now_ms() < deadline) {
 			@autoreleasepool {
@@ -917,30 +925,64 @@ wpearl_query_aks_flags(bool *out_ok)
 				continue;
 			}
 			usableSeenCount++;
+			if (!haveKind) {
+				activeKind = fp.kind;
+				wpearl_enroll_thresholds_for_kind((int)activeKind, &ethr);
+				haveKind = YES;
+			} else if (fp.kind != activeKind) {
+				/* Keep all enrollment samples on one backend kind. */
+				continue;
+			}
 			int64_t now = wf_now_ms();
+			int sec = info.has_pose
+			    ? wpearl_pose_sector_from_angles(info.yaw_rad, info.pitch_rad) : -1;
+			bool isNewSector = (sec >= 0 && (sectorMask & (uint8_t)(1u << sec)) == 0u);
+			float distAnchor = 0.0f;
+			float nearest = 0.0f;
 			if (prints.count > 0) {
-				float distAnchor = 0.0f;
 				NSError *de = nil;
-				if ([fp computeDistance:&distAnchor toFeaturePrintObservation:prints[0]
-				    error:&de] && distAnchor > 0.58f) {
-					wklog("enroll reject outlier distAnchor=%.3f", distAnchor);
-					continue;
+				if (![fp computeDistance:&distAnchor toFeaturePrintObservation:prints[0]
+				    error:&de]) {
+					distAnchor = INFINITY;
 				}
-				float nearest = INFINITY;
-				BOOL steadyFallback = (lastSampleMs != 0 && (now - lastSampleMs) >= 400);
-				if (!steadyFallback && wf_best_distance(fp, prints, &nearest) &&
-				    nearest < 0.03f) {
-					continue; /* wait briefly for head motion or steady fallback */
+				nearest = INFINITY;
+				(void)wf_best_distance(fp, prints, &nearest);
+			}
+			wpearl_enroll_decision dec = wpearl_enroll_cluster_step(
+			    &cstate, &ethr, (uint32_t)prints.count, distAnchor, nearest,
+			    isNewSector, now);
+			if (dec == WPEARL_ENROLL_SKIP_DUP) {
+				continue;
+			}
+			if (dec == WPEARL_ENROLL_REJECT_OUTLIER) {
+				outlierRejects++;
+				if (outlierRejects <= 8u || (outlierRejects % 10u) == 0u) {
+					wklog("enroll reject outlier kind=%d cnt=%u d0=%.3f dmin=%.3f max=%.3f/%.3f",
+					    (int)activeKind, (unsigned)prints.count, distAnchor, nearest,
+					    ethr.anchor_max, ethr.nearest_max);
 				}
+				continue;
+			}
+			if (dec == WPEARL_ENROLL_REPLACE_ANCHOR) {
+				wklog("enroll slide unconfirmed anchor kind=%d d0=%.3f",
+				    (int)activeKind, distAnchor);
+				[prints removeAllObjects];
+				[prints addObject:fp];
+				sectorMask = (sec >= 0) ? (uint8_t)(1u << sec) : 0u;
+				continue;
 			}
 			[prints addObject:fp];
-			lastSampleMs = now;
+			if (sec >= 0) {
+				sectorMask |= (uint8_t)(1u << sec);
+			}
 			uint32_t progress = (uint32_t)((prints.count * 240u) / (want ? want : 1u));
 			if (progress < 12u) progress = 12u;
 			if (progress > 245u) progress = 245u;
 			uint32_t msg = WPEARL_STATUS_ENROLL_PROGRESS + progress;
-			wklog("enroll sample=%u/%u progress=%u area=%.3f", (unsigned)prints.count,
-			    (unsigned)want, progress, (double)info.area_frac);
+			wklog("enroll sample=%u/%u kind=%d progress=%u area=%.3f sec=%d mask=0x%02x yaw=%.2f pitch=%.2f d0=%.3f",
+			    (unsigned)prints.count, (unsigned)want, (int)activeKind, progress,
+			    (double)info.area_frac, sec, (unsigned)sectorMask,
+			    (double)info.yaw_rad, (double)info.pitch_rad, (double)distAnchor);
 			dispatch_async(cmdQ, ^{
 				if (atomic_load(&self->_activeSeq) == seq) {
 					[self sendStatusMessage:msg toClient:client];
@@ -969,12 +1011,13 @@ wpearl_query_aks_flags(bool *out_ok)
 					}
 				}
 			}
-			wf_log("bkdm.pearl: enroll samples=%u worst=%.3f",
-			    (unsigned)prints.count, worst);
-			wklog("enroll consistency samples=%u frames=%llu faces=%u worst=%.3f",
-			    (unsigned)prints.count, (unsigned long long)framesSeen,
-			    faceSeenCount, worst);
-			if (worst <= 0.65f) {
+			wf_log("bkdm.pearl: enroll samples=%u kind=%d worst=%.3f limit=%.3f sectors=0x%02x",
+			    (unsigned)prints.count, (int)activeKind, worst, ethr.pair_max,
+			    (unsigned)sectorMask);
+			wklog("enroll consistency samples=%u kind=%d frames=%llu faces=%u worst=%.3f limit=%.3f sectors=0x%02x",
+			    (unsigned)prints.count, (int)activeKind, (unsigned long long)framesSeen,
+			    faceSeenCount, worst, ethr.pair_max, (unsigned)sectorMask);
+			if (worst <= ethr.pair_max) {
 				float saveThr = wf_default_threshold_for_prints(prints);
 				NSError *serr = nil;
 				saved = wf_save_templates(uid, prints, saveThr, &serr);
@@ -1332,6 +1375,34 @@ static dispatch_queue_t gPearlListenerQueue = nil;
 
 extern "C" {
 
+static void
+wpearl_log_class_selectors(const char *clsName)
+{
+	Class cls = objc_getClass(clsName);
+	if (cls == Nil) {
+		return;
+	}
+	unsigned int count = 0;
+	Method *methods = class_copyMethodList(cls, &count);
+	if (methods == NULL) {
+		return;
+	}
+	for (unsigned int i = 0; i < count; i++) {
+		const char *sname = sel_getName(method_getName(methods[i]));
+		if (sname == NULL) {
+			continue;
+		}
+		if (strstr(sname, "enroll") != NULL || strstr(sname, "Enroll") != NULL ||
+		    strstr(sname, "status") != NULL || strstr(sname, "Status") != NULL ||
+		    strstr(sname, "pearl") != NULL || strstr(sname, "Pearl") != NULL ||
+		    strstr(sname, "progress") != NULL || strstr(sname, "Progress") != NULL) {
+			const char *enc = method_getTypeEncoding(methods[i]);
+			wklog("sel %s -%s [%s]", clsName, sname, enc ? enc : "?");
+		}
+	}
+	free(methods);
+}
+
 __attribute__((visibility("default")))
 int
 BKDMInitialize(void)
@@ -1346,6 +1417,8 @@ BKDMInitialize(void)
 		log = gWafflePearlLog ?: OS_LOG_DEFAULT;
 
 		wklog("BKDMInitialize enter uid=%d euid=%d", (int)getuid(), (int)geteuid());
+		wpearl_log_class_selectors("BiometricKitXPCServer");
+		wpearl_log_class_selectors("BiometricKitXPCExportedClientObject");
 		int fd = open(WFFACE_KDEV_PATH, O_RDWR | O_CLOEXEC);
 		if (fd < 0) {
 			wklog("open %s failed errno=%d", WFFACE_KDEV_PATH, errno);

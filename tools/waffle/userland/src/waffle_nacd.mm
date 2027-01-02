@@ -116,8 +116,7 @@ int64_t monotonic_ms() {
 void log_open() {
   pthread_mutex_lock(&g_log_mu);
   if (!g_log_fp) {
-    g_log_fp = fopen(log_path(), "a");
-    if (g_log_fp) chmod(log_path(), 0644);
+    g_log_fp = waffle::open_safe_log_fp(log_path());
   }
   pthread_mutex_unlock(&g_log_mu);
 }
@@ -144,8 +143,7 @@ void logf(const char* fmt, ...) {
     if (ftell(g_log_fp) >= kLogMaxBytes) {
       fclose(g_log_fp);
       rename(log_path(), log_backup_path());
-      g_log_fp = fopen(log_path(), "a");
-      if (g_log_fp) chmod(log_path(), 0644);
+      g_log_fp = waffle::open_safe_log_fp(log_path());
     }
     if (g_log_fp) {
       fputs(line, g_log_fp);
@@ -161,10 +159,11 @@ void logf(const char* fmt, ...) {
 
 bool read_file_bytes(const std::string& path, size_t max_bytes, Bytes& out) {
   out.clear();
-  int fd = open(path.c_str(), O_RDONLY);
+  int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
   if (fd < 0) return false;
   struct stat st{};
-  if (fstat(fd, &st) != 0 || st.st_size <= 0 || static_cast<size_t>(st.st_size) > max_bytes) {
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+      static_cast<size_t>(st.st_size) > max_bytes) {
     close(fd);
     return false;
   }
@@ -1713,8 +1712,11 @@ handle_nac_frame(int fd)
   }
 }
 
+waffle::ClientLimiter g_client_limiter;
+
 void* handle_client(void* arg) {
   int fd = static_cast<int>(reinterpret_cast<intptr_t>(arg));
+  waffle::ClientSlot slot(g_client_limiter);
   @autoreleasepool {
     struct timeval tv{30, 0};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
@@ -1926,11 +1928,16 @@ int main(int argc, char** argv) {
         usleep(50000);
         continue;
       }
+      if (!g_client_limiter.try_acquire()) {
+        waffle::reject_busy_client_json(cfd);
+        continue;
+      }
       pthread_t th;
       if (pthread_create(&th, nullptr, handle_client,
                          reinterpret_cast<void*>(static_cast<intptr_t>(cfd))) == 0) {
         pthread_detach(th);
       } else {
+        g_client_limiter.release();
         close(cfd);
       }
     }

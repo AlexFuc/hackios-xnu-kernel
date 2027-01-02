@@ -1,3 +1,27 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index e05876f..782d9f9 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -96,9 +96,7 @@ if(APPLE_AUTH_SANITIZERS)
+ endif()
+ 
+ set(apple_auth_install_targets apple_auth)
+-if(APPLE_AUTH_WITH_TESTFLIGHT)
+-    target_sources(apple_auth PRIVATE src/store/core.cpp)
+-endif()
++target_sources(apple_auth PRIVATE src/store/core.cpp)
+ if(APPLE_AUTH_WITH_CLIENT)
+     if(APPLE_AUTH_WITH_CURL)
+         find_package(CURL 7.85 REQUIRED)
+@@ -253,7 +251,7 @@ endif()
+ install(TARGETS ${apple_auth_install_targets} EXPORT apple_authTargets
+     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR} LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+     ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR})
+-install(FILES include/apple_auth/core.hpp include/apple_auth/c_api.h include/apple_auth/srp.hpp
++install(FILES include/apple_auth/core.hpp include/apple_auth/store_core.hpp include/apple_auth/c_api.h include/apple_auth/srp.hpp
+     include/apple_auth/session_crypto.hpp
+     ${CMAKE_CURRENT_BINARY_DIR}/include/apple_auth/export.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/apple_auth)
+ if(APPLE_AUTH_WITH_CLIENT)
 diff --git a/include/apple_auth/core.hpp b/include/apple_auth/core.hpp
 index 7f2669d..91dccb6 100644
 --- a/include/apple_auth/core.hpp

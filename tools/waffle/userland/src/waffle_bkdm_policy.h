@@ -15,6 +15,7 @@
 #ifndef WAFFLE_BKDM_POLICY_H
 #define WAFFLE_BKDM_POLICY_H
 
+#include <math.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -252,6 +253,136 @@ wpearl_identity_blob_decode(const uint8_t *buf, size_t len, uint32_t *uid_out,
 		memcpy(uuid_out, buf + 16, 16);
 	}
 	return true;
+}
+
+/* ---- Enrollment cluster policy (fixes single-frame anchor lock-in) ------ */
+enum {
+	WPEARL_PRINT_KIND_SCENE = 0,
+	WPEARL_PRINT_KIND_LOCAL = 1,
+	WPEARL_PRINT_KIND_ANFR  = 2,
+};
+
+struct wpearl_enroll_thresholds {
+	float anchor_max;   /* max distance from prints[0] (cluster center) */
+	float nearest_max;  /* max distance from nearest already-accepted print */
+	float pair_max;     /* max pairwise distance at final consistency check */
+	float dup_min;      /* min distance to count as a fresh pose without wait */
+	uint32_t steady_ms; /* elapsed ms allowing steady-face capture despite dup_min */
+	uint32_t anchor_slide_rejects; /* consecutive rejects before replacing unconfirmed prints[0] */
+};
+
+static inline void
+wpearl_enroll_thresholds_for_kind(int print_kind, struct wpearl_enroll_thresholds *out)
+{
+	if (out == NULL) {
+		return;
+	}
+	if (print_kind == WPEARL_PRINT_KIND_ANFR) {
+		/* Apple ANFRv4_MD2: same person 0.05..0.35 across head turns, impostor 0.75..1.10 */
+		out->anchor_max = 0.58f;
+		out->nearest_max = 0.46f;
+		out->pair_max = 0.68f;
+		out->dup_min = 0.025f;
+		out->steady_ms = 420u;
+		out->anchor_slide_rejects = 3u;
+	} else if (print_kind == WPEARL_PRINT_KIND_LOCAL) {
+		/* Pure-C local fallback: same person 0.08..0.52, impostor 0.72..0.85 */
+		out->anchor_max = 0.62f;
+		out->nearest_max = 0.50f;
+		out->pair_max = 0.68f;
+		out->dup_min = 0.030f;
+		out->steady_ms = 450u;
+		out->anchor_slide_rejects = 3u;
+	} else {
+		/* Vision SceneNet: same person 0.08..0.36, impostor 0.48..0.80 */
+		out->anchor_max = 0.48f;
+		out->nearest_max = 0.40f;
+		out->pair_max = 0.55f;
+		out->dup_min = 0.030f;
+		out->steady_ms = 450u;
+		out->anchor_slide_rejects = 3u;
+	}
+}
+
+typedef enum {
+	WPEARL_ENROLL_ACCEPT = 0,
+	WPEARL_ENROLL_SKIP_DUP = 1,
+	WPEARL_ENROLL_REJECT_OUTLIER = 2,
+	WPEARL_ENROLL_REPLACE_ANCHOR = 3,
+} wpearl_enroll_decision;
+
+struct wpearl_enroll_cluster_state {
+	uint32_t unconfirmed_rejects;
+	int64_t  last_sample_ms;
+};
+
+static inline void
+wpearl_enroll_cluster_init(struct wpearl_enroll_cluster_state *st)
+{
+	if (st != NULL) {
+		st->unconfirmed_rejects = 0u;
+		st->last_sample_ms = 0;
+	}
+}
+
+/* Decide how to handle a newly extracted usable face print during enrollment.
+ * Prevents a single blurred/angled first frame from locking out all subsequent
+ * clean frames: when count == 1 and anchor_slide_rejects consecutive frames
+ * disagree with prints[0], signals WPEARL_ENROLL_REPLACE_ANCHOR so prints[0]
+ * slides to the live face.  Once count >= 2 (cluster confirmed), outliers are
+ * strictly rejected so an impostor cannot poison an in-progress enrollment. */
+static inline wpearl_enroll_decision
+wpearl_enroll_cluster_step(struct wpearl_enroll_cluster_state *st,
+    const struct wpearl_enroll_thresholds *thr, uint32_t current_count,
+    float dist_anchor, float dist_nearest, bool new_pose_sector, int64_t now_ms)
+{
+	if (st == NULL || thr == NULL) {
+		return WPEARL_ENROLL_REJECT_OUTLIER;
+	}
+	if (current_count == 0u) {
+		st->unconfirmed_rejects = 0u;
+		st->last_sample_ms = now_ms;
+		return WPEARL_ENROLL_ACCEPT;
+	}
+	bool bad_anchor = !(dist_anchor >= 0.0f && dist_anchor <= thr->anchor_max);
+	bool bad_nearest = !(dist_nearest >= 0.0f && dist_nearest <= thr->nearest_max);
+	if (bad_anchor || bad_nearest) {
+		if (current_count == 1u) {
+			st->unconfirmed_rejects++;
+			if (st->unconfirmed_rejects >= thr->anchor_slide_rejects) {
+				st->unconfirmed_rejects = 0u;
+				st->last_sample_ms = now_ms;
+				return WPEARL_ENROLL_REPLACE_ANCHOR;
+			}
+		}
+		return WPEARL_ENROLL_REJECT_OUTLIER;
+	}
+	st->unconfirmed_rejects = 0u;
+	bool steady_ok = (st->last_sample_ms != 0 &&
+	    (now_ms - st->last_sample_ms) >= (int64_t)thr->steady_ms);
+	if (!new_pose_sector && !steady_ok && dist_nearest < thr->dup_min) {
+		return WPEARL_ENROLL_SKIP_DUP;
+	}
+	st->last_sample_ms = now_ms;
+	return WPEARL_ENROLL_ACCEPT;
+}
+
+/* Map head pose (yaw_rad, pitch_rad) to an 8-sector ring index [0..7] for
+ * Pearl circular enrollment progress, or -1 if head is near neutral center. */
+static inline int
+wpearl_pose_sector_from_angles(float yaw_rad, float pitch_rad)
+{
+	float r2 = yaw_rad * yaw_rad + pitch_rad * pitch_rad;
+	if (r2 < 0.010f) { /* < ~5.7 deg from center */
+		return -1;
+	}
+	/* atan2 in [-pi, pi] -> [0..7] clockwise sectors around the ring */
+	double ang = atan2((double)pitch_rad, (double)yaw_rad);
+	if (ang < 0.0) {
+		ang += 6.283185307179586;
+	}
+	int sec = (int)((ang + 0.39269908169872414) / 0.7853981633974483) & 7;
+	return sec;
 }
 
 #ifdef __cplusplus

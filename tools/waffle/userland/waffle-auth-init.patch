@@ -1,0 +1,152 @@
+diff --git a/userland/src/boot/init.c b/userland/src/boot/init.c
+index 8181049..6fbbf35 100644
+--- a/userland/src/boot/init.c
++++ b/userland/src/boot/init.c
+@@ -912,7 +912,92 @@ test_time(void)
+ /*
+  * etc/inject.conf is one line, "LIBRARY NAME NAME ...": the kernel starts the programs with
+  * these file names with the library inserted (sysctl kern.exec_inject, see libannibale).
++ * When a persistent OnePlus 12 auth package is staged under /private/var/waffle_auth/,
++ * prefer /private/var/waffle_auth/etc/inject.conf after verifying root ownership,
++ * non-writable permissions, and every referenced library path; fall back to /etc/inject.conf.
+  */
++#define WAFFLE_AUTH_ROOT        "/private/var/waffle_auth"
++#define WAFFLE_AUTH_PREFIX      "/private/var/waffle_auth/"
++#define WAFFLE_AUTH_INJECT_CONF "/private/var/waffle_auth/etc/inject.conf"
++
++static int
++waffle_is_trusted_dir(const char *path)
++{
++	struct stat st;
++
++	return lstat(path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFDIR &&
++	    st.st_uid == 0 && (st.st_mode & 0022) == 0;
++}
++
++static int
++waffle_is_trusted_file(const char *path, int want_exec, int follow_links)
++{
++	struct stat st;
++	int rc = follow_links ? stat(path, &st) : lstat(path, &st);
++
++	return rc == 0 && (st.st_mode & S_IFMT) == S_IFREG &&
++	    st.st_uid == 0 && (st.st_mode & 0022) == 0 && st.st_size > 0 &&
++	    (!want_exec || (st.st_mode & 0100) != 0);
++}
++
++static int
++waffle_auth_prefix_ok(const char *path, const char *subdir)
++{
++	if (strncmp(path, WAFFLE_AUTH_PREFIX, sizeof(WAFFLE_AUTH_PREFIX) - 1) != 0) {
++		return 1;
++	}
++	if (!waffle_is_trusted_dir(WAFFLE_AUTH_ROOT)) {
++		return 0;
++	}
++	return subdir == NULL || waffle_is_trusted_dir(subdir);
++}
++
++static int
++waffle_validate_inject_conf(const char *buf, long len)
++{
++	long i = 0;
++	int lines = 0;
++
++	while (i < len) {
++		char lib[256];
++		size_t lib_len = 0;
++		int has_proc = 0;
++
++		while (i < len && (buf[i] == ' ' || buf[i] == '\t' || buf[i] == '\r' || buf[i] == '\n')) {
++			i++;
++		}
++		if (i >= len) {
++			break;
++		}
++		if (buf[i] != '/') {
++			return 0;
++		}
++		while (i < len && buf[i] != ' ' && buf[i] != '\t' && buf[i] != '\r' && buf[i] != '\n') {
++			if (lib_len + 1 >= sizeof(lib)) {
++				return 0;
++			}
++			lib[lib_len++] = buf[i++];
++		}
++		lib[lib_len] = 0;
++		while (i < len && buf[i] != '\n') {
++			if (buf[i] != ' ' && buf[i] != '\t' && buf[i] != '\r') {
++				has_proc = 1;
++			}
++			i++;
++		}
++		if (!has_proc || !waffle_auth_prefix_ok(lib, WAFFLE_AUTH_ROOT "/lib")) {
++			return 0;
++		}
++		int follow = strncmp(lib, WAFFLE_AUTH_PREFIX, sizeof(WAFFLE_AUTH_PREFIX) - 1) != 0;
++		if (!waffle_is_trusted_file(lib, 0, follow)) {
++			printf("init: waffle_auth inject.conf missing/untrusted %s, falling back\n", lib);
++			return 0;
++		}
++		lines++;
++	}
++	return lines > 0;
++}
++
+ static void
+ configure_inject(void)
+ {
+@@ -924,7 +1009,19 @@ configure_inject(void)
+ 	 * nothing says why.
+ 	 */
+ 	char conf[4096];
+-	long n = (long)read_whole(in_image("/etc/inject.conf"), conf, sizeof(conf));
++	long n = -1;
++
++	if (waffle_auth_prefix_ok(WAFFLE_AUTH_INJECT_CONF, WAFFLE_AUTH_ROOT "/etc") &&
++	    waffle_is_trusted_file(WAFFLE_AUTH_INJECT_CONF, 0, 0)) {
++		n = (long)read_whole(WAFFLE_AUTH_INJECT_CONF, conf, sizeof(conf));
++		if (n > 0 && n < (long)sizeof(conf) - 1 && waffle_validate_inject_conf(conf, n)) {
++			printf("init: using persistent %s\n", WAFFLE_AUTH_INJECT_CONF);
++		} else {
++			n = -1;
++		}
++	}
++	if (n < 0)
++		n = (long)read_whole(in_image("/etc/inject.conf"), conf, sizeof(conf));
+ 
+ 	if (n < 0) {
+ 		return;
+@@ -983,6 +1080,33 @@ configure_vnodes(void)
+ int
+ main(int argc, char **argv, char **envp)
+ {
++	/*
++	 * Launchd helper modes for persistent /private/var/waffle_auth/bin daemons.
++	 * Handled BEFORE opening /dev/console so launchd's StandardOutPath/StandardErrorPath
++	 * and environment remain intact when execve() replaces this process.
++	 */
++	if (getpid() != 1 && argc >= 3 && strcmp(argv[1], "--exec-if-present") == 0) {
++		const char *target = argv[2];
++		if (!waffle_auth_prefix_ok(target, WAFFLE_AUTH_ROOT "/bin") ||
++		    !waffle_is_trusted_file(target, 1, 0)) {
++			return 0;
++		}
++		execve(target, &argv[2], envp);
++		return 127;
++	}
++	if (getpid() != 1 && argc >= 4 && strcmp(argv[1], "--exec-prefer") == 0) {
++		const char *chosen = (waffle_auth_prefix_ok(argv[2], WAFFLE_AUTH_ROOT "/bin") &&
++		    waffle_is_trusted_file(argv[2], 1, 0)) ? argv[2] : argv[3];
++		char *exec_argv[32];
++		int narg = 0;
++		exec_argv[narg++] = (char *)chosen;
++		for (int i = 4; i < argc && narg < 31; i++)
++			exec_argv[narg++] = argv[i];
++		exec_argv[narg] = NULL;
++		execve(chosen, exec_argv, envp);
++		return 127;
++	}
++
+ 	int fd = open("/dev/console", O_RDWR, 0);
+ 
+ 	dup2(fd, 0);

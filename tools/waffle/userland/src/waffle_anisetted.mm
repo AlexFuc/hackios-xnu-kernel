@@ -34,6 +34,8 @@
 #define WF_ANI_HAS_KBSYNC 0
 #endif
 
+#include "waffle_nacd_compat.h"
+
 #include <arpa/inet.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -55,6 +57,10 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <map>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -67,7 +73,11 @@
 #define WF_ANI_STORE_PROF_NAME   "adi.pb"
 #define WF_ANI_PROV_CLIENT_INFO  "<MacBookPro13,3> <Mac OS X;26.6;25F84> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
 #define WF_ANI_PROV_USER_AGENT   "akd/1.0 CFNetwork/811.5.4 Darwin/16.7.0"
-#define WF_ANI_PROV_APP_NAME     "Setup"
+#define WF_ANI_PROV_APP_NAME     "Xcode"
+#define WF_ANI_PROV_BUNDLE_ID    "com.apple.dt.Xcode"
+#define WF_ANI_PROV_APP_INFO     "com.apple.gs.xcode.auth"
+#define WF_ANI_XCODE_VERSION     "27.0 (27A5218g)"
+#define WF_ANI_GSA_HEADER_VER    2
 #define WF_ANI_STORE_USER_AGENT  "Configurator/2.17 (Macintosh; OS X 15.2; 24C101) AppleWebKit/0620.1.16.11.6"
 #define WF_ANI_STORE_FINISH_URL  "https://auth.itunes.apple.com/auth/v1/otp/1.5/finish"
 #define WF_ANI_DEFAULT_RINFO     "17106176"
@@ -1594,8 +1604,11 @@ https_apple_ipv4(NSString *method, NSString *urlStr, NSDictionary *hdrs, NSData 
 }
 #pragma clang diagnostic pop
 
+#include "waffle_anisetted_store.inc"
+
 /* ============================================================================
- * Persistent Clean-Room ADI State Manager (Stage A: GSA + Store V1.5 + MD V1)
+ * Persistent Clean-Room ADI State Manager (Stage A: GSA + Store V1.5 + MD V1
+ * + Store SAP-200 Mescal + Apple Configurator)
  * ============================================================================ */
 
 struct AnisetteState {
@@ -1607,9 +1620,19 @@ struct AnisetteState {
 	std::string store_guid;
 	std::string serial_no;
 	std::string routing_info = WF_ANI_DEFAULT_RINFO;
+	int gsa_header_version = 0;
 	std::unique_ptr<apple_auth::Profile> profile;
 	std::unique_ptr<apple_auth::Profile> store_profile;
 	std::unordered_map<uint64_t, std::unique_ptr<apple_auth::Profile>> md_profiles;
+#if WF_ANI_HAS_KBSYNC
+	std::unique_ptr<apple_auth::SapSession> sap;
+	std::unique_ptr<apple_auth::SapSession> cfg_sap;
+#endif
+	WfConfiguratorSession cfg_session;
+	std::chrono::steady_clock::time_point cfg_signed_in_at{};
+	std::atomic<int> cfg_auth_running{0};
+	uint64_t sap_hits = 0;
+	uint64_t cfg_hits = 0;
 	wf_prov_slot_meta_t prov_meta[WF_ANI_MAX_PROV_SESSIONS] = {};
 	std::unique_ptr<apple_auth::ProvisioningSession> prov_sessions[WF_ANI_MAX_PROV_SESSIONS];
 	uint32_t next_prov_sid = 1u;
@@ -1618,6 +1641,18 @@ struct AnisetteState {
 	int64_t last_gsa_prov_ms = 0LL;
 
 	std::string meta_path(void) const { return state_dir + "/state.json"; }
+	std::string shared_identity_path(void) const {
+		if (state_dir == WF_ANI_DEFAULT_STATE_DIR) {
+			return std::string(WF_ANI_STATE_PARENT_DIR) + "/identity.json";
+		}
+		return state_dir + "/identity.json";
+	}
+	std::string configurator_session_path(void) const {
+		if (state_dir == WF_ANI_DEFAULT_STATE_DIR) {
+			return std::string(WF_ANI_STATE_PARENT_DIR) + "/configurator_session.json";
+		}
+		return state_dir + "/configurator_session.json";
+	}
 	std::string prof_path(void) const { return state_dir + "/profile.bin"; }
 	std::string store_prof_path(void) const { return state_dir + "/store_profile.bin"; }
 	std::string md_prof_path(uint64_t dsid) const {
@@ -1645,6 +1680,7 @@ struct AnisetteState {
 			local_user_hash = bytes_to_hex(lu_raw, sizeof(lu_raw), true);
 			device_id = [[[NSUUID UUID] UUIDString] UTF8String];
 			routing_info = WF_ANI_DEFAULT_RINFO;
+			gsa_header_version = WF_ANI_GSA_HEADER_VER;
 		}
 		if (store_guid.empty()) {
 			uint8_t g_raw[6];
@@ -1658,36 +1694,109 @@ struct AnisetteState {
 			wf_ani_format_serial_from_bytes(s_raw, s_buf);
 			serial_no.assign(s_buf, 12u);
 		}
+		if (gsa_header_version < WF_ANI_GSA_HEADER_VER) {
+			gsa_header_version = WF_ANI_GSA_HEADER_VER;
+		}
 	}
 
 	bool save_meta_locked(void) const {
+		std::string hw_hex = bytes_to_hex(hw.data(), hw.size(), false);
 		NSDictionary *d = @{
-			@"hw_hex": wf_safe_nsstr(bytes_to_hex(hw.data(), hw.size(), false).c_str(), @""),
+			@"hw_hex": wf_safe_nsstr(hw_hex.c_str(), @""),
 			@"device_id": wf_safe_nsstr(device_id.c_str(), @""),
 			@"local_user_hash": wf_safe_nsstr(local_user_hash.c_str(), @""),
 			@"store_guid": wf_safe_nsstr(store_guid.c_str(), @""),
 			@"serial_no": wf_safe_nsstr(serial_no.c_str(), @""),
 			@"rinfo": wf_safe_nsstr(routing_info.c_str(), @WF_ANI_DEFAULT_RINFO),
+			@"gsa_header_version": @(gsa_header_version),
 		};
 		NSData *json = [NSJSONSerialization dataWithJSONObject:d options:0 error:nil];
 		if (!json.length) return false;
-		return atomic_write_file(meta_path(), json.bytes, json.length, 0600);
+		bool ok = atomic_write_file(meta_path(), json.bytes, json.length, 0600);
+		/* Mirror canonical identity to shared /private/var/waffle_anisetted/identity.json
+		 * so waffle_nacd and waffle_authcompat share the exact same device_id/hw/store_guid. */
+		NSDictionary *shared = @{
+			@"schema_version": @(2),
+			@"gsa_header_version": @(gsa_header_version),
+			@"device_id": wf_safe_nsstr(device_id.c_str(), @""),
+			@"hardware_hex": wf_safe_nsstr(hw_hex.c_str(), @""),
+			@"local_user_hash": wf_safe_nsstr(local_user_hash.c_str(), @""),
+			@"store_guid": wf_safe_nsstr(store_guid.c_str(), @""),
+			@"routing_info": wf_safe_nsstr(routing_info.c_str(), @WF_ANI_DEFAULT_RINFO),
+		};
+		NSData *sjson = [NSJSONSerialization dataWithJSONObject:shared options:0 error:nil];
+		if (sjson.length) {
+			(void)atomic_write_file(shared_identity_path(), sjson.bytes, sjson.length, 0644);
+		}
+		return ok;
+	}
+
+	void load_configurator_session_locked(void) {
+		std::vector<uint8_t> raw;
+		if (!read_whole_file(configurator_session_path(), raw, 65536u)) return;
+		id obj = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:raw.data() length:raw.size()] options:0 error:nil];
+		if (![obj isKindOfClass:[NSDictionary class]]) return;
+		NSDictionary *j = (NSDictionary *)obj;
+		std::string g = wf_plist_scalar_str(j[@"guid"]);
+		std::string dsid = wf_plist_scalar_str(j[@"dsid"]);
+		std::string tok = wf_plist_scalar_str(j[@"password_token"]);
+		if (g != store_guid || dsid.empty() || tok.empty()) return;
+		cfg_session.guid = g;
+		cfg_session.dsid = dsid;
+		cfg_session.password_token = tok;
+		cfg_session.pod = wf_plist_scalar_str(j[@"pod"]);
+		cfg_session.storefront = wf_plist_scalar_str(j[@"storefront"]);
+		cfg_session.cookies.clear();
+		if ([j[@"cookies"] isKindOfClass:[NSDictionary class]]) {
+			NSDictionary *ck = (NSDictionary *)j[@"cookies"];
+			for (id k in ck) {
+				if ([k isKindOfClass:[NSString class]] && [ck[k] isKindOfClass:[NSString class]]) {
+					cfg_session.cookies[[(NSString *)k UTF8String]] = [(NSString *)ck[k] UTF8String];
+				}
+			}
+		}
+		fprintf(stderr, "[waffle_anisetted] loaded saved Configurator session dsid=%s cookies=%zu\n",
+		    cfg_session.dsid.c_str(), cfg_session.cookies.size());
+	}
+
+	void save_configurator_session_locked(void) const {
+		NSMutableDictionary *ck = [NSMutableDictionary dictionaryWithCapacity:cfg_session.cookies.size()];
+		for (const auto &kv : cfg_session.cookies) {
+			ck[wf_safe_nsstr(kv.first.c_str(), @"")] = wf_safe_nsstr(kv.second.c_str(), @"");
+		}
+		NSDictionary *j = @{
+			@"guid": wf_safe_nsstr(cfg_session.guid.c_str(), @""),
+			@"dsid": wf_safe_nsstr(cfg_session.dsid.c_str(), @""),
+			@"password_token": wf_safe_nsstr(cfg_session.password_token.c_str(), @""),
+			@"pod": wf_safe_nsstr(cfg_session.pod.c_str(), @""),
+			@"storefront": wf_safe_nsstr(cfg_session.storefront.c_str(), @""),
+			@"cookies": ck,
+		};
+		NSData *d = [NSJSONSerialization dataWithJSONObject:j options:0 error:nil];
+		if (d.length) {
+			(void)atomic_write_file(configurator_session_path(), d.bytes, d.length, 0600);
+		}
 	}
 
 	void load_from_disk_locked(void) {
 		std::vector<uint8_t> mb;
-		if (!read_whole_file(meta_path(), mb, 16384u)) {
+		bool loaded_meta = read_whole_file(meta_path(), mb, 16384u);
+		if (!loaded_meta) {
+			loaded_meta = read_whole_file(shared_identity_path(), mb, 16384u);
+		}
+		if (!loaded_meta) {
 			return;
 		}
 		id obj = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:mb.data() length:mb.size()] options:0 error:nil];
 		if (![obj isKindOfClass:[NSDictionary class]]) return;
 		NSDictionary *d = (NSDictionary *)obj;
-		NSString *hwHex = d[@"hw_hex"];
+		NSString *hwHex = [d[@"hw_hex"] isKindOfClass:[NSString class]] ? d[@"hw_hex"] : d[@"hardware_hex"];
 		NSString *devId = d[@"device_id"];
 		NSString *lu = d[@"local_user_hash"];
 		NSString *sg = d[@"store_guid"];
 		NSString *sn = d[@"serial_no"];
-		NSString *ri = d[@"rinfo"];
+		NSString *ri = [d[@"rinfo"] isKindOfClass:[NSString class]] ? d[@"rinfo"] : d[@"routing_info"];
+		NSNumber *gv = [d[@"gsa_header_version"] isKindOfClass:[NSNumber class]] ? d[@"gsa_header_version"] : nil;
 		if (![hwHex isKindOfClass:[NSString class]] || ![devId isKindOfClass:[NSString class]] ||
 		    ![lu isKindOfClass:[NSString class]]) {
 			return;
@@ -1707,10 +1816,37 @@ struct AnisetteState {
 		if ([ri isKindOfClass:[NSString class]] && ri.length > 0) {
 			routing_info = ri.UTF8String;
 		}
+		int prev_gsa_ver = gv ? gv.intValue : 0;
+		bool need_save = false;
 		if (serial_no.empty() || store_guid.empty()) {
 			ensure_state_dirs(state_dir);
 			ensure_identity_locked();
+			need_save = true;
+		}
+		if (prev_gsa_ver < WF_ANI_GSA_HEADER_VER) {
+			/* Upgrade from legacy Setup GSA headers -> Xcode GSA headers (v2):
+			 * drop only stale GSA profile.bin so GsService2 accepts fresh OTPs,
+			 * preserving device_id, hw, store_guid, Store AMD, MD & Configurator. */
+			if (unlink(prof_path().c_str()) == 0) {
+				fprintf(stderr, "[waffle_anisetted] invalidated legacy GSA profile (hdr_ver=%d -> %d)\n",
+				    prev_gsa_ver, WF_ANI_GSA_HEADER_VER);
+			}
+			routing_info = WF_ANI_DEFAULT_RINFO;
+			gsa_header_version = WF_ANI_GSA_HEADER_VER;
+			need_save = true;
+		} else {
+			gsa_header_version = prev_gsa_ver;
+		}
+		if (need_save) {
+			ensure_state_dirs(state_dir);
 			(void)save_meta_locked();
+		} else {
+			/* Ensure shared identity.json stays mirrored for nacd/authcompat. */
+			struct stat sst{};
+			if (stat(shared_identity_path().c_str(), &sst) != 0) {
+				ensure_state_dirs(state_dir);
+				(void)save_meta_locked();
+			}
 		}
 
 		std::vector<uint8_t> pb;
@@ -1740,6 +1876,8 @@ struct AnisetteState {
 				store_profile.reset();
 			}
 		}
+
+		load_configurator_session_locked();
 	}
 
 	bool provision_locked(bool force_reset, bool force_override = false, const char *req_path = NULL) {
@@ -1769,13 +1907,18 @@ struct AnisetteState {
 		NSMutableDictionary *hdrs = [@{
 			@"User-Agent": @WF_ANI_PROV_USER_AGENT,
 			@"Content-Type": @"application/x-www-form-urlencoded",
+			@"Accept": @"text/x-xml-plist",
 			@"X-Mme-Device-Id": wf_safe_nsstr(device_id.c_str(), @""),
 			@"X-Apple-I-MD-LU": wf_safe_nsstr(local_user_hash.c_str(), @""),
 			@"X-MMe-Client-Info": @WF_ANI_PROV_CLIENT_INFO,
 			@"X-Apple-Client-App-Name": @WF_ANI_PROV_APP_NAME,
+			@"X-Apple-I-Client-Bundle-Id": @WF_ANI_PROV_BUNDLE_ID,
+			@"X-Apple-App-Info": @WF_ANI_PROV_APP_INFO,
+			@"X-Xcode-Version": @WF_ANI_XCODE_VERSION,
+			@"X-Apple-I-SRL-NO": wf_safe_nsstr(serial_no.c_str(), @""),
 			@"X-Apple-I-Client-Time": wf_safe_nsstr(iso_utc_now().c_str(), @""),
-			@"X-Apple-I-TimeZone": wf_local_timezone_name(),
-			@"X-Apple-Locale": wf_current_locale_id(),
+			@"X-Apple-I-TimeZone": @"UTC",
+			@"X-Apple-Locale": @"en_US",
 		} mutableCopy];
 
 		long st = 0;
@@ -1935,13 +2078,18 @@ struct AnisetteState {
 		NSMutableDictionary *hdrs = [@{
 			@"User-Agent": @WF_ANI_PROV_USER_AGENT,
 			@"Content-Type": @"application/x-www-form-urlencoded",
+			@"Accept": @"text/x-xml-plist",
 			@"X-Mme-Device-Id": wf_safe_nsstr(device_id.c_str(), @""),
 			@"X-Apple-I-MD-LU": wf_safe_nsstr(local_user_hash.c_str(), @""),
 			@"X-MMe-Client-Info": @WF_ANI_PROV_CLIENT_INFO,
 			@"X-Apple-Client-App-Name": @WF_ANI_PROV_APP_NAME,
+			@"X-Apple-I-Client-Bundle-Id": @WF_ANI_PROV_BUNDLE_ID,
+			@"X-Apple-App-Info": @WF_ANI_PROV_APP_INFO,
+			@"X-Xcode-Version": @WF_ANI_XCODE_VERSION,
+			@"X-Apple-I-SRL-NO": wf_safe_nsstr(serial_no.c_str(), @""),
 			@"X-Apple-I-Client-Time": wf_safe_nsstr(iso_utc_now().c_str(), @""),
-			@"X-Apple-I-TimeZone": wf_local_timezone_name(),
-			@"X-Apple-Locale": wf_current_locale_id(),
+			@"X-Apple-I-TimeZone": @"UTC",
+			@"X-Apple-Locale": @"en_US",
 		} mutableCopy];
 
 		long st = 0;
@@ -2370,21 +2518,722 @@ struct AnisetteState {
 #endif
 	}
 
+	bool prepare_sap_locked(std::string *err_out) {
+#if WF_ANI_HAS_KBSYNC
+		if (sap && sap->ready()) return true;
+		NSString *certUrl = @kWfSapCertFallback;
+		NSString *setupUrl = @kWfSapSetupFallback;
+		WfHttpsReply bag = wf_apple_https_req(@"GET", @kWfStoreBagUrl, @{
+			@"User-Agent": @WF_ANI_STORE_USER_AGENT,
+			@"Accept": @"application/xml",
+		}, nil, true);
+		if (bag.status == 200 && bag.body.length > 0) {
+			NSDictionary *bdoc = wf_parse_plist_dict(bag.body);
+			NSDictionary *inner = [bdoc[@"urlBag"] isKindOfClass:[NSDictionary class]] ? bdoc[@"urlBag"] : bdoc;
+			if ([inner[@"sign-sap-setup-cert"] isKindOfClass:[NSString class]] &&
+			    [(NSString *)inner[@"sign-sap-setup-cert"] length] > 0) {
+				certUrl = inner[@"sign-sap-setup-cert"];
+			}
+			if ([inner[@"sign-sap-setup"] isKindOfClass:[NSString class]] &&
+			    [(NSString *)inner[@"sign-sap-setup"] length] > 0) {
+				setupUrl = inner[@"sign-sap-setup"];
+			}
+		}
+		WfHttpsReply certR = wf_apple_https_req(@"GET", certUrl, @{
+			@"User-Agent": @WF_ANI_STORE_USER_AGENT,
+		}, nil, true);
+		if (certR.status != 200 || certR.body.length == 0) {
+			if (err_out) *err_out = "sap_cert_http_" + std::to_string(certR.status);
+			return false;
+		}
+		NSDictionary *certDoc = wf_parse_plist_dict(certR.body);
+		NSData *certBytes = wf_extract_binary_field(certDoc, @"sign-sap-setup-cert");
+		if (!certBytes.length) {
+			if (err_out) *err_out = "sap_cert_missing";
+			return false;
+		}
+		try {
+			auto pending = std::make_unique<apple_auth::SapSession>(
+			    apple_auth::ByteView((const uint8_t *)certBytes.bytes, certBytes.length),
+			    apple_auth::SapPlatform::macos);
+			auto reqView = pending->request();
+			NSData *reqBuf = [NSData dataWithBytes:reqView.data() length:reqView.size()];
+			NSData *setupBody = wf_encode_xml_plist(@{ @"sign-sap-setup-buffer": reqBuf });
+			WfHttpsReply sr = wf_apple_https_req(@"POST", setupUrl, @{
+				@"User-Agent": @WF_ANI_STORE_USER_AGENT,
+				@"Content-Type": @"application/x-plist",
+			}, setupBody, true);
+			if (sr.status != 200 || sr.body.length == 0) {
+				if (err_out) *err_out = "sap_setup_http_" + std::to_string(sr.status);
+				return false;
+			}
+			NSDictionary *sdoc = wf_parse_plist_dict(sr.body);
+			NSData *replyBuf = wf_extract_binary_field(sdoc, @"sign-sap-setup-buffer");
+			if (!replyBuf.length) {
+				if (err_out) *err_out = "sap_reply_missing";
+				return false;
+			}
+			pending->finish(apple_auth::ByteView((const uint8_t *)replyBuf.bytes, replyBuf.length));
+			sap = std::move(pending);
+			fprintf(stderr, "[waffle_anisetted] SAP-200 mescal session ready\n");
+			return true;
+		} catch (const std::exception &e) {
+			if (err_out) *err_out = e.what();
+			return false;
+		}
+#else
+		if (err_out) *err_out = "sap_not_in_apple_auth";
+		return false;
+#endif
+	}
+
+	bool mescal_sign(const std::vector<uint8_t> &body, std::vector<uint8_t> &sig_out, std::string *err_out) {
+#if WF_ANI_HAS_KBSYNC
+		pthread_mutex_lock(&mu);
+		bool ok = false;
+		if (prepare_sap_locked(err_out)) {
+			try {
+				auto sig = sap->sign(apple_auth::ByteView(body.data(), body.size()));
+				sig_out.assign(sig.begin(), sig.end());
+				sap_hits++;
+				ok = true;
+			} catch (const std::exception &e) {
+				sap.reset();
+				if (err_out) *err_out = e.what();
+			}
+		}
+		pthread_mutex_unlock(&mu);
+		return ok;
+#else
+		(void)body; (void)sig_out;
+		if (err_out) *err_out = "sap_not_in_apple_auth";
+		return false;
+#endif
+	}
+
+	bool prepare_configurator_sap(NSString *certUrl, NSString *setupUrl, std::string *err_out) {
+#if WF_ANI_HAS_KBSYNC
+		pthread_mutex_lock(&mu);
+		bool ready = (cfg_sap && cfg_sap->ready());
+		pthread_mutex_unlock(&mu);
+		if (ready) return true;
+		NSDictionary *certHdrs = @{
+			@"User-Agent": @kWfCfgUserAgent,
+			@"Accept-Language": @"en",
+			@"X-Apple-Client-Application": @kWfCfgClientApp,
+		};
+		WfHttpsReply certR = wf_apple_https_req(@"GET", certUrl, certHdrs, nil, true);
+		if (certR.status != 200 || certR.body.length == 0) {
+			if (err_out) *err_out = "cfg_sap_cert_http_" + std::to_string(certR.status);
+			return false;
+		}
+		NSData *certBytes = wf_extract_binary_field(wf_parse_plist_dict(certR.body), @"sign-sap-setup-cert");
+		if (!certBytes.length) {
+			if (err_out) *err_out = "cfg_sap_cert_missing";
+			return false;
+		}
+		NSString *cands[2] = { @kWfCfgSapSetupUrl, setupUrl };
+		std::string lastErr = "cfg_sap_setup_failed";
+		for (int si = 0; si < 2; si++) {
+			NSString *su = cands[si];
+			if (!su.length || (si == 1 && [su isEqualToString:cands[0]])) continue;
+			try {
+				auto pending = std::make_unique<apple_auth::SapSession>(
+				    apple_auth::ByteView((const uint8_t *)certBytes.bytes, certBytes.length),
+				    apple_auth::SapPlatform::macos);
+				auto reqView = pending->request();
+				NSData *reqBuf = [NSData dataWithBytes:reqView.data() length:reqView.size()];
+				NSData *setupBody = wf_encode_xml_plist(@{ @"sign-sap-setup-buffer": reqBuf });
+				WfHttpsReply sr = wf_apple_https_req(@"POST", su, @{
+					@"User-Agent": @kWfCfgUserAgent,
+					@"Content-Type": @"application/x-plist",
+					@"Accept-Language": @"en",
+					@"X-Apple-Client-Application": @kWfCfgClientApp,
+				}, setupBody, true);
+				if (sr.status != 200 || sr.body.length == 0) {
+					lastErr = "cfg_sap_setup_http_" + std::to_string(sr.status);
+					continue;
+				}
+				NSData *replyBuf = wf_extract_binary_field(wf_parse_plist_dict(sr.body), @"sign-sap-setup-buffer");
+				if (!replyBuf.length) {
+					lastErr = "cfg_sap_reply_missing";
+					continue;
+				}
+				pending->finish(apple_auth::ByteView((const uint8_t *)replyBuf.bytes, replyBuf.length));
+				pthread_mutex_lock(&mu);
+				cfg_sap = std::move(pending);
+				pthread_mutex_unlock(&mu);
+				return true;
+			} catch (const std::exception &e) {
+				lastErr = e.what();
+			}
+		}
+		if (err_out) *err_out = lastErr;
+		return false;
+#else
+		(void)certUrl; (void)setupUrl;
+		if (err_out) *err_out = "sap_not_in_apple_auth";
+		return false;
+#endif
+	}
+
+	NSDictionary *get_store_amd_dict(bool force_reprov) {
+		std::string j = build_store_headers_json(force_reprov);
+		if (j.empty()) return nil;
+		id obj = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:j.data() length:j.size()] options:0 error:nil];
+		return [obj isKindOfClass:[NSDictionary class]] ? (NSDictionary *)obj : nil;
+	}
+
+	std::string build_configurator_status_json(void) {
+		pthread_mutex_lock(&mu);
+		ensure_identity_locked();
+		bool ok = cfg_session.valid();
+		long long age = -1;
+		if (ok && cfg_signed_in_at != std::chrono::steady_clock::time_point{}) {
+			age = std::chrono::duration_cast<std::chrono::seconds>(
+			    std::chrono::steady_clock::now() - cfg_signed_in_at).count();
+		}
+		NSDictionary *d = @{
+			@"ok": @YES,
+			@"authenticated": @(ok),
+			@"authenticating": @(cfg_auth_running.load() > 0),
+			@"age": @(age),
+			@"dsid": wf_safe_nsstr(cfg_session.dsid.c_str(), @""),
+			@"pod": wf_safe_nsstr(cfg_session.pod.c_str(), @""),
+			@"storefront": wf_safe_nsstr(cfg_session.storefront.c_str(), @""),
+			@"cookies": @(cfg_session.cookies.size()),
+			@"guid": wf_safe_nsstr(store_guid.c_str(), @""),
+			@"hits": @(cfg_hits),
+		};
+		pthread_mutex_unlock(&mu);
+		NSData *js = [NSJSONSerialization dataWithJSONObject:d options:0 error:nil];
+		return js.length ? std::string((const char *)js.bytes, js.length) : "{\"ok\":false}";
+	}
+
+	void erase_configurator_session(const std::string &rejected_token = {}) {
+		pthread_mutex_lock(&mu);
+		if (rejected_token.empty() || cfg_session.password_token == rejected_token) {
+			cfg_session = WfConfiguratorSession{};
+			cfg_signed_in_at = {};
+#if WF_ANI_HAS_KBSYNC
+			cfg_sap.reset();
+#endif
+			(void)unlink(configurator_session_path().c_str());
+			fprintf(stderr, "[waffle_anisetted] erased Configurator session\n");
+		}
+		pthread_mutex_unlock(&mu);
+	}
+
+	std::string configurator_auth_json(const std::vector<uint8_t> &body, int *status_out) {
+		struct RunningGuard {
+			std::atomic<int> &c;
+			explicit RunningGuard(std::atomic<int> &x) : c(x) { ++c; }
+			~RunningGuard() { --c; }
+		} rg(cfg_auth_running);
+		auto reply_dict = [&](int st, NSDictionary *d) -> std::string {
+			if (status_out) *status_out = st;
+			NSData *js = [NSJSONSerialization dataWithJSONObject:d options:0 error:nil];
+			return js.length ? std::string((const char *)js.bytes, js.length) : "{\"ok\":false}";
+		};
+#if !WF_ANI_HAS_KBSYNC
+		(void)body;
+		return reply_dict(501, @{ @"ok": @NO, @"error": @"sap_not_in_apple_auth" });
+#else
+		id obj = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:body.data() length:body.size()] options:0 error:nil];
+		if (![obj isKindOfClass:[NSDictionary class]]) {
+			return reply_dict(400, @{ @"ok": @NO, @"error": @"invalid JSON body" });
+		}
+		NSDictionary *j = (NSDictionary *)obj;
+		NSString *emailNs = [j[@"email"] isKindOfClass:[NSString class]] ? j[@"email"] : nil;
+		NSString *passNs = [j[@"password"] isKindOfClass:[NSString class]] ? j[@"password"] : nil;
+		NSString *codeNs = [j[@"code"] isKindOfClass:[NSString class]] ? j[@"code"] : @"";
+		if (!emailNs.length || !passNs.length) {
+			return reply_dict(400, @{ @"ok": @NO, @"error": @"missing email or password" });
+		}
+		std::string guid;
+		pthread_mutex_lock(&mu);
+		ensure_state_dirs(state_dir);
+		ensure_identity_locked();
+		(void)save_meta_locked();
+		guid = store_guid;
+		pthread_mutex_unlock(&mu);
+
+		NSString *bagUrl = [NSString stringWithFormat:@"https://init.itunes.apple.com/bag.xml?ix=6&guid=%s", guid.c_str()];
+		WfHttpsReply bagR = wf_apple_https_req(@"GET", bagUrl, @{
+			@"User-Agent": @kWfCfgUserAgent,
+			@"Accept": @"application/xml",
+			@"Accept-Language": @"en",
+			@"X-Apple-Client-Application": @kWfCfgClientApp,
+		}, nil, false);
+		NSString *authUrl = @kWfCfgAuthFallback;
+		NSString *certUrl = @kWfCfgSapCertUrl;
+		NSString *setupUrl = @kWfCfgSapSetupUrl;
+		if (bagR.status == 200 && bagR.body.length > 0) {
+			NSDictionary *bdoc = wf_parse_plist_dict(bagR.body);
+			NSDictionary *inner = [bdoc[@"urlBag"] isKindOfClass:[NSDictionary class]] ? bdoc[@"urlBag"] : bdoc;
+			if ([inner[@"authenticateAccount"] isKindOfClass:[NSString class]] &&
+			    [(NSString *)inner[@"authenticateAccount"] length] > 0) {
+				NSString *ep = inner[@"authenticateAccount"];
+				NSURL *epU = [NSURL URLWithString:ep];
+				bool isNative = (epU.host && [epU.host caseInsensitiveCompare:@"auth.itunes.apple.com"] == NSOrderedSame);
+				if (!isNative && ![ep hasSuffix:@"/"]) ep = [ep stringByAppendingString:@"/"];
+				authUrl = ep;
+			}
+			if ([inner[@"sign-sap-setup-cert"] isKindOfClass:[NSString class]] &&
+			    [(NSString *)inner[@"sign-sap-setup-cert"] length] > 0) certUrl = inner[@"sign-sap-setup-cert"];
+			if ([inner[@"sign-sap-setup"] isKindOfClass:[NSString class]] &&
+			    [(NSString *)inner[@"sign-sap-setup"] length] > 0) setupUrl = inner[@"sign-sap-setup"];
+		}
+		std::string sapErr;
+		if (!prepare_configurator_sap(certUrl, setupUrl, &sapErr)) {
+			return reply_dict(503, @{ @"ok": @NO, @"error": wf_safe_nsstr(sapErr.c_str(), @"sap_failed") });
+		}
+		NSString *combinedPass = codeNs.length ? [passNs stringByAppendingString:codeNs] : passNs;
+		NSData *plistBody = wf_encode_xml_plist(@{
+			@"attempt": codeNs.length ? @"2" : @"1",
+			@"appleId": emailNs,
+			@"password": combinedPass,
+			@"rmp": @"0",
+			@"createSession": @YES,
+			@"credentialSource": @0,
+			@"deviceOffersCheck": @"true",
+			@"isSilentAuthentication": @NO,
+			@"passwordSettings": @{ @"free": @"always", @"paid": @"always" },
+			@"why": @"signIn",
+			@"guid": wf_safe_nsstr(guid.c_str(), @""),
+		});
+		if (!plistBody.length) return reply_dict(500, @{ @"ok": @NO, @"error": @"encode_plist_failed" });
+
+		std::vector<uint8_t> sigBytes;
+		pthread_mutex_lock(&mu);
+		bool signedOk = false;
+		if (cfg_sap && cfg_sap->ready()) {
+			try {
+				auto sig = cfg_sap->sign(apple_auth::ByteView((const uint8_t *)plistBody.bytes, plistBody.length));
+				sigBytes.assign(sig.begin(), sig.end());
+				signedOk = true;
+			} catch (const std::exception &e) {
+				cfg_sap.reset();
+				sapErr = e.what();
+			}
+		}
+		pthread_mutex_unlock(&mu);
+		if (!signedOk) {
+			return reply_dict(503, @{ @"ok": @NO, @"error": wf_safe_nsstr(sapErr.c_str(), @"cfg_sap_unavailable") });
+		}
+		NSString *sigB64 = [[NSData dataWithBytes:sigBytes.data() length:sigBytes.size()] base64EncodedStringWithOptions:0];
+		NSDictionary *amdHdrs = get_store_amd_dict(false);
+		std::map<std::string, std::string> cookies;
+		std::string pod, storefront;
+		NSString *curUrl = authUrl;
+		WfHttpsReply lastR;
+		for (int hop = 0; hop < 5; hop++) {
+			NSURL *pCur = [NSURL URLWithString:curUrl];
+			if (!pCur || !wf_is_apple_store_host(pCur.host)) {
+				return reply_dict(502, @{ @"ok": @NO, @"error": @"invalid_auth_redirect_host" });
+			}
+			if (pCur.host.UTF8String) {
+				std::string p = wf_extract_pod_from_host(pCur.host.UTF8String);
+				if (!p.empty()) pod = p;
+			}
+			NSMutableDictionary *hdrs = [@{
+				@"User-Agent": @kWfCfgUserAgent,
+				@"Content-Type": @"application/x-www-form-urlencoded; charset=utf-8",
+				@"Accept-Language": @"en",
+				@"X-Apple-Client-Application": @kWfCfgClientApp,
+				@"X-Apple-TZ": @"0",
+				@"X-Apple-ActionSignature": sigB64 ?: @"",
+			} mutableCopy];
+			if (amdHdrs) {
+				for (NSString *k in @[ @"X-Apple-AMD", @"X-Apple-AMD-M", @"X-Apple-AMD-RINFO" ]) {
+					if ([amdHdrs[k] isKindOfClass:[NSString class]] && [amdHdrs[k] length] > 0) hdrs[k] = amdHdrs[k];
+				}
+			}
+			std::string ck = wf_format_cookie_map(cookies);
+			if (!ck.empty()) hdrs[@"Cookie"] = wf_safe_nsstr(ck.c_str(), @"");
+			lastR = wf_apple_https_req(@"POST", curUrl, hdrs, plistBody, false);
+			if (lastR.set_cookies.count) wf_merge_cookies_into_map(cookies, lastR.set_cookies);
+			if (lastR.storefront.length && lastR.storefront.UTF8String) storefront = lastR.storefront.UTF8String;
+			if (lastR.pod_hdr.length && lastR.pod_hdr.UTF8String && wf_is_all_digits(lastR.pod_hdr.UTF8String)) {
+				pod = lastR.pod_hdr.UTF8String;
+			}
+			if ((lastR.status == 302 || lastR.status == 307) && lastR.location.length) {
+				NSURL *nxt = [NSURL URLWithString:lastR.location relativeToURL:pCur].absoluteURL;
+				if (!nxt || !wf_is_apple_store_host(nxt.host)) break;
+				curUrl = nxt.absoluteString;
+				continue;
+			}
+			break;
+		}
+		if (lastR.status != 200 || !lastR.body.length) {
+			return reply_dict(502, @{ @"ok": @NO, @"error": [NSString stringWithFormat:@"Store auth HTTP %ld", lastR.status] });
+		}
+		NSDictionary *resDoc = wf_parse_plist_dict(lastR.body);
+		if (!resDoc) return reply_dict(502, @{ @"ok": @NO, @"error": @"invalid_store_auth_plist" });
+		std::string dsidStr = wf_plist_scalar_str(resDoc[@"dsPersonId"]);
+		std::string tokStr = wf_plist_scalar_str(resDoc[@"passwordToken"]);
+		std::string failStr = wf_plist_scalar_str(resDoc[@"failureType"]);
+		std::string errCode = wf_plist_scalar_str(resDoc[@"errorCode"]);
+		std::string custMsg = wf_plist_scalar_str(resDoc[@"customerMessage"]);
+		bool stZero = ([resDoc[@"status"] isKindOfClass:[NSNumber class]] && [(NSNumber *)resDoc[@"status"] integerValue] == 0);
+		bool mAllowed = ([resDoc[@"m-allowed"] isKindOfClass:[NSNumber class]] && [(NSNumber *)resDoc[@"m-allowed"] boolValue]);
+		if ((stZero || mAllowed) && !dsidStr.empty() && !tokStr.empty()) {
+			if (storefront.empty()) storefront = "143465-19,29";
+			WfConfiguratorSession sess;
+			sess.dsid = dsidStr;
+			sess.password_token = tokStr;
+			sess.pod = pod;
+			sess.storefront = storefront;
+			sess.guid = guid;
+			sess.cookies = std::move(cookies);
+			pthread_mutex_lock(&mu);
+			cfg_session = sess;
+			cfg_signed_in_at = std::chrono::steady_clock::now();
+			save_configurator_session_locked();
+			pthread_mutex_unlock(&mu);
+			return reply_dict(200, @{
+				@"ok": @YES,
+				@"authenticated": @YES,
+				@"dsid": wf_safe_nsstr(sess.dsid.c_str(), @""),
+				@"pod": wf_safe_nsstr(sess.pod.c_str(), @""),
+				@"storefront": wf_safe_nsstr(sess.storefront.c_str(), @""),
+			});
+		}
+		bool needs2fa = (errCode == "-22947") ||
+		    (failStr.empty() && custMsg == "MZFinance.BadLogin.Configurator_message");
+		return reply_dict(401, @{
+			@"ok": @NO,
+			@"needs_2fa": @(needs2fa),
+			@"failure_type": wf_safe_nsstr(failStr.c_str(), @""),
+			@"error": wf_safe_nsstr((needs2fa ? "2FA code required" :
+			    (custMsg.empty() ? "Store auth rejected" : custMsg)).c_str(), @"auth_rejected"),
+		});
+#endif
+	}
+
+	bool configurator_acquire(const std::vector<uint8_t> &body, std::vector<uint8_t> &plist_out,
+	    int *status_out, std::string *err_out, bool *needs_auth_out, std::vector<uint64_t> *bundle_out) {
+		plist_out.clear();
+		if (bundle_out) bundle_out->clear();
+		if (status_out) *status_out = 500;
+		if (needs_auth_out) *needs_auth_out = false;
+#if !WF_ANI_HAS_KBSYNC
+		(void)body;
+		if (status_out) *status_out = 501;
+		if (err_out) *err_out = "kbsync_not_in_apple_auth";
+		return false;
+#else
+		id obj = [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:body.data() length:body.size()] options:0 error:nil];
+		if (![obj isKindOfClass:[NSDictionary class]]) {
+			if (status_out) *status_out = 400;
+			if (err_out) *err_out = "invalid JSON body";
+			return false;
+		}
+		NSDictionary *j = (NSDictionary *)obj;
+		uint64_t itemId = strtoull(wf_plist_scalar_str(j[@"item_id"]).c_str(), NULL, 10);
+		if (itemId == 0) {
+			if (status_out) *status_out = 400;
+			if (err_out) *err_out = "missing item_id";
+			return false;
+		}
+		std::string reqEvid = wf_plist_scalar_str(j[@"external_version_id"]);
+		if (reqEvid == "0") reqEvid.clear();
+		std::string reqDsid = wf_plist_scalar_str(j[@"dsid"]);
+		std::string reqPod = wf_plist_scalar_str(j[@"pod"]);
+		if (!reqPod.empty() && !wf_is_all_digits(reqPod)) reqPod = wf_extract_pod_from_host(reqPod);
+		std::string reqSf = wf_plist_scalar_str(j[@"storefront"]);
+		std::string reqTok = wf_plist_scalar_str(j[@"x_token"]);
+		std::string reqCookie = wf_plist_scalar_str(j[@"cookie"]);
+		bool autoPurchase = !([j[@"auto_purchase"] isKindOfClass:[NSNumber class]] && ![(NSNumber *)j[@"auto_purchase"] boolValue]);
+		bool savedOnly = ([j[@"saved_session_only"] isKindOfClass:[NSNumber class]] && [(NSNumber *)j[@"saved_session_only"] boolValue]);
+
+		std::string guid;
+		uint8_t hw6[6] = { 0 };
+		WfConfiguratorSession savedSess;
+		pthread_mutex_lock(&mu);
+		ensure_identity_locked();
+		guid = store_guid;
+		bool hw6_ok = hex_to_bytes(guid.c_str(), hw6, 6u);
+		savedSess = cfg_session;
+		pthread_mutex_unlock(&mu);
+		if (!hw6_ok) {
+			if (err_out) *err_out = "invalid store_guid";
+			return false;
+		}
+
+		struct CredCand {
+			const char *tag;
+			bool is_saved;
+			std::string dsid, token, pod, storefront, cookie_hdr;
+		};
+		std::vector<CredCand> cands;
+		if (savedSess.valid() && (reqDsid.empty() || savedSess.dsid == reqDsid)) {
+			cands.push_back({
+				"cfg_session", true, savedSess.dsid, savedSess.password_token,
+				savedSess.pod.empty() ? reqPod : savedSess.pod,
+				savedSess.storefront.empty() ? (reqSf.empty() ? "143465-19,29" : reqSf) : savedSess.storefront,
+				wf_format_cookie_map(savedSess.cookies),
+			});
+		}
+		if (!savedOnly && !reqDsid.empty() && !reqTok.empty()) {
+			cands.push_back({
+				"store_xtoken", false, reqDsid, reqTok, reqPod,
+				reqSf.empty() ? "143465-19,29" : reqSf, reqCookie,
+			});
+		}
+		if (cands.empty()) {
+			if (status_out) *status_out = 401;
+			if (needs_auth_out) *needs_auth_out = true;
+			if (err_out) *err_out = "no Store credentials available for Configurator acquire";
+			return false;
+		}
+
+		uint8_t serial9[9] = { 0x54, 0xc8, 0xb0, 0xa9, 0x88, hw6[2], hw6[3], hw6[4], hw6[5] };
+		NSString *serialB64 = [[NSData dataWithBytes:serial9 length:sizeof(serial9)] base64EncodedStringWithOptions:0];
+		std::string lastErr = "Configurator acquire failed";
+		bool anyAuthErr = false;
+
+		for (const auto &cred : cands) {
+			uint64_t dsidNum = strtoull(cred.dsid.c_str(), NULL, 10);
+			if (dsidNum == 0) continue;
+			std::string evid = reqEvid;
+			if (evid.empty()) {
+				std::string cc = wf_country_code_for_storefront(cred.storefront);
+				evid = wf_lookup_ios_external_version(itemId, cc);
+				if (evid.empty()) {
+					auto bi = wf_lookup_bundle_items(itemId, cc);
+					if (!bi.empty()) {
+						if (bundle_out) *bundle_out = std::move(bi);
+						if (status_out) *status_out = 502;
+						if (err_out) *err_out = "app_bundle";
+						return false;
+					}
+				}
+			}
+			std::string kbsyncB64;
+			try {
+				auto kb = apple_auth::generate_kbsync(dsidNum, apple_auth::ByteView(hw6, 6u));
+				kbsyncB64 = apple_auth::base64(kb);
+			} catch (const std::exception &e) {
+				lastErr = std::string("kbsync failed: ") + e.what();
+				continue;
+			}
+			auto make_hdrs = [&](NSString *ct) -> NSMutableDictionary * {
+				NSMutableDictionary *h = [@{
+					@"User-Agent": @kWfCfgUserAgent,
+					@"Content-Type": ct,
+					@"Accept": @"*/*",
+					@"Accept-Language": @"en",
+					@"X-Apple-Client-Application": @kWfCfgClientApp,
+					@"X-Apple-TZ": @"0",
+					@"X-Dsid": wf_safe_nsstr(cred.dsid.c_str(), @""),
+					@"iCloud-DSID": wf_safe_nsstr(cred.dsid.c_str(), @""),
+					@"X-Apple-Store-Front": wf_safe_nsstr(cred.storefront.c_str(), @""),
+					@"X-Token": wf_safe_nsstr(cred.token.c_str(), @""),
+				} mutableCopy];
+				if (!cred.cookie_hdr.empty()) h[@"Cookie"] = wf_safe_nsstr(cred.cookie_hdr.c_str(), @"");
+				NSDictionary *amd = get_store_amd_dict(false);
+				if (amd) {
+					for (NSString *k in @[ @"X-Apple-AMD", @"X-Apple-AMD-M", @"X-Apple-AMD-RINFO" ]) {
+						if ([amd[k] isKindOfClass:[NSString class]] && [amd[k] length] > 0) h[k] = amd[k];
+					}
+				}
+				return h;
+			};
+			auto post_amd = [&](NSString *uStr, NSString *ct, NSDictionary *pDict) -> WfHttpsReply {
+				NSData *bData = wf_encode_xml_plist(pDict);
+				WfHttpsReply r = wf_apple_https_req(@"POST", uStr, make_hdrs(ct), bData, false);
+				bool needRe = (r.amd_action.length > 0);
+				if (!needRe && r.status == 200 && r.body.length) {
+					NSDictionary *doc = wf_parse_plist_dict(r.body);
+					if (doc && wf_plist_scalar_str(doc[@"failureType"]) == "5392") needRe = true;
+				}
+				if (needRe) {
+					(void)get_store_amd_dict(true);
+					r = wf_apple_https_req(@"POST", uStr, make_hdrs(ct), bData, false);
+				}
+				return r;
+			};
+			auto try_extract = [&](const WfHttpsReply &resp, std::string &failOut, std::string &msgOut) -> bool {
+				failOut.clear(); msgOut.clear();
+				if (resp.status != 200 || !resp.body.length) {
+					msgOut = "HTTP " + std::to_string(resp.status);
+					return false;
+				}
+				NSDictionary *doc = wf_parse_plist_dict(resp.body);
+				if (!doc) { msgOut = "not_plist"; return false; }
+				failOut = wf_plist_scalar_str(doc[@"failureType"]);
+				msgOut = wf_plist_scalar_str(doc[@"customerMessage"]);
+				if (!failOut.empty()) return false;
+				NSArray *songs = [doc[@"songList"] isKindOfClass:[NSArray class]] ? doc[@"songList"] : nil;
+				if (!songs.count || ![songs[0] isKindOfClass:[NSDictionary class]]) return false;
+				NSDictionary *it0 = songs[0];
+				if (it0[@"dpInfo"] != nil || it0[@"dp-info"] != nil) { msgOut = "has_dpinfo"; return false; }
+				NSString *uStr = [it0[@"URL"] isKindOfClass:[NSString class]] ? it0[@"URL"] : nil;
+				NSURL *pu = uStr.length ? [NSURL URLWithString:uStr] : nil;
+				if (!pu || ![pu.scheme.lowercaseString isEqualToString:@"https"] || !wf_is_apple_store_host(pu.host)) {
+					msgOut = "bad_asset_url"; return false;
+				}
+				if ([pu.host.lowercaseString isEqualToString:@"osxapps.itunes.apple.com"]) {
+					msgOut = "mac_asset"; return false;
+				}
+				NSMutableDictionary *norm = [doc mutableCopy];
+				norm[@"status"] = @0;
+				norm[@"jingleDocType"] = @"purchaseSuccess";
+				if (!norm[@"dsPersonId"]) norm[@"dsPersonId"] = wf_safe_nsstr(cred.dsid.c_str(), @"");
+				[norm removeObjectForKey:@"failureType"];
+				[norm removeObjectForKey:@"dialog"];
+				[norm removeObjectForKey:@"authorized"];
+				NSData *enc = wf_encode_xml_plist(norm);
+				if (!enc.length) return false;
+				plist_out.assign((const uint8_t *)enc.bytes, (const uint8_t *)enc.bytes + enc.length);
+				pthread_mutex_lock(&mu);
+				cfg_hits++;
+				pthread_mutex_unlock(&mu);
+				return true;
+			};
+			auto run_ent = [&](std::string &fOut, std::string &mOut) -> bool {
+				if (evid.empty()) { mOut = "no_evid"; return false; }
+				NSString *u = [NSString stringWithFormat:@"%s?guid=%s", kWfEntDownloadUrl, guid.c_str()];
+				NSDictionary *pl = @{
+					@"creditDisplay": @"",
+					@"guid": wf_safe_nsstr(guid.c_str(), @""),
+					@"kbsync": wf_safe_nsstr(kbsyncB64.c_str(), @""),
+					@"salableAdamId": [NSString stringWithFormat:@"%llu", (unsigned long long)itemId],
+					@"serialNumber": serialB64,
+					@"externalVersionId": wf_safe_nsstr(evid.c_str(), @""),
+				};
+				return try_extract(post_amd(u, @"application/x-www-form-urlencoded; charset=utf-8", pl), fOut, mOut);
+			};
+			auto run_free = [&](std::string &fOut, std::string &mOut) -> bool {
+				NSString *host = cred.pod.empty() ? @"buy.itunes.apple.com"
+				    : [NSString stringWithFormat:@"p%s-buy.itunes.apple.com", cred.pod.c_str()];
+				NSString *u = [NSString stringWithFormat:@"https://%@/WebObjects/MZFinance.woa/wa/buyProduct", host];
+				static const char *kPP[2] = { "STDQ", "GAME" };
+				for (int pi = 0; pi < 2; pi++) {
+					NSDictionary *pl = @{
+						@"appExtVrsId": @"0", @"buyWithoutAuthorization": @"true",
+						@"clientCorrelationKey": [[NSUUID UUID] UUIDString],
+						@"guid": wf_safe_nsstr(guid.c_str(), @""),
+						@"hasAskedToFulfillPreorder": @"true", @"hasBeenAuthedForBuy": @YES,
+						@"hasDoneAgeCheck": @"true", @"needDiv": @"0",
+						@"origPage": [NSString stringWithFormat:@"Software-%llu", (unsigned long long)itemId],
+						@"origPageLocation": @"Buy", @"price": @"0",
+						@"pricingParameters": wf_safe_nsstr(kPP[pi], @"STDQ"),
+						@"productType": @"C", @"salableAdamId": @(itemId),
+					};
+					WfHttpsReply r = post_amd(u, @"application/x-apple-plist", pl);
+					fOut.clear(); mOut.clear();
+					if (r.status == 500) return true;
+					if (r.status != 200 || !r.body.length) { mOut = "HTTP " + std::to_string(r.status); return false; }
+					NSDictionary *doc = wf_parse_plist_dict(r.body);
+					if (!doc) { mOut = "not_plist"; return false; }
+					fOut = wf_plist_scalar_str(doc[@"failureType"]);
+					mOut = wf_plist_scalar_str(doc[@"customerMessage"]);
+					std::string jdt = wf_plist_scalar_str(doc[@"jingleDocType"]);
+					bool st0 = ([doc[@"status"] isKindOfClass:[NSNumber class]] && [(NSNumber *)doc[@"status"] integerValue] == 0);
+					if (fOut == "5002" || (fOut.empty() && jdt == "purchaseSuccess" && st0)) return true;
+					if (fOut == "2059" && pi == 0) continue;
+					return false;
+				}
+				return false;
+			};
+			std::string failCode, failMsg;
+			auto run_ent_lic = [&]() -> bool {
+				if (run_ent(failCode, failMsg)) return true;
+				if (failCode != "9610" || !autoPurchase) return false;
+				std::string pf, pm;
+				if (!run_free(pf, pm)) { failCode = pf; failMsg = pm; return false; }
+				return run_ent(failCode, failMsg);
+			};
+			if (run_ent_lic()) { if (status_out) *status_out = 200; return true; }
+			if (!reqEvid.empty() && failCode.empty() && failMsg != "HTTP 401") {
+				std::string iosEvid = wf_lookup_ios_external_version(itemId, wf_country_code_for_storefront(cred.storefront));
+				if (!iosEvid.empty() && iosEvid != evid) {
+					evid = iosEvid;
+					if (run_ent_lic()) { if (status_out) *status_out = 200; return true; }
+				}
+			}
+			auto is_auth_err = [](const std::string &c, const std::string &m) -> bool {
+				return c == "1008" || c == "2034" || c == "2042" || c == "5002" ||
+				       m == "HTTP 401" || m == "Your password has changed.";
+			};
+			auto rec_auth_err = [&](const std::string &c, const std::string &m) {
+				anyAuthErr = true;
+				lastErr = "auth failed (" + (!c.empty() ? c : m) + ")";
+				if (cred.is_saved) erase_configurator_session(cred.token);
+			};
+			if (is_auth_err(failCode, failMsg)) { rec_auth_err(failCode, failMsg); continue; }
+
+			/* Step 3: volumeStoreDownloadProduct fallback */
+			{
+				NSString *host = cred.pod.empty() ? @"buy.itunes.apple.com"
+				    : [NSString stringWithFormat:@"p%s-buy.itunes.apple.com", cred.pod.c_str()];
+				NSString *u = [NSString stringWithFormat:@"https://%@/WebObjects/MZFinance.woa/wa/volumeStoreDownloadProduct?guid=%s",
+				    host, guid.c_str()];
+				NSMutableDictionary *pl = [@{
+					@"creditDisplay": @"", @"guid": wf_safe_nsstr(guid.c_str(), @""),
+					@"salableAdamId": @(itemId), @"serialNumber": @"0",
+				} mutableCopy];
+				if (!evid.empty()) pl[@"externalVersionId"] = wf_safe_nsstr(evid.c_str(), @"");
+				std::string vf, vm;
+				if (try_extract(post_amd(u, @"application/x-apple-plist", pl), vf, vm)) {
+					if (status_out) *status_out = 200;
+					return true;
+				}
+				if (is_auth_err(vf, vm)) { rec_auth_err(vf, vm); continue; }
+			}
+			/* Step 4: DownloadDispatch /r/redownload fallback */
+			{
+				NSString *u = [NSString stringWithFormat:@"%s?guid=%s", kWfRedownloadUrl, guid.c_str()];
+				NSMutableDictionary *pl = [@{
+					@"creditDisplay": @"", @"guid": wf_safe_nsstr(guid.c_str(), @""),
+					@"salableAdamId": @(itemId), @"serialNumber": @"0",
+				} mutableCopy];
+				if (!evid.empty()) pl[@"appExtVrsId"] = wf_safe_nsstr(evid.c_str(), @"");
+				std::string rf, rm;
+				if (try_extract(post_amd(u, @"application/x-apple-plist", pl), rf, rm)) {
+					if (status_out) *status_out = 200;
+					return true;
+				}
+				if (is_auth_err(rf, rm)) { rec_auth_err(rf, rm); continue; }
+			}
+			if (!failMsg.empty()) lastErr = failMsg;
+			else if (!failCode.empty()) lastErr = "failureType=" + failCode;
+		}
+		if (status_out) *status_out = anyAuthErr ? 401 : 502;
+		if (needs_auth_out) *needs_auth_out = anyAuthErr;
+		if (err_out) *err_out = lastErr;
+		return false;
+#endif
+	}
+
 	std::string build_health_json(void) {
 		pthread_mutex_lock(&mu);
 		bool prov = (profile != nullptr);
 		bool sprov = (store_profile != nullptr);
+#if WF_ANI_HAS_KBSYNC
+		bool sap_rdy = (sap != nullptr && sap->ready());
+#else
+		bool sap_rdy = false;
+#endif
+		bool cfg_auth = cfg_session.valid();
+		int ghv = gsa_header_version;
 		size_t md_cnt = md_profiles.size();
 		std::string ri = wf_json_escape(routing_info);
 		std::string sg = wf_json_escape(store_guid);
 		pthread_mutex_unlock(&mu);
 		std::string ver = wf_json_escape(apple_auth::version() ? apple_auth::version() : "unknown");
 		std::string out;
-		out.reserve(256u + ri.size() + ver.size() + sg.size());
-		char head[224];
+		out.reserve(320u + ri.size() + ver.size() + sg.size());
+		char head[288];
 		snprintf(head, sizeof(head),
-		    "{\"status\":\"ok\",\"provisioned\":%s,\"store_provisioned\":%s,\"md_v1\":true,\"gsa_proxy\":true,\"kbsync\":%s,\"md_count\":%zu,\"rinfo\":\"",
-		    prov ? "true" : "false", sprov ? "true" : "false", WF_ANI_HAS_KBSYNC ? "true" : "false", md_cnt);
+		    "{\"status\":\"ok\",\"provisioned\":%s,\"store_provisioned\":%s,\"sap_ready\":%s,"
+		    "\"configurator_authenticated\":%s,\"gsa_header_version\":%d,"
+		    "\"md_v1\":true,\"gsa_proxy\":true,\"kbsync\":%s,\"md_count\":%zu,\"rinfo\":\"",
+		    prov ? "true" : "false", sprov ? "true" : "false",
+		    sap_rdy ? "true" : "false", cfg_auth ? "true" : "false", ghv,
+		    WF_ANI_HAS_KBSYNC ? "true" : "false", md_cnt);
 		out += head;
 		out += ri;
 		out += "\",\"store_guid\":\"";
@@ -2529,8 +3378,15 @@ recv_http_request(int cfd, std::string &method_out, std::string &path_out,
 	method_out.assign(rl, sp1);
 	path_out.assign(rl + pstart, plen);
 
+	if (!waffle::is_local_client_request(std::string_view((const char *)raw.data(), hdr_end))) {
+		err_status_out = 403;
+		return false;
+	}
+
 	size_t content_len = 0u;
-	size_t max_body = path_is_endpoint(path_out.c_str(), "/v1/gsa_proxy")
+	size_t max_body = (path_is_endpoint(path_out.c_str(), "/v1/gsa_proxy") ||
+	                   path_is_endpoint(path_out.c_str(), "/v1/mescal-sign") ||
+	                   path_is_endpoint(path_out.c_str(), "/sign"))
 	    ? WF_ANI_MAX_PROXY_BODY_BYTES : WF_ANI_MAX_BODY_BYTES;
 	if (!wf_ani_parse_content_length_limit((const char *)raw.data(), hdr_end, max_body, &content_len, &err_status_out)) {
 		return false;
@@ -2593,13 +3449,6 @@ parse_query_params(const char *path, uint64_t *dsid_out, uint32_t *sid_out, std:
 	}
 	return true;
 }
-
-static volatile int g_gsa_proxy_workers = 0;
-
-struct GsaProxyJob {
-	int cfd;
-	std::vector<uint8_t> req_body;
-};
 
 static void
 handle_gsa_proxy_request(int cfd, const std::vector<uint8_t> &req_body)
@@ -2895,21 +3744,29 @@ handle_gsa_proxy_request(int cfd, const std::vector<uint8_t> &req_body)
 	}
 }
 
-static void *
-gsa_proxy_worker_main(void *arg)
+static void
+send_http_bytes(int cfd, int status, const char *reason, const char *ctype,
+    const void *data, size_t len)
 {
-	std::unique_ptr<GsaProxyJob> job(static_cast<GsaProxyJob *>(arg));
-	handle_gsa_proxy_request(job->cfd, job->req_body);
-	close(job->cfd);
-	__atomic_fetch_sub(&g_gsa_proxy_workers, 1, __ATOMIC_ACQ_REL);
-	return NULL;
+	char hdr[256];
+	int n = snprintf(hdr, sizeof(hdr),
+	    "HTTP/1.1 %d %s\r\n"
+	    "Content-Type: %s\r\n"
+	    "Content-Length: %zu\r\n"
+	    "Cache-Control: no-store\r\n"
+	    "Connection: close\r\n\r\n",
+	    status, reason, ctype, len);
+	if (n > 0) send_all(cfd, hdr, (size_t)n);
+	if (data && len > 0) send_all(cfd, data, len);
 }
+
+static waffle::ClientLimiter g_ani_client_limiter;
 
 static void
 handle_client(int cfd)
 {
 	@autoreleasepool {
-		struct timeval tv = { 3, 0 };
+		struct timeval tv = { 30, 0 };
 		(void)setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 		(void)setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
@@ -2918,8 +3775,9 @@ handle_client(int cfd)
 		int err_st = 400;
 		if (!recv_http_request(cfd, method_str, path_str, req_body, err_st)) {
 			if (err_st != 0) {
-				send_http_json(cfd, err_st, http_reason(err_st),
-				    err_st == 413 ? "{\"error\":\"payload_too_large\"}" : "{\"error\":\"bad_request\"}");
+				const char *ebody = (err_st == 403) ? "{\"error\":\"forbidden\"}"
+				    : (err_st == 413 ? "{\"error\":\"payload_too_large\"}" : "{\"error\":\"bad_request\"}");
+				send_http_json(cfd, err_st, http_reason(err_st), ebody);
 			}
 			close(cfd);
 			return;
@@ -2932,38 +3790,98 @@ handle_client(int cfd)
 			close(cfd);
 			return;
 		}
-		/* Multi-IPv4 HTTPS relay restricted strictly to gsa.apple.com and gsas.apple.com */
+		/* Multi-IPv4 HTTPS relay restricted strictly to Apple/iCloud auth hosts */
 		if (path_is_endpoint(path, "/v1/gsa_proxy")) {
 			if (strcmp(method, "POST") != 0) {
 				send_http_json(cfd, 405, "Method Not Allowed", "{\"error\":\"method_not_allowed\"}");
 				close(cfd);
 				return;
 			}
-			int active = __atomic_fetch_add(&g_gsa_proxy_workers, 1, __ATOMIC_ACQ_REL);
-			if (active < 8) {
-				auto *job = new GsaProxyJob();
-				job->cfd = cfd;
-				job->req_body = std::move(req_body);
-				pthread_attr_t attr;
-				pthread_t tid;
-				if (pthread_attr_init(&attr) == 0) {
-					(void)pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-					int rc = pthread_create(&tid, &attr, gsa_proxy_worker_main, job);
-					(void)pthread_attr_destroy(&attr);
-					if (rc == 0) {
-						return;
-					}
-				}
-				req_body = std::move(job->req_body);
-				delete job;
-			}
-			__atomic_fetch_sub(&g_gsa_proxy_workers, 1, __ATOMIC_ACQ_REL);
 			handle_gsa_proxy_request(cfd, req_body);
 			close(cfd);
 			return;
 		}
-		/* FairPlay Store kbsync endpoint (200 if apple-auth includes store_core.hpp, else structured 501) */
-		if (path_is_endpoint(path, "/kbsync")) {
+		/* Store SAP-200 Mescal signing (/v1/mescal-sign and /sign) */
+		if (path_is_endpoint(path, "/v1/mescal-sign") || path_is_endpoint(path, "/sign")) {
+			if (strcmp(method, "POST") != 0) {
+				send_http_json(cfd, 405, "Method Not Allowed", "{\"error\":\"method_not_allowed\"}");
+				close(cfd);
+				return;
+			}
+			std::vector<uint8_t> sig;
+			std::string serr;
+			if (g_state.mescal_sign(req_body, sig, &serr) && !sig.empty()) {
+				send_http_bytes(cfd, 200, "OK", "application/octet-stream", sig.data(), sig.size());
+			} else {
+				send_http_json(cfd, 503, "Service Unavailable",
+				    "{\"ok\":false,\"error\":\"" + wf_json_escape(serr.empty() ? "mescal_failed" : serr) + "\"}");
+			}
+			close(cfd);
+			return;
+		}
+		/* Apple Configurator session & iOS-only App Store fallback */
+		if (path_is_endpoint(path, "/v1/configurator/status")) {
+			send_http_json(cfd, 200, "OK", g_state.build_configurator_status_json());
+			close(cfd);
+			return;
+		}
+		if (path_is_endpoint(path, "/v1/configurator/erase")) {
+			if (strcmp(method, "POST") != 0) {
+				send_http_json(cfd, 405, "Method Not Allowed", "{\"error\":\"method_not_allowed\"}");
+				close(cfd);
+				return;
+			}
+			g_state.erase_configurator_session();
+			send_http_json(cfd, 200, "OK", "{\"ok\":true,\"status\":\"erased\"}");
+			close(cfd);
+			return;
+		}
+		if (path_is_endpoint(path, "/v1/configurator/auth")) {
+			if (strcmp(method, "POST") != 0) {
+				send_http_json(cfd, 405, "Method Not Allowed", "{\"error\":\"method_not_allowed\"}");
+				close(cfd);
+				return;
+			}
+			int st = 500;
+			std::string rjson = g_state.configurator_auth_json(req_body, &st);
+			send_http_json(cfd, st, http_reason(st), rjson);
+			close(cfd);
+			return;
+		}
+		if (path_is_endpoint(path, "/v1/configurator/acquire")) {
+			if (strcmp(method, "POST") != 0) {
+				send_http_json(cfd, 405, "Method Not Allowed", "{\"error\":\"method_not_allowed\"}");
+				close(cfd);
+				return;
+			}
+			std::vector<uint8_t> plist;
+			std::vector<uint64_t> bundle;
+			std::string cerr;
+			int st = 500;
+			bool needsAuth = false;
+			if (g_state.configurator_acquire(req_body, plist, &st, &cerr, &needsAuth, &bundle) &&
+			    !plist.empty()) {
+				send_http_bytes(cfd, 200, "OK", "application/xml", plist.data(), plist.size());
+			} else {
+				NSMutableDictionary *errObj = [@{
+					@"ok": @NO,
+					@"needs_auth": @(needsAuth),
+					@"error": wf_safe_nsstr(cerr.c_str(), @"acquire_failed"),
+				} mutableCopy];
+				if (!bundle.empty()) {
+					NSMutableArray *arr = [NSMutableArray arrayWithCapacity:bundle.size()];
+					for (uint64_t bid : bundle) [arr addObject:@(bid)];
+					errObj[@"bundle_items"] = arr;
+				}
+				NSData *ej = [NSJSONSerialization dataWithJSONObject:errObj options:0 error:nil];
+				std::string es = ej.length ? std::string((const char *)ej.bytes, ej.length) : "{\"ok\":false}";
+				send_http_json(cfd, st, http_reason(st), es);
+			}
+			close(cfd);
+			return;
+		}
+		/* FairPlay Store kbsync endpoint (/kbsync and /v1/kbsync) */
+		if (path_is_endpoint(path, "/kbsync") || path_is_endpoint(path, "/v1/kbsync")) {
 			if (strcmp(method, "GET") != 0) {
 				send_http_json(cfd, 405, "Method Not Allowed", "{\"error\":\"method_not_allowed\"}");
 				close(cfd);
@@ -3273,11 +4191,31 @@ main(int argc, char **argv)
 			continue;
 		}
 		wf_set_socket_flags(cfd);
-		handle_client(cfd);
+		if (!g_ani_client_limiter.try_acquire()) {
+			waffle::reject_busy_client_json(cfd);
+			continue;
+		}
+		pthread_attr_t attr;
+		pthread_t tid;
+		if (pthread_attr_init(&attr) == 0) {
+			(void)pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+			int rc = pthread_create(&tid, &attr, [](void *arg) -> void * {
+				int fd = (int)(intptr_t)arg;
+				waffle::ClientSlot slot(g_ani_client_limiter);
+				handle_client(fd);
+				return NULL;
+			}, (void *)(intptr_t)cfd);
+			(void)pthread_attr_destroy(&attr);
+			if (rc == 0) {
+				continue;
+			}
+		}
+		g_ani_client_limiter.release();
+		close(cfd);
 	}
 
 	close(lfd);
-	for (int i = 0; i < 40 && __atomic_load_n(&g_gsa_proxy_workers, __ATOMIC_ACQUIRE) > 0; i++) {
+	for (int i = 0; i < 40 && g_ani_client_limiter.active() > 0; i++) {
 		struct timespec nap = { 0, 25000000L };
 		(void)nanosleep(&nap, NULL);
 	}

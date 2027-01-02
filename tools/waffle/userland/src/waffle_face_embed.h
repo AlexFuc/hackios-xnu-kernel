@@ -395,6 +395,115 @@ wfface_embed_blob_decode(const uint8_t *buf, size_t len, float out[WFFACE_EMBED_
 	return true;
 }
 
+/* ---- Apple Vision VNCreateFaceprintRequest (ANFR) 128-dim CNN codec ----- */
+#define WFFACE_ANFR_MAGIC           "WFANFR1\0"
+#define WFFACE_ANFR_VERSION         1u
+#define WFFACE_ANFR_MIN_DIM         32u
+#define WFFACE_ANFR_MAX_DIM         512u
+#define WFFACE_ANFR_BLOB_HEADER     24u
+/* Calibrated on assets/fixtures/faceid across poses, tilts & 0.5x dark:
+ * same-person Euclidean L2 0.073..0.191 vs impostor 0.883..0.957. */
+#define WFFACE_ANFR_THRESHOLD       0.460f
+
+static inline size_t
+wfface_anfr_blob_size(uint32_t dim)
+{
+	return WFFACE_ANFR_BLOB_HEADER + (size_t)dim * sizeof(float) + 4u;
+}
+
+static inline float
+wfface_anfr_distance(const float *a, const float *b, uint32_t dim)
+{
+	if (a == NULL || b == NULL || dim < WFFACE_ANFR_MIN_DIM || dim > WFFACE_ANFR_MAX_DIM) {
+		return 2.0f;
+	}
+	double sum2 = 0.0;
+	for (uint32_t i = 0; i < dim; i++) {
+		double d = (double)a[i] - (double)b[i];
+		sum2 += d * d;
+	}
+	return (float)sqrt(sum2);
+}
+
+static inline size_t
+wfface_anfr_blob_encode(uint64_t revision, const float *vec, uint32_t dim,
+    uint8_t *out, size_t out_cap)
+{
+	if (vec == NULL || out == NULL || dim < WFFACE_ANFR_MIN_DIM || dim > WFFACE_ANFR_MAX_DIM) {
+		return 0u;
+	}
+	size_t total = wfface_anfr_blob_size(dim);
+	if (out_cap < total) {
+		return 0u;
+	}
+	float norm2 = 0.0f;
+	for (uint32_t i = 0; i < dim; i++) {
+		if (!isfinite(vec[i])) {
+			return 0u;
+		}
+		norm2 += vec[i] * vec[i];
+	}
+	if (norm2 < 0.25f || norm2 > 4.0f) {
+		return 0u;
+	}
+	memset(out, 0, total);
+	memcpy(out, WFFACE_ANFR_MAGIC, 8);
+	wfemb_put_le32(out + 8, WFFACE_ANFR_VERSION);
+	wfemb_put_le32(out + 12, dim);
+	wfemb_put_le32(out + 16, (uint32_t)(revision & 0xffffffffu));
+	wfemb_put_le32(out + 20, (uint32_t)(revision >> 32));
+	memcpy(out + WFFACE_ANFR_BLOB_HEADER, vec, (size_t)dim * sizeof(float));
+	uint32_t crc = wfemb_crc32(out, total - 4u);
+	wfemb_put_le32(out + total - 4u, crc);
+	return total;
+}
+
+static inline bool
+wfface_anfr_blob_decode(const uint8_t *buf, size_t len, uint64_t *revision_out,
+    float *vec_out, uint32_t max_dim, uint32_t *dim_out)
+{
+	if (buf == NULL || vec_out == NULL || len < WFFACE_ANFR_BLOB_HEADER + 4u) {
+		return false;
+	}
+	if (memcmp(buf, WFFACE_ANFR_MAGIC, 8) != 0 ||
+	    wfemb_get_le32(buf + 8) != WFFACE_ANFR_VERSION) {
+		return false;
+	}
+	uint32_t dim = wfemb_get_le32(buf + 12);
+	if (dim < WFFACE_ANFR_MIN_DIM || dim > WFFACE_ANFR_MAX_DIM || dim > max_dim) {
+		return false;
+	}
+	size_t want = wfface_anfr_blob_size(dim);
+	if (len != want) {
+		return false;
+	}
+	if (wfemb_get_le32(buf + len - 4u) != wfemb_crc32(buf, len - 4u)) {
+		return false;
+	}
+	uint64_t rev = (uint64_t)wfemb_get_le32(buf + 16) |
+	    ((uint64_t)wfemb_get_le32(buf + 20) << 32);
+	float tmp[WFFACE_ANFR_MAX_DIM];
+	memcpy(tmp, buf + WFFACE_ANFR_BLOB_HEADER, (size_t)dim * sizeof(float));
+	float norm2 = 0.0f;
+	for (uint32_t i = 0; i < dim; i++) {
+		if (!isfinite(tmp[i])) {
+			return false;
+		}
+		norm2 += tmp[i] * tmp[i];
+	}
+	if (norm2 < 0.25f || norm2 > 4.0f) {
+		return false;
+	}
+	memcpy(vec_out, tmp, (size_t)dim * sizeof(float));
+	if (revision_out != NULL) {
+		*revision_out = rev;
+	}
+	if (dim_out != NULL) {
+		*dim_out = dim;
+	}
+	return true;
+}
+
 #ifdef __cplusplus
 }
 #endif

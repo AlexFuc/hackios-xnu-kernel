@@ -69,10 +69,12 @@ def build_host(build: Path, state_dir: Path) -> Path:
 
 
 class Runner:
-    def __init__(self, exe: Path, events: Path, force_local: bool = False):
+    def __init__(self, exe: Path, events: Path, force_local: bool = False,
+                 backend: str | None = None):
         self.exe = exe
         self.events = events
         self.force_local = force_local
+        self.backend = backend
         self.events.write_text("", encoding="utf-8")
 
     def clear(self):
@@ -84,10 +86,15 @@ class Runner:
     def run(self, *args: str, arm: bool = True):
         env = dict(os.environ)
         env["WAFFLE_FACED_HOST_EVENTS"] = str(self.events)
-        if self.force_local:
-            env["WAFFLE_FACE_FORCE_LOCAL_EMBED"] = "1"
-        else:
+        if self.backend is not None:
+            env["WAFFLE_FACE_BACKEND"] = self.backend
             env.pop("WAFFLE_FACE_FORCE_LOCAL_EMBED", None)
+        else:
+            env.pop("WAFFLE_FACE_BACKEND", None)
+            if self.force_local:
+                env["WAFFLE_FACE_FORCE_LOCAL_EMBED"] = "1"
+            else:
+                env.pop("WAFFLE_FACE_FORCE_LOCAL_EMBED", None)
         if not arm:
             env["WAFFLE_FACED_HOST_ARM"] = "0"
         else:
@@ -130,10 +137,12 @@ def main() -> int:
         expect(rc == 0 and st["registered"] == 1 and st["abi"] == 1, "status", rc=rc, out=out, err=err)
 
         # 2. enroll from two still images -> 0600 template under 0700 dir
+        #    Default auto backend uses Apple native VNCreateFaceprintRequest (ANFRv4_MD2).
         rc, out, err = r.run("enroll", "--input-image", str(fx / "faceA1.jpg"),
                              "--input-image", str(fx / "faceA2.jpg"))
-        expect(rc == 0 and "saved 2 templates" in err and "intra-template worst distance" in err,
-               "enroll from images", rc=rc, out=out, err=err)
+        expect(rc == 0 and "saved 2 templates" in err and "intra-template worst distance" in err and
+               "Apple VNCreateFaceprintRequest active" in err and "threshold 0.460" in err,
+               "enroll from images (ANFR)", rc=rc, out=out, err=err)
         expect(tmpl.is_file(), "template file missing")
         expect(stat.S_IMODE(tmpl.stat().st_mode) == 0o600, "template mode != 0600",
                rc=None, err=oct(tmpl.stat().st_mode))
@@ -234,8 +243,31 @@ def main() -> int:
         expect(res["selftest"] == "PARTIAL" and res["positive_rc"] == 3,
                "selftest PARTIAL json", rc=rc, out=out, err=err)
 
-        # 15. Repeat end-to-end enroll/match/impostor/tamper/selftest under the
-        #     pure-C local face embedding fallback (exact iOS 26 23G90 path).
+        # 15. Verify secondary backend: VNGenerateImageFeaturePrintRequest (SceneNet_v5)
+        rs = Runner(exe, events, backend="sceneprint")
+        rc, out, err = rs.run("enroll", "--input-image", str(fx / "faceA1.jpg"),
+                              "--input-image", str(fx / "faceA2.jpg"))
+        expect(rc == 0 and "saved 2 templates" in err and "threshold 0.360" in err,
+               "sceneprint enroll", rc=rc, out=out, err=err)
+        rs.clear()
+        rc, out, err = rs.run("match-once", "--input-image", str(fx / "faceA3.jpg"), "--notify")
+        expect(rc == 0 and "armed bio unlock" in err, "sceneprint positive match",
+               rc=rc, out=out, err=err)
+        rs.clear()
+        rc, out, err = rs.run("match-once", "--input-image", str(fx / "faceB1.jpg"))
+        expect(rc == 4 and "rejected" in err, "sceneprint impostor rejection",
+               rc=rc, out=out, err=err)
+        # Cross-backend safety: ANFR probe against SceneNet template must fail cleanly (rc=5)
+        r.clear()
+        rc, out, err = r.run("match-once", "--input-image", str(fx / "faceA3.jpg"))
+        expect(rc == 5 and "distance computation failed" in err,
+               "cross-backend mismatch must not match", rc=rc, out=out, err=err)
+        expect(r.events_text().strip() == "", "cross-backend must not reach gate")
+        rc, out, err = rs.run("forget")
+        expect(rc == 0, "sceneprint forget", rc=rc, out=out, err=err)
+
+        # 16. Repeat end-to-end enroll/match/impostor/tamper/selftest under the
+        #     pure-C local face embedding fallback (no-weights fallback path).
         rl = Runner(exe, events, force_local=True)
         rc, out, err = rl.run("enroll", "--input-image", str(fx / "faceA1.jpg"),
                               "--input-image", str(fx / "faceA2.jpg"))

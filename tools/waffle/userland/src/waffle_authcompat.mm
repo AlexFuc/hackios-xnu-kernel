@@ -41,6 +41,7 @@
 #include <netinet/in.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
+#include <ptrauth.h>
 #include <pthread.h>
 #include <string>
 #include <sys/socket.h>
@@ -173,13 +174,21 @@ void logf(const char* fmt, ...) {
                    tm_buf.tm_hour, tm_buf.tm_min, tm_buf.tm_sec,
                    static_cast<int>(tv.tv_usec / 1000), g_proc, getpid(), msg);
   if (n <= 0) return;
-  int fd = open(log_path(), O_WRONLY | O_CREAT | O_APPEND, 0666);
+  int fd = open(log_path(), O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0666);
   if (fd >= 0) {
     struct stat st{};
-    if (fstat(fd, &st) == 0 && st.st_size >= kLogMaxBytes) {
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+      close(fd);
+      return;
+    }
+    if (st.st_size >= kLogMaxBytes) {
       close(fd);
       rename(log_path(), log_backup_path());
-      fd = open(log_path(), O_WRONLY | O_CREAT | O_APPEND, 0666);
+      fd = open(log_path(), O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC, 0666);
+      if (fd >= 0 && (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))) {
+        close(fd);
+        return;
+      }
     }
     if (fd >= 0) {
       fchmod(fd, 0666);
@@ -209,25 +218,56 @@ typedef id (*objc_init1_fn_t)(__attribute__((ns_consumed)) id, SEL, id) __attrib
 
 // --- Plain POSIX HTTP client to 127.0.0.1:<port> ---
 
+static bool local_service_installed(uint16_t port) {
+  if (port == kDaemonPort) {
+    return access("/private/var/waffle_auth/bin/waffle_anisetted", X_OK) == 0 ||
+           access("/annibale/bin/waffle_anisetted", X_OK) == 0;
+  }
+  if (port == kNacRelayPort) {
+    return access("/private/var/waffle_auth/bin/waffle_nacd", X_OK) == 0 ||
+           access("/annibale/bin/waffle_nacd", X_OK) == 0;
+  }
+  return false;
+}
+
 bool local_http_port(uint16_t port, const char* method, const char* path,
                      const char* content_type, const void* body, size_t body_len,
                      int* status_out, std::vector<uint8_t>& resp_out) {
   if (status_out) *status_out = 0;
   resp_out.clear();
 
-  int fd = socket(AF_INET, SOCK_STREAM, 0);
-  if (fd < 0) return false;
-  struct timeval tv{35, 0};
-  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-  setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-
   struct sockaddr_in sin{};
   sin.sin_family = AF_INET;
   sin.sin_port = htons(port);
   sin.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  if (connect(fd, reinterpret_cast<struct sockaddr*>(&sin), sizeof(sin)) != 0) {
+
+  // During early boot (first 240s), launchd can start akd/accountsd before
+  // waffle_anisetted/waffle_nacd bind their loopback sockets. Retry ECONNREFUSED
+  // briefly so early-boot renewals do not fail and get recorded as rejected.
+  const int64_t wait_start = monotonic_ms();
+  bool wait_checked = false;
+  bool wait_enabled = false;
+  int fd = -1;
+  for (;;) {
+    fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return false;
+    struct timeval tv{35, 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    if (connect(fd, reinterpret_cast<struct sockaddr*>(&sin), sizeof(sin)) == 0) break;
+    int err = errno;
     close(fd);
-    return false;
+    fd = -1;
+    if (!wait_checked) {
+      wait_checked = true;
+      wait_enabled = (port == kDaemonPort || port == kNacRelayPort) &&
+                     monotonic_ms() < 240000LL && local_service_installed(port);
+      if (wait_enabled) logf("local port %u not ready yet at boot, waiting", port);
+    }
+    if (!wait_enabled || err != ECONNREFUSED || monotonic_ms() - wait_start > 150000LL) {
+      return false;
+    }
+    usleep(250000);
   }
 
   char hdr[512];
@@ -1243,9 +1283,10 @@ static pthread_mutex_t g_aa_renew_mu = PTHREAD_MUTEX_INITIALIZER;
 // many further requests have been answered from that since.
 static NSMutableDictionary<NSString*, NSArray<NSNumber*>*>* g_aa_renewed = nil;
 static NSMutableDictionary<NSString*, NSNumber*>* g_aa_renew_failed = nil;
-constexpr int64_t kRenewFreshMs = 600000;
+// Keep cached non-interactive renewals for 6 hours and never answer Rejected (1)
+// to background callers inside that window (matching k90-iauth v0.7.0-k90.3).
+constexpr int64_t kRenewFreshMs = 6LL * 60LL * 60LL * 1000LL;
 constexpr int64_t kRenewFailBackoffMs = 600000;
-constexpr long long kRenewFreshAnswers = 5;  // more, and somebody retries in a loop: that gets "rejected"
 
 static NSString* acct_ident(id account) {
   if (!account || ![account respondsToSelector:sel_registerName("identifier")]) return nil;
@@ -1290,11 +1331,11 @@ static void hook_acd_renew(id self, SEL _cmd, id account, id options, id comp) {
     NSString* clientTag = ([bid isKindOfClass:[NSString class]] && bid.length > 0) ? [bid copy]
                         : (([cname isKindOfClass:[NSString class]] && cname.length > 0) ? [cname copy] : @"unknown");
     const char* cstr = clientTag.UTF8String ?: "unknown";
-    // On-demand Find My daemons (findmydeviced / findmylocated / searchpartyd; fmflocatord is
-    // disabled upstream by fwprep #4768) lack APNs / Find My hardware support on iDroid and can
-    // spam renewCredentialsForAccount: with ShouldForce=YES.
+    // Stock 23G90 keeps fmflocatord running alongside findmydeviced/findmylocated/searchpartyd;
+    // block all Find My renewal storms before Apple asks for password re-verification.
     bool is_findmy_daemon = (strstr(cstr, "findmy") != nullptr ||
-                             strstr(cstr, "searchpartyd") != nullptr);
+                             strstr(cstr, "searchpartyd") != nullptr ||
+                             strstr(cstr, "fmflocator") != nullptr);
     bool is_interactive = (strstr(cstr, "Preferences") != nullptr ||
                            strstr(cstr, "Setup") != nullptr ||
                            strstr(cstr, "PurpleBuddy") != nullptr);
@@ -1335,13 +1376,14 @@ static void hook_acd_renew(id self, SEL _cmd, id account, id options, id comp) {
         static std::atomic<uint32_t> s_bg_drop{0};
         uint32_t n = s_bg_drop.fetch_add(1, std::memory_order_relaxed) + 1;
         if (n <= 5 || (n % 100) == 0) {
-          logf("ACD renewCredentials answered from the last renewal #%u client=%s type=%s",
-               n, cstr, acctType.UTF8String ?: "?");
+          logf("ACD renewCredentials answered from the last renewal #%u client=%s type=%s answers=%lld",
+               n, cstr, acctType.UTF8String ?: "?", answers);
         }
         if (comp) {
           void (^cb)(NSNumber*, NSError*) = comp;
-          // ACAccountCredentialRenewResultRenewed: this account's were, just now. Rejected (1) backs off.
-          cb(@(answers <= kRenewFreshAnswers ? 0 : 1), nil);
+          // Always return ACAccountCredentialRenewResultRenewed (0) inside the 6h window;
+          // returning Rejected (1) makes iOS treat credentials as invalid and loop sign-in prompts.
+          cb(@0, nil);
         }
         return;
       }
@@ -1601,11 +1643,20 @@ static void hook_ak_add_prov_udid_hdr(id self, SEL _cmd) {
 }
 
 static void (*orig_ak_add_serial_hdr)(id, SEL) = nullptr;
-static void hook_ak_add_serial_hdr(id self, SEL _cmd) {
-  if (orig_ak_add_serial_hdr) orig_ak_add_serial_hdr(self, _cmd);
+static void (*orig_ak_add_device_serial_hdr)(id, SEL) = nullptr;
+static void align_ak_serial_header(id self) {
   if ([self isKindOfClass:[NSMutableURLRequest class]]) {
     apply_gsa_identity_to_mreq((NSMutableURLRequest*)self, nil, "ak_addSerial");
   }
+}
+static void hook_ak_add_serial_hdr(id self, SEL _cmd) {
+  if (orig_ak_add_serial_hdr) orig_ak_add_serial_hdr(self, _cmd);
+  align_ak_serial_header(self);
+}
+// iOS 26.6.2 (23G90) AuthKit names this selector ak_addDeviceSerialNumberHeader.
+static void hook_ak_add_device_serial_hdr(id self, SEL _cmd) {
+  if (orig_ak_add_device_serial_hdr) orig_ak_add_device_serial_hdr(self, _cmd);
+  align_ak_serial_header(self);
 }
 
 static void (*orig_aa_add_devid_hdr)(id, SEL) = nullptr;
@@ -2039,10 +2090,21 @@ static id hook_aa_resp_init_media(__attribute__((ns_consumed)) id self, SEL _cmd
 static BOOL (*orig_mad_should_hactivate)(id, SEL) = nullptr;
 static BOOL hook_mad_should_hactivate(id, SEL) { return YES; }
 
+static bool imp_comes_from_image(IMP imp, const char* needle) {
+  if (!imp || !needle) return false;
+  uintptr_t addr = (uintptr_t)imp;
+#if __has_feature(ptrauth_calls)
+  addr = (uintptr_t)ptrauth_strip(imp, ptrauth_key_function_pointer);
+#endif
+  Dl_info info{};
+  if (!dladdr((const void*)addr, &info) || !info.dli_fname) return false;
+  return strstr(info.dli_fname, needle) != nullptr;
+}
+
 static void (*orig_mad_get_state)(id, SEL, void (^)(id, id)) = nullptr;
 static void hook_mad_get_state(id self, SEL _cmd, void (^completion)(id, id)) {
   if (!orig_mad_get_state) {
-    if (completion) completion(@"Activated", nil);
+    if (completion) completion(@{ @"ActivationState": @"Activated" }, nil);
     return;
   }
   if (!completion) {
@@ -2064,10 +2126,10 @@ static void hook_mad_get_state(id self, SEL _cmd, void (^completion)(id, id)) {
       return;
     }
     if ([state isKindOfClass:[NSString class]]) {
-      cb(@"Activated", nil);
+      cb(@{ @"ActivationState": @"Activated" }, nil);
       return;
     }
-    cb(state ?: @"Activated", state ? err : nil);
+    cb(state ?: @{ @"ActivationState": @"Activated" }, state ? err : nil);
   });
 }
 
@@ -2116,6 +2178,17 @@ static BOOL hook_acd_mgr_add(id self, SEL _cmd, id item, id svc, id user, id grp
 static BOOL (*orig_acd_mgr_set)(id, SEL, id, id, id, id, id, BOOL, BOOL, id, NSError* __autoreleasing*) = nullptr;
 static BOOL hook_acd_mgr_set(id self, SEL _cmd, id item, id svc, id user, id grp, id acc, BOOL syncable, BOOL, id opts, NSError* __autoreleasing* err) {
   return orig_acd_mgr_set ? orig_acd_mgr_set(self, _cmd, item, svc, user, grp, remap_accessibility_obj(acc), syncable, NO, remap_kc_options(opts), err) : NO;
+}
+
+// iOS 26.6.2 (23G90) AccountsDaemon exposes _keychainLock_updateItem:existingPassword:... (void return).
+static void (*orig_acd_mgr_update26)(id, SEL, id, id, id, id, id, id, id, NSError* __autoreleasing*) = nullptr;
+static void hook_acd_mgr_update26(id self, SEL _cmd, id item, id existingPassword, id svc,
+                                   id user, id grp, id acc, id opts,
+                                   NSError* __autoreleasing* err) {
+  if (orig_acd_mgr_update26) {
+    orig_acd_mgr_update26(self, _cmd, item, existingPassword, svc, user, grp,
+                          remap_accessibility_obj(acc), remap_kc_options(opts), err);
+  }
 }
 
 static void (*orig_cdpd_handle_state)(id, SEL, id, id, void (^)(BOOL, BOOL, NSError*)) = nullptr;
@@ -6919,6 +6992,17 @@ void install_all_hooks() {
   int added = 0;
 
   if (g_is_mad) {
+    Class dev_cls = objc_getClass("DeviceType");
+    Method dev_m = dev_cls ? class_getInstanceMethod(dev_cls, sel_registerName("should_hactivate")) : nullptr;
+    Class mad_cls = objc_getClass("MobileActivationDaemon");
+    Method state_m = mad_cls ? class_getInstanceMethod(mad_cls, sel_registerName("getActivationStateWithCompletionBlock:")) : nullptr;
+    bool mad_owned = (dev_m && imp_comes_from_image(method_getImplementation(dev_m), "libannibale-mad")) ||
+                     (state_m && imp_comes_from_image(method_getImplementation(state_m), "libannibale-mad"));
+    if (mad_owned) {
+      logf("libannibale-mad already owns mobileactivationd activation state; MAD hooks skipped");
+      pthread_mutex_unlock(&g_hook_mu);
+      return;
+    }
     added += hook_method("DeviceType", "should_hactivate", false, (IMP)hook_mad_should_hactivate, (IMP*)&orig_mad_should_hactivate);
     added += hook_method("MobileActivationDaemon", "getActivationStateWithCompletionBlock:", false, (IMP)hook_mad_get_state, (IMP*)&orig_mad_get_state);
     pthread_mutex_unlock(&g_hook_mu);
@@ -6980,6 +7064,7 @@ void install_all_hooks() {
     added += hook_method("NSMutableURLRequest", "ak_addDeviceUDIDHeader", false, (IMP)hook_ak_add_device_udid_hdr, (IMP*)&orig_ak_add_device_udid_hdr);
     added += hook_method("NSMutableURLRequest", "ak_addProvisioningUDIDHeader", false, (IMP)hook_ak_add_prov_udid_hdr, (IMP*)&orig_ak_add_prov_udid_hdr);
     added += hook_method("NSMutableURLRequest", "ak_addSerialNumberHeader", false, (IMP)hook_ak_add_serial_hdr, (IMP*)&orig_ak_add_serial_hdr);
+    added += hook_method("NSMutableURLRequest", "ak_addDeviceSerialNumberHeader", false, (IMP)hook_ak_add_device_serial_hdr, (IMP*)&orig_ak_add_device_serial_hdr);
 
     added += hook_method("AKAbsintheSigner", "signatureForURLRequest:", false, (IMP)hook_ak_absinthe_sig_req, (IMP*)&orig_ak_absinthe_sig_req);
     added += hook_method("AKAbsintheSigner", "signatureForURLRequest:completionHandler:", false, (IMP)hook_ak_absinthe_sig_req_comp, (IMP*)&orig_ak_absinthe_sig_req_comp);
@@ -7035,7 +7120,14 @@ void install_all_hooks() {
     added += hook_method("ACDKeychain", "addItemWithServiceName:username:accessGroup:passwordData:options:error:", true, (IMP)hook_acd_kc_add, (IMP*)&orig_acd_kc_add);
     added += hook_method("ACDKeychain", "updateItemForServiceName:username:accessGroup:newValues:options:error:", true, (IMP)hook_acd_kc_update, (IMP*)&orig_acd_kc_update);
     added += hook_method("ACDKeychainManager", "_keychainLock_addItem:forServiceName:username:accessGroup:accessibility:syncable:requiresTouchID:error:", true, (IMP)hook_acd_mgr_add, (IMP*)&orig_acd_mgr_add);
-    added += hook_method("ACDKeychainManager", "_keychainLock_setItem:forServiceName:username:accessGroup:accessibility:syncable:requiresTouchID:options:error:", true, (IMP)hook_acd_mgr_set, (IMP*)&orig_acd_mgr_set);
+    int kc_update_hooks = 0;
+    kc_update_hooks += hook_method("ACDKeychainManager", "_keychainLock_setItem:forServiceName:username:accessGroup:accessibility:syncable:requiresTouchID:options:error:", true, (IMP)hook_acd_mgr_set, (IMP*)&orig_acd_mgr_set);
+    kc_update_hooks += hook_method("ACDKeychainManager", "_keychainLock_updateItem:existingPassword:forServiceName:username:accessGroup:accessibility:options:error:", true, (IMP)hook_acd_mgr_update26, (IMP*)&orig_acd_mgr_update26);
+    if (kc_update_hooks == 0) {
+      // On iOS 26.6.2 (23G90) AccountsDaemon exposes this update selector on the instance side.
+      kc_update_hooks += hook_method("ACDKeychainManager", "_keychainLock_updateItem:existingPassword:forServiceName:username:accessGroup:accessibility:options:error:", false, (IMP)hook_acd_mgr_update26, (IMP*)&orig_acd_mgr_update26);
+    }
+    added += kc_update_hooks;
   }
 
   if (g_is_cdpd) {
@@ -7254,15 +7346,26 @@ static void auth_compat_init(void) {
       "Preferences", "Setup", "PurpleBuddy", "cloudd", "apsd", "ind",
       "identityservicesd", "familycircled",
       "AuthKitUIService", "AuthenticationServicesUI", "AuthorizationPromptService",
+      "AccountAuthenticationDialog", "AuthenticationServicesAgent",
   };
   static const char* const kStoreProcs[] = {
       "AppStore", "appstored", "amsaccountsd", "itunesstored", "amsengagementd",
       "storekitd", "jetpackassetd", "MobileStore", "Weather", "weatherd",
       "WeatherWidget", "Stocks", "Music", "accountsd",
   };
+  static const char* const kKcOnlyProcs[] = {
+      "com.apple.sbd", "ProtectedCloudKeySyncing", "dataaccessd", "calaccessd",
+      "cloudphotod", "photolibraryd", "bookdatastored", "findmydeviced",
+      "fmflocatord", "imagent", "callservicesd",
+  };
+  static const char* const kFpOnlyProcs[] = {
+      "itunescloudd", "absd",
+  };
 
   g_is_auth_proc = name_in(g_proc, kAuthProcs, sizeof(kAuthProcs) / sizeof(kAuthProcs[0]));
   g_is_store_proc = name_in(g_proc, kStoreProcs, sizeof(kStoreProcs) / sizeof(kStoreProcs[0]));
+  const bool is_kc_only = name_in(g_proc, kKcOnlyProcs, sizeof(kKcOnlyProcs) / sizeof(kKcOnlyProcs[0]));
+  const bool is_fp_only = name_in(g_proc, kFpOnlyProcs, sizeof(kFpOnlyProcs) / sizeof(kFpOnlyProcs[0]));
   g_is_appstore = (strcmp(g_proc, "AppStore") == 0);
   g_is_appstored = (strcmp(g_proc, "appstored") == 0);
   g_is_installd = (strcmp(g_proc, "installd") == 0);
@@ -7276,13 +7379,22 @@ static void auth_compat_init(void) {
   g_wants_baa_hooks = g_is_akd || g_is_preferences || g_is_appleaccountd || g_is_accountsd || g_is_appstore ||
                       strcmp(g_proc, "AuthKitUIService") == 0 ||
                       strcmp(g_proc, "AuthenticationServicesUI") == 0 ||
-                      strcmp(g_proc, "AuthorizationPromptService") == 0;
+                      strcmp(g_proc, "AuthorizationPromptService") == 0 ||
+                      strcmp(g_proc, "AccountAuthenticationDialog") == 0 ||
+                      strcmp(g_proc, "AuthenticationServicesAgent") == 0;
   g_wants_aa_hooks = g_is_preferences || g_is_appleaccountd || g_is_accountsd ||
                      strcmp(g_proc, "ind") == 0 || strcmp(g_proc, "familycircled") == 0;
   g_wants_icloud_align = g_wants_aa_hooks || strcmp(g_proc, "cloudd") == 0;
   g_wants_aa_token_align = g_is_preferences || g_is_appleaccountd || g_is_accountsd;
 
-  if (!g_is_auth_proc && !g_is_store_proc && !g_is_installd) return;
+  if (!g_is_auth_proc && !g_is_store_proc && !g_is_installd) {
+    if (is_kc_only || is_fp_only) {
+      const int c_hooks = install_function_hooks(g_proc);
+      logf("v%s loaded in pid=%d (%s, C hooks=%d)", WAFFLE_AUTHCOMPAT_VERSION, getpid(),
+           is_kc_only ? "keychain-only" : "fairplay-guard-only", c_hooks);
+    }
+    return;
+  }
 
   if (g_is_store_proc) load_storefront();
 

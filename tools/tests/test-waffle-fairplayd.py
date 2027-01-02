@@ -84,8 +84,12 @@ def test_daemon_static():
     for verb in ('pos[0] == "import"', 'pos[0] == "erase"', 'pos[0] == "decrypt"',
                  'pos[0] == "status"'):
         assert verb in s, verb
-    # local guard + fixed state root wired in
+    # local guard + fixed state root + ClientLimiter (#68) + open_safe_log_fp (#65) wired in
     assert "waffle::is_local_client_request(hdrs)" in s
+    assert "waffle::ClientLimiter" in s
+    assert "waffle::ClientSlot" in s
+    assert "waffle::reject_busy_client_json" in s
+    assert "waffle::open_safe_log_fp" in s
     assert "waffle_fairplayd_prepare_dirs();" in s
     assert "WAFFLE_FAIRPLAY_STATE_DIR" in s
     assert "WAFFLE_FAIRPLAY_LOG_PATH" in s
@@ -110,6 +114,7 @@ def test_compat_header():
     assert "mkdir(WAFFLE_FAIRPLAY_STATE_DIR, 0755);" in c
     n = NACD_COMPAT.read_text()
     assert '#define WAFFLE_NACD_DIR             "/private/var/waffle_anisetted"' in n
+    assert "O_NOFOLLOW" in n and "S_ISREG" in n
 
 
 def test_root_and_workflow():

@@ -135,11 +135,10 @@ void logf(const char* fmt, ...) {
 void log_open() {
   std::lock_guard<std::mutex> lk(g_log_mu);
   struct stat st{};
-  if (stat(log_path(), &st) == 0 && st.st_size >= kLogMaxBytes) {
+  if (lstat(log_path(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= kLogMaxBytes) {
     rename(log_path(), log_backup_path());
   }
-  g_log_fp = fopen(log_path(), "a");
-  if (g_log_fp) chmod(log_path(), 0644);
+  g_log_fp = waffle::open_safe_log_fp(log_path());
 }
 
 void log_close() {
@@ -1532,8 +1531,11 @@ bool parse_sinf_payload(NSDictionary* body, std::vector<ipa::Bytes>* out, std::s
   return true;
 }
 
+waffle::ClientLimiter g_client_limiter;
+
 void* handle_http_client(void* arg) {
   int fd = static_cast<int>(reinterpret_cast<intptr_t>(arg));
+  waffle::ClientSlot slot(g_client_limiter);
   @autoreleasepool {
     struct timeval tv{30, 0};
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
@@ -1850,11 +1852,16 @@ int main(int argc, char** argv) {
           usleep(50000);
           continue;
         }
+        if (!g_client_limiter.try_acquire()) {
+          waffle::reject_busy_client_json(cfd);
+          continue;
+        }
         pthread_t th;
         if (pthread_create(&th, nullptr, handle_http_client,
                            reinterpret_cast<void*>(static_cast<intptr_t>(cfd))) == 0) {
           pthread_detach(th);
         } else {
+          g_client_limiter.release();
           close(cfd);
         }
       }

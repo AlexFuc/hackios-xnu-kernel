@@ -132,6 +132,34 @@ FAIRPLAYD_LAUNCH_DAEMON = {
     "StandardErrorPath": "/private/var/tmp/waffle_fairplayd.log",
 }
 
+# Persistent /private/var/waffle_auth/ runtime-staged LaunchDaemons driven by
+# init's --exec-prefer / --exec-if-present helpers (zero RAM-disk bloat;
+# SuccessfulExit=False exits cleanly with zero respawn loop when absent).
+WAFFLE_AUTH_ANISETTED_DAEMON = {
+    **ANISETTED_LAUNCH_DAEMON,
+    "ProgramArguments": [
+        "/annibale/sbin/init", "--exec-prefer",
+        "/private/var/waffle_auth/bin/waffle_anisetted",
+        "/annibale/bin/waffle_anisetted",
+    ],
+}
+WAFFLE_AUTH_NACD_DAEMON = {
+    **NACD_LAUNCH_DAEMON,
+    "ProgramArguments": [
+        "/annibale/sbin/init", "--exec-if-present",
+        "/private/var/waffle_auth/bin/waffle_nacd", "--port", "19836",
+    ],
+    "KeepAlive": {"SuccessfulExit": False},
+}
+WAFFLE_AUTH_FAIRPLAYD_DAEMON = {
+    **FAIRPLAYD_LAUNCH_DAEMON,
+    "ProgramArguments": [
+        "/annibale/sbin/init", "--exec-if-present",
+        "/private/var/waffle_auth/bin/waffle_fairplayd", "--port", "6968",
+    ],
+    "KeepAlive": {"SuccessfulExit": False},
+}
+
 
 FACED_LAUNCH_DAEMON_KEY = "/System/Library/LaunchDaemons/com.annibale.waffle-faced.plist"
 FACED_LAUNCH_DAEMON = {
@@ -377,7 +405,8 @@ def install_input26(root, artifacts, scratch, *, graphics_profile=None):
         pearl_installed = True
 
     # Optional rebuilt init with the /lib/libBKDM1.dylib -> /usr/lib/libBKDM1.dylib
-    # graft in its flash_root bundle table.
+    # graft in its flash_root bundle table and/or persistent /private/var/waffle_auth/ support.
+    waffle_auth_init = False
     init_artifact = artifacts / INIT_ARTIFACT
     if init_artifact.exists():
         data = init_artifact.read_bytes()
@@ -392,6 +421,7 @@ def install_input26(root, artifacts, scratch, *, graphics_profile=None):
         staged = scratch / 'input26-init'
         staged.write_bytes(data)
         init_node.source = staged
+        waffle_auth_init = (b'--exec-if-present' in data and b'--exec-prefer' in data)
     inject_node = etc_dir.children.get('inject.conf') if etc_dir else None
     inject_text = Path(inject_node.source).read_text(encoding='utf-8') if inject_node else ''
     inject_changed = False
@@ -547,16 +577,29 @@ def install_input26(root, artifacts, scratch, *, graphics_profile=None):
                             jp[lk] = lv
                             lp_changed = True
             if 'waffle_anisetted' in installed_bins:
-                if ld.get(ANISETTED_LAUNCH_DAEMON_KEY) != ANISETTED_LAUNCH_DAEMON:
-                    ld[ANISETTED_LAUNCH_DAEMON_KEY] = dict(ANISETTED_LAUNCH_DAEMON)
+                target_ani = WAFFLE_AUTH_ANISETTED_DAEMON if waffle_auth_init else ANISETTED_LAUNCH_DAEMON
+                if ld.get(ANISETTED_LAUNCH_DAEMON_KEY) != target_ani:
+                    ld[ANISETTED_LAUNCH_DAEMON_KEY] = dict(target_ani)
+                    lp_changed = True
+            elif waffle_auth_init and ANISETTED_LAUNCH_DAEMON_KEY in ld:
+                if ld.get(ANISETTED_LAUNCH_DAEMON_KEY) != WAFFLE_AUTH_ANISETTED_DAEMON:
+                    ld[ANISETTED_LAUNCH_DAEMON_KEY] = dict(WAFFLE_AUTH_ANISETTED_DAEMON)
                     lp_changed = True
             if 'waffle_nacd' in installed_bins:
                 if ld.get(NACD_LAUNCH_DAEMON_KEY) != NACD_LAUNCH_DAEMON:
                     ld[NACD_LAUNCH_DAEMON_KEY] = dict(NACD_LAUNCH_DAEMON)
                     lp_changed = True
+            elif waffle_auth_init:
+                if ld.get(NACD_LAUNCH_DAEMON_KEY) != WAFFLE_AUTH_NACD_DAEMON:
+                    ld[NACD_LAUNCH_DAEMON_KEY] = dict(WAFFLE_AUTH_NACD_DAEMON)
+                    lp_changed = True
             if 'waffle_fairplayd' in installed_bins:
                 if ld.get(FAIRPLAYD_LAUNCH_DAEMON_KEY) != FAIRPLAYD_LAUNCH_DAEMON:
                     ld[FAIRPLAYD_LAUNCH_DAEMON_KEY] = dict(FAIRPLAYD_LAUNCH_DAEMON)
+                    lp_changed = True
+            elif waffle_auth_init:
+                if ld.get(FAIRPLAYD_LAUNCH_DAEMON_KEY) != WAFFLE_AUTH_FAIRPLAYD_DAEMON:
+                    ld[FAIRPLAYD_LAUNCH_DAEMON_KEY] = dict(WAFFLE_AUTH_FAIRPLAYD_DAEMON)
                     lp_changed = True
             if 'waffle_faced' in installed_bins:
                 if ld.get(FACED_LAUNCH_DAEMON_KEY) != FACED_LAUNCH_DAEMON:

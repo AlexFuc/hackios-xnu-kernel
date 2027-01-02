@@ -44,10 +44,60 @@ static int (*orig_bootstrap_look_up)(uint32_t, const char *, uint32_t *) = NULL;
 static int (*orig_bootstrap_look_up2)(uint32_t, const char *, uint32_t *, pid_t, uint64_t) = NULL;
 static void *(*orig_xpc_create_mach)(const char *, void *, uint64_t) = NULL;
 
-static bool is_fairplay_service_name(const char *name) {
+static bool in_list(const char *name, const char *const *list, size_t count);
+
+bool is_fairplay_service_name(const char *name) {
   if (!name) return false;
-  return strncmp(name, "com.apple.fairplayd", 19) == 0 ||
-         strncmp(name, "com.apple.fpsd", 14) == 0;
+  static const char kFairplayd[] = "com.apple.fairplayd";
+  static const char kFpsd[] = "com.apple.fpsd";
+  if (strncmp(name, kFairplayd, sizeof(kFairplayd) - 1) == 0) {
+    char next = name[sizeof(kFairplayd) - 1];
+    return next == '\0' || next == '.';
+  }
+  if (strncmp(name, kFpsd, sizeof(kFpsd) - 1) == 0) {
+    char next = name[sizeof(kFpsd) - 1];
+    return next == '\0' || next == '.';
+  }
+  return false;
+}
+
+static bool proc_wants_keychain_hooks(const char *process) {
+  static const char *const kKeychainProcs[] = {
+      "akd", "accountsd", "appleaccountd", "cdpd", "cloudd", "apsd",
+      "ind", "identityservicesd", "familycircled", "Preferences",
+      "AppStore", "appstored", "amsaccountsd", "itunesstored", "amsengagementd",
+      "storekitd", "jetpackassetd", "MobileStore", "Setup", "PurpleBuddy",
+      "AuthKitUIService", "AuthenticationServicesUI", "AuthorizationPromptService",
+      "AccountAuthenticationDialog", "AuthenticationServicesAgent",
+      "com.apple.sbd", "ProtectedCloudKeySyncing", "dataaccessd", "calaccessd",
+      "cloudphotod", "photolibraryd", "bookdatastored", "findmydeviced",
+      "fmflocatord", "imagent", "callservicesd",
+  };
+  return process != NULL &&
+         in_list(process, kKeychainProcs, sizeof(kKeychainProcs) / sizeof(kKeychainProcs[0]));
+}
+
+static bool proc_wants_store_fp_hooks(const char *process) {
+  static const char *const kStoreProcs[] = {
+      "AppStore", "appstored", "amsaccountsd", "itunesstored", "amsengagementd",
+      "storekitd", "jetpackassetd", "MobileStore", "Weather", "weatherd",
+      "WeatherWidget", "Stocks", "Music", "accountsd", "itunescloudd", "absd",
+  };
+  return process != NULL &&
+         in_list(process, kStoreProcs, sizeof(kStoreProcs) / sizeof(kStoreProcs[0]));
+}
+
+static std::atomic<int> g_proc_flags{-1};
+
+static int current_proc_hook_flags(void) {
+  int f = g_proc_flags.load(std::memory_order_acquire);
+  if (f >= 0) return f;
+  const char *p = getprogname();
+  int computed = 0;
+  if (proc_wants_keychain_hooks(p)) computed |= 1;
+  if (proc_wants_store_fp_hooks(p)) computed |= 2;
+  g_proc_flags.store(computed, std::memory_order_release);
+  return computed;
 }
 
 // --- Keychain akpu -> cku ---
@@ -122,14 +172,18 @@ static CFMutableDictionaryRef make_specific_genp_delete_query(CFDictionaryRef di
 static std::atomic<uint32_t> g_kc_heal_count{0};
 
 static OSStatus hook_SecItemAdd(CFDictionaryRef attributes, CFTypeRef *result) {
+  OSStatus (*real_add)(CFDictionaryRef, CFTypeRef *) = orig_SecItemAdd ? orig_SecItemAdd : &SecItemAdd;
+  if ((current_proc_hook_flags() & 1) == 0) {
+    return real_add(attributes, result);
+  }
   CFDictionaryRef adj = t_in_sec_item == 0 ? adjust_kc_dict(attributes) : NULL;
   CFDictionaryRef effAttrs = adj ? adj : attributes;
   OSStatus st;
   if (!adj) {
-    st = orig_SecItemAdd(attributes, result);
+    st = real_add(attributes, result);
   } else {
     t_in_sec_item++;
-    st = orig_SecItemAdd(adj, result);
+    st = real_add(adj, result);
     t_in_sec_item--;
   }
   if (t_in_sec_item == 0 && is_undecryptable_kc_err(st)) {
@@ -141,7 +195,7 @@ static OSStatus hook_SecItemAdd(CFDictionaryRef attributes, CFTypeRef *result) {
       CFRelease(delQ);
       if (dst == errSecSuccess) {
         t_in_sec_item++;
-        OSStatus ast = orig_SecItemAdd(effAttrs, result);
+        OSStatus ast = real_add(effAttrs, result);
         t_in_sec_item--;
         uint32_t n = g_kc_heal_count.fetch_add(1, std::memory_order_relaxed) + 1;
         if (n <= 20 || (n % 50) == 0) {
@@ -161,16 +215,22 @@ static OSStatus hook_SecItemAdd(CFDictionaryRef attributes, CFTypeRef *result) {
 }
 
 static OSStatus hook_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attrs) {
+  OSStatus (*real_upd)(CFDictionaryRef, CFDictionaryRef) =
+      orig_SecItemUpdate ? orig_SecItemUpdate : &SecItemUpdate;
+  OSStatus (*real_add)(CFDictionaryRef, CFTypeRef *) = orig_SecItemAdd ? orig_SecItemAdd : &SecItemAdd;
+  if ((current_proc_hook_flags() & 1) == 0) {
+    return real_upd(query, attrs);
+  }
   CFDictionaryRef adjQ = t_in_sec_item == 0 ? adjust_kc_dict(query) : NULL;
   CFDictionaryRef adjA = t_in_sec_item == 0 ? adjust_kc_dict(attrs) : NULL;
   CFDictionaryRef effQ = adjQ ? adjQ : query;
   CFDictionaryRef effA = adjA ? adjA : attrs;
   OSStatus st;
   if (!adjQ && !adjA) {
-    st = orig_SecItemUpdate(query, attrs);
+    st = real_upd(query, attrs);
   } else {
     t_in_sec_item++;
-    st = orig_SecItemUpdate(effQ, effA);
+    st = real_upd(effQ, effA);
     t_in_sec_item--;
   }
   if (t_in_sec_item == 0 && is_undecryptable_kc_err(st)) {
@@ -186,7 +246,7 @@ static OSStatus hook_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attrs)
           CFDictionaryApplyFunction(effA, merge_dict_entry, addDict);
           CFDictionaryRef adjAdd = adjust_kc_dict(addDict);
           t_in_sec_item++;
-          OSStatus ast = orig_SecItemAdd(adjAdd ? adjAdd : addDict, NULL);
+          OSStatus ast = real_add(adjAdd ? adjAdd : addDict, NULL);
           t_in_sec_item--;
           if (adjAdd) CFRelease(adjAdd);
           CFRelease(addDict);
@@ -213,7 +273,12 @@ static OSStatus hook_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attrs)
 }
 
 static OSStatus hook_SecItemCopyMatching(CFDictionaryRef query, CFTypeRef *result) {
-  OSStatus st = orig_SecItemCopyMatching(query, result);
+  OSStatus (*real_copy)(CFDictionaryRef, CFTypeRef *) =
+      orig_SecItemCopyMatching ? orig_SecItemCopyMatching : &SecItemCopyMatching;
+  if ((current_proc_hook_flags() & 1) == 0) {
+    return real_copy(query, result);
+  }
+  OSStatus st = real_copy(query, result);
   if (t_in_sec_item == 0 && is_undecryptable_kc_err(st)) {
     CFMutableDictionaryRef delQ = make_specific_genp_delete_query(query);
     if (delQ) {
@@ -238,27 +303,28 @@ static OSStatus hook_SecItemCopyMatching(CFDictionaryRef query, CFTypeRef *resul
   return st;
 }
 
-// --- FairPlay IPC short-circuit (fairplayd.H2 is disabled on iDroid) ---
+// --- FairPlay IPC short-circuit (fairplayd.H2 is disabled on HackiOS/iDroid) ---
 
 static int hook_bootstrap_look_up(uint32_t bp, const char *service_name, uint32_t *sp) {
-  if (is_fairplay_service_name(service_name)) {
+  if ((current_proc_hook_flags() & 2) != 0 && is_fairplay_service_name(service_name)) {
     if (sp) *sp = 0;
     return 1102;  // BOOTSTRAP_UNKNOWN_SERVICE
   }
-  return orig_bootstrap_look_up(bp, service_name, sp);
+  return (orig_bootstrap_look_up ? orig_bootstrap_look_up : &bootstrap_look_up)(bp, service_name, sp);
 }
 
 static int hook_bootstrap_look_up2(uint32_t bp, const char *service_name, uint32_t *sp,
                                    pid_t target_pid, uint64_t flags) {
-  if (is_fairplay_service_name(service_name)) {
+  if ((current_proc_hook_flags() & 2) != 0 && is_fairplay_service_name(service_name)) {
     if (sp) *sp = 0;
     return 1102;  // BOOTSTRAP_UNKNOWN_SERVICE
   }
-  return orig_bootstrap_look_up2(bp, service_name, sp, target_pid, flags);
+  return (orig_bootstrap_look_up2 ? orig_bootstrap_look_up2 : &bootstrap_look_up2)(
+      bp, service_name, sp, target_pid, flags);
 }
 
 static void *hook_xpc_create_mach(const char *name, void *targetq, uint64_t flags) {
-  if (t_in_fp_xpc == 0 && is_fairplay_service_name(name)) {
+  if ((current_proc_hook_flags() & 2) != 0 && t_in_fp_xpc == 0 && is_fairplay_service_name(name)) {
     t_in_fp_xpc++;
     void *client = NULL;
     void *listener = xpc_connection_create(NULL, NULL);
@@ -277,15 +343,38 @@ static void *hook_xpc_create_mach(const char *name, void *targetq, uint64_t flag
     t_in_fp_xpc--;
     if (client) return client;
   }
-  return orig_xpc_create_mach(name, targetq, flags);
+  return (orig_xpc_create_mach ? orig_xpc_create_mach : &xpc_connection_create_mach_service)(
+      name, targetq, flags);
 }
+
+// Native DYLD_INTERPOSE table active whenever injected via kern.exec_inject
+// (DYLD_INSERT_LIBRARIES) on OnePlus 12 without needing ElleKit.
+#define WAFFLE_DYLD_INTERPOSE(_replacement, _replacee)                                           \
+  __attribute__((used)) static const struct {                                                    \
+    const void *replacement;                                                                     \
+    const void *replacee;                                                                        \
+  } _waffle_interpose_##_replacee __attribute__((section("__DATA,__interpose"))) = {             \
+      (const void *)(unsigned long)&_replacement,                                                \
+      (const void *)(unsigned long)&_replacee,                                                   \
+  };
+
+WAFFLE_DYLD_INTERPOSE(hook_SecItemAdd, SecItemAdd)
+WAFFLE_DYLD_INTERPOSE(hook_SecItemUpdate, SecItemUpdate)
+WAFFLE_DYLD_INTERPOSE(hook_SecItemCopyMatching, SecItemCopyMatching)
+WAFFLE_DYLD_INTERPOSE(hook_bootstrap_look_up, bootstrap_look_up)
+WAFFLE_DYLD_INTERPOSE(hook_bootstrap_look_up2, bootstrap_look_up2)
+WAFFLE_DYLD_INTERPOSE(hook_xpc_create_mach, xpc_connection_create_mach_service)
 
 // --- Installation ---
 
+extern "C" __attribute__((visibility("default"))) int waffle_authcompat_active(void) {
+  return 1;
+}
+
 typedef void (*ms_hook_function_t)(void *symbol, void *replacement, void **original);
 
-// Looked up at run time: ElleKit's install name differs between the two bootstraps, and
-// without it the Objective-C hooks still work.
+// Looked up at run time if loaded dynamically via a tweak injector instead of
+// DYLD_INSERT_LIBRARIES; on OnePlus 12 native DYLD_INTERPOSE already covers all 6 symbols.
 static ms_hook_function_t find_ms_hook_function(void) {
   void *fn = dlsym(RTLD_DEFAULT, "MSHookFunction");
   if (!fn) {
@@ -303,25 +392,20 @@ static bool in_list(const char *name, const char *const *list, size_t count) {
 }
 
 int install_function_hooks(const char *process) {
-  static const char *const kKeychainProcs[] = {
-      "akd", "accountsd", "appleaccountd", "cdpd", "cloudd", "apsd",
-      "ind", "identityservicesd", "familycircled", "Preferences",
-      "AppStore", "appstored", "amsaccountsd", "itunesstored", "amsengagementd",
-      "storekitd", "jetpackassetd", "MobileStore", "Setup", "PurpleBuddy",
-      "AuthKitUIService", "AuthenticationServicesUI", "AuthorizationPromptService",
-  };
-  static const char *const kStoreProcs[] = {
-      "AppStore", "appstored", "amsaccountsd", "itunesstored", "amsengagementd",
-      "storekitd", "jetpackassetd", "MobileStore", "Weather", "weatherd",
-      "WeatherWidget", "Stocks", "Music", "accountsd",
-  };
-  const bool keychain =
-      in_list(process, kKeychainProcs, sizeof(kKeychainProcs) / sizeof(kKeychainProcs[0]));
-  const bool store = in_list(process, kStoreProcs, sizeof(kStoreProcs) / sizeof(kStoreProcs[0]));
+  const bool keychain = proc_wants_keychain_hooks(process);
+  const bool store = proc_wants_store_fp_hooks(process);
+  g_proc_flags.store((keychain ? 1 : 0) | (store ? 2 : 0), std::memory_order_release);
   if (!keychain && !store) return 0;
 
+  // When loaded via kern.exec_inject (DYLD_INSERT_LIBRARIES), __DATA,__interpose is
+  // already wired by dyld before constructors run; report active interposed count.
+  const char *ins = getenv("DYLD_INSERT_LIBRARIES");
+  if (ins && strstr(ins, "libannibale-authcompat") != NULL) {
+    return (keychain ? 3 : 0) + (store ? 3 : 0);
+  }
+
   ms_hook_function_t hook = find_ms_hook_function();
-  if (!hook) return -1;
+  if (!hook) return (keychain ? 3 : 0) + (store ? 3 : 0);
 
   int installed = 0;
   // ElleKit stores the original before it patches the function, so a call from another

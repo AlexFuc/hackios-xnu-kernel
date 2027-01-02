@@ -105,6 +105,7 @@ static bool g_is_webkit_auth_proc = false;
 static bool g_is_auth_proxy_proc = false;
 static bool g_fp_ipc_guard = false;
 static bool g_needs_kc_compat = false;
+static bool g_authcompat_active = false;
 static volatile int g_sapd_native_ok = 0;
 static _Thread_local int t_in_set_protocol_classes = 0;
 
@@ -6250,7 +6251,7 @@ hook_aa_dev_prov_info(id self, SEL cmd)
 
 /*
  * Loopback NAC signer bridge (/private/var/waffle_anisetted/nac_signer.conf,
- * fallback /private/var/hakios_sapd/nac_signer.conf). Must be root-owned,
+ * fallback /private/var/waffle_nacd/nac_signer.conf). Must be root-owned,
  * non-group/world-writable (e.g. 0644 root:wheel so mobile Preferences can read).
  * Supported lines:
  *   endpoint=127.0.0.1:<port>
@@ -6260,7 +6261,7 @@ hook_aa_dev_prov_info(id self, SEL cmd)
  * Or single-line shorthand: "127.0.0.1:<port> <nonce>"
  */
 #define WS_NAC_SIGNER_CONF_PATH          "/private/var/waffle_anisetted/nac_signer.conf"
-#define WS_NAC_SIGNER_CONF_FALLBACK_PATH "/private/var/hakios_sapd/nac_signer.conf"
+#define WS_NAC_SIGNER_CONF_FALLBACK_PATH "/private/var/waffle_nacd/nac_signer.conf"
 #define WS_NAC_SIGNER_CONF_MAX_BYTES     512LL
 #define WS_NAC_SIGNER_CONF_CACHE_MS      5000LL
 #define WS_NAC_SIGNER_NONCE_MIN_LEN      8u
@@ -6764,7 +6765,7 @@ hook_aa_absinthe_signer_sig(id self, SEL cmd, NSData *data, void (^completion)(N
 	}
 
 	if (conf.diag_enabled && completion != nil && orig != NULL) {
-		void (^orig_cb)(NSData *, NSError *) = [completion copy];
+		void (^saved_cb)(NSData *, NSError *) = [completion copy];
 		orig(self, cmd, data, ^(NSData *sigOut, NSError *errOut) {
 			if (__atomic_fetch_add(&g_nac_diag_log_cnt, 1u, __ATOMIC_RELAXED) < 16u) {
 				const char *edom = (errOut != nil && errOut.domain != nil && errOut.domain.UTF8String != NULL)
@@ -6777,7 +6778,7 @@ hook_aa_absinthe_signer_sig(id self, SEL cmd, NSData *data, void (^completion)(N
 				    g_prog, in_len, slen, edom, ecode);
 				ws_log(lbuf);
 			}
-			orig_cb(sigOut, errOut);
+			saved_cb(sigOut, errOut);
 		});
 		return;
 	}
@@ -11215,6 +11216,7 @@ hook_aps_kc_has_underlying_changed(id self, SEL cmd)
 #define WS_SCOPE_CLOUDD        (1u << 9)
 #define WS_SCOPE_APSD          (1u << 10)
 #define WS_SCOPE_WEBKIT_AUTH   (1u << 11)
+#define WS_SCOPE_PREFS_BATTERY (1u << 12)
 #define WS_SCOPE_ALL           (WS_SCOPE_STORE | WS_SCOPE_ACCOUNTSD | WS_SCOPE_AKD | \
                                 WS_SCOPE_PREFS | WS_SCOPE_APPLEACCOUNTD | \
                                 WS_SCOPE_AUTH_UI | WS_SCOPE_AA_DAEMON)
@@ -11429,35 +11431,35 @@ static struct ws_hook g_hooks[] = {
 	{ "CDPDStateMachine",  "shouldAllowCDPEnrollment",                                             false, WS_SCOPE_CDPD, (IMP)hook_cdpd_allow_enroll,        (IMP *)&orig_cdpd_allow_enroll,         false },
 
 	/* Settings -> Battery 24h Usage Graph, Battery Health & Row Icon fallback (Preferences only) */
-	{ "BatteryUsageQueryModule",   "queryBackend:withCompletion:",                                 false, WS_SCOPE_PREFS, (IMP)hook_bui_query_backend,       (IMP *)&orig_bui_query_backend,         false },
-	{ "PLBatteryUIBackendModel",   "runQuery",                                                     false, WS_SCOPE_PREFS, (IMP)hook_bui_run_query,           (IMP *)&orig_bui_run_query,             false },
-	{ "PLClientLogger",            "queryForClientID:withKey:withPayload:",                        false, WS_SCOPE_PREFS, (IMP)hook_pl_query_client,         (IMP *)&orig_pl_query_client,           false },
-	{ "PLClientLogger",            "xpcSendMessageWithReply:withClientID:withKey:withPayload:",    false, WS_SCOPE_PREFS, (IMP)hook_pl_xpc_send_reply,       (IMP *)&orig_pl_xpc_send_reply,         false },
-	{ "PowerUISmartChargeClient",  "isSmartChargingCurrentlyEnabledWithHandler:",                  false, WS_SCOPE_PREFS, (IMP)hook_pui_smart_enabled_h,     (IMP *)&orig_pui_smart_enabled_h,       false },
-	{ "PowerUISmartChargeClient",  "isMCLSupportedWithHandler:",                                   false, WS_SCOPE_PREFS, (IMP)hook_pui_mcl_supp_h,          (IMP *)&orig_pui_mcl_supp_h,            false },
-	{ "PowerUISmartChargeClient",  "isMCLCurrentlyEnabledWithHandler:",                            false, WS_SCOPE_PREFS, (IMP)hook_pui_mcl_enabled_h,       (IMP *)&orig_pui_mcl_enabled_h,         false },
-	{ "PowerUISmartChargeClient",  "isDEoCSupportedWithHandler:",                                  false, WS_SCOPE_PREFS, (IMP)hook_pui_deoc_supp_h,         (IMP *)&orig_pui_deoc_supp_h,           false },
-	{ "PowerUISmartChargeClient",  "isDEoCCurrentlyEnabledWithHandler:",                           false, WS_SCOPE_PREFS, (IMP)hook_pui_deoc_enabled_h,      (IMP *)&orig_pui_deoc_enabled_h,        false },
-	{ "PowerUISmartChargeClient",  "availableChargeLimitsWithHandler:",                            false, WS_SCOPE_PREFS, (IMP)hook_pui_avail_limits_h,      (IMP *)&orig_pui_avail_limits_h,        false },
-	{ "PowerUISmartChargeClient",  "currentRecommendedChargeLimitWithHandler:",                    false, WS_SCOPE_PREFS, (IMP)hook_pui_rec_limit_h,         (IMP *)&orig_pui_rec_limit_h,           false },
-	{ "PowerUISmartChargeClient",  "getMCLLimitWithHandler:",                                      false, WS_SCOPE_PREFS, (IMP)hook_pui_mcl_limit_h,         (IMP *)&orig_pui_mcl_limit_h,           false },
-	{ "PowerUISmartChargeClient",  "fullChargeDeadlineWithHandler:",                               false, WS_SCOPE_PREFS, (IMP)hook_pui_deadline_h,          (IMP *)&orig_pui_deadline_h,            false },
-	{ "PowerUISmartChargeClient",  "cecFullChargeDeadlineWithHandler:",                            false, WS_SCOPE_PREFS, (IMP)hook_pui_cec_deadline_h,      (IMP *)&orig_pui_cec_deadline_h,        false },
-	{ "PowerUISmartChargeClient",  "isOBCEngagedOrChargeLimitedWithHandler:",                      false, WS_SCOPE_PREFS, (IMP)hook_pui_obc_engaged_h,       (IMP *)&orig_pui_obc_engaged_h,         false },
-	{ "BatteryHealthUIController", "isBatteryHealthDataReady",                                     false, WS_SCOPE_PREFS, (IMP)hook_bh_data_ready,           (IMP *)&orig_bh_data_ready,             false },
-	{ "PKIconImageCache",          "imageForKey:",                                                 false, WS_SCOPE_PREFS, (IMP)hook_pk_icon_cache_img,       (IMP *)&orig_pk_icon_cache_img,         false },
-	{ "UIImage",                   "ps_synchronousIconWithTypeIdentifier:",                        true,  WS_SCOPE_PREFS, (IMP)hook_uiimage_ps_sync_icon,    (IMP *)&orig_uiimage_ps_sync_icon,      false },
-	{ "ISConcreteIcon",            "imageForDescriptor:",                                          false, WS_SCOPE_PREFS, (IMP)hook_is_concrete_img_desc,    (IMP *)&orig_is_concrete_img_desc,      false },
-	{ "ISTypeIcon",                "imageForDescriptor:",                                          false, WS_SCOPE_PREFS, (IMP)hook_is_type_img_desc,        (IMP *)&orig_is_type_img_desc,          false },
-	{ "PSSpecifier",               "propertyForKey:",                                              false, WS_SCOPE_PREFS, (IMP)hook_spec_prop_for_key,       (IMP *)&orig_spec_prop_for_key,         false },
-	{ "PSTableCell",               "getIcon",                                                      false, WS_SCOPE_PREFS, (IMP)hook_cell_get_icon,           (IMP *)&orig_cell_get_icon,             false },
-	{ "PSTableCell",               "getIconFromIconServices",                                      false, WS_SCOPE_PREFS, (IMP)hook_cell_get_is_icon,        (IMP *)&orig_cell_get_is_icon,          false },
-	{ "PSTableCell",               "getLazyIcon",                                                  false, WS_SCOPE_PREFS, (IMP)hook_cell_get_lazy_icon,      (IMP *)&orig_cell_get_lazy_icon,        false },
-	{ "PSTableCell",               "loadISIconFromSpecifier:",                                     false, WS_SCOPE_PREFS, (IMP)hook_cell_load_is_icon,       (IMP *)&orig_cell_load_is_icon,         false },
-	{ "PSTableCell",               "refreshCellContentsWithSpecifier:",                            false, WS_SCOPE_PREFS, (IMP)hook_cell_refresh_spec,       (IMP *)&orig_cell_refresh_spec,         false },
-	{ "_TtC11Preferences35PSSpecifierContentConfigurationCell", "refreshCellContentsWithSpecifier:", false, WS_SCOPE_PREFS, (IMP)hook_swift_cell_refresh_spec, (IMP *)&orig_swift_cell_refresh_spec, false },
-	{ "UITableViewCell",           "setContentConfiguration:",                                     false, WS_SCOPE_PREFS, (IMP)hook_tvcell_set_content_cfg,  (IMP *)&orig_tvcell_set_content_cfg,    false },
-	{ "PSListController",          "getIconForSpecifier:",                                         false, WS_SCOPE_PREFS, (IMP)hook_list_ctrl_icon_for_spec, (IMP *)&orig_list_ctrl_icon_for_spec,   false },
+	{ "BatteryUsageQueryModule",   "queryBackend:withCompletion:",                                 false, WS_SCOPE_PREFS_BATTERY, (IMP)hook_bui_query_backend,       (IMP *)&orig_bui_query_backend,         false },
+	{ "PLBatteryUIBackendModel",   "runQuery",                                                     false, WS_SCOPE_PREFS_BATTERY, (IMP)hook_bui_run_query,           (IMP *)&orig_bui_run_query,             false },
+	{ "PLClientLogger",            "queryForClientID:withKey:withPayload:",                        false, WS_SCOPE_PREFS_BATTERY, (IMP)hook_pl_query_client,         (IMP *)&orig_pl_query_client,           false },
+	{ "PLClientLogger",            "xpcSendMessageWithReply:withClientID:withKey:withPayload:",    false, WS_SCOPE_PREFS_BATTERY, (IMP)hook_pl_xpc_send_reply,       (IMP *)&orig_pl_xpc_send_reply,         false },
+	{ "PowerUISmartChargeClient",  "isSmartChargingCurrentlyEnabledWithHandler:",                  false, WS_SCOPE_PREFS_BATTERY, (IMP)hook_pui_smart_enabled_h,     (IMP *)&orig_pui_smart_enabled_h,       false },
+	{ "PowerUISmartChargeClient",  "isMCLSupportedWithHandler:",                                   false, WS_SCOPE_PREFS_BATTERY, (IMP)hook_pui_mcl_supp_h,          (IMP *)&orig_pui_mcl_supp_h,            false },
+	{ "PowerUISmartChargeClient",  "isMCLCurrentlyEnabledWithHandler:",                            false, WS_SCOPE_PREFS_BATTERY, (IMP)hook_pui_mcl_enabled_h,       (IMP *)&orig_pui_mcl_enabled_h,         false },
+	{ "PowerUISmartChargeClient",  "isDEoCSupportedWithHandler:",                                  false, WS_SCOPE_PREFS_BATTERY, (IMP)hook_pui_deoc_supp_h,         (IMP *)&orig_pui_deoc_supp_h,           false },
+	{ "PowerUISmartChargeClient",  "isDEoCCurrentlyEnabledWithHandler:",                           false, WS_SCOPE_PREFS_BATTERY, (IMP)hook_pui_deoc_enabled_h,      (IMP *)&orig_pui_deoc_enabled_h,        false },
+	{ "PowerUISmartChargeClient",  "availableChargeLimitsWithHandler:",                            false, WS_SCOPE_PREFS_BATTERY, (IMP)hook_pui_avail_limits_h,      (IMP *)&orig_pui_avail_limits_h,        false },
+	{ "PowerUISmartChargeClient",  "currentRecommendedChargeLimitWithHandler:",                    false, WS_SCOPE_PREFS_BATTERY, (IMP)hook_pui_rec_limit_h,         (IMP *)&orig_pui_rec_limit_h,           false },
+	{ "PowerUISmartChargeClient",  "getMCLLimitWithHandler:",                                      false, WS_SCOPE_PREFS_BATTERY, (IMP)hook_pui_mcl_limit_h,         (IMP *)&orig_pui_mcl_limit_h,           false },
+	{ "PowerUISmartChargeClient",  "fullChargeDeadlineWithHandler:",                               false, WS_SCOPE_PREFS_BATTERY, (IMP)hook_pui_deadline_h,          (IMP *)&orig_pui_deadline_h,            false },
+	{ "PowerUISmartChargeClient",  "cecFullChargeDeadlineWithHandler:",                            false, WS_SCOPE_PREFS_BATTERY, (IMP)hook_pui_cec_deadline_h,      (IMP *)&orig_pui_cec_deadline_h,        false },
+	{ "PowerUISmartChargeClient",  "isOBCEngagedOrChargeLimitedWithHandler:",                      false, WS_SCOPE_PREFS_BATTERY, (IMP)hook_pui_obc_engaged_h,       (IMP *)&orig_pui_obc_engaged_h,         false },
+	{ "BatteryHealthUIController", "isBatteryHealthDataReady",                                     false, WS_SCOPE_PREFS_BATTERY, (IMP)hook_bh_data_ready,           (IMP *)&orig_bh_data_ready,             false },
+	{ "PKIconImageCache",          "imageForKey:",                                                 false, WS_SCOPE_PREFS_BATTERY, (IMP)hook_pk_icon_cache_img,       (IMP *)&orig_pk_icon_cache_img,         false },
+	{ "UIImage",                   "ps_synchronousIconWithTypeIdentifier:",                        true,  WS_SCOPE_PREFS_BATTERY, (IMP)hook_uiimage_ps_sync_icon,    (IMP *)&orig_uiimage_ps_sync_icon,      false },
+	{ "ISConcreteIcon",            "imageForDescriptor:",                                          false, WS_SCOPE_PREFS_BATTERY, (IMP)hook_is_concrete_img_desc,    (IMP *)&orig_is_concrete_img_desc,      false },
+	{ "ISTypeIcon",                "imageForDescriptor:",                                          false, WS_SCOPE_PREFS_BATTERY, (IMP)hook_is_type_img_desc,        (IMP *)&orig_is_type_img_desc,          false },
+	{ "PSSpecifier",               "propertyForKey:",                                              false, WS_SCOPE_PREFS_BATTERY, (IMP)hook_spec_prop_for_key,       (IMP *)&orig_spec_prop_for_key,         false },
+	{ "PSTableCell",               "getIcon",                                                      false, WS_SCOPE_PREFS_BATTERY, (IMP)hook_cell_get_icon,           (IMP *)&orig_cell_get_icon,             false },
+	{ "PSTableCell",               "getIconFromIconServices",                                      false, WS_SCOPE_PREFS_BATTERY, (IMP)hook_cell_get_is_icon,        (IMP *)&orig_cell_get_is_icon,          false },
+	{ "PSTableCell",               "getLazyIcon",                                                  false, WS_SCOPE_PREFS_BATTERY, (IMP)hook_cell_get_lazy_icon,      (IMP *)&orig_cell_get_lazy_icon,        false },
+	{ "PSTableCell",               "loadISIconFromSpecifier:",                                     false, WS_SCOPE_PREFS_BATTERY, (IMP)hook_cell_load_is_icon,       (IMP *)&orig_cell_load_is_icon,         false },
+	{ "PSTableCell",               "refreshCellContentsWithSpecifier:",                            false, WS_SCOPE_PREFS_BATTERY, (IMP)hook_cell_refresh_spec,       (IMP *)&orig_cell_refresh_spec,         false },
+	{ "_TtC11Preferences35PSSpecifierContentConfigurationCell", "refreshCellContentsWithSpecifier:", false, WS_SCOPE_PREFS_BATTERY, (IMP)hook_swift_cell_refresh_spec, (IMP *)&orig_swift_cell_refresh_spec, false },
+	{ "UITableViewCell",           "setContentConfiguration:",                                     false, WS_SCOPE_PREFS_BATTERY, (IMP)hook_tvcell_set_content_cfg,  (IMP *)&orig_tvcell_set_content_cfg,    false },
+	{ "PSListController",          "getIconForSpecifier:",                                         false, WS_SCOPE_PREFS_BATTERY, (IMP)hook_list_ctrl_icon_for_spec, (IMP *)&orig_list_ctrl_icon_for_spec,   false },
 
 	/* Standalone apsd P12 client identity & BAA opt-out (apsd only) */
 	{ "APSIdentityUtilities",              "baaPushIdentityEnabled",                               false, WS_SCOPE_APSD,  (IMP)hook_aps_util_baa_enabled,    (IMP *)&orig_aps_util_baa_enabled,      false },
@@ -11484,29 +11486,38 @@ struct ws_typed_hook {
 };
 
 static struct ws_typed_hook g_typed_hooks[] = {
-	{ "BatteryHealthUIController", "maximumCapacityPercent",                 2u, WS_SCOPE_PREFS, (IMP)hook_bh_max_cap_obj,          (IMP *)&orig_bh_max_cap_obj,          (IMP)hook_bh_max_cap,        (IMP *)&orig_bh_max_cap,        NULL,                            NULL,                                 false },
-	{ "BatteryHealthUIController", "batteryCycleCount",                      2u, WS_SCOPE_PREFS, (IMP)hook_bh_cycle_count_obj,      (IMP *)&orig_bh_cycle_count_obj,      (IMP)hook_bh_cycle_count,    (IMP *)&orig_bh_cycle_count,    NULL,                            NULL,                                 false },
-	{ "BatteryHealthUIController", "getChargeCycles",                        2u, WS_SCOPE_PREFS, (IMP)hook_bh_cycles_obj,           (IMP *)&orig_bh_cycles_obj,           (IMP)hook_bh_cycles,         (IMP *)&orig_bh_cycles,         NULL,                            NULL,                                 false },
-	{ "BHBatteryHealthDataSource", "maximumCapacityPercent",                 2u, WS_SCOPE_PREFS, (IMP)hook_bhds_max_cap_obj,        (IMP *)&orig_bhds_max_cap_obj,        (IMP)hook_bhds_max_cap,      (IMP *)&orig_bhds_max_cap,      NULL,                            NULL,                                 false },
-	{ "BHBatteryHealthDataSource", "cycleCount",                             2u, WS_SCOPE_PREFS, (IMP)hook_bhds_cycles_obj,         (IMP *)&orig_bhds_cycles_obj,         (IMP)hook_bhds_cycles,       (IMP *)&orig_bhds_cycles,       NULL,                            NULL,                                 false },
-	{ "PowerUISmartChargeClient",  "isSmartChargingCurrentlyEnabled:",       3u, WS_SCOPE_PREFS, (IMP)hook_pui_smart_enabled_obj,   (IMP *)&orig_pui_smart_enabled_obj,   (IMP)hook_pui_smart_enabled, (IMP *)&orig_pui_smart_enabled, (IMP)hook_pui_smart_enabled_byte,(IMP *)&orig_pui_smart_enabled_byte,  false },
-	{ "PowerUISmartChargeClient",  "isMCLCurrentlyEnabled:",                 3u, WS_SCOPE_PREFS, (IMP)hook_pui_mcl_enabled_obj,     (IMP *)&orig_pui_mcl_enabled_obj,     (IMP)hook_pui_mcl_enabled,   (IMP *)&orig_pui_mcl_enabled,   (IMP)hook_pui_mcl_enabled_byte,  (IMP *)&orig_pui_mcl_enabled_byte,    false },
-	{ "PowerUISmartChargeClient",  "isDEoCCurrentlyEnabled:",                3u, WS_SCOPE_PREFS, (IMP)hook_pui_deoc_enabled_obj,    (IMP *)&orig_pui_deoc_enabled_obj,    (IMP)hook_pui_deoc_enabled,  (IMP *)&orig_pui_deoc_enabled,  (IMP)hook_pui_deoc_enabled_byte, (IMP *)&orig_pui_deoc_enabled_byte,   false },
-	{ "PowerUISmartChargeClient",  "currentChargeLimit:",                    3u, WS_SCOPE_PREFS, (IMP)hook_pui_cur_limit_obj,       (IMP *)&orig_pui_cur_limit_obj,       (IMP)hook_pui_cur_limit,     (IMP *)&orig_pui_cur_limit,     (IMP)hook_pui_cur_limit_byte,    (IMP *)&orig_pui_cur_limit_byte,      false },
-	{ "PowerUISmartChargeClient",  "currentRecommendedChargeLimitWithError:",3u, WS_SCOPE_PREFS, (IMP)hook_pui_rec_limit_obj,       (IMP *)&orig_pui_rec_limit_obj,       (IMP)hook_pui_rec_limit,     (IMP *)&orig_pui_rec_limit,     (IMP)hook_pui_rec_limit_byte,    (IMP *)&orig_pui_rec_limit_byte,      false },
-	{ "PowerUISmartChargeClient",  "availableChargeLimitsWithError:",        3u, WS_SCOPE_PREFS, (IMP)hook_pui_avail_limits,        (IMP *)&orig_pui_avail_limits,        NULL,                        NULL,                           NULL,                            NULL,                                 false },
-	{ "PowerUISmartChargeClient",  "getMCLLimitWithError:",                  3u, WS_SCOPE_PREFS, (IMP)hook_pui_mcl_limit_obj,       (IMP *)&orig_pui_mcl_limit_obj,       (IMP)hook_pui_mcl_limit_int, (IMP *)&orig_pui_mcl_limit_int, (IMP)hook_pui_mcl_limit,         (IMP *)&orig_pui_mcl_limit,           false },
-	{ "PowerUISmartChargeClient",  "status",                                 2u, WS_SCOPE_PREFS, (IMP)hook_pui_status,              (IMP *)&orig_pui_status,              NULL,                        NULL,                           NULL,                            NULL,                                 false },
-	{ "PowerUISmartChargeClient",  "powerLogStatus",                         2u, WS_SCOPE_PREFS, (IMP)hook_pui_pl_status,           (IMP *)&orig_pui_pl_status,           NULL,                        NULL,                           NULL,                            NULL,                                 false },
+	{ "BatteryHealthUIController", "maximumCapacityPercent",                 2u, WS_SCOPE_PREFS_BATTERY, (IMP)hook_bh_max_cap_obj,          (IMP *)&orig_bh_max_cap_obj,          (IMP)hook_bh_max_cap,        (IMP *)&orig_bh_max_cap,        NULL,                            NULL,                                 false },
+	{ "BatteryHealthUIController", "batteryCycleCount",                      2u, WS_SCOPE_PREFS_BATTERY, (IMP)hook_bh_cycle_count_obj,      (IMP *)&orig_bh_cycle_count_obj,      (IMP)hook_bh_cycle_count,    (IMP *)&orig_bh_cycle_count,    NULL,                            NULL,                                 false },
+	{ "BatteryHealthUIController", "getChargeCycles",                        2u, WS_SCOPE_PREFS_BATTERY, (IMP)hook_bh_cycles_obj,           (IMP *)&orig_bh_cycles_obj,           (IMP)hook_bh_cycles,         (IMP *)&orig_bh_cycles,         NULL,                            NULL,                                 false },
+	{ "BHBatteryHealthDataSource", "maximumCapacityPercent",                 2u, WS_SCOPE_PREFS_BATTERY, (IMP)hook_bhds_max_cap_obj,        (IMP *)&orig_bhds_max_cap_obj,        (IMP)hook_bhds_max_cap,      (IMP *)&orig_bhds_max_cap,      NULL,                            NULL,                                 false },
+	{ "BHBatteryHealthDataSource", "cycleCount",                             2u, WS_SCOPE_PREFS_BATTERY, (IMP)hook_bhds_cycles_obj,         (IMP *)&orig_bhds_cycles_obj,         (IMP)hook_bhds_cycles,       (IMP *)&orig_bhds_cycles,       NULL,                            NULL,                                 false },
+	{ "PowerUISmartChargeClient",  "isSmartChargingCurrentlyEnabled:",       3u, WS_SCOPE_PREFS_BATTERY, (IMP)hook_pui_smart_enabled_obj,   (IMP *)&orig_pui_smart_enabled_obj,   (IMP)hook_pui_smart_enabled, (IMP *)&orig_pui_smart_enabled, (IMP)hook_pui_smart_enabled_byte,(IMP *)&orig_pui_smart_enabled_byte,  false },
+	{ "PowerUISmartChargeClient",  "isMCLCurrentlyEnabled:",                 3u, WS_SCOPE_PREFS_BATTERY, (IMP)hook_pui_mcl_enabled_obj,     (IMP *)&orig_pui_mcl_enabled_obj,     (IMP)hook_pui_mcl_enabled,   (IMP *)&orig_pui_mcl_enabled,   (IMP)hook_pui_mcl_enabled_byte,  (IMP *)&orig_pui_mcl_enabled_byte,    false },
+	{ "PowerUISmartChargeClient",  "isDEoCCurrentlyEnabled:",                3u, WS_SCOPE_PREFS_BATTERY, (IMP)hook_pui_deoc_enabled_obj,    (IMP *)&orig_pui_deoc_enabled_obj,    (IMP)hook_pui_deoc_enabled,  (IMP *)&orig_pui_deoc_enabled,  (IMP)hook_pui_deoc_enabled_byte, (IMP *)&orig_pui_deoc_enabled_byte,   false },
+	{ "PowerUISmartChargeClient",  "currentChargeLimit:",                    3u, WS_SCOPE_PREFS_BATTERY, (IMP)hook_pui_cur_limit_obj,       (IMP *)&orig_pui_cur_limit_obj,       (IMP)hook_pui_cur_limit,     (IMP *)&orig_pui_cur_limit,     (IMP)hook_pui_cur_limit_byte,    (IMP *)&orig_pui_cur_limit_byte,      false },
+	{ "PowerUISmartChargeClient",  "currentRecommendedChargeLimitWithError:",3u, WS_SCOPE_PREFS_BATTERY, (IMP)hook_pui_rec_limit_obj,       (IMP *)&orig_pui_rec_limit_obj,       (IMP)hook_pui_rec_limit,     (IMP *)&orig_pui_rec_limit,     (IMP)hook_pui_rec_limit_byte,    (IMP *)&orig_pui_rec_limit_byte,      false },
+	{ "PowerUISmartChargeClient",  "availableChargeLimitsWithError:",        3u, WS_SCOPE_PREFS_BATTERY, (IMP)hook_pui_avail_limits,        (IMP *)&orig_pui_avail_limits,        NULL,                        NULL,                           NULL,                            NULL,                                 false },
+	{ "PowerUISmartChargeClient",  "getMCLLimitWithError:",                  3u, WS_SCOPE_PREFS_BATTERY, (IMP)hook_pui_mcl_limit_obj,       (IMP *)&orig_pui_mcl_limit_obj,       (IMP)hook_pui_mcl_limit_int, (IMP *)&orig_pui_mcl_limit_int, (IMP)hook_pui_mcl_limit,         (IMP *)&orig_pui_mcl_limit,           false },
+	{ "PowerUISmartChargeClient",  "status",                                 2u, WS_SCOPE_PREFS_BATTERY, (IMP)hook_pui_status,              (IMP *)&orig_pui_status,              NULL,                        NULL,                           NULL,                            NULL,                                 false },
+	{ "PowerUISmartChargeClient",  "powerLogStatus",                         2u, WS_SCOPE_PREFS_BATTERY, (IMP)hook_pui_pl_status,           (IMP *)&orig_pui_pl_status,           NULL,                        NULL,                           NULL,                            NULL,                                 false },
 };
 
 static unsigned
 ws_current_scope_mask(void)
 {
+	if (g_authcompat_active) {
+		/* When libannibale-authcompat.dylib is co-loaded, it owns all AuthKit,
+		 * AppleAccount, Keychain, FairPlay, Mescal, and App Store hooks.
+		 * Restrict store26 strictly to non-overlapping OnePlus 12 companions:
+		 * Settings Battery/Icon UI, CloudKit C2/Persona, and standalone apsd P12. */
+		return (g_is_preferences ? WS_SCOPE_PREFS_BATTERY : 0u) |
+		       (g_is_cloudd ? WS_SCOPE_CLOUDD : 0u) |
+		       (g_is_apsd ? WS_SCOPE_APSD : 0u);
+	}
 	return (g_is_store_proc ? WS_SCOPE_STORE : 0u) |
 	       (g_is_accountsd ? WS_SCOPE_ACCOUNTSD : 0u) |
 	       (g_is_akd ? WS_SCOPE_AKD : 0u) |
-	       (g_is_preferences ? WS_SCOPE_PREFS : 0u) |
+	       (g_is_preferences ? (WS_SCOPE_PREFS | WS_SCOPE_PREFS_BATTERY) : 0u) |
 	       (g_is_appleaccountd ? WS_SCOPE_APPLEACCOUNTD : 0u) |
 	       (g_is_auth_ui ? WS_SCOPE_AUTH_UI : 0u) |
 	       (g_is_aa_daemon ? WS_SCOPE_AA_DAEMON : 0u) |
@@ -11782,6 +11793,11 @@ waffle_store26_init(void)
 	if (!prog) return;
 	g_prog = prog;
 
+	typedef int (*ws_authcompat_active_fn_t)(void);
+	ws_authcompat_active_fn_t ac_fn =
+	    (ws_authcompat_active_fn_t)dlsym(RTLD_DEFAULT, "waffle_authcompat_active");
+	g_authcompat_active = (ac_fn != NULL && ac_fn() != 0);
+
 	if (strcmp(prog, "com.apple.sbd") == 0 ||
 	    strcmp(prog, "ProtectedCloudKeySyncing") == 0 ||
 	    strcmp(prog, "dataaccessd") == 0 ||
@@ -11790,7 +11806,7 @@ waffle_store26_init(void)
 	    strcmp(prog, "photolibraryd") == 0 ||
 	    strcmp(prog, "bookdatastored") == 0 ||
 	    strcmp(prog, "findmydeviced") == 0) {
-		g_needs_kc_compat = true;
+		g_needs_kc_compat = !g_authcompat_active;
 		return;
 	}
 
@@ -11856,18 +11872,36 @@ waffle_store26_init(void)
 		return;
 	}
 
-	g_is_auth_proxy_proc = g_is_akd || g_is_preferences || g_is_auth_ui ||
-	    g_is_appleaccountd || g_is_accountsd || g_is_aa_daemon || g_is_webkit_auth_proc;
-	g_fp_ipc_guard = (g_is_store_proc || g_is_accountsd || g_is_fp_guard_only);
-	g_needs_kc_compat = !g_is_fp_guard_only && !g_is_webkit_auth_proc;
-	g_storefront = g_is_books ? @WS_BOOKS_STOREFRONT : @WS_DEFAULT_STOREFRONT;
-	g_fp_devtype = @WS_FALLBACK_FP_DEVTYPE;
+	if (g_authcompat_active) {
+		g_is_auth_proxy_proc = false;
+		g_fp_ipc_guard = false;
+		g_needs_kc_compat = false;
+		if (!g_is_preferences && !g_is_cloudd && !g_is_apsd) {
+			char ybuf[128];
+			snprintf(ybuf, sizeof(ybuf),
+			    "waffle_store26(%s): yielding to libannibale-authcompat.dylib\n", g_prog);
+			ws_log(ybuf);
+			return;
+		}
+		char cbuf[160];
+		snprintf(cbuf, sizeof(cbuf),
+		    "waffle_store26(%s): companion mode with authcompat (prefs_bat=%d cloudd=%d apsd=%d)\n",
+		    g_prog, g_is_preferences ? 1 : 0, g_is_cloudd ? 1 : 0, g_is_apsd ? 1 : 0);
+		ws_log(cbuf);
+	} else {
+		g_is_auth_proxy_proc = g_is_akd || g_is_preferences || g_is_auth_ui ||
+		    g_is_appleaccountd || g_is_accountsd || g_is_aa_daemon || g_is_webkit_auth_proc;
+		g_fp_ipc_guard = (g_is_store_proc || g_is_accountsd || g_is_fp_guard_only);
+		g_needs_kc_compat = !g_is_fp_guard_only && !g_is_webkit_auth_proc;
+		g_storefront = g_is_books ? @WS_BOOKS_STOREFRONT : @WS_DEFAULT_STOREFRONT;
+		g_fp_devtype = @WS_FALLBACK_FP_DEVTYPE;
 
-	if (g_is_stocks) {
-		[NSURLProtocol registerClass:[WSStocksBridgeURLProtocol class]];
-	}
-	if (g_is_auth_proxy_proc) {
-		[NSURLProtocol registerClass:[WSGsaProxyURLProtocol class]];
+		if (g_is_stocks) {
+			[NSURLProtocol registerClass:[WSStocksBridgeURLProtocol class]];
+		}
+		if (g_is_auth_proxy_proc) {
+			[NSURLProtocol registerClass:[WSGsaProxyURLProtocol class]];
+		}
 	}
 
 	ws_install_bundle_rehook();
