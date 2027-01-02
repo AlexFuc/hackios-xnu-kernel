@@ -5209,11 +5209,14 @@ annibale_waffle_camera_return_quiesce(void)
 		    (int)wcam_dev_cap.state, wcam_reset_failed ? 1 : 0, wcam_smmu_sync_failed ? 1 : 0);
 		return false;
 	}
-	/* Hold all sensors in reset and gate sensor MCLKs before resetting CSID/WM0/WM1 so in-flight
-	 * MIPI packets cannot stall the CSID reset or WM FIFO drain on a mid-stream return. */
+	/* Hold active + all rear sensors in reset and gate sensor MCLKs before resetting CSID/WM0/WM1
+	 * so in-flight MIPI packets cannot stall the CSID reset or WM FIFO drain on a mid-stream return. */
+	uint8_t qslot = (wcam_rear_active_slot < sizeof(wcam_rear_sensors) / sizeof(wcam_rear_sensors[0])) ?
+	    wcam_rear_active_slot : WCAM_REAR_SLOT_MAIN_LYT808;
 	if (tlmm != 0) {
 		wr(GPIO_IO(PIN_RESET), 0u);
 		if (wcam_rear_pins) {
+			wr(GPIO_IO(wcam_rear_sensors[qslot].reset_pin), 0u);
 			for (size_t i = 0; i < sizeof(wcam_rear_sensors) / sizeof(wcam_rear_sensors[0]); i++) {
 				wr(GPIO_IO(wcam_rear_sensors[i].reset_pin), 0u);
 			}
@@ -5221,6 +5224,8 @@ annibale_waffle_camera_return_quiesce(void)
 	}
 	if (camcc != 0 && gcc != 0 && (wcam_rd(gcc, GCC_CAMERA_AHB_CBCR) & (1u << 31)) == 0u) {
 		if (wcam_rear_pins) {
+			uint32_t amcbcr = wcam_rear_sensors[qslot].mclk_cbcr;
+			wcam_wr(camcc, amcbcr, wcam_rd(camcc, amcbcr) & ~1u);
 			for (size_t i = 0; i < sizeof(wcam_rear_sensors) / sizeof(wcam_rear_sensors[0]); i++) {
 				uint32_t mcbcr = wcam_rear_sensors[i].mclk_cbcr;
 				wcam_wr(camcc, mcbcr, wcam_rd(camcc, mcbcr) & ~1u);
