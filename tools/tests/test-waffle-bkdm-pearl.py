@@ -354,6 +354,8 @@ def test_init_patch():
     assert "diff --git a/userland/src/boot/init_mount.inc b/userland/src/boot/init_mount.inc" in p
     assert '+		{ "/lib/libBKDM1.dylib", "/flash/usr/lib/libBKDM1.dylib",' in p
     assert '+		  "our Face ID BKDM plugin at /usr/lib/libBKDM1.dylib" },' in p
+    assert '+		{ "/lib/biometrickitd", "/flash/usr/libexec/biometrickitd",' in p
+    assert '+		  "our Face ID biometrickitd at /usr/libexec/biometrickitd" },' in p
 
 
 def test_ci_wiring():
